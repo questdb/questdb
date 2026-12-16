@@ -176,7 +176,7 @@ public class WindowJoinTimeFrameHelper {
                             continue;
                         }
                         // now we know the exact boundaries of the frame, let's check them
-                        if (scaleTimestamp(timeFrame.getTimestampHi(), scale) <= timestampLo) {
+                        if (lastRowTimestamp() < timestampLo) {
                             if (recordPrevailing) {
                                 prevailingFrameIndex = timeFrame.getFrameIndex();
                                 prevailingRowIndex = timeFrame.getRowHi() - 1;
@@ -219,7 +219,7 @@ public class WindowJoinTimeFrameHelper {
                 return scanResult;
             } else if (scanResult == Long.MIN_VALUE) {
                 // there are no timestamps in the wanted interval
-                if (scaleTimestamp(timeFrame.getTimestampHi(), scale) > timestampHi) {
+                if (lastRowTimestamp() > timestampHi) {
                     // the interval is contained in the frame, no need to try the next one
                     return Long.MIN_VALUE;
                 }
@@ -231,7 +231,7 @@ public class WindowJoinTimeFrameHelper {
             rowLo = -scanResult - 1;
             final long searchResult = binarySearch(timestampLo, timestampHi, rowLo, recordPrevailing);
             if (searchResult == Long.MIN_VALUE) {
-                if (scaleTimestamp(timeFrame.getTimestampHi(), scale) > timestampHi) {
+                if (lastRowTimestamp() > timestampHi) {
                     // the interval is contained in the frame, no need to try the next one
                     return Long.MIN_VALUE;
                 }
@@ -253,8 +253,7 @@ public class WindowJoinTimeFrameHelper {
         isFrameCursorExhausted = false;
 
         if (openBookmarkedFrame(timestampLo)) {
-            long frameTsHi = scaleTimestamp(timeFrame.getTimestampHi(), scale);
-            if (frameTsHi < timestampLo) {
+            if (lastRowTimestamp() < timestampLo) {
                 // Record as prevailing candidate
                 prevailingRowIndex = timeFrame.getRowHi() - 1;
                 prevailingFrameIndex = timeFrame.getFrameIndex();
@@ -297,10 +296,9 @@ public class WindowJoinTimeFrameHelper {
                             continue;
                         }
 
-                        long frameTsHi = scaleTimestamp(timeFrame.getTimestampHi(), scale);
                         long frameTsLo = scaleTimestamp(timeFrame.getTimestampLo(), scale);
 
-                        if (frameTsHi < timestampLo) {
+                        if (lastRowTimestamp() < timestampLo) {
                             prevailingRowIndex = timeFrame.getRowHi() - 1;
                             prevailingFrameIndex = timeFrame.getFrameIndex();
                             bookmarkCurrentFrame(0, timestampLo);
@@ -375,7 +373,7 @@ public class WindowJoinTimeFrameHelper {
                 return scanResult;
             } else if (scanResult == Long.MIN_VALUE) {
                 // Try next frame
-                if (scaleTimestamp(timeFrame.getTimestampHi(), scale) > timestampHi) {
+                if (lastRowTimestamp() > timestampHi) {
                     return Long.MIN_VALUE;
                 }
                 rowLo = Long.MIN_VALUE;
@@ -385,7 +383,7 @@ public class WindowJoinTimeFrameHelper {
             long lastScanned = -scanResult - 2;
             final long searchResult = binarySearchWithPrevailing(timestampLo, timestampHi, lastScanned + 1);
             if (searchResult == Long.MIN_VALUE) {
-                if (scaleTimestamp(timeFrame.getTimestampHi(), scale) > timestampHi) {
+                if (lastRowTimestamp() > timestampHi) {
                     return Long.MIN_VALUE;
                 }
                 rowLo = Long.MIN_VALUE;
@@ -611,6 +609,14 @@ public class WindowJoinTimeFrameHelper {
         bookmarkedFrameIndex = timeFrame.getFrameIndex();
         bookmarkedRowIndex = rowId;
         bookmarkedTimestampLo = timestampLo;
+    }
+
+    // Timestamp of the open frame's last row, in the units of the window bounds.
+    // TimeFrame.getTimestampHi() is exclusive, so the method subtracts 1 before scaling: the
+    // scaled exclusive bound of a coarser slave lands scale ticks past the last row.
+    private long lastRowTimestamp() {
+        assert timeFrame.isOpen() && timeFrame.getRowHi() > timeFrame.getRowLo();
+        return scaleTimestamp(timeFrame.getTimestampHi() - 1, scale);
     }
 
     private long linearScan(long timestampLo, long timestampHi, long rowLo, boolean recordPrevailing) {
