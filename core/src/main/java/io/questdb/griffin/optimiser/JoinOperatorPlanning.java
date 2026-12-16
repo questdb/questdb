@@ -731,6 +731,7 @@ final class JoinOperatorPlanning implements Mutable {
                 keyTranslations.plan(step.getKeys(), masterOutput, slave.getOutput());
             }
             step.setMatchFilter(PlanToFactoryRules.isOnResidualFiltered(step) ? null : step.getOnResidual());
+            step.setMatchFilterScope(PlanToFactoryRules.matchFilterScope(join, i));
             planJoinedRowFilter(step, masterOutput);
             step.setFilterAlgorithm(joinFilterAlgorithm(step));
         }

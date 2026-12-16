@@ -41,6 +41,7 @@ import io.questdb.griffin.engine.join.HashOuterJoinFilteredLightRecordCursorFact
 import io.questdb.griffin.engine.join.HashOuterJoinFilteredRecordCursorFactory;
 import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.griffin.plan.logical.JoinNullExtension;
+import io.questdb.griffin.plan.logical.MatchFilterScope;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -90,10 +91,10 @@ public class JoinOwnershipTest {
             // The configuration throws before either constructor uses its record sinks.
             if (factoryKind == 1) {
                 new HashOuterJoinFilteredLightRecordCursorFactory(configuration, metadata, master, slave,
-                        keyTypes, valueTypes, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, null, false, nullKeyGate, null, null, 0);
+                        keyTypes, valueTypes, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, null, MatchFilterScope.PER_PAIR, nullKeyGate, null, null, 0);
             } else {
                 new HashOuterJoinFilteredRecordCursorFactory(configuration, metadata, master, slave,
-                        keyTypes, valueTypes, null, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, false, nullKeyGate, null);
+                        keyTypes, valueTypes, null, null, null, 1, filter, null, JoinKind.LEFT_OUTER, null, null, JoinNullExtension.BY_ON_RESIDUAL, null, null, MatchFilterScope.PER_PAIR, nullKeyGate, null);
             }
         });
         Assert.assertSame(failure, actual);

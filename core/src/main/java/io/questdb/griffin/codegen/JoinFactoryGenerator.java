@@ -121,6 +121,7 @@ import io.questdb.griffin.plan.logical.JoinNullExtension;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.MatchFilterScope;
 import io.questdb.griffin.plan.logical.NullKeyMatch;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
@@ -786,7 +787,8 @@ final class JoinFactoryGenerator implements Mutable {
                 }
 
                 if (joinType == JoinKind.RIGHT_OUTER || joinType == JoinKind.FULL_OUTER) {
-                    valueTypes.add(BOOLEAN);
+                    // the match flag, or the state of the key's rows under a match filter evaluated per row of one input
+                    valueTypes.add(filter != null && step.getMatchFilterScope() != MatchFilterScope.PER_PAIR ? LONG : BOOLEAN);
                 }
                 if (filter != null) {
                     final NullKeyMatch nullKeyMatch = PlanToFactoryRules.nullKeyMatch(step);
@@ -810,7 +812,7 @@ final class JoinFactoryGenerator implements Mutable {
                             nullKeyCheck,
                             slaveNullKeyCheck,
                             nullKeyMatch,
-                            PlanToFactoryRules.isMatchFilterPerMasterRow(step),
+                            step.getMatchFilterScope(),
                             nullKeyGate,
                             keyTableRead,
                             step.getBuildSide(),
@@ -841,8 +843,12 @@ final class JoinFactoryGenerator implements Mutable {
             valueTypes.add(LONG); // chain head offset
             valueTypes.add(LONG); // chain tail offset
             valueTypes.add(LONG); // record count for the key
-            if (filter == null && (joinType == JoinKind.RIGHT_OUTER || joinType == JoinKind.FULL_OUTER)) {
-                valueTypes.add(BOOLEAN);
+            if (joinType == JoinKind.RIGHT_OUTER || joinType == JoinKind.FULL_OUTER) {
+                if (filter == null) {
+                    valueTypes.add(BOOLEAN); // match flag
+                } else if (step.getMatchFilterScope() != MatchFilterScope.PER_PAIR) {
+                    valueTypes.add(LONG); // state of the key's rows under a match filter evaluated per row of one input
+                }
             }
 
             final RecordSink slaveSink = CodegenSupport.wholeRowSink(configuration, asm, entityColumnFilter, slaveMetadata);
@@ -889,7 +895,7 @@ final class JoinFactoryGenerator implements Mutable {
                         step.getNullExtension(),
                         nullKeyCheck,
                         nullKeyMatch,
-                        PlanToFactoryRules.isMatchFilterPerMasterRow(step),
+                        step.getMatchFilterScope(),
                         nullKeyGate,
                         keyTableRead
                 );
