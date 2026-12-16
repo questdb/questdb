@@ -129,24 +129,22 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         RecordCursor masterCursor = null;
         try {
             masterCursor = masterFactory.getCursor(executionContext);
-            boolean isMasterBuilt = false;
             long buildRowLimit = -1;
-            switch (buildSideRule != null ? buildSideRule.chooseAtExecution() : buildSide) {
-                case MASTER -> isMasterBuilt = true;
-                case FIXED_MASTER, SLAVE -> isMasterBuilt = false;
+            final boolean isMasterBuilt = switch (buildSideRule != null ? buildSideRule.chooseAtExecution() : buildSide) {
+                case MASTER -> true;
+                case FIXED_MASTER, SLAVE -> false;
                 case SMALLER -> {
                     final long masterRows = masterCursor.sizeEstimate();
                     final long slaveRows = slaveCursor.sizeEstimate();
                     // Where one cursor cannot tell its size, the join hashes that input while it holds no more
                     // rows than the other cursor reports, see BuildSide.SMALLER.
                     if ((masterRows < 0) != (slaveRows < 0)) {
-                        isMasterBuilt = masterRows < 0;
                         buildRowLimit = Math.max(masterRows, slaveRows);
-                    } else {
-                        isMasterBuilt = BuildSide.smaller(masterRows, slaveRows, BuildSide.SLAVE) == BuildSide.MASTER;
+                        yield masterRows < 0;
                     }
+                    yield BuildSide.smaller(masterRows, slaveRows, BuildSide.SLAVE) == BuildSide.MASTER;
                 }
-            }
+            };
             isMasterHashed = isMasterBuilt;
             if (isMasterBuilt) {
                 final RecordCursor temp = masterCursor;
@@ -421,7 +419,11 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
 
         @Override
         public long remainingMasterRowCount() {
-            if (swapped || slaveFilter != null || trialRowIndex > -1) {
+            // Only the LIMIT that reads a growing suffix of the master rows asks, see LimitRecordCursorFactory, and it
+            // fixes the master side of every light INNER hash join step it reads, see BuildSide.FIXED_MASTER, so the
+            // cursor neither hashes its master nor counts the rows of an input to pick the one it hashes.
+            assert !swapped && trialRowIndex < 0 : "master-suffix LIMIT over a light hash join that may hash its master";
+            if (slaveFilter != null) {
                 return -1;
             }
             final long masterRowsLeft = masterCursor.remainingMasterRowCount();

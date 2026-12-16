@@ -284,6 +284,19 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKnownEmptyInput() throws Exception {
+        assertWithCounted(() -> {
+            // an input known to hold no rows empties the join, which then reads neither input, whichever it picked to
+            // hash: the filtered s, which cannot tell its size, against the 0 rows e reports, or e, the smaller
+            final String empty = "(SELECT * FROM m WHERE 1 = 2) e";
+            assertJoin("SELECT s.id, e.id FROM s JOIN " + empty + " ON e.k = s.k WHERE counted(s.v) > 0", "id\tid1\n", true, 0);
+            assertJoin("SELECT e.id, s.id FROM " + empty + " JOIN s ON e.k = s.k WHERE counted(s.v) > 0", "id\tid1\n", false, 0);
+            assertJoin("SELECT s.id, e.id FROM s JOIN " + empty + " ON e.k = s.k", "id\tid1\n", false, 0);
+            assertJoin("SELECT e.id, s.id FROM " + empty + " JOIN s ON e.k = s.k", "id\tid1\n", true, 0);
+        });
+    }
+
+    @Test
     public void testLimitedFilteredSlave() throws Exception {
         assertWithCounted(() -> {
             final String sql = "SELECT m.id, s.id FROM m JOIN (SELECT id, k FROM s WHERE counted(v) > 0 LIMIT :n) s ON s.k = m.k";
@@ -341,6 +354,56 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMasterOrderConsumerFixesMaster() throws Exception {
+        assertWithCounted(() -> {
+            execute("""
+                    CREATE TABLE ts AS (
+                        SELECT (x * 1_000_000)::TIMESTAMP ts, CASE WHEN x > 7 THEN 4 ELSE x % 3 + 1 END::INT k, x::INT v
+                        FROM long_sequence(9)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""");
+            // a consumer that reads the order of ts fixes ts as the input the join streams, so the join hashes m and
+            // counts no rows, though the filter keeps more rows of ts than the 3 of m
+            final String ordered = "SELECT ts.v, m.id FROM ts JOIN m ON ts.k = m.k WHERE counted(ts.v) > 0 ORDER BY ts.ts";
+            assertQuery(ordered).noLeakCheck().assertsPlanContaining("""
+                            Hash Join Light
+                              condition: m.k=ts.k
+                                Filter filter: 0<counted(v)
+                    """);
+            assertJoin(ordered, """
+                    v\tid
+                    1\t2
+                    2\t3
+                    3\t1
+                    4\t2
+                    5\t3
+                    6\t1
+                    7\t2
+                    """, false, 9);
+            // the last 2 rows of ts match no row of m, so the LIMIT reads older rows of ts, asking the join how many
+            // rows it has left of each
+            final String last = "SELECT ts.v, m.id FROM ts JOIN m ON ts.k = m.k WHERE ts.v > 0 LIMIT -2";
+            assertQuery(last).noLeakCheck().assertsPlanContaining("Hash Join Light\n", "Last Rows\n", "limit: 2\n");
+            assertJoin(last, """
+                    v\tid
+                    6\t1
+                    7\t2
+                    """, false, 0);
+            // t.s > 2 may fail to cast t.s, so the join evaluates it on the pairs it joins and cannot tell how many rows
+            // of a row of ts it has left: it drops the last of the t rows 7, 4 and 1 it reads for ts row 7, and the
+            // LIMIT reads ts row 6 too
+            execute("CREATE TABLE t AS (SELECT x::INT id, (x % 3 + 1)::INT k, x::VARCHAR s FROM long_sequence(9))");
+            final String filtered = "SELECT ts.v, t.id FROM ts LEFT JOIN t ON t.k = ts.k WHERE ts.v > 0 AND t.s > 2 LIMIT -3";
+            assertQuery(filtered).noLeakCheck().assertsPlanContaining("Hash Join Light\n", "filter: 2<t.s\n", "Last Rows\n", "limit: 3\n");
+            assertJoin(filtered, """
+                    v\tid
+                    6\t3
+                    7\t7
+                    7\t4
+                    """, false, 0);
+        });
+    }
+
+    @Test
     public void testResidualFilter() throws Exception {
         assertWithCounted(() -> {
             execute("CREATE TABLE t AS (SELECT x::INT id, (x % 3 + 1)::INT k, x::VARCHAR s FROM long_sequence(9))");
@@ -351,6 +414,17 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
                           condition: t.k=m.k
                           filter: 2<t.s
                     """);
+            // both inputs report their sizes, and the join hashes m, the smaller, from the start
+            assertJoin("SELECT m.id, t.id FROM m LEFT JOIN t ON t.k = m.k WHERE t.s > 2", """
+                    id\tid1
+                    1\t3
+                    2\t4
+                    3\t5
+                    1\t6
+                    2\t7
+                    3\t8
+                    1\t9
+                    """, true, 0);
             assertJoin(sql.replace("@c", "6"), """
                     id\tid1
                     1\t9
