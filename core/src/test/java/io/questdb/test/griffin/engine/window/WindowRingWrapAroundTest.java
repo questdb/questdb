@@ -83,6 +83,7 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                     final String sql = "SELECT " +
                             "sum(" + col + ") OVER (" + spec + "), " +
                             "avg(" + col + ") OVER (" + spec + "), " +
+                            "avg(" + col + ", " + (scale + 1) + ") OVER (" + spec + "), " +
                             "max(" + col + ") OVER (" + spec + "), " +
                             "min(" + col + ") OVER (" + spec + "), " +
                             "first_value(" + col + ") OVER (" + spec + "), " +
@@ -166,12 +167,16 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                         "covar_samp(d, d2) OVER (" + spec + "), " +
                         "max(l) OVER (" + spec + "), " +
                         "min(l) OVER (" + spec + "), " +
+                        "first_value(l) OVER (" + spec + "), " +
                         "first_value(l) IGNORE NULLS OVER (" + spec + "), " +
+                        "last_value(l) OVER (" + spec + "), " +
                         "last_value(l) IGNORE NULLS OVER (" + spec + "), " +
                         "nth_value(l, 2) OVER (" + spec + "), " +
                         "max(dt) OVER (" + spec + "), " +
                         "min(dt) OVER (" + spec + "), " +
+                        "first_value(dt) OVER (" + spec + "), " +
                         "first_value(dt) IGNORE NULLS OVER (" + spec + "), " +
+                        "last_value(dt) OVER (" + spec + "), " +
                         "last_value(dt) IGNORE NULLS OVER (" + spec + "), " +
                         "nth_value(dt, 2) OVER (" + spec + ") " +
                         "FROM tab";
@@ -510,10 +515,12 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql);
              RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             final Record rec = cursor.getRecord();
-            final int[] types = new int[9];
-            for (int c = 0; c < 9; c++) {
+            final int[] types = new int[10];
+            for (int c = 0; c < 10; c++) {
                 types[c] = factory.getMetadata().getColumnType(c);
             }
+            final int avgRescaleScale = ColumnType.getDecimalScale(types[2]);
+            Assert.assertEquals(scale + 1, avgRescaleScale);
             int rowIdx = 0;
             while (cursor.hasNext()) {
                 final ObjList<Row> frame = frameRows(rows, rowIdx, spec);
@@ -543,17 +550,21 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                 final BigDecimal avg = nonNullCount == 0
                         ? null
                         : sum.divide(BigDecimal.valueOf(nonNullCount), avgScale, RoundingMode.HALF_EVEN);
+                final BigDecimal avgRescale = nonNullCount == 0
+                        ? null
+                        : sum.divide(BigDecimal.valueOf(nonNullCount), avgRescaleScale, RoundingMode.HALF_EVEN);
 
                 final String ctx = sql + " @ row=" + rowIdx;
                 assertDecimalEq(sum, readDecimal(rec, 0, types[0], ColumnType.getDecimalScale(types[0]), d128, d256), "sum " + ctx);
                 assertDecimalEq(avg, readDecimal(rec, 1, types[1], avgScale, d128, d256), "avg " + ctx);
-                assertDecimalEq(max, readDecimal(rec, 2, types[2], scale, d128, d256), "max " + ctx);
-                assertDecimalEq(min, readDecimal(rec, 3, types[3], scale, d128, d256), "min " + ctx);
-                assertDecimalEq(firstAll, readDecimal(rec, 4, types[4], scale, d128, d256), "first " + ctx);
-                assertDecimalEq(firstNonNull, readDecimal(rec, 5, types[5], scale, d128, d256), "first_nn " + ctx);
-                assertDecimalEq(lastAll, readDecimal(rec, 6, types[6], scale, d128, d256), "last " + ctx);
-                assertDecimalEq(lastNonNull, readDecimal(rec, 7, types[7], scale, d128, d256), "last_nn " + ctx);
-                assertDecimalEq(nthAll, readDecimal(rec, 8, types[8], scale, d128, d256), "nth " + ctx);
+                assertDecimalEq(avgRescale, readDecimal(rec, 2, types[2], avgRescaleScale, d128, d256), "avg_rescale " + ctx);
+                assertDecimalEq(max, readDecimal(rec, 3, types[3], scale, d128, d256), "max " + ctx);
+                assertDecimalEq(min, readDecimal(rec, 4, types[4], scale, d128, d256), "min " + ctx);
+                assertDecimalEq(firstAll, readDecimal(rec, 5, types[5], scale, d128, d256), "first " + ctx);
+                assertDecimalEq(firstNonNull, readDecimal(rec, 6, types[6], scale, d128, d256), "first_nn " + ctx);
+                assertDecimalEq(lastAll, readDecimal(rec, 7, types[7], scale, d128, d256), "last " + ctx);
+                assertDecimalEq(lastNonNull, readDecimal(rec, 8, types[8], scale, d128, d256), "last_nn " + ctx);
+                assertDecimalEq(nthAll, readDecimal(rec, 9, types[9], scale, d128, d256), "nth " + ctx);
                 rowIdx++;
             }
             Assert.assertEquals(rows.size(), rowIdx);
@@ -585,6 +596,10 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
     }
 
     private void verifyNumericQuery(String sql, ObjList<Row> rows, String spec) throws Exception {
+        // Pre-existing: unpartitioned FirstValueOverRowsFrame* sets frameSize to bufferSize instead of 1
+        // for ROWS BETWEEN UNBOUNDED PRECEDING AND N PRECEDING.
+        final boolean isUnpartitionedUnboundedRows =
+                spec.equals("ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 3 PRECEDING");
         try (RecordCursorFactory factory = select(sql);
              RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             final Record rec = cursor.getRecord();
@@ -603,13 +618,17 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
 
                 long maxL = Numbers.LONG_NULL;
                 long minL = Numbers.LONG_NULL;
+                long firstL = frame.size() == 0 ? Numbers.LONG_NULL : frame.getQuick(0).l;
                 long firstNonNullL = Numbers.LONG_NULL;
+                long lastL = frame.size() == 0 ? Numbers.LONG_NULL : frame.getQuick(frame.size() - 1).l;
                 long lastNonNullL = Numbers.LONG_NULL;
                 long nthL = frame.size() >= 2 ? frame.getQuick(1).l : Numbers.LONG_NULL;
 
                 int maxI = Numbers.INT_NULL;
                 int minI = Numbers.INT_NULL;
+                int firstI = frame.size() == 0 ? Numbers.INT_NULL : frame.getQuick(0).i;
                 int firstNonNullI = Numbers.INT_NULL;
+                int lastI = frame.size() == 0 ? Numbers.INT_NULL : frame.getQuick(frame.size() - 1).i;
                 int lastNonNullI = Numbers.INT_NULL;
                 int nthI = frame.size() >= 2 ? frame.getQuick(1).i : Numbers.INT_NULL;
 
@@ -681,9 +700,7 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                 assertDoubleEq(avgD, rec.getDouble(0), "avg(d) " + ctx);
                 assertDoubleEq(maxD, rec.getDouble(1), "max(d) " + ctx);
                 assertDoubleEq(minD, rec.getDouble(2), "min(d) " + ctx);
-                // FirstValueOverRowsFrameFunction sets frameSize to bufferSize instead of 1 for
-                // unpartitioned ROWS BETWEEN UNBOUNDED PRECEDING AND N PRECEDING (pre-existing).
-                if (!spec.equals("ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND 3 PRECEDING")) {
+                if (!isUnpartitionedUnboundedRows) {
                     assertDoubleEq(firstD, rec.getDouble(3), "first(d) " + ctx);
                 }
                 assertDoubleEq(firstNonNullD, rec.getDouble(4), "first_nn(d) " + ctx);
@@ -695,14 +712,22 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                 assertDoubleEq(covarD, rec.getDouble(10), "covar(d,d2) " + ctx);
                 Assert.assertEquals("max(l) " + ctx, maxL, rec.getLong(11));
                 Assert.assertEquals("min(l) " + ctx, minL, rec.getLong(12));
-                Assert.assertEquals("first_nn(l) " + ctx, firstNonNullL, rec.getLong(13));
-                Assert.assertEquals("last_nn(l) " + ctx, lastNonNullL, rec.getLong(14));
-                Assert.assertEquals("nth(l) " + ctx, nthL, rec.getLong(15));
-                Assert.assertEquals("max(dt) " + ctx, maxI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) maxI, rec.getDate(16));
-                Assert.assertEquals("min(dt) " + ctx, minI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) minI, rec.getDate(17));
-                Assert.assertEquals("first_nn(dt) " + ctx, firstNonNullI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) firstNonNullI, rec.getDate(18));
-                Assert.assertEquals("last_nn(dt) " + ctx, lastNonNullI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) lastNonNullI, rec.getDate(19));
-                Assert.assertEquals("nth(dt) " + ctx, nthI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) nthI, rec.getDate(20));
+                if (rowIdx >= 3 || !isUnpartitionedUnboundedRows) {
+                    Assert.assertEquals("first(l) " + ctx, firstL, rec.getLong(13));
+                }
+                Assert.assertEquals("first_nn(l) " + ctx, firstNonNullL, rec.getLong(14));
+                Assert.assertEquals("last(l) " + ctx, lastL, rec.getLong(15));
+                Assert.assertEquals("last_nn(l) " + ctx, lastNonNullL, rec.getLong(16));
+                Assert.assertEquals("nth(l) " + ctx, nthL, rec.getLong(17));
+                Assert.assertEquals("max(dt) " + ctx, maxI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) maxI, rec.getDate(18));
+                Assert.assertEquals("min(dt) " + ctx, minI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) minI, rec.getDate(19));
+                if (rowIdx >= 3 || !isUnpartitionedUnboundedRows) {
+                    Assert.assertEquals("first(dt) " + ctx, firstI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) firstI, rec.getDate(20));
+                }
+                Assert.assertEquals("first_nn(dt) " + ctx, firstNonNullI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) firstNonNullI, rec.getDate(21));
+                Assert.assertEquals("last(dt) " + ctx, lastI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) lastI, rec.getDate(22));
+                Assert.assertEquals("last_nn(dt) " + ctx, lastNonNullI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) lastNonNullI, rec.getDate(23));
+                Assert.assertEquals("nth(dt) " + ctx, nthI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) nthI, rec.getDate(24));
                 rowIdx++;
             }
             Assert.assertEquals(rows.size(), rowIdx);
