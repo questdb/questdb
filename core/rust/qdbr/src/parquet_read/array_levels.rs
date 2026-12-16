@@ -2,8 +2,11 @@ use crate::parquet::error::{fmt_err, ParquetResult};
 use parquet2::encoding::uleb128;
 use parquet2::read::levels::get_bit_width;
 
+// Tests use the row-at-a-time iterator as an independent reading of the levels.
+#[cfg(test)]
 mod iterator;
-pub use iterator::{Levels, LevelsIterator};
+#[cfg(test)]
+pub use iterator::LevelsIterator;
 
 pub(super) struct ArrayLevels<'a> {
     pub(super) reps: LevelRuns<'a>,

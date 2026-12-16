@@ -23,7 +23,6 @@
  ******************************************************************************/
 
 use crate::parquet::util::{align8b, ARRAY_NDIMS_LIMIT};
-pub use crate::parquet_read::array_levels::{Levels, LevelsIterator};
 use parquet2::compression::CompressionOptions;
 use parquet2::metadata::Descriptor;
 use parquet2::page::{DataPage, DataPageHeader, DataPageHeaderV1, DataPageHeaderV2};
@@ -864,6 +863,7 @@ pub fn append_array_nulls(
 mod tests {
     use super::*;
     use crate::allocator::TestAllocatorState;
+    use crate::parquet_read::array_levels::LevelsIterator;
 
     #[test]
     fn test_null_or_empty() {
