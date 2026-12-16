@@ -31,6 +31,9 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.std.Decimal128;
@@ -150,7 +153,12 @@ public interface GroupByFunction extends Function, Mutable {
             record.setRowIndex(rowIndex);
             mapValue.of(baseValueAddr + valueOffset);
             if (isNew) {
-                computeFirst(mapValue, record, baseRowId + rowIndex);
+                try {
+                    computeFirst(mapValue, record, baseRowId + rowIndex);
+                } catch (Throwable th) {
+                    setEmpty(mapValue);
+                    throw th;
+                }
             } else {
                 computeNext(mapValue, record, baseRowId + rowIndex);
             }
@@ -177,6 +185,14 @@ public interface GroupByFunction extends Function, Mutable {
      * @param rowId    row id; the value may be different from record.getRowId()
      */
     void computeNext(MapValue mapValue, Record record, long rowId);
+
+    /**
+     * Releases cursor-scoped state that {@link #initShared} acquired for a shared consumer clone.
+     * The default implementation is a no-op because shared clones never evaluate or initialize
+     * their input argument expressions.
+     */
+    default void cursorClosedShared() {
+    }
 
     /**
      * Returns true if the aggregate function's value is already calculation
@@ -275,6 +291,26 @@ public interface GroupByFunction extends Function, Mutable {
      */
     default boolean hasNonNullEmptyValue() {
         return false;
+    }
+
+    /**
+     * Initializes a shared consumer clone (previously wired via {@link #initSharedFrom}) for the
+     * current execution after {@code primary} has initialized for that execution.
+     * <p>
+     * Most aggregates read only the owner's materialized map value or shared container and never
+     * evaluate their input argument expressions on a shared clone, so the default implementation
+     * is a no-op. Overrides bind only the post-init state their getters read, such as symbol table
+     * views or runtime-constant percentile parameters.
+     *
+     * @param primary           the owner function instance already initialized for this execution
+     * @param symbolTableSource the owner's symbol table source for this execution
+     * @param executionContext  the current SQL execution context
+     */
+    default void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
     }
 
     /**
@@ -472,5 +508,13 @@ public interface GroupByFunction extends Function, Mutable {
     @Override
     default boolean supportsParallelism() {
         return false;
+    }
+
+    /**
+     * Rewinds cursor-scoped state that {@link #initShared} initialized for a shared consumer clone.
+     * The default implementation is a no-op because shared clones never evaluate or initialize
+     * their input argument expressions.
+     */
+    default void toTopShared() {
     }
 }

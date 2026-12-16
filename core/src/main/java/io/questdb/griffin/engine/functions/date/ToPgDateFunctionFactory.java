@@ -65,6 +65,11 @@ public class ToPgDateFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public long getDate(Record rec) {
             CharSequence value = arg.getStrA(rec);
             try {

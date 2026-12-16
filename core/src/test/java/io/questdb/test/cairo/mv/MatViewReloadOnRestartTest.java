@@ -1022,7 +1022,7 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
 
     @Test
     public void testMatViewsReloadOnServerStartUnreadableDefinitionFile() throws Exception {
-        // The view's _mv file is cut inside its header: the load logs the read failure and skips the view, creating no
+        // The view's _mv file is cut inside its header: the load skips the view, reading no definition and creating no
         // state for it, while the other view loads.
         TestUtils.assertMemoryLeak(() -> {
             String viewDirName;
@@ -1045,8 +1045,14 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
             }
 
             try (final TestServerMain main2 = startMainPortsDisabled()) {
-                capture.waitForRegex("could not load materialized view \\[view=price_1h~\\d+, msg=block file too small");
-                Assert.assertNull(main2.getEngine().getMatViewStateStore().getViewState(main2.getEngine().verifyTableName("price_1h")));
+                // the start loads the views before it returns: the intact view has its definition and state
+                final CairoEngine engine2 = main2.getEngine();
+                final TableToken intactToken = engine2.verifyTableName("price_1d");
+                Assert.assertNotNull(engine2.getDependentViewGraph().getViewDefinition(intactToken));
+                Assert.assertNotNull(engine2.getMatViewStateStore().getViewState(intactToken));
+                final TableToken unreadableToken = engine2.verifyTableName("price_1h");
+                Assert.assertNull(engine2.getDependentViewGraph().getViewDefinition(unreadableToken));
+                Assert.assertNull(engine2.getMatViewStateStore().getViewState(unreadableToken));
                 drainMatViewQueue(main2.getEngine());
                 assertSql(
                         main2,

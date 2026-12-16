@@ -30,8 +30,8 @@ import io.questdb.std.str.Utf8Sequence;
 
 /**
  * Interface for reading various types of data from a memory block.
- * Provides a random access API where the offset is relative to the block start.
- * The size of the block can be obtained via the {@link #length()} method.
+ * Provides a random access API where the offset is relative to the start of the block's payload.
+ * The size of the payload, as the writer appended it, can be obtained via the {@link #length()} method.
  */
 public interface ReadableBlock {
 

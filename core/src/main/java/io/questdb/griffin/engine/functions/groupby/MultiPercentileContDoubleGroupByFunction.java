@@ -33,14 +33,12 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlUtil;
-import io.questdb.griffin.engine.functions.GroupByFunction;
-import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntHashSet;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.Arrays;
 
-public class MultiPercentileContDoubleGroupByFunction extends MultiPercentileDiscDoubleGroupByFunction implements UnaryFunction, GroupByFunction {
+public class MultiPercentileContDoubleGroupByFunction extends MultiPercentileDiscDoubleGroupByFunction {
     private final IntHashSet indexSet = new IntHashSet();
     private int[] contIndices = new int[0];
 
