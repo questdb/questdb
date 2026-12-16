@@ -3637,16 +3637,18 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                       x
                     FROM long_sequence(1_000)""");
 
-            final String[] residuals = {
-                    "side = 'buy'",
-                    "s ~ 'uy'",
-                    "vc LIKE 'b%'",
-                    "ch = 'b'",
+            // each residual with the operator of the backward scan, which JIT-compiles the residual when the JIT accepts it
+            final String[][] residuals = {
+                    {"side = 'buy'", "Async JIT Filter workers: 1"},
+                    {"s ~ 'uy'", "Async Filter workers: 1"},
+                    {"vc LIKE 'b%'", "Async Filter workers: 1"},
+                    {"ch = 'b'", "Async JIT Filter workers: 1"},
                     // a CASE over a STRING column reads it through the column's sinks, so it stays unshareable
-                    "CASE WHEN v % 2 = 0 THEN s END = 'buy'",
+                    {"CASE WHEN v % 2 = 0 THEN s END = 'buy'", "Async Filter workers: 1"},
             };
             final String[] patterns = {"c", "b"};
-            for (String residual : residuals) {
+            for (String[] residualAndScan : residuals) {
+                final String residual = residualAndScan[0];
                 for (String pattern : patterns) {
                     final String where = "SELECT v FROM t WHERE sym LIKE '" + pattern + "%' AND " + residual;
                     assertQuery(where)
@@ -3660,7 +3662,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                             .returns(expectedEvenV(pattern, false, 3));
                     assertQuery(where + " ORDER BY ts DESC LIMIT 3")
                             .noLeakCheck()
-                            .withPlanContaining("Async Filter workers: 1", "limit: 3", "Row backward scan")
+                            .withPlanContaining(residualAndScan[1], "limit: 3", "Row backward scan")
                             .withPlanNotContaining("AdaptiveSymbolPattern", "Top K")
                             .returns(expectedEvenV(pattern, true, 3));
                 }

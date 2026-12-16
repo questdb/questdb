@@ -717,9 +717,10 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             assertPredicateDeclines("c * 2 = 10", 7);
             assertPredicateDeclines("c / 2 = 4", 7);
             // Nested under a comparison that does compile on its own - every class agrees on the
-            // two sides - and behind an AND.
+            // two sides. Behind an AND, the JIT compiles the other conjunct alone, and the Java
+            // filter of the whole AND decides the arithmetic.
             assertPredicateDeclines("(c < d) = (c - d < 0)", 35);
-            assertPredicateDeclines("id > 5 AND c - d < 0", 12);
+            assertPredicateDeclinesBehindAnd("id > 5 AND c - d < 0", "c - d < 0", 12);
 
             // Unary minus. The Java filter resolves `-c` to NegShortFunction over
             // CharFunction#getShort - the digit value negated, an ImplicitCastException for any
@@ -751,10 +752,11 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             assertPredicateDeclinesOnEmptyResult("c > -'5'");
             assertPredicateDeclinesOnEmptyResult("c = -'5'");
             assertPredicateDeclines("-c = -'5'", 7);
-            // Nested under a comparison that compiles on its own, behind an AND, and over a
-            // binary arithmetic subtree the round-1 rule already declines.
+            // Nested under a comparison that compiles on its own, behind an AND, where the JIT
+            // compiles the other conjunct alone, and over a binary arithmetic subtree the round-1
+            // rule already declines.
             assertPredicateDeclines("(-c > d) = (c < d)", 7);
-            assertPredicateDeclines("-c > d AND id > 5", 24);
+            assertPredicateDeclinesBehindAnd("-c > d AND id > 5", "-c > d", 24);
             assertPredicateDeclinesOnEmptyResult("-(c - d) > d");
 
             // A CHAR ordering with no arithmetic keeps compiling.
@@ -789,7 +791,7 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             assertJitMatchesJava("SELECT id FROM y WHERE -c >= d", false, "id\n0\n1\n2\n3\n5\n");
             assertJitMatchesJava("SELECT id FROM y WHERE -c = -d", false, "id\n2\n5\n");
             assertJitMatchesJava("SELECT id FROM y WHERE (-c > d) = (c < d)", false, "id\n0\n");
-            assertJitMatchesJava("SELECT id FROM y WHERE -c > d AND id > 1", false, "id\n2\n3\n5\n");
+            assertJitDeclinesConjunctOfAnd("SELECT id FROM y WHERE -c > d", "SELECT id FROM y WHERE -c > d AND id > 1", "id\n2\n3\n5\n");
             // The same rows through the fluent battery, with the JIT enabled.
             assertQuery("SELECT id FROM y WHERE c - d < 0")
                     .noLeakCheck()
@@ -4239,9 +4241,10 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             assertPredicateDeclines("ip + 1 = NULL", 14);
             assertPredicateDeclines("ip - 1 >= '128.0.0.0'", 7);
             // Nested under a comparison that does compile on its own - every class agrees on the
-            // two sides, the NULL classes as false = false - and behind an AND.
+            // two sides, the NULL classes as false = false. Behind an AND, the JIT compiles the
+            // other conjunct alone, and the Java filter of the whole AND decides the arithmetic.
             assertPredicateDeclines("(ip < ip2) = (ip - ip2 < 0)", 35);
-            assertPredicateDeclines("id > 5 AND ip - ip2 < 0", 12);
+            assertPredicateDeclinesBehindAnd("id > 5 AND ip - ip2 < 0", "ip - ip2 < 0", 12);
         });
     }
 
@@ -7559,8 +7562,11 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             assertJitScalarAndVectorMatchJava("select rn from z where i > 16777215.0 and rn <= 3", "rn\n2\n3\n");
             assertJitScalarAndVectorMatchJava("select rn from z where i < 1.5 and rn <= 3", "rn\n1\n");
             assertJitScalarAndVectorMatchJava("select rn from z where i = 5.0 and rn <= 5", "rn\n4\n5\n");
-            // An explicit widening to DOUBLE pins the double-width answer the fix now agrees with.
-            assertJitMatchesJava("select rn from z where i::double < 1.00000003 and rn <= 3", false, "rn\n1\n");
+            // An explicit widening to DOUBLE pins the double-width answer the fix now agrees with. The
+            // JIT declines the widened comparison and compiles rn <= 3 alone, and the Java filter of
+            // the whole AND re-checks the rows it keeps.
+            assertJitDeclinesConjunctOfAnd("select rn from z where i::double < 1.00000003",
+                    "select rn from z where i::double < 1.00000003 and rn <= 3", "rn\n1\n");
 
             // The comparison carries a TOLERANCE: QuestDB reads "i < d" as
             // "!Numbers.equals(i, d) && i < d" with DOUBLE_TOLERANCE = 1e-10, so a row within 1e-10
@@ -7832,8 +7838,13 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             assertJitMatchesJava("nf where d <= 1.0 / (1e308 * 10.0)", false,
                     "d\tf\tk\n" +
                             "null\tnull\t1970-01-01T00:00:03.000000Z\n");
-            // A non-finite fold anywhere declines the whole filter, not just its conjunct.
-            assertJitMatchesJavaOnEmptyResult("nf where d <= 1e308 * 10.0 and d > -100.0", false, "d\tf\tk\n");
+            // A non-finite fold declines its conjunct: the JIT compiles the other conjuncts of an AND
+            // alone, and the Java filter of the whole AND decides the non-finite one on the rows they
+            // keep. d != 1.0 keeps the NULL row, the only one the NULL bound holds for.
+            assertJitDeclinesConjunctOfAndOnEmptyResult("nf where d <= 1e308 * 10.0", "nf where d <= 1e308 * 10.0 and d > -100.0", "d\tf\tk\n");
+            assertJitDeclinesConjunctOfAnd("nf where d <= 1e308 * 10.0", "nf where d <= 1e308 * 10.0 and d != 1.0",
+                    "d\tf\tk\n" +
+                            "null\tnull\t1970-01-01T00:00:03.000000Z\n");
 
             // Leaf shapes the type classifiers and the numeric parsers disagree about. The guard
             // is fail-closed on subtree SHAPE, so these decline too. Underscore separators are the
@@ -8624,10 +8635,14 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
                         (4, NULL, NULL, NULL, 4, 'a')
                     """);
             final String[] predicates = {
-                    "? < :s", "? <= :s", "? > :s", "? >= :s", "? = :s", "? != :s", ":s < ?", "? BETWEEN :s AND :e",
-                    "? > :s AND l > 0", "k = 'a' AND ? != :s", "? < (:s || '')"
+                    "? < :s", "? <= :s", "? > :s", "? >= :s", "? = :s", "? != :s", ":s < ?", "? BETWEEN :s AND :e", "? < (:s || '')"
             };
-            final String[] expected = {"1", "1 2", "3", "2 3", "2", "1 3 4", "3", "2 3", "3", "1 3 4", "1"};
+            final String[] expected = {"1", "1 2", "3", "2 3", "2", "1 3 4", "3", "2 3", "1"};
+            // {comparison, the AND of it with a conjunct the JIT compiles alone, expected ids}
+            final String[][] andPredicates = {
+                    {"? > :s", "? > :s AND l > 0", "3"},
+                    {"? != :s", "k = 'a' AND ? != :s", "1 3 4"}
+            };
             bindVariableService.setTimestamp("ts", 1_704_153_600_000_000L);
             assertJitScalarAndVectorMatchJava("SELECT id FROM tt WHERE t > :ts", "id\n3\n");
             for (String column : new String[]{"t", "tn", "d"}) {
@@ -8644,6 +8659,13 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
                         assertJavaFilterInEveryJitMode(
                                 "SELECT id FROM tt WHERE " + predicates[i].replace("?", column),
                                 "id\n" + expected[i].replace(' ', '\n') + "\n"
+                        );
+                    }
+                    for (String[] and : andPredicates) {
+                        assertJitDeclinesConjunctOfAnd(
+                                "SELECT id FROM tt WHERE " + and[0].replace("?", column),
+                                "SELECT id FROM tt WHERE " + and[1].replace("?", column),
+                                "id\n" + and[2].replace(' ', '\n') + "\n"
                         );
                     }
                 }
@@ -10311,6 +10333,41 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
     }
 
     /**
+     * Asserts that the JIT declines {@code declinedQuery}, whose filter is one conjunct, in the vectorized and scalar
+     * modes, and that it compiles {@code andQuery}, whose filter is the AND of that conjunct with conjuncts the JIT
+     * accepts, in part, see {@link io.questdb.jit.CompiledFilter#isPartial}: the JIT compiles the other conjuncts, and
+     * the Java filter of the whole AND decides the declined one on the rows they keep, so every mode returns what the
+     * Java filter returns, {@code expected} when it is not null.
+     */
+    private void assertJitDeclinesConjunctOfAnd(
+            CharSequence declinedQuery,
+            CharSequence andQuery,
+            @Nullable CharSequence expected,
+            boolean isEmptyRequired
+    ) throws SqlException {
+        final int callerJitMode = sqlExecutionContext.getJitMode();
+        try {
+            for (int mode : new int[]{SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_ENABLED}) {
+                sqlExecutionContext.setJitMode(mode);
+                try (RecordCursorFactory factory = select(declinedQuery)) {
+                    Assert.assertFalse("JIT compiled the filter [mode=" + mode + "] of query: " + declinedQuery, factory.usesCompiledFilter());
+                }
+            }
+        } finally {
+            sqlExecutionContext.setJitMode(callerJitMode);
+        }
+        assertJitScalarAndVectorMatchJava(andQuery, expected, isEmptyRequired);
+    }
+
+    private void assertJitDeclinesConjunctOfAnd(CharSequence declinedQuery, CharSequence andQuery, @NotNull CharSequence expected) throws SqlException {
+        assertJitDeclinesConjunctOfAnd(declinedQuery, andQuery, expected, false);
+    }
+
+    private void assertJitDeclinesConjunctOfAndOnEmptyResult(CharSequence declinedQuery, CharSequence andQuery, @NotNull CharSequence expected) throws SqlException {
+        assertJitDeclinesConjunctOfAnd(declinedQuery, andQuery, expected, true);
+    }
+
+    /**
      * Runs {@code query} with JIT disabled and with JIT enabled and asserts the
      * two cursors produce identical output. {@code expectJit} pins whether the
      * JIT-enabled run is expected to compile a filter (true) or fall back to the
@@ -10666,6 +10723,22 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
         // where the absolute row count gets pinned.
         assertJitMatchesJava(countQuery, false, "count\n" + expectedRows + "\n");
         assertPredicateDeclinesInScalarMode(rowQuery, countQuery, expectedRows);
+    }
+
+    /**
+     * The AND counterpart of {@link #assertPredicateDeclines}, over the {@code x} table the calling test built: the
+     * JIT declines {@code declinedConjunct} on its own, compiles {@code predicate}, its AND with conjuncts the JIT
+     * accepts, as those conjuncts alone, and the Java filter of the whole AND decides {@code declinedConjunct} on the
+     * rows the JIT keeps, so the row and the {@code count()} factories agree with the Java filter in every mode, and
+     * {@code predicate} selects {@code expectedRows}.
+     */
+    private void assertPredicateDeclinesBehindAnd(String predicate, String declinedConjunct, long expectedRows) throws Exception {
+        assertJitDeclinesConjunctOfAnd("x WHERE " + declinedConjunct, "x WHERE " + predicate, null, false);
+        assertJitDeclinesConjunctOfAnd(
+                "SELECT count() FROM x WHERE " + declinedConjunct,
+                "SELECT count() FROM x WHERE " + predicate,
+                "count\n" + expectedRows + "\n"
+        );
     }
 
     // JIT_MODE_FORCE_SCALAR is the third execution mode. Both backends must decline, not only

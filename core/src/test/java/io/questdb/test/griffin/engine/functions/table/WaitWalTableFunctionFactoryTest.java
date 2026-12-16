@@ -35,8 +35,10 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
+import io.questdb.jit.JitUtil;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -73,13 +75,15 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
     public void testWaitFunctionDoesNotDisableParallelFilter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE notwal (v LONG)");
+            // the JIT compiles v > 0 and the Java filter re-checks wait_wal_table() on the rows it keeps
+            final Class<?> parallelFilter = JitUtil.isJitSupported() ? AsyncJitFilteredRecordCursorFactory.class : AsyncFilteredRecordCursorFactory.class;
             try (RecordCursorFactory factory = select("SELECT * FROM notwal WHERE wait_wal_table('notwal')")) {
                 Assert.assertTrue(containsFactory(factory, RuntimeConstGateRecordCursorFactory.class));
                 Assert.assertFalse(containsFactory(factory, FilteredRecordCursorFactory.class));
                 Assert.assertTrue(factory.supportsPageFrameCursor());
             }
             try (RecordCursorFactory factory = select("SELECT * FROM notwal WHERE wait_wal_table('notwal') AND v > 0")) {
-                Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                Assert.assertTrue(containsFactory(factory, parallelFilter));
                 Assert.assertFalse(containsFactory(factory, FilteredRecordCursorFactory.class));
             }
             // Two-arg overload keeps the same RuntimeConstGateRecordCursorFactory and parallel filter plans.
@@ -89,7 +93,7 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                 Assert.assertTrue(factory.supportsPageFrameCursor());
             }
             try (RecordCursorFactory factory = select("SELECT * FROM notwal WHERE wait_wal_table('notwal', 1L) AND v > 0")) {
-                Assert.assertTrue(containsFactory(factory, AsyncFilteredRecordCursorFactory.class));
+                Assert.assertTrue(containsFactory(factory, parallelFilter));
                 Assert.assertFalse(containsFactory(factory, FilteredRecordCursorFactory.class));
             }
         });
@@ -421,7 +425,7 @@ public class WaitWalTableFunctionFactoryTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
-                    .withPlanContaining("Async Filter", "[state-shared]")
+                    .withPlanContaining("Async JIT Filter", "[state-shared]")
                     .returns("""
                             count
                             1000

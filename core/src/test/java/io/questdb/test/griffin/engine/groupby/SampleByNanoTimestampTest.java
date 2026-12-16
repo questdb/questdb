@@ -4274,7 +4274,7 @@ public class SampleByNanoTimestampTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Async Stream Group By workers: 1
+                                Async JIT Stream Group By workers: 1
                                   segmentKey: timestamp_floor_utc('1m',ts1)
                                   keys: [tstmp,sym,ts1]
                                   keyFunctions: [timestamp_floor_utc('1m',ts1)]

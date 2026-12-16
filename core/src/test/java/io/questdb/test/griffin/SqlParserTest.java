@@ -5765,7 +5765,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: customers
-                                        Async Filter workers: 1
+                                        Async JIT Filter workers: 1
                                           limit: 10
                                           filter: (name ~ X and age=30)
                                             PageFrame
@@ -11302,7 +11302,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                         Encode sort light
                                           keys: [created]
                                             SelectedRecord
-                                                Async Filter workers: 1
+                                                Async JIT Filter workers: 1
                                                   filter: (event=101 and id!=0x05ab1e873d165b00000005743f2c17)
                                                     PageFrame
                                                         Row forward scan
@@ -11348,7 +11348,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                             Encode sort light
                                               keys: [created]
                                                 SelectedRecord
-                                                    Async Filter workers: 1
+                                                    Async JIT Filter workers: 1
                                                       filter: (event=101 and id!=0x05ab1e873d165b00000005743f2c17)
                                                         PageFrame
                                                             Row forward scan
@@ -14418,7 +14418,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .noLeakCheck()
                     .withPlan("""
                             Limit value: 10 skip-rows-max: 0 take-rows-max: 10
-                                Async Hash Join Group By workers: 1
+                                Async JIT Hash Join Group By workers: 1
                                   logicalJoinType: inner
                                   physicalJoinType: inner
                                   inputSwapped: false
@@ -14427,6 +14427,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                   buildPayload: copied when the probe is large enough
                                   keys: [customerId,kk]
                                   values: [count(*)]
+                                  probeFilter: customerId=10
                                   buildJitFilter: customerId=10
                                     Probe
                                         PageFrame
@@ -15440,7 +15441,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
                     .assertsPlan("""
                             GroupBy vectorized: false
                               values: [first_not_null(case([(year=2000 and country='NL'),sum(population),nullL])),first_not_null(case([(year=2000 and country='US'),sum(population),nullL])),first_not_null(case([(year=2010 and country='NL'),sum(population),nullL])),first_not_null(case([(year=2010 and country='US'),sum(population),nullL]))]
-                                Async Group By workers: 1
+                                Async JIT Group By workers: 1
                                   keys: [year,country]
                                   values: [sum(population)]
                                   filter: (year in [2000,2010] and country in [NL,US])

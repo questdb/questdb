@@ -512,25 +512,25 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                             )
                             .returns(expectedNeg3);
 
-                    // A json_extract predicate in WHERE disables JIT compilation and runs on the async Java filter
-                    // while still keeping the negative-LIMIT fan-out plan.
+                    // The JIT compiles 0<x alone and the async Java filter re-checks json_extract() on the rows it
+                    // keeps, and the filter still keeps the negative-LIMIT fan-out plan.
                     assertQuery(jsonWhereSql + " LIMIT -3")
                             .noLeakCheck()
                             .noRandomAccess()
                             .expectSize()
                             .sizeMayVary()
-                            .withPlan("""
-                                    Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3
-                                        SelectedRecord
-                                            Unnest
-                                              columns: [v]
-                                                Async Filter workers: 1
-                                                  fan-out limit: 3
-                                                  filter: (0<x and json_extract()='hit')
-                                                    PageFrame
-                                                        Row backward scan
-                                                        Frame backward scan on: tj
-                                    """)
+                            .withPlan(
+                                    "Limit value: -3 skip-rows: baseRows-3 take-rows-max: 3\n"
+                                            + "    SelectedRecord\n"
+                                            + "        Unnest\n"
+                                            + "          columns: [v]\n"
+                                            + "            " + filterName + " workers: 1\n"
+                                            + "              fan-out limit: 3\n"
+                                            + "              filter: (0<x and json_extract()='hit')\n"
+                                            + "                PageFrame\n"
+                                            + "                    Row backward scan\n"
+                                            + "                    Frame backward scan on: tj\n"
+                            )
                             .returns(expectedNeg3);
                 }
             } finally {
@@ -910,7 +910,7 @@ public class UnnestScanLimitTest extends AbstractCairoTest {
                                     .returns("id\n9\n10\n");
                             assertQuery(SQL.replace("t.x > 1", "t.x > 1 AND t.s ~ '^n'") + " LIMIT -2")
                                     .noLeakCheck()
-                                    .assertsPlanContaining("Async Filter", "fan-out limit: 2", "Row backward scan");
+                                    .assertsPlanContaining(filter, "fan-out limit: 2", "Row backward scan");
                         } else {
                             assertQuery(SQL + " LIMIT -2")
                                     .noLeakCheck()

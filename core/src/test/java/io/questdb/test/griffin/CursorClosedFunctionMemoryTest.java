@@ -1417,7 +1417,8 @@ public class CursorClosedFunctionMemoryTest extends AbstractCairoTest {
             for (String filter : filters) {
                 cases.add(new String[]{"si", "ti", filter, "PageFrame\n            Index forward scan on: si"});
             }
-            cases.add(new String[]{"s", "t", filters[0], isParallel ? "Async Filter" : "Filter filter: "});
+            // the JIT compiles s = 'xyz' and the Java filter re-checks the rows it keeps
+            cases.add(new String[]{"s", "t", filters[0], isParallel ? "Async JIT Filter" : "Filter filter: "});
             for (int i = 0, n = cases.size(); i < n; i++) {
                 final String[] c = cases.getQuick(i);
                 final String query = String.format(queryTemplate, c[0], c[1], c[2]);

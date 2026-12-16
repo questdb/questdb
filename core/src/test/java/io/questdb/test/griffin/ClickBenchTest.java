@@ -453,7 +453,7 @@ public class ClickBenchTest extends AbstractCairoTest {
                         """
                                 Long Top K lo: 10
                                   keys: [c desc]
-                                    Async Group By workers: 1
+                                    Async JIT Group By workers: 1
                                       keys: [SearchPhrase]
                                       values: [min(URL),count(*)]
                                       filter: (URL like %google% and SearchPhrase is not null)
@@ -468,7 +468,7 @@ public class ClickBenchTest extends AbstractCairoTest {
                         """
                                 Long Top K lo: 10
                                   keys: [c desc]
-                                    Async Group By workers: 1
+                                    Async JIT Group By workers: 1
                                       keys: [SearchPhrase]
                                       values: [min(URL),min(Title),count(*),count_distinct(UserID)]
                                       filter: (Title like %Google% and not (URL like %.google.%) and SearchPhrase is not null)

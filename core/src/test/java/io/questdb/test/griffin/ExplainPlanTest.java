@@ -1268,7 +1268,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select * from x where id = 42 and dateadd('h', -1, ts2) = '2020-01-01T00:01'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Async Filter workers: 1
+                            Async JIT Filter workers: 1
                               filter: (id=42 and 2020-01-01T00:01:00.000000Z=dateadd('h',-1,ts2))
                                 PageFrame
                                     Row forward scan
@@ -1288,7 +1288,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select * from x where dateadd('d', 1, ts2) >= '2020-01-01T00:01' and id < 42")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Async Filter workers: 1
+                            Async JIT Filter workers: 1
                               filter: (dateadd('d',1,ts2)>=2020-01-01T00:01:00.000000Z and id<42)
                                 PageFrame
                                     Row forward scan
@@ -1308,7 +1308,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery("select * from x where id in (1,2,3) and dateadd('m', -1, ts2) between '2020-01-01T00:01' and '2020-01-01T00:02'")
                     .noLeakCheck()
                     .assertsPlan("""
-                            Async Filter workers: 1
+                            Async JIT Filter workers: 1
                               filter: (id in [1,2,3] and dateadd('m',-1,ts2) between 1577836860000000 and 1577836920000000)
                                 PageFrame
                                     Row forward scan
@@ -2924,7 +2924,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                             Row forward scan
                                             Frame forward scan on: taba
                                         Hash
-                                            Async Filter workers: 1
+                                            Async JIT Filter workers: 1
                                               filter: (abs(b2+1)=abs(b2) and b1+10<b1-10)
                                                 PageFrame
                                                     Row forward scan
@@ -7201,7 +7201,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             Hash Join Light
                               condition: s.k=m.i
                                 SelectedRecord
-                                    Async Filter workers: 1
+                                    Async JIT Filter workers: 1
                                       limit: 10
                                       filter: (d<0.9 and test_latched_counter())
                                         PageFrame
@@ -9135,7 +9135,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
             // with where clause, distinct column
             expected = """
                     Count
-                        Async Group By workers: 1
+                        Async JIT Group By workers: 1
                           keys: [s]
                           filter: (s like %abc% and s is not null)
                             PageFrame
@@ -9188,7 +9188,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
             // where clause, distinct expression 3, function name clash with column name
             expected = """
                     Count
-                        Async Group By workers: 1
+                        Async JIT Group By workers: 1
                           keys: [substring]
                           keyFunctions: [substring(s,1,1)]
                           filter: (s like %abc% and substring is not null and substring(s,1,1) is not null)
@@ -13364,7 +13364,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           keys: [k]
                           values: [max(ts)]
                             SelectedRecord
-                                Async Filter workers: 1
+                                Async JIT Filter workers: 1
                                   filter: (l::short<i and l<0)
                                     PageFrame
                                         Row forward scan

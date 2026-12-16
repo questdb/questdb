@@ -55,6 +55,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.jit.JitUtil;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SOCountDownLatch;
@@ -4599,16 +4600,14 @@ if __name__ == "__main__":
                                         "        Row forward scan\n" +
                                         "        Frame forward scan on: xx\n");
                             } else {
-                                // extended mode actually uses binding vars
-                                expectedResult.put("""
-                                        QUERY PLAN[VARCHAR]
-                                        Async Filter workers: 2
-                                          limit: 10
-                                          filter: ($0::long<x and x<$1::double)
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: xx
-                                        """);
+                                // extended mode actually uses binding vars; the JIT compiles $0::long<x alone
+                                expectedResult.put("QUERY PLAN[VARCHAR]\n" +
+                                        (JitUtil.isJitSupported() ? "Async JIT Filter" : "Async Filter") + " workers: 2\n" +
+                                        "  limit: 10\n" +
+                                        "  filter: ($0::long<x and x<$1::double)\n" +
+                                        "    PageFrame\n" +
+                                        "        Row forward scan\n" +
+                                        "        Frame forward scan on: xx\n");
                             }
 
                             assertResultSet(

@@ -278,8 +278,9 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         // the whole predicate non-constant, so the gate must NOT apply (guards against over-gating).
         assertMemoryLeak(() -> {
             createTables();
-            printSql("explain select * from t where now() > '2000-01-01T00:00:00.000000Z' and v = 1");
-            TestUtils.assertContains(sink, "Async Filter");
+            assertQuery("select * from t where now() > '2000-01-01T00:00:00.000000Z' and v = 1")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Async JIT Filter");
         });
     }
 
@@ -289,8 +290,9 @@ public class BooleanSubQueryRuntimeGateTest extends AbstractCairoTest {
         // must NOT apply and the async per-row filter is retained.
         assertMemoryLeak(() -> {
             createTables();
-            printSql("explain select * from t where v = 1 and (select b from x_false limit 1)");
-            TestUtils.assertContains(sink, "Async Filter");
+            assertQuery("select * from t where v = 1 and (select b from x_false limit 1)")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Async JIT Filter");
             printSql("explain select * from t where v = 5 or (select b from x_true limit 1)");
             TestUtils.assertContains(sink, "Async Filter");
         });
