@@ -34,9 +34,13 @@ import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.RowExpiryUtil;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.file.BlockFileReader;
+import io.questdb.cairo.mv.MatViewBackfillValidator;
+import io.questdb.cairo.mv.MatViewColumnMapping;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
@@ -56,17 +60,27 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjIntHashMap;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 public class MatViewsFunctionFactory implements FunctionFactory {
     private static final Log LOG = LogFactory.getLog(MatViewsFunctionFactory.class);
+    @TestOnly
+    private static volatile Runnable onBucketSamplerCreatedForTesting;
+    @TestOnly
+    private static volatile Runnable onPeriodSamplerCreatedForTesting;
 
     public static String getIntervalUnit(char unit) {
         return switch (unit) {
@@ -78,6 +92,26 @@ public class MatViewsFunctionFactory implements FunctionFactory {
             case 'M' -> "MONTH";
             default -> null;
         };
+    }
+
+    /**
+     * Test seam: runs whenever {@code ViewsListCursor} invokes
+     * {@link MatViewBackfillValidator#createBucketSampler(MatViewDefinition)}.
+     * Persistent: fires on every sampler allocation until reset to {@code null}.
+     */
+    @TestOnly
+    public static void setOnBucketSamplerCreatedForTesting(@Nullable Runnable listener) {
+        onBucketSamplerCreatedForTesting = listener;
+    }
+
+    /**
+     * Test seam: runs whenever {@code ViewsListCursor} invokes
+     * {@link MatViewBackfillValidator#createPeriodSampler(MatViewDefinition)}.
+     * Persistent: fires on every period sampler allocation until reset to {@code null}.
+     */
+    @TestOnly
+    public static void setOnPeriodSamplerCreatedForTesting(@Nullable Runnable listener) {
+        onPeriodSamplerCreatedForTesting = listener;
     }
 
     @Override
@@ -138,6 +172,10 @@ public class MatViewsFunctionFactory implements FunctionFactory {
         private static final int COLUMN_EXPIRE_CLAUSE = COLUMN_TIMERS_REGISTERED + 1;
         private static final int COLUMN_EXPIRE_CLEANUP_EVERY = COLUMN_EXPIRE_CLAUSE + 1;
         private static final int COLUMN_EXPIRE_ENFORCEMENT = COLUMN_EXPIRE_CLEANUP_EVERY + 1;
+        private static final int COLUMN_BACKFILL_MAX_TS = COLUMN_EXPIRE_ENFORCEMENT + 1;
+        private static final int COLUMN_LAST_REFRESH_ERROR = COLUMN_BACKFILL_MAX_TS + 1;
+        private static final int COLUMN_UNMAPPED_VIEW_COLUMNS = COLUMN_LAST_REFRESH_ERROR + 1;
+        private static final int COLUMN_IGNORED_QUERY_COLUMNS = COLUMN_UNMAPPED_VIEW_COLUMNS + 1;
         private static final RecordMetadata METADATA;
         private final ViewsListCursor cursor;
 
@@ -184,6 +222,30 @@ public class MatViewsFunctionFactory implements FunctionFactory {
             private final BlockFileReader viewStateFileReader;
             private final MatViewStateReader viewStateReader = new MatViewStateReader();
             private final ObjList<TableToken> viewTokens = new ObjList<>();
+            // max(base_ts) memoized per base table keyed by (base token, base writer txn) so
+            // interleaved views sharing a base table open the base reader at most once per
+            // distinct base table per pass. Lazily allocated on first REFRESH LIMIT view.
+            // baseMaxTsSlots maps baseTableToken -> even index into baseMaxTsEntries, where
+            // [slot] = lastAppliedBaseTxn and [slot + 1] = baseMaxTs (Long.MIN_VALUE means
+            // empty or unreadable base).
+            private LongList baseMaxTsEntries;
+            private ObjIntHashMap<TableToken> baseMaxTsSlots;
+            // Period grid sampler reused across rows of views with the same PERIOD LENGTH; backfill_max_ts sets its
+            // start from each view's definition. Its grid is in microseconds whatever the base table's driver.
+            private int cachedPeriodLength;
+            private char cachedPeriodLengthUnit;
+            private TimestampSampler cachedPeriodSampler;
+            // Sampler reused across rows when the sampling interval/unit, timezone, offset, AND
+            // the base timestamp driver all match the previous view. Driver
+            // must be in the key because TimestampSampler is driver-bound:
+            // a MICROS sampler returned for view A would mis-round NANOS
+            // timestamps from view B even when (interval, unit) match.
+            private TimestampSampler cachedSampler;
+            private TimestampDriver cachedSamplerDriver;
+            private long cachedSamplerFixedOffset = Long.MIN_VALUE;
+            private long cachedSamplerInterval = Long.MIN_VALUE;
+            private TimeZoneRules cachedSamplerTzRules;
+            private char cachedSamplerUnit;
             private SqlExecutionCircuitBreaker circuitBreaker;
             private SqlExecutionContext executionContext;
             private SecurityContext securityContext;
@@ -199,6 +261,7 @@ public class MatViewsFunctionFactory implements FunctionFactory {
             public void close() {
                 Misc.free(path);
                 Misc.free(viewStateFileReader);
+                clearBaseMaxTsCache();
             }
 
             @Override
@@ -227,8 +290,11 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                         final boolean isMatViewStateExists = TableUtils.isMatViewStateFileExists(configuration, path, viewToken.getDirName());
                         if (isMatViewStateExists) {
                             try {
-                                viewStateFileReader.of(path.trimTo(pathLen).concat(viewToken.getDirName()).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$());
-                                viewStateReader.of(viewStateFileReader, viewToken);
+                                // a view's first state write creates the file before it commits a block: list the
+                                // view with the cleared state then, as with no file
+                                if (viewStateFileReader.ofCommitted(path.trimTo(pathLen).concat(viewToken.getDirName()).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$())) {
+                                    viewStateReader.of(viewStateFileReader, viewToken);
+                                }
                             } catch (CairoException e) {
                                 LOG.info().$("could not read materialized view state file [view=").$(viewToken)
                                         .$(", msg=").$safe(e.getFlyweightMessage())
@@ -281,6 +347,10 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                         // nothing schedules the view: the timer job never registered it, or lost it.
                         // No other column shows that -- view_status keeps reporting 'valid'.
                         final int timersRegistered = state != null ? state.getRegisteredTimerCount() : 0;
+                        // Kept in memory only: unknown until the view's SQL compiles in this process.
+                        final MatViewColumnMapping.Summary columnMappingSummary = state != null ? state.getColumnMappingSummary() : null;
+                        // Kept in memory only: the error of the last user REFRESH ... RANGE that failed.
+                        final String lastRefreshError = state != null ? state.getLastRefreshError() : null;
 
                         // The row-expiry policy lives in the view's table metadata (_meta), not the
                         // mat-view definition. The graph is populated synchronously at startup while the
@@ -298,6 +368,99 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                         final String expireEnforcement = expirePredicate != null
                                 ? expireEnforcement(viewToken, expirePredicate)
                                 : null;
+
+                        // backfill_max_ts is a snapshot of the frozen-zone cutoff in
+                        // the base table's timestamp units; convert to micros for the
+                        // column. LONG_NULL stays LONG_NULL. The helper takes the loaded
+                        // mat-view state (may be null when the engine has not hydrated
+                        // it) so its bound clamps to the last refresh tick's anchor.
+                        // Only needed when a frozen-zone cutoff could exist; skip sampler
+                        // allocation, reader open, and cache allocation entirely when there
+                        // is no REFRESH LIMIT or the escape hatch is on.
+                        boolean isFrozenZonePossible = refreshLimitHoursOrMonths != 0
+                                && !configuration.isMatViewRefreshLimitWallClockEnabled();
+                        if (isFrozenZonePossible) {
+                            // Reuse the sampler across rows whose sampling matches.
+                            // Driver identity is part of the key because samplers are
+                            // driver-bound -- see field comment for the MICROS/NANOS
+                            // mis-rounding hazard.
+                            // Time zone + fixed offset are part of the key: createBucketSampler bakes the
+                            // tz-aware grid in, so two views with the same (driver, interval, unit) but
+                            // different alignment must not share a sampler.
+                            if (cachedSampler == null
+                                    || cachedSamplerDriver != viewDefinition.getBaseTableTimestampDriver()
+                                    || cachedSamplerInterval != viewDefinition.getSamplingInterval()
+                                    || cachedSamplerUnit != viewDefinition.getSamplingIntervalUnit()
+                                    || cachedSamplerTzRules != viewDefinition.getTzRules()
+                                    || cachedSamplerFixedOffset != viewDefinition.getFixedOffset()) {
+                                cachedSampler = MatViewBackfillValidator.createBucketSampler(viewDefinition);
+                                final Runnable listener = onBucketSamplerCreatedForTesting;
+                                if (listener != null) {
+                                    listener.run();
+                                }
+                                cachedSamplerDriver = viewDefinition.getBaseTableTimestampDriver();
+                                cachedSamplerInterval = viewDefinition.getSamplingInterval();
+                                cachedSamplerUnit = viewDefinition.getSamplingIntervalUnit();
+                                cachedSamplerTzRules = viewDefinition.getTzRules();
+                                cachedSamplerFixedOffset = viewDefinition.getFixedOffset();
+                            }
+                            isFrozenZonePossible = cachedSampler != null;
+                        }
+                        // Resolve max(base_ts) once per (base token, txn) and reuse it for
+                        // every view on that base table, so the cursor opens at most one base
+                        // reader per distinct base table per pass rather than one per row.
+                        long baseMaxTs = Long.MIN_VALUE;
+                        if (isFrozenZonePossible && baseTableToken != null) {
+                            if (baseMaxTsSlots == null) {
+                                baseMaxTsSlots = new ObjIntHashMap<>(16, 0.5, -1);
+                                baseMaxTsEntries = new LongList(32);
+                            }
+                            final int keyIdx = baseMaxTsSlots.keyIndex(baseTableToken);
+                            final int slot = keyIdx < 0 ? baseMaxTsSlots.valueAt(keyIdx) : -1;
+                            if (slot >= 0 && baseMaxTsEntries.getQuick(slot) == lastAppliedBaseTxn) {
+                                baseMaxTs = baseMaxTsEntries.getQuick(slot + 1);
+                            } else {
+                                try (TableReader baseReader = engine.getReader(baseTableToken)) {
+                                    baseMaxTs = baseReader.getMaxTimestamp();
+                                } catch (CairoException | TableReferenceOutOfDateException e) {
+                                    baseMaxTs = Long.MIN_VALUE;
+                                    // Mirror the validator's advisory so operators polling backfill_max_ts
+                                    // can spot a persistent base-reader fallback (the column then reflects the
+                                    // wall-clock anchor rather than min(max(base_ts), now)).
+                                    LOG.advisory().$("mat view backfill_max_ts falling back to wall clock; base reader unavailable [view=").$(viewToken)
+                                            .$(", base=").$(baseTableToken)
+                                            .$(", reason=").$safe(e.getMessage())
+                                            .I$();
+                                }
+                                if (slot >= 0) {
+                                    baseMaxTsEntries.setQuick(slot, lastAppliedBaseTxn);
+                                    baseMaxTsEntries.setQuick(slot + 1, baseMaxTs);
+                                } else {
+                                    final int newSlot = baseMaxTsEntries.size();
+                                    baseMaxTsEntries.add(lastAppliedBaseTxn, baseMaxTs);
+                                    baseMaxTsSlots.putAt(keyIdx, baseTableToken, newSlot);
+                                }
+                            }
+                        }
+                        TimestampSampler periodSampler = null;
+                        if (isFrozenZonePossible && periodLength > 0) {
+                            if (cachedPeriodSampler == null || cachedPeriodLength != periodLength || cachedPeriodLengthUnit != periodLengthUnit) {
+                                cachedPeriodSampler = MatViewBackfillValidator.createPeriodSampler(viewDefinition);
+                                final Runnable listener = onPeriodSamplerCreatedForTesting;
+                                if (listener != null) {
+                                    listener.run();
+                                }
+                                cachedPeriodLength = periodLength;
+                                cachedPeriodLengthUnit = periodLengthUnit;
+                            }
+                            periodSampler = cachedPeriodSampler;
+                        }
+                        final long backfillBucketFloor = !isFrozenZonePossible
+                                ? Numbers.LONG_NULL
+                                : MatViewBackfillValidator.computeFrozenBoundaryBucketFloor(engine, viewDefinition, state, cachedSampler, periodSampler, baseMaxTs);
+                        final long backfillMaxTs = backfillBucketFloor == Numbers.LONG_NULL
+                                ? Numbers.LONG_NULL
+                                : viewDefinition.getBaseTableTimestampDriver().toMicros(backfillBucketFloor);
 
                         record.of(
                                 viewDefinition,
@@ -324,7 +487,10 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                                 timersRegistered,
                                 expirePredicate,
                                 expireCleanupMicros,
-                                expireEnforcement
+                                expireEnforcement,
+                                backfillMaxTs,
+                                lastRefreshError,
+                                columnMappingSummary
                         );
                         viewIndex++;
                         return true;
@@ -348,6 +514,18 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                 viewTokens.clear();
                 engine.getDependentViewGraph().getViews(viewTokens);
                 viewIndex = 0;
+                // Defensively drop the per-(base token, base txn) max(base_ts) memo on restart.
+                // The cache key already captures freshness (the base writer txn is re-read live
+                // each pass), so this is not required for correctness today, but resetting here
+                // removes the dependency on that reasoning if the key ever changes.
+                clearBaseMaxTsCache();
+            }
+
+            private void clearBaseMaxTsCache() {
+                if (baseMaxTsSlots != null) {
+                    baseMaxTsSlots.clear();
+                    baseMaxTsEntries.clear();
+                }
             }
 
             /**
@@ -399,12 +577,15 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                 private long avgCommitNanos;
                 private long avgScanRangeTsUnits;
                 private long avgScanSampleNanos;
+                private long backfillMaxTs;
+                private MatViewColumnMapping.Summary columnMappingSummary;
                 private long commitGapThresholdTsUnits;
                 private boolean hasExpireCleanupEvery;
                 private boolean hasExpirePredicate;
                 private boolean invalid;
                 private long lastAppliedBaseTxn;
                 private long lastPeriodHi;
+                private String lastRefreshError;
                 private long lastRefreshFinishTimestamp;
                 private long lastRefreshStartTimestamp;
                 private long lastRefreshTxn;
@@ -445,6 +626,7 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                         case COLUMN_REFRESH_BASE_TABLE_TXN -> lastRefreshTxn;
                         case COLUMN_APPLIED_BASE_TABLE_TXN -> lastAppliedBaseTxn;
                         case COLUMN_TIMER_START -> timerStart;
+                        case COLUMN_BACKFILL_MAX_TS -> backfillMaxTs;
                         default -> 0;
                     };
                 }
@@ -477,6 +659,11 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                         case COLUMN_EXPIRE_CLAUSE -> hasExpirePredicate ? expirePredicateSink : null;
                         case COLUMN_EXPIRE_CLEANUP_EVERY -> hasExpireCleanupEvery ? expireCleanupEverySink : null;
                         case COLUMN_EXPIRE_ENFORCEMENT -> expireEnforcement;
+                        case COLUMN_LAST_REFRESH_ERROR -> lastRefreshError;
+                        case COLUMN_UNMAPPED_VIEW_COLUMNS ->
+                                columnMappingSummary != null ? columnMappingSummary.getUnmappedViewColumns() : null;
+                        case COLUMN_IGNORED_QUERY_COLUMNS ->
+                                columnMappingSummary != null ? columnMappingSummary.getIgnoredQueryColumns() : null;
                         default -> null;
                     };
                 }
@@ -516,7 +703,10 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                         int timersRegistered,
                         CharSequence expirePredicate,
                         long expireCleanupMicros,
-                        String expireEnforcement
+                        String expireEnforcement,
+                        long backfillMaxTs,
+                        String lastRefreshError,
+                        MatViewColumnMapping.Summary columnMappingSummary
                 ) {
                     this.viewDefinition = viewDefinition;
                     this.lastRefreshStartTimestamp = lastRefreshStartTimestamp;
@@ -539,6 +729,9 @@ public class MatViewsFunctionFactory implements FunctionFactory {
                     this.avgScanSampleNanos = avgScanSampleNanos;
                     this.avgScanRangeTsUnits = avgScanRangeTsUnits;
                     this.commitGapThresholdTsUnits = commitGapThresholdTsUnits;
+                    this.backfillMaxTs = backfillMaxTs;
+                    this.lastRefreshError = lastRefreshError;
+                    this.columnMappingSummary = columnMappingSummary;
                     this.retrying = retrying;
                     this.timersRegistered = timersRegistered;
                     expirePredicateSink.clear();
@@ -600,6 +793,19 @@ public class MatViewsFunctionFactory implements FunctionFactory {
             metadata.add(new TableColumnMetadata("expire_clause", ColumnType.STRING));
             metadata.add(new TableColumnMetadata("expire_cleanup_every", ColumnType.STRING));
             metadata.add(new TableColumnMetadata("expire_enforcement", ColumnType.STRING));
+            // Snapshot of the current frozen-zone cutoff: rows with ts strictly
+            // less than this value can be backfilled into the view; equal-or-greater
+            // rows fall in or past the managed zone and are rejected at commit.
+            // NULL when REFRESH LIMIT is not set (no frozen zone exists).
+            metadata.add(new TableColumnMetadata("backfill_max_ts", ColumnType.TIMESTAMP_MICRO));
+            // The error of the last user REFRESH ... RANGE that failed, which leaves the view valid; NULL once the next
+            // user RANGE succeeds, and before any failed in this process, see MatViewState.
+            metadata.add(new TableColumnMetadata("last_refresh_error", ColumnType.STRING));
+            // What the column mapping that the last compile of the view's SQL built leaves out: the view columns the
+            // SQL does not produce, which receive NULL, and the SQL's columns the view lacks, which refresh ignores.
+            // Comma-separated, empty for none, NULL until the SQL compiles in this process, see MatViewState.
+            metadata.add(new TableColumnMetadata("unmapped_view_columns", ColumnType.STRING));
+            metadata.add(new TableColumnMetadata("ignored_query_columns", ColumnType.STRING));
             METADATA = metadata;
         }
     }

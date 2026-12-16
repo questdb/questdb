@@ -47,6 +47,7 @@ public class ApproxPercentileDoublePackedGroupByFunction extends DoubleFunction 
     private final Function percentileFunc;
     private final int precision;
     private int histogramIndex;
+    private double percentile;
     private int valueIndex;
 
     public ApproxPercentileDoublePackedGroupByFunction(Function exprFunc, Function percentileFunc, int precision, int funcPosition) {
@@ -105,7 +106,7 @@ public class ApproxPercentileDoublePackedGroupByFunction extends DoubleFunction 
         if (histogram.getTotalCount() == 0) {
             return Double.NaN;
         }
-        return histogram.getValueAtPercentile(percentileFunc.getDouble(null) * 100);
+        return histogram.getValueAtPercentile(percentile * 100);
     }
 
     @Override
@@ -132,10 +133,19 @@ public class ApproxPercentileDoublePackedGroupByFunction extends DoubleFunction 
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         BinaryFunction.super.init(symbolTableSource, executionContext);
 
-        final double percentile = percentileFunc.getDouble(null);
+        percentile = percentileFunc.getDouble(null);
         if (Numbers.isNull(percentile) || percentile < 0 || percentile > 1) {
             throw SqlException.$(funcPosition, "percentile must be between 0.0 and 1.0");
         }
+    }
+
+    @Override
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) {
+        this.percentile = ((ApproxPercentileDoublePackedGroupByFunction) primary).percentile;
     }
 
     @Override

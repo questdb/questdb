@@ -32,6 +32,7 @@ import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewState;
 import io.questdb.cairo.mv.DependentViewGraph;
+import io.questdb.cairo.mv.MatViewBacklog;
 import io.questdb.cairo.mv.MatViewDefinition;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewStateReader;
@@ -68,18 +69,23 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 import static io.questdb.cairo.TableUtils.TXN_FILE_NAME;
 
 public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietCloseable {
 
     private final static Log LOG = LogFactory.getLog(DatabaseCheckpointAgent.class);
+    private static volatile Runnable onBeforeMatViewIntervalMergeForTesting;
+    private static volatile Runnable onMatViewDefinitionCheckpointedForTesting;
+    private static volatile Consumer<TableToken> onTableCheckpointedForTesting;
     private final CharSequenceLongHashMap checkpointSeqTxns = new CharSequenceLongHashMap(); // protected with #lock
     private final CairoConfiguration configuration;
     private final DeltaCheckpoint deltaCheckpoint;
@@ -110,6 +116,32 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         this.deltaCheckpoint = configuration.newDeltaCheckpoint();
         this.metadata = WalWriterMetadata.newSequencerMetadataSink(ff);
         this.tableNameRegistryStore = new GrowOnlyTableNameRegistryStore(ff);
+    }
+
+    /**
+     * Test seam: runs once, in an incremental CHECKPOINT CREATE, after it copied every table and before it merges the
+     * base tables' gap intervals into the checkpointed materialized view states.
+     */
+    @TestOnly
+    public static void setOnBeforeMatViewIntervalMergeForTesting(@Nullable Runnable seam) {
+        onBeforeMatViewIntervalMergeForTesting = seam;
+    }
+
+    /**
+     * Test seam: runs once, in CHECKPOINT CREATE, after it wrote a materialized view's definition and state and before
+     * it pins the view's reader to copy its table.
+     */
+    @TestOnly
+    public static void setOnMatViewDefinitionCheckpointedForTesting(@Nullable Runnable seam) {
+        onMatViewDefinitionCheckpointedForTesting = seam;
+    }
+
+    /**
+     * Test seam: runs in CHECKPOINT CREATE Phase 1 right after each table is included in the checkpoint.
+     */
+    @TestOnly
+    public static void setOnTableCheckpointedForTesting(@Nullable Consumer<TableToken> seam) {
+        onTableCheckpointedForTesting = seam;
     }
 
     @TestOnly
@@ -194,6 +226,20 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
             } else {
                 LOG.info().$("_preferences~store restored from checkpoint").$();
             }
+        }
+    }
+
+    private static void runSeamForTesting(boolean isIntervalMerge) {
+        final Runnable seam;
+        if (isIntervalMerge) {
+            seam = onBeforeMatViewIntervalMergeForTesting;
+            onBeforeMatViewIntervalMergeForTesting = null;
+        } else {
+            seam = onMatViewDefinitionCheckpointedForTesting;
+            onMatViewDefinitionCheckpointedForTesting = null;
+        }
+        if (seam != null) {
+            seam.run();
         }
     }
 
@@ -289,18 +335,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
 
                 path.of(checkpointRoot).concat(configuration.getDbDirectory());
                 final int checkpointDbLen = path.size();
-                // delete contents of the checkpoint's "db" dir.
-                if (ff.exists(path.slash$())) {
-                    path.trimTo(checkpointDbLen).$();
-                    if (!ff.rmdir(path)) {
-                        throw CairoException.critical(ff.errno()).put("Could not remove checkpoint dir [dir=").put(path).put(']');
-                    }
-                }
-                // recreate the checkpoint's "db" dir.
-                path.trimTo(checkpointDbLen).slash$();
-                if (ff.mkdirs(path, configuration.getMkDirMode()) != 0) {
-                    throw CairoException.critical(ff.errno()).put("Could not create [dir=").put(path).put(']');
-                }
+                recreateCheckpointDbDir(checkpointRoot, checkpointDbLen);
 
                 // Suspend the WalPurgeJob to prevent WAL _event files from being deleted.
                 // This is needed for both incremental and non-incremental backups because
@@ -314,15 +349,9 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                 TableToken tableToken = null;
 
                 try {
-                    // Prepare table name registry for copying.
-                    path.trimTo(checkpointDbLen).$();
-                    tableNameRegistryStore.of(path, 0);
-                    path.trimTo(checkpointDbLen).$();
-
                     final ObjHashSet<TableToken> tables = new ObjHashSet<>();
                     final ObjList<TableToken> ordered = new ObjList<>();
-                    engine.getTableTokens(tables, false);
-                    engine.getDependentViewGraph().orderByDependentViews(tables, ordered);
+                    final ObjHashSet<TableToken> remainingTables = new ObjHashSet<>();
 
                     try (
                             MemoryCMARW mem = Vm.getCMARWInstance();
@@ -334,451 +363,530 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                         // Map to track base table seqTxns for mat view interval updates
                         // Key: base table name, Value: seqTxn included in checkpoint
                         final CharSequenceObjHashMap<Long> baseTableSeqTxns = new CharSequenceObjHashMap<>();
-                        // List of mat views that need their refresh intervals updated
+                        // List of mat views that need their refresh intervals updated, and the base table name of the
+                        // definition each one's checkpoint holds
                         final ObjList<TableToken> matViewsToUpdate = new ObjList<>();
+                        final ObjList<String> matViewBaseTableNames = new ObjList<>();
 
-                        // Phase 1: Copy metadata files for all tables and record base table seqTxns
-                        for (int t = 0, n = ordered.size(); t < n; t++) {
-                            tableToken = ordered.get(t);
-                            if (engine.isTableDropped(tableToken)) {
-                                LOG.info().$("skipping, table is dropped [table=").$(tableToken).I$();
-                                continue;
+                        for (; ; ) {
+                            // Prepare table name registry for copying.
+                            path.of(checkpointRoot).concat(configuration.getDbDirectory()).$();
+                            tableNameRegistryStore.of(path, 0);
+                            path.trimTo(checkpointDbLen).$();
+
+                            engine.getTableTokens(tables, false);
+                            engine.getDependentViewGraph().orderByDependentViews(tables, ordered);
+                            remainingTables.clear();
+                            for (int t = 0, n = ordered.size(); t < n; t++) {
+                                remainingTables.add(ordered.getQuick(t));
                             }
 
-                            boolean isWalTable = engine.isWalTable(tableToken);
-                            path.of(checkpointRoot).concat(configuration.getDbDirectory());
-                            LOG.info().$("creating table checkpoint [table=").$(tableToken).I$();
+                            boolean needsPhase1Retry = false;
+                            // Phase 1: Copy metadata files for all tables and record base table seqTxns
+                            for (int t = 0, n = ordered.size(); t < n; t++) {
+                                tableToken = ordered.get(t);
+                                remainingTables.remove(tableToken);
+                                if (engine.isTableDropped(tableToken)) {
+                                    LOG.info().$("skipping, table is dropped [table=").$(tableToken).I$();
+                                    continue;
+                                }
 
-                            path.trimTo(checkpointDbLen).concat(tableToken);
-                            final int rootLen = path.size();
-                            if (isWalTable) {
-                                path.concat(WalUtils.SEQ_DIR);
-                            }
-                            if (ff.mkdirs(path.slash(), configuration.getMkDirMode()) != 0) {
-                                throw CairoException.critical(ff.errno()).put("could not create [dir=").put(path).put(']');
-                            }
+                                boolean isWalTable = engine.isWalTable(tableToken);
+                                path.of(checkpointRoot).concat(configuration.getDbDirectory());
+                                LOG.info().$("creating table checkpoint [table=").$(tableToken).I$();
 
-                            // Holds the LV instance for the current outer-loop iteration when
-                            // tableToken.isLiveView(); null otherwise. Freeze is set inside the
-                            // LV branch of the inner for(;;) and cleared in the finally below,
-                            // so _lv.s + _txn + partition data all capture a single consistent
-                            // refresh-worker state. Refresh worker observes
-                            // isFreezeArmed() at the top of refreshInstance and skips
-                            // the cycle.
-                            LiveViewInstance freezeLvInstance = null;
-                            try {
-                                for (; ; ) {
-                                    if (engine.isTableDropped(tableToken)) {
-                                        LOG.info().$("skipping, table is concurrently dropped [table=").$(tableToken).I$();
-                                        break;
-                                    }
+                                path.trimTo(checkpointDbLen).concat(tableToken);
+                                final int rootLen = path.size();
+                                if (isWalTable) {
+                                    path.concat(WalUtils.SEQ_DIR);
+                                }
+                                if (ff.mkdirs(path.slash(), configuration.getMkDirMode()) != 0) {
+                                    throw CairoException.critical(ff.errno()).put("could not create [dir=").put(path).put(']');
+                                }
 
-                                    // For mat views, copy view definition and state before copying the underlying table.
-                                    // This way, the state copy will never hold a txn number that is newer than what's
-                                    // in the table copy (otherwise, such a situation may lead to lost view refresh data).
-                                    long mvBaseTableTxn = -1;
-                                    if (tableToken.isMatView()) {
-                                        final DependentViewGraph dependentViewGraph = engine.getDependentViewGraph();
-                                        final MatViewDefinition matViewDefinition = dependentViewGraph.getViewDefinition(tableToken);
-                                        if (matViewDefinition != null) {
-                                            matViewFileWriter.of(path.trimTo(rootLen).concat(MatViewDefinition.MAT_VIEW_DEFINITION_FILE_NAME).$());
-                                            MatViewDefinition.append(matViewDefinition, matViewFileWriter);
-                                            LOG.info().$("materialized view definition included in the checkpoint [view=").$(tableToken).I$();
-                                            // the following call overwrites the path
-                                            final boolean matViewStateExists = TableUtils.isMatViewStateFileExists(configuration, path, tableToken.getDirName());
-                                            if (matViewStateExists) {
-                                                boolean matViewStateValid = false;
-                                                try {
-                                                    matViewFileReader.of(path.of(configuration.getDbRoot()).concat(tableToken.getDirName()).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$());
-                                                    matViewStateValid = true;
-                                                } catch (CairoException e) {
-                                                    // ApplyWal2TableJob might be creating the mat view state file concurrently, to avoid any
-                                                    // concurrency issues we skip copying the mat view state file in this case.
-                                                    LOG.info().$("skipping, materialized view state file is not accessible [view=").$(tableToken).I$();
-                                                }
-
-                                                if (matViewStateValid) {
-                                                    if (matViewStateReader == null) {
-                                                        matViewStateReader = new MatViewStateReader();
-                                                    }
-                                                    matViewStateReader.of(matViewFileReader, tableToken);
-                                                    mvBaseTableTxn = matViewStateReader.getLastRefreshBaseTxn();
-                                                    // restore the path
-                                                    path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken);
-
-                                                    matViewFileWriter.of(path.concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$());
-                                                    MatViewState.append(matViewStateReader, matViewFileWriter);
-
-                                                    // Mark this mat view for potential interval update in phase 2
-                                                    matViewsToUpdate.add(tableToken);
-
-                                                    LOG.info().$("materialized view state included in the checkpoint [view=").$(tableToken).I$();
-                                                }
-                                            } else {
-                                                LOG.info().$("materialized view state not found [view=").$(tableToken).I$();
-                                            }
-                                        } else {
-                                            LOG.info().$("skipping, materialized view is concurrently dropped [view=").$(tableToken).I$();
+                                // Holds the LV instance for the current outer-loop iteration when
+                                // tableToken.isLiveView(); null otherwise. Freeze is set inside the
+                                // LV branch of the inner for(;;) and cleared in the finally below,
+                                // so _lv.s + _txn + partition data all capture a single consistent
+                                // refresh-worker state. Refresh worker observes
+                                // isFreezeArmed() at the top of refreshInstance and skips
+                                // the cycle.
+                                LiveViewInstance freezeLvInstance = null;
+                                try {
+                                    for (; ; ) {
+                                        if (engine.isTableDropped(tableToken)) {
+                                            LOG.info().$("skipping, table is concurrently dropped [table=").$(tableToken).I$();
                                             break;
                                         }
-                                    }
+                                        // A retried pass may follow one that left the path on the view's live state file.
+                                        path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken);
 
-                                    if (tableToken.isView()) {
-                                        final ViewDefinition viewDefinition = engine.getViewGraph().getViewDefinition(tableToken);
-                                        if (viewDefinition != null) {
-                                            final long lastTxn = viewDefinition.getSeqTxn();
-                                            matViewFileWriter.of(path.trimTo(rootLen).concat(ViewDefinition.VIEW_DEFINITION_FILE_NAME).$());
-                                            ViewDefinition.append(viewDefinition, matViewFileWriter);
+                                        // For mat views, copy view definition and state before copying the underlying table.
+                                        // This way, the state copy will never hold a txn number that is newer than what's
+                                        // in the table copy (otherwise, such a situation may lead to lost view refresh data).
+                                        long mvBaseTableTxn = -1;
+                                        // The definition the checkpoint holds, and whether it holds the view's state too.
+                                        MatViewDefinition matViewDefinition = null;
+                                        boolean isMatViewStateCheckpointed = false;
+                                        if (tableToken.isMatView()) {
+                                            final DependentViewGraph dependentViewGraph = engine.getDependentViewGraph();
+                                            matViewDefinition = dependentViewGraph.getViewDefinition(tableToken);
+                                            if (matViewDefinition != null) {
+                                                matViewFileWriter.of(path.trimTo(rootLen).concat(MatViewDefinition.MAT_VIEW_DEFINITION_FILE_NAME).$());
+                                                MatViewDefinition.append(matViewDefinition, matViewFileWriter);
+                                                LOG.info().$("materialized view definition included in the checkpoint [view=").$(tableToken).I$();
+                                                // the following call overwrites the path
+                                                final boolean matViewStateExists = TableUtils.isMatViewStateFileExists(configuration, path, tableToken.getDirName());
+                                                if (matViewStateExists) {
+                                                    boolean matViewStateValid = false;
+                                                    try {
+                                                        matViewFileReader.of(path.of(configuration.getDbRoot()).concat(tableToken.getDirName()).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$());
+                                                        matViewStateValid = true;
+                                                    } catch (CairoException e) {
+                                                        // ApplyWal2TableJob might be creating the mat view state file concurrently, to avoid any
+                                                        // concurrency issues we skip copying the mat view state file in this case.
+                                                        LOG.info().$("skipping, materialized view state file is not accessible [view=").$(tableToken).I$();
+                                                    }
 
-                                            // A regular view has no stored rows: its captured definition is its entire state.
-                                            // ALTER publishes that definition before WAL apply updates the live _txn, and
-                                            // another ALTER can move WAL apply past it. Build an empty _txn at the captured
-                                            // seqTxn instead of requiring the live file to match. The physical txn starts at
-                                            // zero; incremental backups identify view changes by seqTxn.
-                                            mem.smallFile(ff, path.trimTo(rootLen).concat(TXN_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
-                                            TableUtils.createTxn(mem, 0, 0L, lastTxn, 0L, 0L, 0L, 0L, 0L);
-                                            mem.close(false);
+                                                    if (matViewStateValid) {
+                                                        if (matViewStateReader == null) {
+                                                            matViewStateReader = new MatViewStateReader();
+                                                        }
+                                                        matViewStateReader.of(matViewFileReader, tableToken);
+                                                        mvBaseTableTxn = matViewStateReader.getLastRefreshBaseTxn();
+                                                        // restore the path
+                                                        path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken);
 
-                                            tableNameRegistryStore.logAddTable(tableToken);
-                                            path.trimTo(rootLen).concat(WalUtils.SEQ_DIR);
-                                            if (ff.mkdirs(path.slash(), configuration.getMkDirMode()) != 0) {
-                                                throw CairoException.critical(ff.errno()).put("could not create [dir=").put(path).put(']');
+                                                        matViewFileWriter.of(path.concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$());
+                                                        MatViewState.append(matViewStateReader, matViewFileWriter);
+                                                        isMatViewStateCheckpointed = true;
+
+                                                        LOG.info().$("materialized view state included in the checkpoint [view=").$(tableToken).I$();
+                                                    }
+                                                } else {
+                                                    LOG.info().$("materialized view state not found [view=").$(tableToken).I$();
+                                                }
+                                            } else {
+                                                LOG.info().$("skipping, materialized view is concurrently dropped [view=").$(tableToken).I$();
+                                                break;
                                             }
+                                            runSeamForTesting(false);
+                                        }
+
+                                        if (tableToken.isView()) {
+                                            final ViewDefinition viewDefinition = engine.getViewGraph().getViewDefinition(tableToken);
+                                            if (viewDefinition != null) {
+                                                final long lastTxn = viewDefinition.getSeqTxn();
+                                                matViewFileWriter.of(path.trimTo(rootLen).concat(ViewDefinition.VIEW_DEFINITION_FILE_NAME).$());
+                                                ViewDefinition.append(viewDefinition, matViewFileWriter);
+
+                                                // A regular view has no stored rows: its captured definition is its entire state.
+                                                // ALTER publishes that definition before WAL apply updates the live _txn, and
+                                                // another ALTER can move WAL apply past it. Build an empty _txn at the captured
+                                                // seqTxn instead of requiring the live file to match. The physical txn starts at
+                                                // zero; incremental backups identify view changes by seqTxn.
+                                                mem.smallFile(ff, path.trimTo(rootLen).concat(TXN_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
+                                                TableUtils.createTxn(mem, 0, 0L, lastTxn, 0L, 0L, 0L, 0L, 0L);
+                                                mem.close(false);
+
+                                                tableNameRegistryStore.logAddTable(tableToken);
+                                                path.trimTo(rootLen).concat(WalUtils.SEQ_DIR);
+                                                if (ff.mkdirs(path.slash(), configuration.getMkDirMode()) != 0) {
+                                                    throw CairoException.critical(ff.errno()).put("could not create [dir=").put(path).put(']');
+                                                }
+
+                                                // Generate _name file from table token (not copied from db_root).
+                                                path.trimTo(rootLen).concat(TableUtils.TABLE_NAME_FILE);
+                                                mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
+                                                TableUtils.createTableNameFile(mem, tableToken.getTableName());
+
+                                                // Copy view _meta file to checkpoint
+                                                final Path auxPath = Path.PATH2.get();
+                                                auxPath.of(configuration.getDbRoot()).concat(tableToken).concat(TableUtils.META_FILE_NAME).$();
+                                                path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).concat(TableUtils.META_FILE_NAME).$();
+                                                if (ff.copy(auxPath.$(), path.$()) < 0) {
+                                                    throw CairoException.critical(ff.errno()).put("could not copy view metadata file [table=").put(tableToken).put(']');
+                                                }
+
+                                                // Copy txn_seq/_meta file to checkpoint
+                                                auxPath.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR).concat(TableUtils.META_FILE_NAME).$();
+                                                path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).concat(WalUtils.SEQ_DIR).concat(TableUtils.META_FILE_NAME).$();
+                                                if (ff.copy(auxPath.$(), path.$()) < 0) {
+                                                    throw CairoException.critical(ff.errno()).put("could not copy view sequencer metadata file [table=").put(tableToken).put(']');
+                                                }
+
+                                                // Write txn_seq/_txn to checkpoint
+                                                path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).concat(WalUtils.SEQ_DIR);
+                                                mem.smallFile(ff, path.concat(TableUtils.CHECKPOINT_SEQ_TXN_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
+                                                mem.putLong(lastTxn);
+                                                mem.close(true, Vm.TRUNCATE_TO_POINTER);
+
+                                                // Record view seqTxn for checkpoint listener
+                                                checkpointSeqTxns.put(tableToken.getDirName(), lastTxn);
+
+                                                LOG.info().$("view included in the checkpoint [view=").$(tableToken).I$();
+                                            } else {
+                                                LOG.info().$("skipping, view is concurrently dropped [view=").$(tableToken).I$();
+                                                // Recovery must not see an empty checkpoint table.
+                                                path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).$();
+                                                if (!ff.rmdir(path)) {
+                                                    throw CairoException.critical(ff.errno()).put("could not remove skipped checkpoint view [path=").put(path).put(']');
+                                                }
+                                            }
+                                            break;
+                                        }
+
+                                        if (tableToken.isLiveView()) {
+                                            // Live views are WAL-backed tables with two authoritative
+                                            // sidecars: _lv (immutable definition) and _lv.s (mutable
+                                            // state). The derived _checkpoints timeline is deliberately
+                                            // excluded and rebuilt locally after restore.
+                                            //
+                                            // Freeze the view's refresh worker first so _lv.s + the
+                                            // standard path's _txn / partition data all capture a
+                                            // consistent state. The flag is cleared in the outer
+                                            // try/finally below once the inner for(;;) exits for this
+                                            // table - covering both the LV-specific copy and the
+                                            // fall-through TableReader path.
+                                            //
+                                            // Freeze exactly once per table. The inner for(;;) can
+                                            // re-enter this branch after a reader retry (continue), and
+                                            // by then a concurrent DROP may have removed the view from
+                                            // the registry so getViewInstance returns null. Reassigning
+                                            // freezeLvInstance there would drop the reference to the
+                                            // already-frozen instance, the finally below would skip its
+                                            // endCheckpoint(), and the view would stay frozen forever
+                                            // (a later base-table invalidation would then park in
+                                            // waitForUnfrozen() and hang). Keep the first frozen
+                                            // reference across retries; startCheckpoint is idempotent.
+                                            if (freezeLvInstance == null) {
+                                                final LiveViewInstance lvInstance = engine.getLiveViewRegistry().getViewInstance(tableToken.getTableName());
+                                                // The registry is keyed by NAME, so a DROP + CREATE in
+                                                // this window hands back a different view that merely
+                                                // shares the name. Freezing that one while this loop
+                                                // copies the old token's directory fences the wrong
+                                                // instance and captures a directory nothing is holding
+                                                // still. Match on the directory name, which carries the
+                                                // table id and so is exact.
+                                                if (lvInstance != null
+                                                        && Chars.equals(lvInstance.getLiveViewToken().getDirName(), tableToken.getDirName())) {
+                                                    if (lvInstance.startCheckpoint(circuitBreaker)) {
+                                                        freezeLvInstance = lvInstance;
+                                                    } else {
+                                                        // Checkpoint/drop handshake, agent side: a concurrent
+                                                        // DROP LIVE VIEW has marked this instance dropped and is
+                                                        // waiting to tear its files down. Skip the view rather
+                                                        // than copy a directory that is about to vanish, mirroring
+                                                        // the mat-view concurrently-dropped arm above. Leave
+                                                        // freezeLvInstance null so the finally owes no endCheckpoint.
+                                                        LiveViewEvent.DATABASE_CHECKPOINT_SKIPPED_CONCURRENT_DROP.info(LOG).$("skipping, live view is concurrently dropped [view=").$(tableToken).I$();
+                                                        break;
+                                                    }
+                                                }
+                                            }
+
+                                            // No freeze fences this view (getViewInstance returned null: a
+                                            // concurrent DROP LIVE VIEW already unregistered it). If its table
+                                            // teardown is under way, skip before touching any file - DROP may be
+                                            // deleting _lv / _lv.s right now, and an ff.copy racing that delete
+                                            // hard-throws and aborts the whole checkpoint. Narrows the pre-existing
+                                            // null-instance window; the standard reader path below applies the same
+                                            // isTableDropped guard around the reader open.
+                                            if (freezeLvInstance == null && engine.isTableDropped(tableToken)) {
+                                                LiveViewEvent.DATABASE_CHECKPOINT_SKIPPED_CONCURRENT_DROP.info(LOG).$("skipping, live view is concurrently dropped [view=").$(tableToken).I$();
+                                                break;
+                                            }
+
+                                            // The LV-specific copy follows. Standard TableReader path
+                                            // copies _meta / _txn / _cv / _name / partitions / wal<n>/
+                                            // after fall-through.
+                                            final Path auxPath = Path.PATH2.get();
+
+                                            // Copy _lv definition + _lv.s state file. Both are
+                                            // skipped when absent, mirroring the mat-view arm above:
+                                            // a view the catalogue could not load registers as a
+                                            // droppable state_unreadable stub, and one shape of that
+                                            // is an _lv.s that vanished alongside a committed _lv
+                                            // (CairoEngine's load path raises exactly that). This
+                                            // loop has no per-table catch, so hard-throwing on the
+                                            // absent file would abort CHECKPOINT CREATE for the whole
+                                            // database - one broken view would block every checkpoint
+                                            // until an operator dropped it. Skipping reproduces the
+                                            // view in the snapshot exactly as broken as it is here:
+                                            // the restored database re-derives the same stub from the
+                                            // same missing file. A copy that fails for a file that IS
+                                            // present still throws - that is a real I/O error and the
+                                            // snapshot would be silently incomplete.
+                                            auxPath.of(configuration.getDbRoot()).concat(tableToken).concat(LiveViewDefinition.LIVE_VIEW_DEFINITION_FILE_NAME).$();
+                                            if (ff.exists(auxPath.$())) {
+                                                path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).concat(LiveViewDefinition.LIVE_VIEW_DEFINITION_FILE_NAME).$();
+                                                if (ff.copy(auxPath.$(), path.$()) < 0) {
+                                                    throw CairoException.critical(ff.errno()).put("could not copy live view definition file [view=").put(tableToken).put(']');
+                                                }
+                                            } else {
+                                                LiveViewEvent.DATABASE_CHECKPOINT_DEFINITION_MISSING.info(LOG).$("live view definition file not found, skipping [view=").$(tableToken).I$();
+                                            }
+
+                                            auxPath.of(configuration.getDbRoot()).concat(tableToken).concat(LiveViewState.LIVE_VIEW_STATE_FILE_NAME).$();
+                                            if (ff.exists(auxPath.$())) {
+                                                path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).concat(LiveViewState.LIVE_VIEW_STATE_FILE_NAME).$();
+                                                if (ff.copy(auxPath.$(), path.$()) < 0) {
+                                                    throw CairoException.critical(ff.errno()).put("could not copy live view state file [view=").put(tableToken).put(']');
+                                                }
+                                            } else {
+                                                LiveViewEvent.DATABASE_CHECKPOINT_STATE_MISSING.info(LOG).$("live view state file not found, skipping [view=").$(tableToken).I$();
+                                            }
+
+                                            LiveViewEvent.DATABASE_CHECKPOINT_INCLUDED.info(LOG).$("live view definition + state included in the checkpoint [view=").$(tableToken).I$();
+                                            // Fall through (no break) to the standard WAL-backed-table
+                                            // copy below: _meta, _txn, _cv, _name, partition data, and
+                                            // wal<n>/ segments come from the TableReader path.
+                                        }
+
+                                        TableReader reader = null;
+                                        try {
+                                            try {
+                                                reader = engine.getReaderWithRepair(tableToken);
+                                            } catch (EntryLockedException e) {
+                                                LOG.info().$("waiting for locked table [table=").$(tableToken).I$();
+                                                circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                                                continue;
+                                            } catch (CairoException e) {
+                                                if (engine.isTableDropped(tableToken)) {
+                                                    LOG.info().$("skipping, table is concurrently dropped [table=").$(tableToken).I$();
+                                                    break;
+                                                }
+                                                throw e;
+                                            } catch (TableReferenceOutOfDateException e) {
+                                                LOG.info().$("retrying, table reference is out of date [table=").$(tableToken).I$();
+                                                circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                                                continue;
+                                            }
+
+                                            if (matViewDefinition != null && engine.getDependentViewGraph().getViewDefinition(tableToken) != matViewDefinition) {
+                                                // A definition event of ALTER MATERIALIZED VIEW ... AS, or SET REFRESH, applied after the
+                                                // checkpoint wrote the view's definition, and the reader may hold the transaction past it:
+                                                // a restore would never apply it again. Write the view again, in the same order.
+                                                LOG.info().$("retrying, materialized view definition changed [view=").$(tableToken).I$();
+                                                circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                                                continue;
+                                            }
+
+                                            if (matViewDefinition != null && isMatViewBaseOutOfOrder(matViewDefinition, remainingTables)) {
+                                                // A concurrent ALTER MATERIALIZED VIEW ... WITH BASE (or base creation/rename) moved
+                                                // this view onto a base table that Phase 1 already checkpointed or has not scheduled.
+                                                // Restart Phase 1 so dependents are checkpointed before their base tables.
+                                                LOG.info().$("restarting checkpoint phase 1, materialized view base table is out of order [view=").$(tableToken)
+                                                        .$(", baseTable=").$safe(matViewDefinition.getBaseTableName())
+                                                        .I$();
+                                                needsPhase1Retry = true;
+                                                break;
+                                            }
+
+                                            // restore the path
+                                            path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken);
+
+                                            // Copy _meta file.
+                                            path.trimTo(rootLen).concat(TableUtils.META_FILE_NAME);
+                                            mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
+                                            reader.getMetadata().dumpTo(mem);
+                                            // The checkpoint image is a second producer of a (_meta, _txn) pair, so it owns the
+                                            // invariant COMPOSITE_PARTITIONS.md relies on: _meta stamps the composite storage
+                                            // version whenever _txn carries composite partition references, the Delta storage
+                                            // version whenever it carries Delta state, and the downgrade lock whenever the _cv
+                                            // it ships carries a checksum trailer (below). Derive the
+                                            // stamp from the files this image ships rather than trusting the bytes dumpTo()
+                                            // copied - a pooled reader copy keeps a private _meta snapshot that TableWriter's
+                                            // in-place storage version write never reaches, so those bytes can lag their own
+                                            // _txn.
+                                            final boolean withChecksums = !configuration.isCommitModeAdaptiveDowngrade();
+                                            mem.putInt(
+                                                    TableUtils.META_OFFSET_VERSION,
+                                                    ColumnType.storageVersion(
+                                                            reader.getTxFile().hasCompositePartitions(),
+                                                            reader.getTxFile().hasDeltaState(),
+                                                            withChecksums
+                                                    )
+                                            );
+                                            mem.close(false);
+                                            // Copy _txn file.
+                                            path.trimTo(rootLen).concat(TXN_FILE_NAME);
+                                            mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
+                                            reader.getTxFile().dumpTo(mem);
+                                            mem.close(false);
+                                            // Copy _cv file.
+                                            path.trimTo(rootLen).concat(TableUtils.COLUMN_VERSION_FILE_NAME);
+                                            mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
+                                            reader.getColumnVersionReader().dumpTo(mem, withChecksums);
+                                            mem.close(false);
 
                                             // Generate _name file from table token (not copied from db_root).
                                             path.trimTo(rootLen).concat(TableUtils.TABLE_NAME_FILE);
                                             mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
                                             TableUtils.createTableNameFile(mem, tableToken.getTableName());
 
-                                            // Copy view _meta file to checkpoint
-                                            final Path auxPath = Path.PATH2.get();
-                                            auxPath.of(configuration.getDbRoot()).concat(tableToken).concat(TableUtils.META_FILE_NAME).$();
-                                            path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).concat(TableUtils.META_FILE_NAME).$();
-                                            if (ff.copy(auxPath.$(), path.$()) < 0) {
-                                                throw CairoException.critical(ff.errno()).put("could not copy view metadata file [table=").put(tableToken).put(']');
+                                            long txn = reader.getTxn();
+                                            long seqTxn = reader.getSeqTxn();
+                                            TxnScoreboard scoreboard = engine.getTxnScoreboard(tableToken);
+                                            // checkpointCreate() entered checkpoint mode before it opened this reader.
+                                            // Checkpoint mode blocks reclamation after this source reader closes.
+                                            if (!scoreboard.incrementTxn(TxnScoreboard.CHECKPOINT_ID, txn, seqTxn)) {
+                                                throw CairoException.nonCritical().put("cannot lock table for checkpoint [table=").put(tableToken).put(']');
                                             }
+                                            scoreboardTxns.add(txn);
+                                            scoreboardTxns.add(
+                                                    Numbers.encodeLowHighInts(
+                                                            reader.getMetadata().getPartitionBy(),
+                                                            reader.getMetadata().getTimestampType()
+                                                    )
+                                            );
+                                            scoreboards.add(scoreboard);
 
-                                            // Copy txn_seq/_meta file to checkpoint
-                                            auxPath.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR).concat(TableUtils.META_FILE_NAME).$();
-                                            path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).concat(WalUtils.SEQ_DIR).concat(TableUtils.META_FILE_NAME).$();
-                                            if (ff.copy(auxPath.$(), path.$()) < 0) {
-                                                throw CairoException.critical(ff.errno()).put("could not copy view sequencer metadata file [table=").put(tableToken).put(']');
-                                            }
+                                            deltaCheckpoint.capture(reader, path.trimTo(rootLen), circuitBreaker);
 
-                                            // Write txn_seq/_txn to checkpoint
-                                            path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).concat(WalUtils.SEQ_DIR);
-                                            mem.smallFile(ff, path.concat(TableUtils.CHECKPOINT_SEQ_TXN_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
-                                            mem.putLong(lastTxn);
-                                            mem.close(true, Vm.TRUNCATE_TO_POINTER);
+                                            if (isWalTable) {
+                                                // Add entry to table name registry copy.
+                                                tableNameRegistryStore.logAddTable(tableToken);
 
-                                            // Record view seqTxn for checkpoint listener
-                                            checkpointSeqTxns.put(tableToken.getDirName(), lastTxn);
+                                                // Record the seqTxn for this table (may be a base table for mat views)
+                                                baseTableSeqTxns.put(tableToken.getTableName(), seqTxn);
 
-                                            LOG.info().$("view included in the checkpoint [view=").$(tableToken).I$();
-                                        } else {
-                                            LOG.info().$("skipping, view is concurrently dropped [view=").$(tableToken).I$();
-                                            // Recovery must not see an empty checkpoint table.
-                                            path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).$();
-                                            if (!ff.rmdir(path)) {
-                                                throw CairoException.critical(ff.errno()).put("could not remove skipped checkpoint view [path=").put(path).put(']');
-                                            }
-                                        }
-                                        break;
-                                    }
-
-                                    if (tableToken.isLiveView()) {
-                                        // Live views are WAL-backed tables with two authoritative
-                                        // sidecars: _lv (immutable definition) and _lv.s (mutable
-                                        // state). The derived _checkpoints timeline is deliberately
-                                        // excluded and rebuilt locally after restore.
-                                        //
-                                        // Freeze the view's refresh worker first so _lv.s + the
-                                        // standard path's _txn / partition data all capture a
-                                        // consistent state. The flag is cleared in the outer
-                                        // try/finally below once the inner for(;;) exits for this
-                                        // table - covering both the LV-specific copy and the
-                                        // fall-through TableReader path.
-                                        //
-                                        // Freeze exactly once per table. The inner for(;;) can
-                                        // re-enter this branch after a reader retry (continue), and
-                                        // by then a concurrent DROP may have removed the view from
-                                        // the registry so getViewInstance returns null. Reassigning
-                                        // freezeLvInstance there would drop the reference to the
-                                        // already-frozen instance, the finally below would skip its
-                                        // endCheckpoint(), and the view would stay frozen forever
-                                        // (a later base-table invalidation would then park in
-                                        // waitForUnfrozen() and hang). Keep the first frozen
-                                        // reference across retries; startCheckpoint is idempotent.
-                                        if (freezeLvInstance == null) {
-                                            final LiveViewInstance lvInstance = engine.getLiveViewRegistry().getViewInstance(tableToken.getTableName());
-                                            // The registry is keyed by NAME, so a DROP + CREATE in
-                                            // this window hands back a different view that merely
-                                            // shares the name. Freezing that one while this loop
-                                            // copies the old token's directory fences the wrong
-                                            // instance and captures a directory nothing is holding
-                                            // still. Match on the directory name, which carries the
-                                            // table id and so is exact.
-                                            if (lvInstance != null
-                                                    && Chars.equals(lvInstance.getLiveViewToken().getDirName(), tableToken.getDirName())) {
-                                                if (lvInstance.startCheckpoint(circuitBreaker)) {
-                                                    freezeLvInstance = lvInstance;
-                                                } else {
-                                                    // Checkpoint/drop handshake, agent side: a concurrent
-                                                    // DROP LIVE VIEW has marked this instance dropped and is
-                                                    // waiting to tear its files down. Skip the view rather
-                                                    // than copy a directory that is about to vanish, mirroring
-                                                    // the mat-view concurrently-dropped arm above. Leave
-                                                    // freezeLvInstance null so the finally owes no endCheckpoint.
-                                                    LiveViewEvent.DATABASE_CHECKPOINT_SKIPPED_CONCURRENT_DROP.info(LOG).$("skipping, live view is concurrently dropped [view=").$(tableToken).I$();
-                                                    break;
+                                                if (isIncrementalBackup) {
+                                                    BackupSeqPartLock seqPartLock = engine.getBackupSeqPartLock();
+                                                    seqPartLock.lock(tableToken, seqTxn);
                                                 }
-                                            }
-                                        }
 
-                                        // No freeze fences this view (getViewInstance returned null: a
-                                        // concurrent DROP LIVE VIEW already unregistered it). If its table
-                                        // teardown is under way, skip before touching any file - DROP may be
-                                        // deleting _lv / _lv.s right now, and an ff.copy racing that delete
-                                        // hard-throws and aborts the whole checkpoint. Narrows the pre-existing
-                                        // null-instance window; the standard reader path below applies the same
-                                        // isTableDropped guard around the reader open.
-                                        if (freezeLvInstance == null && engine.isTableDropped(tableToken)) {
-                                            LiveViewEvent.DATABASE_CHECKPOINT_SKIPPED_CONCURRENT_DROP.info(LOG).$("skipping, live view is concurrently dropped [view=").$(tableToken).I$();
-                                            break;
-                                        }
+                                                // Fetch sequencer metadata and the last committed sequencer txn.
+                                                // The metadata will be dumped to the checkpoint, and lastTxn is stored
+                                                // separately to know which sequencer txn the metadata corresponds to.
+                                                metadata.clear();
+                                                long lastTxn = engine.getTableSequencerAPI().getTableMetadata(tableToken, metadata);
+                                                path.trimTo(rootLen).concat(WalUtils.SEQ_DIR);
+                                                metadata.switchTo(path, path.size(), true); // dump sequencer metadata to checkpoint's  "db/tableName/txn_seq/_meta"
+                                                metadata.close(true, Vm.TRUNCATE_TO_POINTER);
 
-                                        // The LV-specific copy follows. Standard TableReader path
-                                        // copies _meta / _txn / _cv / _name / partitions / wal<n>/
-                                        // after fall-through.
-                                        final Path auxPath = Path.PATH2.get();
+                                                mem.smallFile(ff, path.concat(TableUtils.CHECKPOINT_SEQ_TXN_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
+                                                // write lastTxn to the end of checkpoint's "db/tableName/txn_seq/_txn"
+                                                // This is not main table _txn file but an additional one 8 bytes file that stores
+                                                // the sequencer txn of the snapshot sequencer metadata
+                                                mem.putLong(lastTxn);
+                                                mem.close(true, Vm.TRUNCATE_TO_POINTER);
 
-                                        // Copy _lv definition + _lv.s state file. Both are
-                                        // skipped when absent, mirroring the mat-view arm above:
-                                        // a view the catalogue could not load registers as a
-                                        // droppable state_unreadable stub, and one shape of that
-                                        // is an _lv.s that vanished alongside a committed _lv
-                                        // (CairoEngine's load path raises exactly that). This
-                                        // loop has no per-table catch, so hard-throwing on the
-                                        // absent file would abort CHECKPOINT CREATE for the whole
-                                        // database - one broken view would block every checkpoint
-                                        // until an operator dropped it. Skipping reproduces the
-                                        // view in the snapshot exactly as broken as it is here:
-                                        // the restored database re-derives the same stub from the
-                                        // same missing file. A copy that fails for a file that IS
-                                        // present still throws - that is a real I/O error and the
-                                        // snapshot would be silently incomplete.
-                                        auxPath.of(configuration.getDbRoot()).concat(tableToken).concat(LiveViewDefinition.LIVE_VIEW_DEFINITION_FILE_NAME).$();
-                                        if (ff.exists(auxPath.$())) {
-                                            path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).concat(LiveViewDefinition.LIVE_VIEW_DEFINITION_FILE_NAME).$();
-                                            if (ff.copy(auxPath.$(), path.$()) < 0) {
-                                                throw CairoException.critical(ff.errno()).put("could not copy live view definition file [view=").put(tableToken).put(']');
-                                            }
-                                        } else {
-                                            LiveViewEvent.DATABASE_CHECKPOINT_DEFINITION_MISSING.info(LOG).$("live view definition file not found, skipping [view=").$(tableToken).I$();
-                                        }
-
-                                        auxPath.of(configuration.getDbRoot()).concat(tableToken).concat(LiveViewState.LIVE_VIEW_STATE_FILE_NAME).$();
-                                        if (ff.exists(auxPath.$())) {
-                                            path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken).concat(LiveViewState.LIVE_VIEW_STATE_FILE_NAME).$();
-                                            if (ff.copy(auxPath.$(), path.$()) < 0) {
-                                                throw CairoException.critical(ff.errno()).put("could not copy live view state file [view=").put(tableToken).put(']');
-                                            }
-                                        } else {
-                                            LiveViewEvent.DATABASE_CHECKPOINT_STATE_MISSING.info(LOG).$("live view state file not found, skipping [view=").$(tableToken).I$();
-                                        }
-
-                                        LiveViewEvent.DATABASE_CHECKPOINT_INCLUDED.info(LOG).$("live view definition + state included in the checkpoint [view=").$(tableToken).I$();
-                                        // Fall through (no break) to the standard WAL-backed-table
-                                        // copy below: _meta, _txn, _cv, _name, partition data, and
-                                        // wal<n>/ segments come from the TableReader path.
-                                    }
-
-                                    TableReader reader = null;
-                                    try {
-                                        try {
-                                            reader = engine.getReaderWithRepair(tableToken);
-                                        } catch (EntryLockedException e) {
-                                            LOG.info().$("waiting for locked table [table=").$(tableToken).I$();
-                                            circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
-                                            continue;
-                                        } catch (CairoException e) {
-                                            if (engine.isTableDropped(tableToken)) {
-                                                LOG.info().$("skipping, table is concurrently dropped [table=").$(tableToken).I$();
-                                                break;
-                                            }
-                                            throw e;
-                                        } catch (TableReferenceOutOfDateException e) {
-                                            LOG.info().$("retrying, table reference is out of date [table=").$(tableToken).I$();
-                                            circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
-                                            continue;
-                                        }
-
-                                        // restore the path
-                                        path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken);
-
-                                        // Copy _meta file.
-                                        path.trimTo(rootLen).concat(TableUtils.META_FILE_NAME);
-                                        mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
-                                        reader.getMetadata().dumpTo(mem);
-                                        // The checkpoint image is a second producer of a (_meta, _txn) pair, so it owns the
-                                        // invariant COMPOSITE_PARTITIONS.md relies on: _meta stamps the composite storage
-                                        // version whenever _txn carries composite partition references, the Delta storage
-                                        // version whenever it carries Delta state, and the downgrade lock whenever the _cv
-                                        // it ships carries a checksum trailer (below). Derive the
-                                        // stamp from the files this image ships rather than trusting the bytes dumpTo()
-                                        // copied - a pooled reader copy keeps a private _meta snapshot that TableWriter's
-                                        // in-place storage version write never reaches, so those bytes can lag their own
-                                        // _txn.
-                                        final boolean withChecksums = !configuration.isCommitModeAdaptiveDowngrade();
-                                        mem.putInt(
-                                                TableUtils.META_OFFSET_VERSION,
-                                                ColumnType.storageVersion(
-                                                        reader.getTxFile().hasCompositePartitions(),
-                                                        reader.getTxFile().hasDeltaState(),
-                                                        withChecksums
-                                                )
-                                        );
-                                        mem.close(false);
-                                        // Copy _txn file.
-                                        path.trimTo(rootLen).concat(TXN_FILE_NAME);
-                                        mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
-                                        reader.getTxFile().dumpTo(mem);
-                                        mem.close(false);
-                                        // Copy _cv file.
-                                        path.trimTo(rootLen).concat(TableUtils.COLUMN_VERSION_FILE_NAME);
-                                        mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
-                                        reader.getColumnVersionReader().dumpTo(mem, withChecksums);
-                                        mem.close(false);
-
-                                        // Generate _name file from table token (not copied from db_root).
-                                        path.trimTo(rootLen).concat(TableUtils.TABLE_NAME_FILE);
-                                        mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
-                                        TableUtils.createTableNameFile(mem, tableToken.getTableName());
-
-                                        long txn = reader.getTxn();
-                                        long seqTxn = reader.getSeqTxn();
-                                        TxnScoreboard scoreboard = engine.getTxnScoreboard(tableToken);
-                                        // checkpointCreate() entered checkpoint mode before it opened this reader.
-                                        // Checkpoint mode blocks reclamation after this source reader closes.
-                                        if (!scoreboard.incrementTxn(TxnScoreboard.CHECKPOINT_ID, txn, seqTxn)) {
-                                            throw CairoException.nonCritical().put("cannot lock table for checkpoint [table=").put(tableToken).put(']');
-                                        }
-                                        scoreboardTxns.add(txn);
-                                        scoreboardTxns.add(
-                                                Numbers.encodeLowHighInts(
-                                                        reader.getMetadata().getPartitionBy(),
-                                                        reader.getMetadata().getTimestampType()
-                                                )
-                                        );
-                                        scoreboards.add(scoreboard);
-
-                                        deltaCheckpoint.capture(reader, path.trimTo(rootLen), circuitBreaker);
-
-                                        if (isWalTable) {
-                                            // Add entry to table name registry copy.
-                                            tableNameRegistryStore.logAddTable(tableToken);
-
-                                            // Record the seqTxn for this table (may be a base table for mat views)
-                                            baseTableSeqTxns.put(tableToken.getTableName(), seqTxn);
-
-                                            if (isIncrementalBackup) {
-                                                BackupSeqPartLock seqPartLock = engine.getBackupSeqPartLock();
-                                                seqPartLock.lock(tableToken, seqTxn);
-                                            }
-
-                                            // Fetch sequencer metadata and the last committed sequencer txn.
-                                            // The metadata will be dumped to the checkpoint, and lastTxn is stored
-                                            // separately to know which sequencer txn the metadata corresponds to.
-                                            metadata.clear();
-                                            long lastTxn = engine.getTableSequencerAPI().getTableMetadata(tableToken, metadata);
-                                            path.trimTo(rootLen).concat(WalUtils.SEQ_DIR);
-                                            metadata.switchTo(path, path.size(), true); // dump sequencer metadata to checkpoint's  "db/tableName/txn_seq/_meta"
-                                            metadata.close(true, Vm.TRUNCATE_TO_POINTER);
-
-                                            mem.smallFile(ff, path.concat(TableUtils.CHECKPOINT_SEQ_TXN_FILE_NAME).$(), MemoryTag.MMAP_DEFAULT);
-                                            // write lastTxn to the end of checkpoint's "db/tableName/txn_seq/_txn"
-                                            // This is not main table _txn file but an additional one 8 bytes file that stores
-                                            // the sequencer txn of the snapshot sequencer metadata
-                                            mem.putLong(lastTxn);
-                                            mem.close(true, Vm.TRUNCATE_TO_POINTER);
-
-                                            if (tableToken.isLiveView()) {
-                                                // Carry the SEQUENCER-dir _lv marker. It is a distinct file
-                                                // from the table-dir _lv the live-view branch above copies,
-                                                // and it is the one that classifies a live view from on-disk
-                                                // state alone: enterprise replication stats
-                                                // <table>/txn_seq/_lv both to answer a table's replication
-                                                // status while its token is unresolved and to classify a
-                                                // downloaded table on a fresh replica, and the primary's
-                                                // sequencer-meta upload ships that copy as the view's
-                                                // replication-visible definition. Omitting it makes every
-                                                // restored live view read back as a plain WAL table, so its
-                                                // node-local WAL replicates as ordinary data and no node runs
-                                                // a local refresh. Copied here rather than in the live-view
-                                                // branch because the checkpoint's txn_seq dir only exists once
-                                                // the sequencer metadata dump above has created it.
-                                                //
-                                                // Exists-guarded like the table-dir sidecars: a view the
-                                                // catalogue could not load must not abort CHECKPOINT CREATE
-                                                // for the whole database.
-                                                final Path seqAuxPath = Path.PATH2.get();
-                                                seqAuxPath.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR)
-                                                        .concat(LiveViewDefinition.LIVE_VIEW_DEFINITION_FILE_NAME).$();
-                                                if (ff.exists(seqAuxPath.$())) {
-                                                    path.trimTo(rootLen).concat(WalUtils.SEQ_DIR)
+                                                if (tableToken.isLiveView()) {
+                                                    // Carry the SEQUENCER-dir _lv marker. It is a distinct file
+                                                    // from the table-dir _lv the live-view branch above copies,
+                                                    // and it is the one that classifies a live view from on-disk
+                                                    // state alone: enterprise replication stats
+                                                    // <table>/txn_seq/_lv both to answer a table's replication
+                                                    // status while its token is unresolved and to classify a
+                                                    // downloaded table on a fresh replica, and the primary's
+                                                    // sequencer-meta upload ships that copy as the view's
+                                                    // replication-visible definition. Omitting it makes every
+                                                    // restored live view read back as a plain WAL table, so its
+                                                    // node-local WAL replicates as ordinary data and no node runs
+                                                    // a local refresh. Copied here rather than in the live-view
+                                                    // branch because the checkpoint's txn_seq dir only exists once
+                                                    // the sequencer metadata dump above has created it.
+                                                    //
+                                                    // Exists-guarded like the table-dir sidecars: a view the
+                                                    // catalogue could not load must not abort CHECKPOINT CREATE
+                                                    // for the whole database.
+                                                    final Path seqAuxPath = Path.PATH2.get();
+                                                    seqAuxPath.of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR)
                                                             .concat(LiveViewDefinition.LIVE_VIEW_DEFINITION_FILE_NAME).$();
-                                                    if (ff.copy(seqAuxPath.$(), path.$()) < 0) {
-                                                        throw CairoException.critical(ff.errno())
-                                                                .put("could not copy live view sequencer definition file [view=")
-                                                                .put(tableToken).put(']');
+                                                    if (ff.exists(seqAuxPath.$())) {
+                                                        path.trimTo(rootLen).concat(WalUtils.SEQ_DIR)
+                                                                .concat(LiveViewDefinition.LIVE_VIEW_DEFINITION_FILE_NAME).$();
+                                                        if (ff.copy(seqAuxPath.$(), path.$()) < 0) {
+                                                            throw CairoException.critical(ff.errno())
+                                                                    .put("could not copy live view sequencer definition file [view=")
+                                                                    .put(tableToken).put(']');
+                                                        }
+                                                    } else {
+                                                        LiveViewEvent.DATABASE_CHECKPOINT_SEQUENCER_DEFINITION_MISSING.info(LOG).$("live view sequencer definition file not found, skipping [view=")
+                                                                .$(tableToken).I$();
                                                     }
+                                                    // Deliberately NO checkpointSeqTxns entry. That map's only
+                                                    // consumer is onCheckpointReleased, which enterprise
+                                                    // replication turns into an object-store cleanup cutoff
+                                                    // ("clean every object up to this txn"). A live view holds
+                                                    // node-local data: its WAL is never uploaded, so the store has
+                                                    // no per-txn objects to clean up TO, while this lastTxn is the
+                                                    // local seqTxn its own refresh keeps advancing. The cleaner
+                                                    // reads a cutoff above the last object txn as inconsistent
+                                                    // records and skips the table, so recording one buys nothing.
+                                                    // A dropped live view is still reclaimed -- the cleaner's
+                                                    // dropped-table arm needs no cutoff.
                                                 } else {
-                                                    LiveViewEvent.DATABASE_CHECKPOINT_SEQUENCER_DEFINITION_MISSING.info(LOG).$("live view sequencer definition file not found, skipping [view=")
-                                                            .$(tableToken).I$();
+                                                    // Record WAL table seqTxn for checkpoint listener
+                                                    checkpointSeqTxns.put(tableToken.getDirName(), lastTxn);
                                                 }
-                                                // Deliberately NO checkpointSeqTxns entry. That map's only
-                                                // consumer is onCheckpointReleased, which enterprise
-                                                // replication turns into an object-store cleanup cutoff
-                                                // ("clean every object up to this txn"). A live view holds
-                                                // node-local data: its WAL is never uploaded, so the store has
-                                                // no per-txn objects to clean up TO, while this lastTxn is the
-                                                // local seqTxn its own refresh keeps advancing. The cleaner
-                                                // reads a cutoff above the last object txn as inconsistent
-                                                // records and skips the table, so recording one buys nothing.
-                                                // A dropped live view is still reclaimed -- the cleaner's
-                                                // dropped-table arm needs no cutoff.
-                                            } else {
-                                                // Record WAL table seqTxn for checkpoint listener
-                                                checkpointSeqTxns.put(tableToken.getDirName(), lastTxn);
                                             }
-                                        }
 
-                                        LogRecord logRecord = LOG.info().$("table included in the checkpoint [table=").$(tableToken)
-                                                .$(", txn=").$(txn)
-                                                .$(", seqTxn=").$(seqTxn);
-                                        if (tableToken.isMatView()) {
-                                            logRecord.$(", mvBaseTableTxn=").$(mvBaseTableTxn);
+                                            LogRecord logRecord = LOG.info().$("table included in the checkpoint [table=").$(tableToken)
+                                                    .$(", txn=").$(txn)
+                                                    .$(", seqTxn=").$(seqTxn);
+                                            if (tableToken.isMatView()) {
+                                                logRecord.$(", mvBaseTableTxn=").$(mvBaseTableTxn);
+                                            }
+                                            logRecord.I$();
+                                            if (isMatViewStateCheckpointed) {
+                                                // Mark this mat view for potential interval update in phase 2
+                                                matViewsToUpdate.add(tableToken);
+                                                matViewBaseTableNames.add(matViewDefinition.getBaseTableName());
+                                            }
+                                            final Consumer<TableToken> tableSeam = onTableCheckpointedForTesting;
+                                            if (tableSeam != null) {
+                                                tableSeam.accept(tableToken);
+                                            }
+                                            break;
+                                        } finally {
+                                            Misc.free(reader);
                                         }
-                                        logRecord.I$();
-                                        break;
-                                    } finally {
-                                        Misc.free(reader);
+                                    }
+                                } finally {
+                                    if (freezeLvInstance != null) {
+                                        freezeLvInstance.endCheckpoint();
                                     }
                                 }
-                            } finally {
-                                if (freezeLvInstance != null) {
-                                    freezeLvInstance.endCheckpoint();
+                                if (needsPhase1Retry) {
+                                    break;
                                 }
                             }
+
+                            if (!needsPhase1Retry) {
+                                break;
+                            }
+
+                            // Reset Phase 1 artifacts and locks before retrying with updated dependency order.
+                            circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                            tableToken = null;
+                            mem.close(false);
+                            matViewFileReader.close();
+                            matViewFileWriter.close();
+                            tableNameRegistryStore.close();
+                            deltaCheckpoint.close();
+                            releaseScoreboardTxns(false);
+                            if (isIncrementalBackup) {
+                                engine.getBackupSeqPartLock().clear();
+                                engine.getBackupSeqPartLock().onLocked();
+                            }
+                            checkpointSeqTxns.clear();
+                            baseTableSeqTxns.clear();
+                            matViewsToUpdate.clear();
+                            matViewBaseTableNames.clear();
+                            recreateCheckpointDbDir(checkpointRoot, checkpointDbLen);
                         }
 
                         // Update mat view states with missing refresh intervals
                         // This is only needed for incremental backups when WAL base table _event files are
                         // not copied to with the checkpoint.
                         if (isIncrementalBackup) {
+                            runSeamForTesting(true);
                             updateMatViewRefreshIntervals(
                                     checkpointRoot,
                                     matViewsToUpdate,
+                                    matViewBaseTableNames,
                                     baseTableSeqTxns,
                                     matViewFileReader,
                                     matViewFileWriter,
@@ -847,6 +955,50 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         }
     }
 
+    private boolean isMatViewBaseOutOfOrder(MatViewDefinition matViewDefinition, ObjHashSet<TableToken> remainingTables) {
+        final TableToken baseTableToken = engine.getTableTokenIfExists(matViewDefinition.getBaseTableName());
+        if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || baseTableToken.isView()) {
+            return false;
+        }
+        if (remainingTables.contains(baseTableToken)) {
+            return false;
+        }
+        return !engine.getDependentViewGraph().isOnDependencyLoop(matViewDefinition);
+    }
+
+    // Rewrites the checkpointed state of an invalid view with its backlog marked lost, keeping the rest of the state.
+    private void markCheckpointedBacklogLost(
+            CharSequence checkpointRoot,
+            TableToken matViewToken,
+            MatViewStateReader matViewStateReader,
+            BlockFileWriter matViewFileWriter,
+            String cause
+    ) {
+        matViewStateReader.setBacklogLostReason(cause);
+        path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(matViewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
+        matViewFileWriter.of(path.$());
+        MatViewState.append(matViewStateReader, matViewFileWriter);
+        LOG.info().$("marked materialized view backlog lost in the checkpoint [view=").$(matViewToken)
+                .$(", reason=").$(cause)
+                .I$();
+    }
+
+    private void recreateCheckpointDbDir(CharSequence checkpointRoot, int checkpointDbLen) {
+        path.of(checkpointRoot).concat(configuration.getDbDirectory());
+        // delete contents of the checkpoint's "db" dir.
+        if (ff.exists(path.slash$())) {
+            path.trimTo(checkpointDbLen).$();
+            if (!ff.rmdir(path)) {
+                throw CairoException.critical(ff.errno()).put("Could not remove checkpoint dir [dir=").put(path).put(']');
+            }
+        }
+        // recreate the checkpoint's "db" dir.
+        path.trimTo(checkpointDbLen).slash$();
+        if (ff.mkdirs(path, configuration.getMkDirMode()) != 0) {
+            throw CairoException.critical(ff.errno()).put("Could not create [dir=").put(path).put(']');
+        }
+    }
+
     private void releaseScoreboardTxns(boolean schedulePartitionPurge) {
         for (int i = 0, n = scoreboards.size(); i < n; i++) {
             long txn = scoreboardTxns.get(2 * i);
@@ -873,6 +1025,7 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
     private void updateMatViewRefreshIntervals(
             CharSequence checkpointRoot,
             ObjList<TableToken> matViewsToUpdate,
+            ObjList<String> matViewBaseTableNames,
             CharSequenceObjHashMap<Long> baseTableSeqTxns,
             BlockFileReader matViewFileReader,
             BlockFileWriter matViewFileWriter,
@@ -884,12 +1037,14 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         for (int m = 0, n = matViewsToUpdate.size(); m < n; m++) {
             TableToken matViewToken = matViewsToUpdate.get(m);
             final DependentViewGraph dependentViewGraph = engine.getDependentViewGraph();
-            final MatViewDefinition matViewDefinition = dependentViewGraph.getViewDefinition(matViewToken);
-            if (matViewDefinition == null) {
+            if (dependentViewGraph.getViewDefinition(matViewToken) == null) {
                 continue;
             }
 
-            final String baseTableName = matViewDefinition.getBaseTableName();
+            // The base table of the definition the checkpoint holds: the checkpointed state is positioned on it. A base
+            // change of ALTER MATERIALIZED VIEW ... WITH BASE that applied since would otherwise merge another table's
+            // intervals and transaction number into that state.
+            final String baseTableName = matViewBaseTableNames.getQuick(m);
             final Long checkpointBaseSeqTxn = baseTableSeqTxns.get(baseTableName);
             if (checkpointBaseSeqTxn == null) {
                 // Base table not in checkpoint (might be non-WAL or dropped)
@@ -908,8 +1063,11 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
             }
             matViewStateReader.of(matViewFileReader, matViewToken);
 
-            // Skip invalid mat views - they will do a full refresh on restore anyway
-            if (matViewStateReader.isInvalid()) {
+            // An invalid view keeps a backlog while it is tracked, see MatViewBacklog: the gap's intervals join it as
+            // they join a valid view's cache. A lost backlog, or a state without a base table id, tracks nothing.
+            final boolean isBacklog = matViewStateReader.isInvalid();
+            if (isBacklog && (matViewStateReader.getBacklogLostReason() != null
+                    || matViewStateReader.getBaseTableId() == MatViewState.BASE_TABLE_ID_UNKNOWN)) {
                 continue;
             }
 
@@ -919,26 +1077,69 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                     matViewStateReader.getRefreshIntervalsBaseTxn()
             );
 
-            if (mvLastRefreshTxn >= checkpointBaseSeqTxn || mvLastRefreshTxn < 0) {
-                // Mat view is up to date with checkpoint base table txn, or never refreshed
+            if (mvLastRefreshTxn < 0) {
+                // Mat view never refreshed: it tracks no backlog, and its first refresh after the restore builds it
+                continue;
+            }
+
+            if (isBacklog && !MatViewBacklog.isSameBaseTable(matViewStateReader.getBaseTableId(), engine.getTableTokenIfExists(baseTableName))) {
+                // The backlog belongs to one base table. A table under the base's name with another id replaced it, and
+                // the backlog's transaction numbers are not that table's: the backlog is lost, also when the view's
+                // position is not behind the replacing table's last transaction.
+                LOG.info().$("base table was replaced, materialized view backlog is lost in the checkpoint [view=").$(matViewToken)
+                        .$(", baseTable=").$safe(baseTableName)
+                        .$(", stateBaseTableId=").$(matViewStateReader.getBaseTableId())
+                        .I$();
+                markCheckpointedBacklogLost(checkpointRoot, matViewToken, matViewStateReader, matViewFileWriter, MatViewBacklog.LOST_BASE_TABLE_REPLACED);
+                continue;
+            }
+
+            if (mvLastRefreshTxn >= checkpointBaseSeqTxn) {
+                // Mat view is up to date with checkpoint base table txn
                 continue;
             }
             // Load missing intervals from WAL transactions
             try {
                 TableToken baseTableToken = engine.verifyTableName(baseTableName);
+                final int baseTableId = matViewStateReader.getBaseTableId();
+                if (baseTableId != MatViewState.BASE_TABLE_ID_UNKNOWN && baseTableId != baseTableToken.getTableId()) {
+                    // The view's refresh position belongs to a base table that another table replaced. Its
+                    // transactions are not the view's to merge; the restored view's first refresh finds the
+                    // replaced base and invalidates the view.
+                    LOG.info().$("base table was replaced, not merging its refresh intervals into materialized view state [view=").$(matViewToken)
+                            .$(", baseTable=").$(baseTableToken)
+                            .$(", stateBaseTableId=").$(baseTableId)
+                            .I$();
+                    continue;
+                }
                 intervals.clear();
-                walTxnRangeLoader.load(engine, Path.PATH.get(), baseTableToken, intervals, mvLastRefreshTxn, checkpointBaseSeqTxn);
-                // Known gap (tracked follow-up): this path rewrites the checkpoint state with the base txn
-                // advanced to checkpointBaseSeqTxn without consulting walTxnRangeLoader.hasTruncate(). If the
-                // scanned gap holds a truncate, restoring from this checkpoint resumes the view past the
-                // truncate with stale pre-truncate rows. The barrier primitive this loader now exposes can
-                // wire this up the same way the refresh path does; it is left for a follow-up.
+                try {
+                    walTxnRangeLoader.load(engine, Path.PATH.get(), baseTableToken, intervals, mvLastRefreshTxn, checkpointBaseSeqTxn);
+                } catch (CairoException e) {
+                    if (!isBacklog) {
+                        throw e;
+                    }
+                    // The restored view could not catch up on the gap, so its backlog is lost in the checkpoint.
+                    LOG.error().$("could not load missing refresh intervals for materialized view backlog [view=").$(matViewToken)
+                            .$(", baseTable=").$safe(baseTableName)
+                            .$(", error=").$safe(e.getFlyweightMessage())
+                            .I$();
+                    markCheckpointedBacklogLost(checkpointRoot, matViewToken, matViewStateReader, matViewFileWriter, MatViewBacklog.LOST_BASE_TABLE_WAL_MISSING);
+                    continue;
+                }
+                // The TRUNCATE cut, as in the refresh: when the gap holds a base TRUNCATE, the loader keeps only
+                // the intervals after it, and the view's cached intervals, which all predate it, go too. Otherwise
+                // the restored view would recompute pre-truncate intervals against a base that no longer holds
+                // their rows, and delete the view's rows there.
+                final boolean hasTruncate = walTxnRangeLoader.hasTruncate();
 
                 if (intervals.size() > 0) {
-                    // Merge with existing intervals
-                    final int dividerIndex = intervals.size();
-                    intervals.addAll(matViewStateReader.getRefreshIntervals());
-                    IntervalUtils.unionInPlace(intervals, dividerIndex);
+                    if (!hasTruncate) {
+                        // Merge with existing intervals
+                        final int dividerIndex = intervals.size();
+                        intervals.addAll(matViewStateReader.getRefreshIntervals());
+                        IntervalUtils.unionInPlace(intervals, dividerIndex);
+                    }
 
                     // Cap the number of intervals
                     final int cacheCapacity = configuration.getMatViewMaxRefreshIntervals() << 1;
@@ -957,8 +1158,14 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                         matViewStateReader.isInvalid(),
                         matViewStateReader.getInvalidationReason(),
                         matViewStateReader.getLastPeriodHi(),
-                        intervals.size() > 0 ? intervals : matViewStateReader.getRefreshIntervals(),
+                        intervals.size() > 0 || hasTruncate ? intervals : matViewStateReader.getRefreshIntervals(),
                         checkpointBaseSeqTxn,
+                        matViewStateReader.getBackfillFrontier(),
+                        matViewStateReader.getFrozenBoundaryFloor(),
+                        matViewStateReader.getFrozenBoundaryLimitHoursOrMonths(),
+                        matViewStateReader.getBackfillBucketEnd(),
+                        baseTableId,
+                        matViewStateReader.getBacklogLostReason(),
                         matViewFileWriter
                 );
 

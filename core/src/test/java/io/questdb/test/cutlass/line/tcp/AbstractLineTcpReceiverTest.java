@@ -387,31 +387,36 @@ public class AbstractLineTcpReceiverTest extends AbstractCairoTest {
 
     protected void sendToSocket(Socket socket, String lineData) {
         byte[] lineDataBytes = lineData.getBytes(StandardCharsets.UTF_8);
-        long bufaddr = Unsafe.malloc(lineDataBytes.length, MemoryTag.NATIVE_DEFAULT);
+        sendToSocket(socket, lineDataBytes, lineDataBytes.length);
+    }
+
+    // Sends the first len bytes, which need not be valid UTF-8 or end on a character boundary.
+    protected void sendToSocket(Socket socket, byte[] bytes, int len) {
+        long bufaddr = Unsafe.malloc(len, MemoryTag.NATIVE_DEFAULT);
         try {
-            for (int n = 0; n < lineDataBytes.length; n++) {
-                Unsafe.putByte(bufaddr + n, lineDataBytes[n]);
+            for (int n = 0; n < len; n++) {
+                Unsafe.putByte(bufaddr + n, bytes[n]);
             }
             int sent = 0;
-            while (sent != lineDataBytes.length) {
-                int rc = Net.send(socket.fd, bufaddr + sent, lineDataBytes.length - sent);
+            while (sent != len) {
+                int rc = Net.send(socket.fd, bufaddr + sent, len - sent);
                 if (rc < 0) {
                     LOG.error().$("Data sending failed [rc=").$(rc)
                             .$(", sent=").$(sent)
-                            .$(", bufferSize=").$(lineDataBytes.length)
+                            .$(", bufferSize=").$(len)
                             .I$();
                     throw new RuntimeException("Data sending failed [rc=" + rc + "]");
                 }
                 sent += rc;
-                if (sent != lineDataBytes.length) {
+                if (sent != len) {
                     LOG.info().$("Data sending is in progress [rc=").$(rc)
                             .$(", sent=").$(sent)
-                            .$(", bufferSize=").$(lineDataBytes.length)
+                            .$(", bufferSize=").$(len)
                             .I$();
                 }
             }
         } finally {
-            Unsafe.free(bufaddr, lineDataBytes.length, MemoryTag.NATIVE_DEFAULT);
+            Unsafe.free(bufaddr, len, MemoryTag.NATIVE_DEFAULT);
         }
     }
 
@@ -442,6 +447,34 @@ public class AbstractLineTcpReceiverTest extends AbstractCairoTest {
             tlSocket.remove();
             Net.close(fd);
             Net.freeSockAddr(sockaddr);
+        }
+
+        /**
+         * Shuts the sending side down, then waits until the server closes the connection. The server closes a
+         * connection only once it accepted it and reads nothing more from it, so the caller then knows that the server
+         * parsed every line it is going to, though the server may still be releasing the connection. Fails when the
+         * server sends data, or keeps the connection open past the timeout.
+         */
+        public void halfCloseAndAwaitServerClose(long timeoutMillis) {
+            Net.shutdown(fd, Net.SHUT_WR);
+            Net.configureNonBlocking(fd);
+            final long buf = Unsafe.malloc(1, MemoryTag.NATIVE_DEFAULT);
+            try {
+                final long deadline = System.currentTimeMillis() + timeoutMillis;
+                int rc;
+                // 0 means nothing to read yet, a negative value that the server closed or reset the connection
+                while ((rc = Net.recv(fd, buf, 1)) == 0) {
+                    if (System.currentTimeMillis() > deadline) {
+                        fail("the server did not close the connection in " + timeoutMillis + " ms");
+                    }
+                    Os.sleep(1);
+                }
+                if (rc > 0) {
+                    fail("the server sent data");
+                }
+            } finally {
+                Unsafe.free(buf, 1, MemoryTag.NATIVE_DEFAULT);
+            }
         }
     }
 }
