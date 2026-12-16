@@ -116,6 +116,9 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     private static final int FUZZ_KINDS = 12;
     private static final int FUZZ_MALFORMED = 5;
     private static final int FUZZ_NEW_COLUMN_SECOND_BLOCK = 8;
+    // Seeds of testCommitBatchFuzzPinnedPendingLimitWriterFaultSeed: hasPinnedPendingLimitWriterFaultShape().
+    private static final long FUZZ_PINNED_PENDING_LIMIT_SEED0 = 761_724L;
+    private static final long FUZZ_PINNED_PENDING_LIMIT_SEED1 = 1_000_003L;
     // Seeds of testCommitBatchFuzzPinnedRewindSeed: four frames of fb, then a frame that
     // appends to fa and then cannot join on its second block, of fa.
     private static final long FUZZ_PINNED_SEED0 = 641_439L;
@@ -142,6 +145,7 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
     // Seeds of testCommitBatchFuzzViewRefusalsFire*: the frames, then the view frames.
     private static final long FUZZ_VIEW_SEED0 = 31_676L;
     private static final long FUZZ_VIEW_SEED1 = 418_916L;
+    private static final String FUZZ_WRITER_FAULT_MESSAGE = "fuzz: writer acquisition fails";
     // The receive buffer of a connection that takes a frame of PAGED_ROWS rows.
     private static final int PAGED_RECV_BUFFER_SIZE;
     // Rows of a LONG column that fill its first page of pagedConfiguration() and start its second.
@@ -526,6 +530,25 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         Assert.assertTrue("a writer acquisition fails with a CairoException in a pass with a rewind trigger", cairoWriterFaults > 0);
         Assert.assertTrue("a writer acquisition fails unexpectedly in a pass with a rewind trigger", unexpectedWriterFaults > 0);
         Assert.assertTrue("the pinned rewind shape", pinnedRewindShapes > 0);
+    }
+
+    /**
+     * A fuzz seed whose first frame writes the view, while its REFRESH LIMIT waits in its WAL, after a block of the
+     * table whose every writer acquisition fails: the writer fault refuses the frame before its view block.
+     */
+    @Test
+    public void testCommitBatchFuzzPinnedPendingLimitWriterFaultSeed() throws Exception {
+        assertMemoryLeak(() -> {
+            final Rnd rnd = new Rnd(FUZZ_PINNED_PENDING_LIMIT_SEED0, FUZZ_PINNED_PENDING_LIMIT_SEED1);
+            final FuzzIteration it = generateCommitBatchFuzzIteration(rnd, 0);
+            addViewFrames(rnd, it);
+            markViewLimitPending(rnd, it);
+            Assert.assertTrue("test setup: the seed must generate the pinned shape [" + it + ']', it.hasPinnedPendingLimitWriterFaultShape());
+            final ObjList<FuzzIteration> iterations = new ObjList<>();
+            iterations.add(it);
+            runCommitBatchFuzz(iterations, CommitMode.fromString(Overrides.getTestCommitMode()), 50_000);
+            Assert.assertEquals("the writer fault refused the frame [" + it + ']', 1, it.viewPendingLimitWriterFaults);
+        });
     }
 
     /**
@@ -5935,9 +5958,9 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                     final long call = ++it.writerCalls;
                     if (it.isWriterFaultTransient ? call == it.writerFaultFromCall : call >= it.writerFaultFromCall) {
                         if (it.isWriterFaultUnexpected) {
-                            throw new IllegalStateException("fuzz: writer acquisition fails");
+                            throw new IllegalStateException(FUZZ_WRITER_FAULT_MESSAGE);
                         }
-                        throw CairoException.nonCritical().put("fuzz: writer acquisition fails");
+                        throw CairoException.nonCritical().put(FUZZ_WRITER_FAULT_MESSAGE);
                     }
                 }
                 return super.getWalWriter(tableToken);
@@ -6023,11 +6046,17 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
             }
         }
         if (it.pendingLimitViewFrame > -1 && errorStatusForSeq(sent, it.pendingLimitViewFrame) == QwpConstants.STATUS_WRITE_ERROR) {
-            Assert.assertEquals(
-                    "cannot modify materialized view until its REFRESH LIMIT applies [view=" + tables[FUZZ_VIEW_TABLE] + ']',
-                    errorMessageForSeq(sent, it.pendingLimitViewFrame)
-            );
-            it.viewPendingLimitRefusals++;
+            final String message = errorMessageForSeq(sent, it.pendingLimitViewFrame);
+            if (FUZZ_WRITER_FAULT_MESSAGE.equals(message) && it.hasWriterFaultBeforeViewBlock(it.pendingLimitViewFrame)) {
+                // the scripted fault refused a block before the view's, so the frame never reached the view
+                it.viewPendingLimitWriterFaults++;
+            } else {
+                Assert.assertEquals(
+                        "cannot modify materialized view until its REFRESH LIMIT applies [view=" + tables[FUZZ_VIEW_TABLE] + ']',
+                        message
+                );
+                it.viewPendingLimitRefusals++;
+            }
         }
         // Read after the ingest: a drawn prepare fault makes the iteration commit-faulty only once it fired.
         final boolean isCommitFaulty = it.isCommitFaulty();
@@ -6403,7 +6432,15 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
 
         @Override
         public long openRW(LPSZ name, int opts) {
-            final long fd = super.openRW(name, opts);
+            return trackPath(super.openRW(name, opts), name);
+        }
+
+        @Override
+        public long openRWExisting(LPSZ name) {
+            return trackPath(super.openRWExisting(name), name);
+        }
+
+        private long trackPath(long fd, LPSZ name) {
             if (fd > -1) {
                 paths.put(fd, Utf8s.stringFromUtf8BytesSafe(name));
             }
@@ -6465,6 +6502,9 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
         int viewRefusalsAfterBlock;
         // The view frames NACKed with WRITE_ERROR while the view's REFRESH LIMIT waited in its WAL.
         int viewPendingLimitRefusals;
+        // The view frames that a scripted writer fault refused before their view block while the view's REFRESH LIMIT
+        // waited in its WAL.
+        int viewPendingLimitWriterFaults;
         // The frames with a view block without the designated timestamp column NACKed with SCHEMA_MISMATCH.
         int viewServerStampRefusals;
         long writerCalls;
@@ -6589,6 +6629,18 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                     && schemaBefore(bad, 0, frameBlocks.getQuick(bad).getQuick(0)) == -1;
         }
 
+        // The shape of testCommitBatchFuzzPinnedPendingLimitWriterFaultSeed: the first frame is the pending view frame,
+        // and the first writer acquisition of the table of a block before its view block fails, as all later ones.
+        boolean hasPinnedPendingLimitWriterFaultShape() {
+            return pendingLimitViewFrame == 0
+                    && hasWriterFaultBeforeViewBlock(0)
+                    && writerFaultFromCall == 1
+                    && !isWriterFaultTransient
+                    && readOnlyFromCall < 0
+                    && refusedInsertCall < 0
+                    && prepareFaultTable < 0;
+        }
+
         // The shape of testCommitBatchFuzzPinnedRewindSeed: hasBadSecondBlockAfterAppend(),
         // and a table written by more frames before the bad frame than I4 lets it commit.
         boolean hasPinnedRewindShape() {
@@ -6609,6 +6661,21 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
                     }
                 }
                 if (frames >= 3 && commitBound(t) < frames) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Whether frame s has a block before its view block of the table whose writer acquisition fails as scripted,
+        // with the CairoException that the server answers with WRITE_ERROR.
+        boolean hasWriterFaultBeforeViewBlock(int s) {
+            if (writerFaultTable < 0 || isWriterFaultUnexpected) {
+                return false;
+            }
+            final IntList blocks = frameBlocks.getQuick(s);
+            for (int b = 0, n = blocks.size(); b < n && blocks.getQuick(b) != FUZZ_VIEW_TABLE; b += 2) {
+                if (blocks.getQuick(b) == writerFaultTable) {
                     return true;
                 }
             }

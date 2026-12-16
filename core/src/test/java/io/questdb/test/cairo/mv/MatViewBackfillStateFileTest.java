@@ -69,7 +69,6 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestTimestampType;
 import io.questdb.test.std.TestFilesFacadeImpl;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.AfterClass;
 import org.junit.Assert;
@@ -6657,6 +6656,7 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
             boolean isMmapFault,
             boolean isPromote
     ) throws Exception {
+        final AtomicInteger faultCount = new AtomicInteger();
         final AtomicBoolean isFaultArmed = new AtomicBoolean();
         final AtomicLong txnLogFd = new AtomicLong(-1);
         final StringSink txnLogSuffix = new StringSink();
@@ -6672,6 +6672,7 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
             @Override
             public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
                 if (isFaultArmed.get() && isMmapFault && fd != -1 && fd == txnLogFd.get()) {
+                    faultCount.incrementAndGet();
                     return -1;
                 }
                 return super.mmap(fd, len, offset, flags, memoryTag);
@@ -6681,6 +6682,7 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
             public long openRO(LPSZ name) {
                 if (isFaultArmed.get() && txnLogSuffix.length() > 0 && Utf8s.endsWithAscii(name, txnLogSuffix)) {
                     if (!isMmapFault) {
+                        faultCount.incrementAndGet();
                         return -1;
                     }
                     final long fd = super.openRO(name);
@@ -6694,6 +6696,7 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
             public long openRONoCache(LPSZ name) {
                 if (isFaultArmed.get() && txnLogSuffix.length() > 0 && Utf8s.endsWithAscii(name, txnLogSuffix)) {
                     if (!isMmapFault) {
+                        faultCount.incrementAndGet();
                         return -1;
                     }
                     final long fd = super.openRONoCache(name);
@@ -6737,43 +6740,38 @@ public class MatViewBackfillStateFileTest extends AbstractCairoTest {
                     .put(Files.SEPARATOR).put(WalUtils.SEQ_DIR)
                     .put(Files.SEPARATOR).put(WalUtils.TXNLOG_FILE_NAME);
 
-            final String loadError = "could not load materialized view \\[view=price_1h~";
-            final LogCapture logCapture = new LogCapture();
-            logCapture.start();
-            try {
-                if (isPromote) {
-                    demote();
+            // The load fails on the fault, so the view's state stays as the load created it, not read from _mv.s.
+            if (isPromote) {
+                demote();
+                isFaultArmed.set(true);
+                try {
+                    promote();
+                } finally {
+                    isFaultArmed.set(false);
+                }
+                Assert.assertTrue(faultCount.get() > 0);
+                Assert.assertEquals(-1, viewState().getLastRefreshBaseTxn());
+                drainWalAndMatViewQueues();
+            } else {
+                engine.releaseInactive();
+                engine.releaseAllWriters();
+                try (
+                        CairoEngine restarted = new CairoEngine(configuration);
+                        SqlExecutionContext restartedContext = TestUtils.createSqlExecutionCtx(restarted)
+                ) {
+                    restarted.load();
                     isFaultArmed.set(true);
                     try {
-                        promote();
+                        restarted.buildViewGraphs();
                     } finally {
                         isFaultArmed.set(false);
                     }
-                    logCapture.drain();
-                    Assert.assertEquals(1, logCapture.countLoggedRE(loadError));
-                    drainWalAndMatViewQueues();
-                } else {
-                    engine.releaseInactive();
-                    engine.releaseAllWriters();
-                    try (
-                            CairoEngine restarted = new CairoEngine(configuration);
-                            SqlExecutionContext restartedContext = TestUtils.createSqlExecutionCtx(restarted)
-                    ) {
-                        restarted.load();
-                        isFaultArmed.set(true);
-                        try {
-                            restarted.buildViewGraphs();
-                        } finally {
-                            isFaultArmed.set(false);
-                        }
-                        logCapture.drain();
-                        Assert.assertEquals(1, logCapture.countLoggedRE(loadError));
-                        drainWalAndMatViewQueues(restarted);
-                    }
+                    Assert.assertTrue(faultCount.get() > 0);
+                    final MatViewState restartedState = restarted.getMatViewStateStore().getViewState(viewToken());
+                    Assert.assertNotNull(restartedState);
+                    Assert.assertEquals(-1, restartedState.getLastRefreshBaseTxn());
+                    drainWalAndMatViewQueues(restarted);
                 }
-            } finally {
-                isFaultArmed.set(false);
-                logCapture.stop();
             }
 
             // _mv.s on disk must keep its real state instead of being overwritten with -1 / LONG_NULL / 0.

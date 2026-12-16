@@ -33,6 +33,7 @@ import io.questdb.cairo.arr.FunctionArray;
 import io.questdb.cairo.arr.NoopArrayWriteState;
 import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.PlanSink;
@@ -106,6 +107,15 @@ public final class ArrayConstant extends ArrayFunction implements ConstantFuncti
 
     public static ArrayConstant emptyUntyped(int nDims) {
         return new ArrayConstant(nDims);
+    }
+
+    /**
+     * Returns true for the {@code ARRAY[]} literal, which has no element type until a function
+     * assigns it one. {@link #emptyUntyped(int)} is the only producer of an ArrayConstant without
+     * an element type.
+     */
+    public static boolean isUntypedEmpty(Function function) {
+        return function instanceof ArrayConstant && ColumnType.decodeArrayElementType(function.getType()) == ColumnType.UNDEFINED;
     }
 
     @Override

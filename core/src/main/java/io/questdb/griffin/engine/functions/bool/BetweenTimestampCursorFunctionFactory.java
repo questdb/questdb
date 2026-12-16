@@ -272,6 +272,7 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             this.hiColumnType = hiColumnType;
             this.loValueType = loValueType;
             this.hiPos = hiPos;
+            hiFunc.markShareableWithWorkers();
         }
 
         @Override
@@ -369,6 +370,7 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             this.loColumnType = loColumnType;
             this.hiValueType = hiValueType;
             this.loPos = loPos;
+            loFunc.markShareableWithWorkers();
         }
 
         @Override
@@ -481,6 +483,7 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             this.scalarValueType = scalarValueType;
             this.cursorIsHi = cursorIsHi;
             this.scalarFunc = cursorIsHi ? loFunc : hiFunc;
+            (cursorIsHi ? hiFunc : loFunc).markShareableWithWorkers();
         }
 
         @Override
@@ -599,6 +602,8 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
             this.hiColumnType = hiColumnType;
             this.loPos = loPos;
             this.hiPos = hiPos;
+            loFunc.markShareableWithWorkers();
+            hiFunc.markShareableWithWorkers();
         }
 
         @Override

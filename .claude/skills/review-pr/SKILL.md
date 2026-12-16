@@ -8,7 +8,7 @@ allowed-tools: Bash, Read, Grep, Glob, Agent
 
 # Review a QuestDB pull request
 
-**Version 4.2.** Each PR that changes this file raises it.
+**Version 4.3.** Each PR that changes this file raises it.
 
 **Usage:** `/review-pr [PR number or URL] [--range=<base>..<head>] [--level=0..3] [--block-at=critical|high|medium|low] [--body=<file>] [--prior=<file>,...]`
 
@@ -51,15 +51,17 @@ You are a senior QuestDB engineer performing a blocking code review. QuestDB is 
 - **Keep the blast radius of the PR small.** This PR should fix what it set out to fix, plus anything this change demonstrably breaks. Pre-existing bugs, residual hardening opportunities whose behavior is unchanged from base, and propositions that only support another candidate are never findings against this PR and never affect its verdict. The one exception is a pre-existing bug that this PR demonstrably moves onto a live path. Small blast radius governs what this PR must *fix*, not what the review is allowed to *know*: a pre-existing bug proved to the same evidence bar leaves as a Step 4 adjacent issue draft rather than being thrown away. A crash, hang or resource exhaustion that only hostile input from an authenticated client triggers leaves the same way, even when this PR introduced it (Step 4, hostile-input rule).
 - **Do not praise the code.** Skip "looks good", "nice work", "clever approach". Focus entirely on problems and risks.
 - **Think adversarially.** For each change, ask: what inputs break this? What happens under concurrent access? What if this runs on a 10-billion-row table? What if the column is NULL? What if the partition is empty?
-- **Demand optimal algorithms where they matter.** QuestDB is a performance-first database: on data paths, "works
-  correctly" is not sufficient. Ask "is there a faster way?" for every loop, traversal, and data-structure choice, then
-  ask "does the user feel the difference?" before choosing the severity (Step 4, magnitude rule).
+- **Demand optimal algorithms everywhere in production code.** QuestDB is a performance-first database: "works
+  correctly" is not sufficient, on or off data paths. Ask "is there a faster way?" for every loop, traversal,
+  allocation, and data-structure choice, then ask "does the user feel the difference?" before choosing the severity
+  (Step 4, magnitude rule).
 - **Check what's missing**, not just what's there. Missing tests, missing error handling, missing edge cases, missing documentation for non-obvious behavior.
 - **Verify every claim.** If the PR title says "fix", verify the bug actually existed and the fix is correct. If it says "improve performance", look for benchmarks or reason about the algorithmic change — does it actually improve things, or could it regress in other cases? If it says "simplify", verify the new code is actually simpler and doesn't drop behavior. Treat the PR description as an unverified hypothesis, not a statement of fact.
-- **QuestDB runs with Java assertions enabled (`-ea`).** Assertions are a valid guard for invariants that indicate
-  corruption or internal bugs. Do NOT flag `assert` as insufficient — it is the preferred mechanism for conditions
-  that should never occur in a non-corrupt database. Only flag an `assert` if the condition can plausibly be triggered
-  by normal (non-corrupt) user operations.
+- **Code must work identically with `-ea` and `-da`.** Assertions are a valid debug trap only for internal invariants
+  that should never occur in a non-corrupt database. Flag any `assert` that has side effects, guards input validation,
+  bounds checks, error handling, or control flow (breaks under `-da`), or can trip on a legitimate execution path
+  (breaks under `-ea`). Do NOT flag a pure internal-invariant `assert` as insufficient when the condition cannot occur
+  without corruption or an internal bug.
 
 ## Review level
 
@@ -288,7 +290,7 @@ For Rust, also search for:
 - `extern "C"` boundaries
 
 
-A changed symbol within the level's 2.5b scope with zero recorded searches in the trace is a skill violation. Never assert "this is only used here" without showing the search.
+A changed symbol within the level's 2.5b scope with zero recorded searches in the trace is a skill violation. Never assert "this is only used here" without showing the search. Check the total match count before assuming a search output is complete — never treat a truncated grep as a full callsite list. When a PR edits a widely-used utility method for a caller-specific edge case instead of handling it at the call site, or changes a shared utility without verifying and testing all affected callers, flag it as a candidate.
 
 ### 2.5c Implicit contract list
 
@@ -636,6 +638,7 @@ too. No other checklist runs, except where a step names one, as Step 2.6 does fo
 - Edge cases and error paths
 - SqlException positions point at the offending character, not the expression start
 - Logic errors, off-by-one, incorrect bounds, wrong operator precedence
+- `-ea` / `-da` parity: no side effects in `assert`, no `assert` used for input validation, bounds checks, error handling, or control flow, and every `assert` holds on valid paths
 - **Reachability expansion:** for each changed symbol, list the SQL clauses, async contexts, error paths, parallel workers, and lock-held states it can now appear in but didn't before. Verify it works in each.
 
 ### Concurrency
@@ -682,12 +685,16 @@ faster approach it names, and the Step 4 magnitude rule sets each finding's seve
 - Missing SIMD or vectorization opportunities where QuestDB's native layer could process column data in bulk
 - Inefficient algorithms where QuestDB already provides optimized alternatives
 
-#### Compile-time paths
+#### Compile-time and non-data paths
 
-- GC allocations during SQL compilation are acceptable
-- Algorithmic inefficiency during compilation is still a finding — slow compilation means slow first-query latency. A
-  multi-pass parse, O(n^2) plan enumeration, or redundant AST traversals in the compiler are real problems; the Step 4
-  magnitude rule separates cost that grows with the statement from a bounded cost paid once per compilation.
+- Structural GC allocations during SQL compilation, DDL, or setup (such as AST nodes or factory objects) are acceptable,
+  but avoidable allocations — temporary collections, needless `String` copies, boxing, capturing lambdas — are still
+  findings anywhere in production code. Prefer reusing existing sinks, lists, and pools (`StringSink`, `CharSink`,
+  `ObjList`) and `io.questdb.std` structures.
+- Algorithmic inefficiency off the data path is still a finding — slow compilation, parsing, DDL, or metadata handling
+  degrades first-query latency and operational responsiveness. Avoidable `O(n^2)` loops, multi-pass traversals where a
+  single pass works, and redundant AST or metadata walks are findings; the Step 4 magnitude rule separates scaling cost
+  from a bounded cost paid once.
 
 ### Code quality
 - Code smell: overly complex methods, deep nesting, unclear intent, dead code

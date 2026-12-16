@@ -7904,6 +7904,72 @@ public class WindowJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowJoinAfterCrossJoinAndAsOfJoinKeepsProjection() throws Exception {
+        // A join with no dependency, written before an ASOF/LT join that precedes the WINDOW JOIN,
+        // used to run after the WINDOW JOIN. The WINDOW JOIN then generated as an intermediate join
+        // and the query returned every joined column instead of its SELECT list.
+        Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
+        Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
+        assertMemoryLeak(() -> {
+            createWindowJoinAfterAsOfJoinTables();
+            final String windowJoin = " WINDOW JOIN td2 ON td2.k = ta.k RANGE BETWEEN 1 MINUTES PRECEDING AND 1 MINUTES FOLLOWING";
+
+            assertQuery("SELECT ta.x, sum(td2.k) s FROM ta CROSS JOIN b ASOF JOIN td1 ON td1.k = ta.k" + windowJoin)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            x\ts
+                            10\t1
+                            10\t1
+                            """);
+            assertQuery("SELECT ta.x, sum(td2.k) s FROM ta CROSS JOIN b LT JOIN td1 ON td1.k = ta.k" + windowJoin)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            x\ts
+                            10\t1
+                            10\t1
+                            """);
+            assertQuery("SELECT ta.x, sum(td2.k) s FROM ta JOIN b ON ta.x > b.y ASOF JOIN td1 ON td1.k = ta.k" + windowJoin)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            x\ts
+                            10\t1
+                            """);
+            assertQuery("SELECT ta.x, sum(td2.k) s FROM ta LEFT JOIN b ON ta.x > b.y ASOF JOIN td1 ON td1.k = ta.k" + windowJoin)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            x\ts
+                            10\t1
+                            """);
+        });
+    }
+
+    @Test
+    public void testWindowJoinAfterNonEquiRightJoinAndAsOfJoinFails() throws Exception {
+        // As written, the left side of the ASOF and WINDOW joins is the RIGHT/FULL join output,
+        // which has no designated timestamp. The optimiser used to run the WINDOW JOIN before the
+        // outer join and return every joined column instead of failing.
+        Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
+        Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
+        assertMemoryLeak(() -> {
+            createWindowJoinAfterAsOfJoinTables();
+            for (String outerJoin : new String[]{"RIGHT", "FULL"}) {
+                final String sql = "SELECT ta.x, td1.v, sum(td2.k) s FROM ta " + outerJoin + " JOIN b ON ta.x > b.y"
+                        + " ASOF JOIN td1 ON td1.k = ta.k"
+                        + " WINDOW JOIN td2 ON td2.k = td1.k RANGE BETWEEN 1 MINUTES PRECEDING AND 1 MINUTES FOLLOWING";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fails(sql.indexOf("ASOF"), "left side of time series join has no timestamp");
+            }
+        });
+    }
+
+    @Test
     public void testWindowJoinBinarySearch() throws Exception {
         assertMemoryLeak(() -> {
             prepareTable();
@@ -10674,6 +10740,102 @@ public class WindowJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowJoinVectorizedAggregatesOverDistinctArguments() throws Exception {
+        // A vectorized WINDOW JOIN computes the argument of two aggregates once when it finds the
+        // arguments equivalent. Each pair below reads the same columns, constants and branches, yet
+        // computes different values: another operation, a constant that the function holds in a
+        // field rather than among its arguments, or a CASE with other keys.
+        Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
+        Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO m VALUES ('a', '1970-01-01T00:00:10.000000Z')");
+            execute("""
+                    CREATE TABLE s AS (
+                        SELECT 'a'::SYMBOL sym, (x * 1_000_000)::TIMESTAMP ts, x v,
+                            x::BYTE bt, x::SHORT sh, (x + 96)::CHAR ch, x::INT i, x::INT::IPv4 ip, x l, x::FLOAT f,
+                            x::DOUBLE d, x::DATE dt, x::TIMESTAMP tm, x = 1 b, x::STRING str, x::VARCHAR vc,
+                            x::SYMBOL sy, cast(x::STRING AS GEOHASH(1c)) g, x::DECIMAL(18,2) d64, x::DECIMAL(38,2) d128,
+                            x::DECIMAL(76,2) d256, to_uuid(x, 0) u, to_long256(x, 0, 0, 0) l256, ARRAY[x::DOUBLE] a
+                        FROM long_sequence(4)
+                    ) TIMESTAMP(ts) PARTITION BY DAY""");
+            // The window of the master row holds the slave rows x = 1..4. A CASE key of value 1 picks
+            // x = 1, a key of value 2 picks x = 2, and b is true at x = 1 only.
+            final String[][] columnAndKeys = {
+                    {"bt", "1::BYTE", "2::BYTE"},
+                    {"sh", "1::SHORT", "2::SHORT"},
+                    {"ch", "'a'", "'b'"},
+                    {"i", "1", "2"},
+                    {"ip", "'0.0.0.1'", "'0.0.0.2'"},
+                    {"l", "1", "2"},
+                    {"f", "1.0", "2.0"},
+                    {"d", "1.0", "2.0"},
+                    {"dt", "1::DATE", "2::DATE"},
+                    {"tm", "1::TIMESTAMP", "2::TIMESTAMP"},
+                    {"str", "'1'", "'2'"},
+                    {"vc", "'1'", "'2'"},
+                    {"sy", "'1'", "'2'"},
+                    {"g", "#1", "#2"},
+                    {"d64", "1", "2"},
+                    {"d128", "1", "2"},
+                    {"d256", "1", "2"},
+                    {"u", "to_uuid(1, 0)", "to_uuid(2, 0)"},
+                    {"l256", "to_long256(1, 0, 0, 0)", "to_long256(2, 0, 0, 0)"},
+                    {"a", "ARRAY[1.0]", "ARRAY[2.0]"}
+            };
+            final ObjList<String[]> pairs = new ObjList<>();
+            for (String[] row : columnAndKeys) {
+                pairs.add(new String[]{
+                        "sum(CASE s." + row[0] + " WHEN " + row[1] + " THEN s.v ELSE 0 END)",
+                        "sum(CASE s." + row[0] + " WHEN " + row[2] + " THEN s.v ELSE 0 END)",
+                        "1\t2"
+                });
+            }
+            pairs.add(new String[]{"sum(CASE s.b WHEN true THEN s.v ELSE 0 END)", "sum(CASE s.b WHEN false THEN s.v ELSE 0 END)", "1\t9"});
+            // the same keys and branches, each key picking the other branch
+            pairs.add(new String[]{
+                    "sum(CASE s.i WHEN 1 THEN s.v WHEN 2 THEN s.l * 10 ELSE 0 END)",
+                    "sum(CASE s.i WHEN 2 THEN s.v WHEN 1 THEN s.l * 10 ELSE 0 END)",
+                    "21\t12"
+            });
+            // a NULL operand picks the branch of the NULL key
+            pairs.add(new String[]{
+                    "sum(CASE NULL WHEN 1 THEN s.v WHEN NULL THEN s.l * 10 ELSE 0 END)",
+                    "sum(CASE NULL WHEN NULL THEN s.v WHEN 1 THEN s.l * 10 ELSE 0 END)",
+                    "100\t10"
+            });
+            pairs.add(new String[]{"sum(abs(s.v))", "sum(-s.v)", "10\t-10"});
+            pairs.add(new String[]{"sum(s.v + s.l)", "sum(s.v - s.l)", "20\t0"});
+            pairs.add(new String[]{"sum(round(s.d, 0))", "sum(round(s.d, -1))", "10.0\t0.0"});
+            pairs.add(new String[]{
+                    "max(dateadd('s', 1, s.tm))",
+                    "max(dateadd('m', 1, s.tm))",
+                    "1970-01-01T00:00:01.000004Z\t1970-01-01T00:01:00.000004Z"
+            });
+            // the WINDOW JOIN with and without a symbol to join on, run serially and in parallel
+            final String[][] onAndPlans = {
+                    {" ON m.sym = s.sym", "Window Fast Join\n  vectorized: true\n", "Async Window Fast Join workers: 1\n  vectorized: true\n"},
+                    {"", "Window Join\n", "Async Window Join workers: 1\n  vectorized: true\n"}
+            };
+            for (String[] onAndPlan : onAndPlans) {
+                for (int parallel = 0; parallel < 2; parallel++) {
+                    sqlExecutionContext.setParallelWindowJoinEnabled(parallel == 1);
+                    for (int i = 0, n = pairs.size(); i < n; i++) {
+                        final String[] pair = pairs.getQuick(i);
+                        assertQuery("SELECT " + pair[0] + " a, " + pair[1] + " b FROM m WINDOW JOIN s" + onAndPlan[0]
+                                + " RANGE BETWEEN 10 SECONDS PRECEDING AND CURRENT ROW")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .sizeMayVary()
+                                .withPlanContaining(onAndPlan[1 + parallel])
+                                .returns("a\tb\n" + pair[2] + "\n");
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testWindowJoinVectorizedSharedColumnAggregates() throws Exception {
         // Multiple vectorized slave aggregates where two share one slave column dedup to a single
         // column slot. The per-worker reduce path kept its function args function-indexed (an entry
@@ -12593,6 +12755,17 @@ public class WindowJoinTest extends AbstractCairoTest {
     }
 
     // One second in the unit of the master's timestamp, the unit HORIZON JOIN reports its offsets in.
+    private void createWindowJoinAfterAsOfJoinTables() throws SqlException {
+        execute("CREATE TABLE ta (ts TIMESTAMP, x INT, k INT) TIMESTAMP(ts)");
+        execute("INSERT INTO ta VALUES ('2024-01-01T00:00:02.000000Z', 10, 1)");
+        execute("CREATE TABLE b (y INT)");
+        execute("INSERT INTO b VALUES (5), (100)");
+        execute("CREATE TABLE td1 (ts TIMESTAMP, k INT, v SYMBOL) TIMESTAMP(ts)");
+        execute("INSERT INTO td1 VALUES ('2024-01-01T00:00:01.000000Z', 1, 'a1')");
+        execute("CREATE TABLE td2 (ts TIMESTAMP, k INT, w SYMBOL) TIMESTAMP(ts)");
+        execute("INSERT INTO td2 VALUES ('2024-01-01T00:00:01.500000Z', 1, 'b1')");
+    }
+
     private String oneSecondOffset() {
         return ColumnType.isTimestampMicro(leftTableTimestampType.getTimestampType()) ? "1000000" : "1000000000";
     }

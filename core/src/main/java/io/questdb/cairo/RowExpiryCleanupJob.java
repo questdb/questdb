@@ -133,7 +133,9 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
     // retrying, but never more often than this once the exponential backoff has grown to the cap.
     private static final long FAILURE_BACKOFF_CAP_MICROS = 600_000_000L;
     private static final long GLOBAL_CHECK_INTERVAL_MICROS = 1_000_000L;
-    private static final Log LOG = LogFactory.getLog(RowExpiryCleanupJob.class);
+    // Tests swap this logger via reflection through LogFactory.enableGuaranteedLogging().
+    @SuppressWarnings("FieldMayBeFinal")
+    private static Log LOG = LogFactory.getLog(RowExpiryCleanupJob.class);
     private static final long NO_LAST_RUN = Long.MIN_VALUE;
     private final BytecodeAssembler asm = new BytecodeAssembler();
     private final MicrosecondClock clock;
@@ -158,10 +160,13 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
     private final LongList partitionRowCounts = new LongList();
     // SKIP verdicts kept across sweeps for policies the job checks by counting rows.
     private final RowExpirySkipVerdictCache skipVerdictCache;
+    private long cleanupFailureCount;
+    private long fenceDeferralCount;
     private long lastExpiryPolicyVersion = -1;
     private long nextDiscoveryDeadlineMicros = NO_LAST_RUN;
     private long policyDiscoveryCount;
     private long scalarPartitionScanCount;
+    private long schemaChangeDeferralCount;
     private boolean isLastCleanupDeferred;
     private boolean isLastCleanupFailed;
     private SqlExecutionContextImpl sqlExecutionContext;
@@ -627,6 +632,7 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                                 if (!isSchemaMatching) {
                                     Misc.free(f);
                                     isLastCleanupDeferred = true;
+                                    schemaChangeDeferralCount++;
                                     LOG.info().$("deferred expired-rows compaction; table schema changed concurrently [table=")
                                             .$safe(tableName).$(", partitionTs=").$ts(timestampDriver, floorTs).I$();
                                     break;
@@ -639,6 +645,7 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                                 isWorkDone = true;
                             } else {
                                 isLastCleanupDeferred = true;
+                                fenceDeferralCount++;
                                 // Fence rejected; every remaining partition would reject too. Stop the sweep
                                 // (replacePartition already logged the deferral); the next sweep re-baselines.
                                 break;
@@ -663,6 +670,7 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                     survivorCopier = null;
                     walWriter = Misc.free(walWriter);
                     isLastCleanupFailed = true;
+                    cleanupFailureCount++;
                     LOG.error().$("row-expiry partition cleanup failed [table=").$safe(tableName)
                             .$(", partitionTs=").$ts(timestampDriver, floorTs)
                             .$(", msg=").$safe(th.getMessage())
@@ -704,6 +712,16 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
     }
 
     @TestOnly
+    public long getCleanupFailureCount() {
+        return cleanupFailureCount;
+    }
+
+    @TestOnly
+    public long getFenceDeferralCount() {
+        return fenceDeferralCount;
+    }
+
+    @TestOnly
     public long getPolicyDiscoveryCount() {
         return policyDiscoveryCount;
     }
@@ -711,6 +729,11 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
     @TestOnly
     public long getScalarPartitionScanCount() {
         return scalarPartitionScanCount;
+    }
+
+    @TestOnly
+    public long getSchemaChangeDeferralCount() {
+        return schemaChangeDeferralCount;
     }
 
     @TestOnly
@@ -836,6 +859,7 @@ public class RowExpiryCleanupJob extends SynchronizedJob implements Closeable {
                 }
             } catch (Throwable th) {
                 isLastCleanupFailed = true;
+                cleanupFailureCount++;
                 LOG.error().$("row-expiry cleanup failed [table=").$safe(tableKey)
                         .$(", msg=").$safe(th.getMessage())
                         .I$();

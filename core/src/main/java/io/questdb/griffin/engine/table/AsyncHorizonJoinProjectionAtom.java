@@ -136,7 +136,7 @@ public class AsyncHorizonJoinProjectionAtom implements StatefulAtom, PerWorkerLo
             }
             for (int w = 0; w < workerCount; w++) {
                 perWorkerHorizonIterators.add(new AsyncHorizonTimestampIterator(offsets));
-                perWorkerMatchers.add(new HorizonJoinMatcher(configuration, slaveStates, w));
+                perWorkerMatchers.add(new HorizonJoinMatcher(configuration, slaveStates, w, ownerMatcher));
                 perWorkerSelectivityStats.add(new SelectivityStats());
                 for (int s = 0; s < slaveCount; s++) {
                     perWorkerSlaveTimeFrameCursors.add(slaveStates.getQuick(s).getFactory().newTimeFrameCursor());
