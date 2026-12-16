@@ -454,7 +454,8 @@ public class JoinScanLimitFuzzTest extends AbstractCairoTest {
     }
 
     // a query of generateQuery() and its shape
-    private record Query(String sql, int firstTable, boolean hasInnerJoin, boolean hasLeftJoin, boolean hasTimeSeriesJoin,
+    private record Query(String sql, int firstTable, boolean hasInnerJoin, boolean hasLeftJoin,
+                         boolean hasTimeSeriesJoin,
                          boolean hasFilterAfterJoin, boolean hasUnnest, boolean hasFirstTableFilter) {
     }
 }

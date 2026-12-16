@@ -2629,6 +2629,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             throw SqlException.invalidDate(str, position);
         }
     }
+
     static {
         NON_THROWING_UNARY_BINARY_FUNCS.add("md5");
         NON_THROWING_UNARY_BINARY_FUNCS.add("sha1");

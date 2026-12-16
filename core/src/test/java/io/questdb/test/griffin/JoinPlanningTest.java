@@ -1724,12 +1724,12 @@ public class JoinPlanningTest extends AbstractCairoTest {
                                 Hash Right Outer Join%s
                                   condition: d.k=a.k
                         """.formatted(light, light), """
-k	x	id	s	dk	v
-null	null	null		null	3
-null	null	null		5	2
-2	5	1	p	2	1
-2	20	1	p	2	1
-2	20	2	q	2	1
+                        k	x	id	s	dk	v
+                        null	null	null		null	3
+                        null	null	null		5	2
+                        2	5	1	p	2	1
+                        2	20	1	p	2	1
+                        2	20	2	q	2	1
                         """);
                 assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.k = d.k AND a.x > d.v + 5 JOIN lp_kl_b b2 ON b2.k = d.v", isFullFat, """
                         Nested Loop Left Join
@@ -1741,11 +1741,11 @@ null	null	null		5	2
                                   condition: d.k=a.k
                                   filter: d.v+5<a.x
                         """.formatted(light, light), """
-k	x	id	s	dk	v
-null	null	null		null	3
-null	null	null		5	2
-2	20	1	p	2	1
-2	20	2	q	2	1
+                        k	x	id	s	dk	v
+                        null	null	null		null	3
+                        null	null	null		5	2
+                        2	20	1	p	2	1
+                        2	20	2	q	2	1
                         """);
                 // the INNER join on d.k keeps the row the outer join NULL-extends for d.k 2
                 assertKeylessLeftJoin("RIGHT JOIN lp_kl_d d ON a.x < d.v * 10 JOIN lp_kl_b b2 ON b2.k = d.k", isFullFat, """
@@ -1757,9 +1757,9 @@ null	null	null		5	2
                                 Nested Loop Right Join
                                   filter: a.x<d.v*10
                         """.formatted(light), """
-k	x	id	s	dk	v
-null	null	null		2	0
-2	5	1	p	2	1
+                        k	x	id	s	dk	v
+                        null	null	null		2	0
+                        2	5	1	p	2	1
                         """);
                 assertKeylessLeftJoin("FULL JOIN lp_kl_d d ON a.x < d.v * 10 JOIN lp_kl_b b2 ON b2.k = d.k", isFullFat, """
                         Nested Loop Left Join
@@ -1770,9 +1770,9 @@ null	null	null		2	0
                                 Nested Loop Full Join
                                   filter: a.x<d.v*10
                         """.formatted(light), """
-k	x	id	s	dk	v
-null	null	null		2	0
-2	5	1	p	2	1
+                        k	x	id	s	dk	v
+                        null	null	null		2	0
+                        2	5	1	p	2	1
                         """);
                 assertKeylessLeftJoin("FULL JOIN lp_kl_d d ON a.x < d.v * 10", isFullFat, """
                         Nested Loop Left Join

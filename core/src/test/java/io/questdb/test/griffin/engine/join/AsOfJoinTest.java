@@ -2519,15 +2519,15 @@ public class AsOfJoinTest extends AbstractCairoTest {
             }
             // the query, and the check that the two master columns of each shared slave column agree
             final String[][] queries = {
-                {"SELECT t.id, q.id, q.k FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.k", "keyCheck: k1=k2"},
-                {"SELECT t.id, q.id, q.k FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.k", "keyCheck: (k1=k2 and k1=k3)"},
-                {"SELECT t.id, q.id, q.k, q.j FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.j", "keyCheck: k1=k2"},
-                {"SELECT t.id, q.id, q.k, q.j FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.j AND t.k3 = q.j", "keyCheck: k2=k3"},
-                // k1 compares both q.k and q.j, which filters q on k = j, so k2 = q.j compares q.k too
-                {"SELECT t.id, q.id, q.k, q.j FROM t ASOF JOIN q ON t.k1 = q.k AND t.k1 = q.j AND t.k2 = q.j", "keyCheck: k1=k2"},
-                {"SELECT t.id, q.id, q.k FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.k TOLERANCE 20s", "keyCheck: k1=k2"},
-                {"SELECT t.id, q.id, q.k FROM t ASOF JOIN (SELECT * FROM q WHERE id % 3 <> 0) q ON t.k1 = q.k AND t.k2 = q.k", "keyCheck: k1=k2"},
-                {"SELECT t.id, q.id, q.k FROM t ASOF JOIN (SELECT ts, k, id FROM q WHERE id % 3 <> 0) q ON t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.k", "keyCheck: (k1=k2 and k1=k3)"},
+                    {"SELECT t.id, q.id, q.k FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.k", "keyCheck: k1=k2"},
+                    {"SELECT t.id, q.id, q.k FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.k", "keyCheck: (k1=k2 and k1=k3)"},
+                    {"SELECT t.id, q.id, q.k, q.j FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.j", "keyCheck: k1=k2"},
+                    {"SELECT t.id, q.id, q.k, q.j FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.j AND t.k3 = q.j", "keyCheck: k2=k3"},
+                    // k1 compares both q.k and q.j, which filters q on k = j, so k2 = q.j compares q.k too
+                    {"SELECT t.id, q.id, q.k, q.j FROM t ASOF JOIN q ON t.k1 = q.k AND t.k1 = q.j AND t.k2 = q.j", "keyCheck: k1=k2"},
+                    {"SELECT t.id, q.id, q.k FROM t ASOF JOIN q ON t.k1 = q.k AND t.k2 = q.k TOLERANCE 20s", "keyCheck: k1=k2"},
+                    {"SELECT t.id, q.id, q.k FROM t ASOF JOIN (SELECT * FROM q WHERE id % 3 <> 0) q ON t.k1 = q.k AND t.k2 = q.k", "keyCheck: k1=k2"},
+                    {"SELECT t.id, q.id, q.k FROM t ASOF JOIN (SELECT ts, k, id FROM q WHERE id % 3 <> 0) q ON t.k1 = q.k AND t.k2 = q.k AND t.k3 = q.k", "keyCheck: (k1=k2 and k1=k3)"},
             };
             try (SqlCompiler fullFatCompiler = engine.getSqlCompiler()) {
                 fullFatCompiler.setFullFatJoins(true);

@@ -13115,6 +13115,7 @@ public class HorizonJoinTest extends AbstractCairoTest {
 
     // A value of the key type from a few values, NULL in about a quarter of the rows. TIMESTAMP and
     // TIMESTAMP_NS draw the same instants, and DOUBLE draws 0.0 and -0.0, which a key map tells apart.
+
     /**
      * The plan text of the check of t.k1 and t.k2, whose types are the first two, when both key one column.
      */

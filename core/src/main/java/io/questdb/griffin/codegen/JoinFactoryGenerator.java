@@ -458,7 +458,7 @@ final class JoinFactoryGenerator implements Mutable {
                 final int keyType = keyTypes.getColumnType(i);
                 if (ColumnType.isSymbol(m.getColumnType()) ? !ColumnType.isSymbol(masterMetadata.getColumnType(masterKeyColIdx))
                         : keyType == VARCHAR && m.getColumnType() != VARCHAR
-                        || ColumnType.isTimestampMicro(keyType) && ColumnType.isTimestampNano(m.getColumnType())) {
+                          || ColumnType.isTimestampMicro(keyType) && ColumnType.isTimestampNano(m.getColumnType())) {
                     metadata.add(slaveAlias, new TableColumnMetadata(
                             m.getColumnName(), keyType, IndexType.NONE, 0, false, m.getMetadata()));
                     slaveTypes.add(keyType);

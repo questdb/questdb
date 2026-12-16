@@ -323,7 +323,8 @@ public final class NullValue {
 
     private static boolean isCharReadAsNumber(short from, short to) {
         return from == ColumnType.CHAR && switch (to) {
-            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE -> true;
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT,
+                 ColumnType.DOUBLE -> true;
             default -> false;
         };
     }
@@ -350,7 +351,8 @@ public final class NullValue {
 
     private static boolean isTextParsed(short from, short to) {
         return ColumnType.isSymbolOrStringOrVarchar(from) && switch (to) {
-            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE,
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG, ColumnType.FLOAT,
+                 ColumnType.DOUBLE,
                  ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.IPv4, ColumnType.UUID, ColumnType.LONG256,
                  ColumnType.GEOHASH, ColumnType.DECIMAL -> true;
             default -> false;

@@ -2108,6 +2108,7 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
             }
         }
     }
+
     private static void assertFanOutFailure(Supplier<RuntimeException> error, Consumer<Throwable> check) throws Exception {
         try (
                 AsyncFilteredRecordCursorFactory factory = newBackwardScanFilter(-2, _ -> {

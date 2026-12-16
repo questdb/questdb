@@ -1922,7 +1922,7 @@ public final class LogicalPlans {
                     & stability(operation.getRight(), isParallelGroupByEnabled, readColumnIds);
             case GuardedReadPlan read -> isStable(read.getGuard())
                     ? stability(read.getFiltered(), isParallelGroupByEnabled, readColumnIds)
-                    & stability(read.getOpen(), isParallelGroupByEnabled, readColumnIds) : 0;
+                      & stability(read.getOpen(), isParallelGroupByEnabled, readColumnIds) : 0;
             case DomainReadPlan _, HorizonJoinPlan _, SourceReadPlan _, WindowJoinPlan _ -> 0;
         };
     }

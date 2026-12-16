@@ -119,7 +119,8 @@ final class NullExtendedFilterCopy implements OptimiserPass {
      */
     private static int classify(BoundExpression expression) {
         return switch (expression) {
-            case ColumnExpression column -> NullRowEvaluator.isNullRepresentable(column.getDataType()) ? INFALLIBLE : NOT_COPIED;
+            case ColumnExpression column ->
+                    NullRowEvaluator.isNullRepresentable(column.getDataType()) ? INFALLIBLE : NOT_COPIED;
             case BindVariableExpression _, ConstantExpression _, TypeExpression _ -> INFALLIBLE;
             case FunctionExpression call -> classifyCall(call);
             default -> NOT_COPIED;
