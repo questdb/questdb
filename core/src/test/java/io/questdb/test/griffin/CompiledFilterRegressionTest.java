@@ -26,6 +26,7 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -68,6 +69,7 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.IntPredicate;
 import java.util.function.LongPredicate;
 
 /**
@@ -3200,6 +3202,112 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             // INT NULL reaches the comparison as NaN through int32_to_double, exactly as
             // Numbers.intToDouble(INT_NULL) does on the Java side.
             assertA2fRows("i + 1.0 = null", 3, 7);
+        });
+    }
+
+    @Test
+    public void testDoubleKeyEqComparesBitsInEveryJitMode() throws Exception {
+        // __double_key_eq compares two FLOAT or two DOUBLE columns by their bits, as a join key does: NULL equals
+        // NULL, while two other NaNs, 0.0 and -0.0, or two values within the tolerance of = differ. The compiled
+        // filter compares the columns as integers of their width, so every mode must select the rows the bits do.
+        final double[] doubles = {
+                Double.NaN,
+                Double.longBitsToDouble(0x7ff8_0000_0000_0001L),
+                Double.longBitsToDouble(0x7ff0_0000_0000_0001L),
+                Double.longBitsToDouble(0xfff8_0000_0000_0000L),
+                0.0,
+                -0.0,
+                Double.POSITIVE_INFINITY,
+                Double.NEGATIVE_INFINITY,
+                Double.MAX_VALUE,
+                Math.nextDown(Double.MAX_VALUE),
+                -Double.MAX_VALUE,
+                Double.MIN_VALUE,
+                -Double.MIN_VALUE,
+                Double.MIN_NORMAL,
+                1.0,
+                1.0 + 1e-12
+        };
+        final float[] floats = {
+                Float.NaN,
+                Float.intBitsToFloat(0x7fc0_0001),
+                // a signaling NaN, which differs from the one above in its quiet bit alone
+                Float.intBitsToFloat(0x7f80_0001),
+                Float.intBitsToFloat(0xffc0_0000),
+                0.0f,
+                -0.0f,
+                Float.POSITIVE_INFINITY,
+                Float.NEGATIVE_INFINITY,
+                Float.MAX_VALUE,
+                Math.nextDown(Float.MAX_VALUE),
+                -Float.MAX_VALUE,
+                Float.MIN_VALUE,
+                -Float.MIN_VALUE,
+                Float.MIN_NORMAL,
+                1.0f,
+                Math.nextUp(1.0f)
+        };
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE kb (id LONG, i INT, d1 DOUBLE, d2 DOUBLE, f1 FLOAT, f2 FLOAT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final int n = 2 * doubles.length * doubles.length + 3;
+            final long[] dBits1 = new long[n];
+            final long[] dBits2 = new long[n];
+            final int[] fBits1 = new int[n];
+            final int[] fBits2 = new int[n];
+            final int[] ints = new int[n];
+            try (TableWriter writer = getWriter("kb")) {
+                for (int r = 0; r < n; r++) {
+                    final double d1 = doubles[r % doubles.length];
+                    final double d2 = doubles[r / doubles.length % doubles.length];
+                    final float f1 = floats[r % floats.length];
+                    final float f2 = floats[r / floats.length % floats.length];
+                    dBits1[r] = Double.doubleToRawLongBits(d1);
+                    dBits2[r] = Double.doubleToRawLongBits(d2);
+                    fBits1[r] = Float.floatToRawIntBits(f1);
+                    fBits2[r] = Float.floatToRawIntBits(f2);
+                    ints[r] = r % 3;
+                    final TableWriter.Row row = writer.newRow(r * 600_000_000L);
+                    row.putLong(0, r);
+                    row.putInt(1, ints[r]);
+                    row.putDouble(2, d1);
+                    row.putDouble(3, d2);
+                    row.putFloat(4, f1);
+                    row.putFloat(5, f2);
+                    row.append();
+                }
+                writer.commit();
+            }
+            assertDoubleKeyEqRows("__double_key_eq(d1, d2)", n, r -> dBits1[r] == dBits2[r]);
+            assertDoubleKeyEqRows("__double_key_eq(d2, d1)", n, r -> dBits1[r] == dBits2[r]);
+            assertDoubleKeyEqRows("NOT __double_key_eq(d1, d2)", n, r -> dBits1[r] != dBits2[r]);
+            assertDoubleKeyEqRows("__double_key_eq(d1, d2) AND i = 1", n, r -> dBits1[r] == dBits2[r] && ints[r] == 1);
+            assertDoubleKeyEqRows("__double_key_eq(d1, d2) OR i = 1", n, r -> dBits1[r] == dBits2[r] || ints[r] == 1);
+            assertDoubleKeyEqRows("NOT __double_key_eq(d1, d2) AND id > 7", n, r -> dBits1[r] != dBits2[r] && r > 7);
+            assertDoubleKeyEqRows("__double_key_eq(f1, f2)", n, r -> fBits1[r] == fBits2[r]);
+            assertDoubleKeyEqRows("__double_key_eq(f2, f1)", n, r -> fBits1[r] == fBits2[r]);
+            assertDoubleKeyEqRows("NOT __double_key_eq(f1, f2)", n, r -> fBits1[r] != fBits2[r]);
+            assertDoubleKeyEqRows("__double_key_eq(f1, f2) AND i = 1", n, r -> fBits1[r] == fBits2[r] && ints[r] == 1);
+            assertDoubleKeyEqRows("NOT __double_key_eq(f1, f2) OR i = 2", n, r -> fBits1[r] != fBits2[r] || ints[r] == 2);
+            assertDoubleKeyEqRows("__double_key_eq(f1, f2) AND __double_key_eq(d1, d2)", n, r -> fBits1[r] == fBits2[r] && dBits1[r] == dBits2[r]);
+            assertDoubleKeyEqRows("__double_key_eq(d1, d1) AND __double_key_eq(f2, f2)", n, r -> true);
+        });
+    }
+
+    @Test
+    public void testDoubleKeyEqDeclinesOperandsItCannotReadAsBits() throws Exception {
+        // The compiled filter reads two FLOAT or two DOUBLE columns as integers of their width; any other operand
+        // runs on the Java filter.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE kd (id LONG, i INT, d DOUBLE, f FLOAT, d2 DOUBLE, b BOOLEAN)");
+            execute("INSERT INTO kd VALUES (1, 1, 1.0, 1.0, 1.0, false), (2, 2, 2.0, 2.0, 0.0, true), (3, 3, 3.0, 3.0, 1.0, false), (4, 4, 4.0, 4.0, 0.0, true)");
+            bindVariableService.clear();
+            bindVariableService.setDouble("v", 2.0);
+            assertJavaFilterInEveryJitMode("SELECT id FROM kd WHERE __double_key_eq(d, 2.0)", "id\n2\n");
+            assertJavaFilterInEveryJitMode("SELECT id FROM kd WHERE __double_key_eq(d, :v)", "id\n2\n");
+            assertJavaFilterInEveryJitMode("SELECT id FROM kd WHERE __double_key_eq(d * d2, d)", "id\n1\n3\n");
+            assertJavaFilterInEveryJitMode("SELECT id FROM kd WHERE __double_key_eq(f, d)", "id\n1\n2\n3\n4\n");
+            assertJavaFilterInEveryJitMode("SELECT id FROM kd WHERE __double_key_eq(i, d)", "id\n1\n2\n3\n4\n");
+            assertJavaFilterInEveryJitMode("SELECT id FROM kd WHERE __double_key_eq(d, d2) = b", "id\n3\n");
         });
     }
 
@@ -10135,6 +10243,34 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             }
             Assert.assertTrue("at least one query is expected to return rows", maxCount > 0);
         });
+    }
+
+    private void assertDoubleKeyEqRows(String filter, int rowCount, IntPredicate isSelected) throws SqlException {
+        final StringSink expected = new StringSink();
+        expected.put("id\n");
+        for (int r = 0; r < rowCount; r++) {
+            if (isSelected.test(r)) {
+                expected.put(r).put('\n');
+            }
+        }
+        final String query = "SELECT id FROM kb WHERE " + filter;
+        final int callerJitMode = sqlExecutionContext.getJitMode();
+        try {
+            for (int mode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_ENABLED}) {
+                sqlExecutionContext.setJitMode(mode);
+                final StringSink rows = new StringSink();
+                try (RecordCursorFactory factory = select(query)) {
+                    Assert.assertEquals("[mode=" + mode + "] compiled filter usage of query: " + query,
+                            mode != SqlJitMode.JIT_MODE_DISABLED, factory.usesCompiledFilter());
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        CursorPrinter.println(cursor, factory.getMetadata(), rows);
+                    }
+                }
+                TestUtils.assertEquals("[mode=" + mode + "] result mismatch for query: " + query, expected, rows);
+            }
+        } finally {
+            sqlExecutionContext.setJitMode(callerJitMode);
+        }
     }
 
     private void assertGeneratedQueryNotNull(CharSequence ddl, FilterGenerator gen) throws Exception {

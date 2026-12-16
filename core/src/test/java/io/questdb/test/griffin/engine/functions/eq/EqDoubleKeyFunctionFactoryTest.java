@@ -24,6 +24,8 @@
 
 package io.questdb.test.griffin.engine.functions.eq;
 
+import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableWriter;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
@@ -100,7 +102,7 @@ public class EqDoubleKeyFunctionFactoryTest extends AbstractCairoTest {
             createTable();
             assertQuery("SELECT id FROM t WHERE __double_key_eq(a, b)")
                     .noLeakCheck()
-                    .withPlanContaining("Async Filter workers: 1", "filter: __double_key_eq(a,b)")
+                    .withPlanContaining("Async JIT Filter workers: 1", "filter: __double_key_eq(a,b)")
                     .returns("""
                             id
                             1
@@ -108,6 +110,56 @@ public class EqDoubleKeyFunctionFactoryTest extends AbstractCairoTest {
                             7
                             9
                             """);
+        });
+    }
+
+    @Test
+    public void testFloatNaNsDifferingInTheQuietBit() throws Exception {
+        // A FLOAT join key compares the four bytes of the column, and widening a signaling NaN to DOUBLE sets its
+        // quiet bit, so two FLOATs compare by their own bits; a FLOAT and a DOUBLE compare as DOUBLEs.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE n (id INT, f FLOAT, g FLOAT, d DOUBLE, ts TIMESTAMP) TIMESTAMP(ts)");
+            final float signaling = Float.intBitsToFloat(0x7f80_0001);
+            final float quiet = Float.intBitsToFloat(0x7fc0_0001);
+            final float[][] rows = {
+                    {signaling, quiet},
+                    {signaling, signaling},
+                    {quiet, quiet},
+                    {quiet, Float.NaN},
+            };
+            try (TableWriter writer = getWriter("n")) {
+                for (int i = 0; i < rows.length; i++) {
+                    final TableWriter.Row row = writer.newRow(i);
+                    row.putInt(0, i + 1);
+                    row.putFloat(1, rows[i][0]);
+                    row.putFloat(2, rows[i][1]);
+                    row.putDouble(3, rows[i][1]);
+                    row.append();
+                }
+                writer.commit();
+            }
+            final String expected = """
+                    id\tff\tgf\tfd
+                    1\tfalse\tfalse\ttrue
+                    2\ttrue\ttrue\ttrue
+                    3\ttrue\ttrue\ttrue
+                    4\tfalse\tfalse\tfalse
+                    """;
+            assertQuery("SELECT id, __double_key_eq(f, g) ff, __double_key_eq(g, f) gf, __double_key_eq(f, d) fd FROM n")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            for (int mode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                sqlExecutionContext.setJitMode(mode);
+                assertQuery("SELECT id FROM n WHERE __double_key_eq(f, g)")
+                        .noLeakCheck()
+                        .withPlanContaining(mode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter")
+                        .returns("""
+                                id
+                                2
+                                3
+                                """);
+            }
         });
     }
 

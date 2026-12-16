@@ -50,6 +50,7 @@ import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
+import io.questdb.griffin.engine.functions.eq.EqDoubleKeyFunctionFactory;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.model.CompiledTickExpression;
 import io.questdb.griffin.model.IntervalSearch;
@@ -344,6 +345,9 @@ public class CompiledFilterIRSerializer implements Mutable {
     // settles at its end, so visit() accumulates the answer here and getExecHint() resolves it.
     private boolean hasPendingWidthChangingI64Constant;
     private boolean isWideLaneMode;
+    // The __double_key_eq call whose two column operands the traversal is serializing, or null. Its operands
+    // are leaves, so nothing else is serialized between its descend() and its visit(). See serializeColumn().
+    private BoundExpression bitEqualityNode;
     // The comparison findColumnFreeComparison found in the current predicate, or null. Recorded
     // when the predicate is entered and judged when it is LEFT, because the verdict needs
     // predicateContext.columnType and that is only settled once every column has been visited -
@@ -394,6 +398,7 @@ public class CompiledFilterIRSerializer implements Mutable {
         hasI64WidenArithConstant = false;
         hasPendingWidthChangingI64Constant = false;
         isWideLaneMode = false;
+        bitEqualityNode = null;
         columnFreeComparisonNode = null;
         unwidenableIntCmpFloatNode = null;
         predicateContext.clear();
@@ -681,6 +686,18 @@ public class CompiledFilterIRSerializer implements Mutable {
                     .put("unsupported int-width expression vs float operand: ").put(token(declined));
         }
 
+        // The bit equality stands as a predicate of its own, or as the operand of a NOT that does. A comparison
+        // of its result, such as `__double_key_eq(a, b) = c`, runs on the Java filter.
+        if (Chars.equals(operator(node), EqDoubleKeyFunctionFactory.NAME)) {
+            final BoundExpression root = predicateContext.rootNode;
+            if (root != node && !(SqlKeywords.isNotKeyword(operator(root)) && rhs(root) == node)) {
+                throw SqlException.position(node.getPosition())
+                        .put("key equality outside of a predicate: ").put(token(node));
+            }
+            bitEqualityNode = node;
+            return true;
+        }
+
         // A SYMBOL predicate compares symbol keys, so no arithmetic may run on them. The Java filter
         // compares the symbol with the text of the constant the binder folded an arithmetic subtree
         // into, so such a subtree stubs that constant for the backfill, and any other declines the JIT.
@@ -925,6 +942,13 @@ public class CompiledFilterIRSerializer implements Mutable {
             }
             return hasJitShape(key);
         }
+        if (EqDoubleKeyFunctionFactory.NAME.equals(name)) {
+            // The backends compare the bits of two FLOAT or two DOUBLE columns as integers of their width, and
+            // no IR reads the bits of any other operand.
+            assert count == 2 : "the signature of " + name + " takes two arguments";
+            return hasJitShape(call.argumentAt(0)) && hasJitShape(call.argumentAt(1))
+                    && isBitComparableColumnPair(call.argumentAt(0), call.argumentAt(1));
+        }
         if (count >= 2 && !hasJitCompatibleTimestampConstants(call)) {
             return false;
         }
@@ -938,6 +962,15 @@ public class CompiledFilterIRSerializer implements Mutable {
             }
         }
         return true;
+    }
+
+    private boolean isBitComparableColumnPair(BoundExpression left, BoundExpression right) {
+        if (!(left instanceof ColumnExpression) || !(right instanceof ColumnExpression)) {
+            return false;
+        }
+        final int typeTag = ColumnType.tagOf(metadata.getColumnType(columnIndex(left)));
+        return (typeTag == ColumnType.FLOAT || typeTag == ColumnType.DOUBLE)
+                && typeTag == ColumnType.tagOf(metadata.getColumnType(columnIndex(right)));
     }
 
     private boolean isWideLaneEligible(BoundExpression node) {
@@ -3466,7 +3499,7 @@ public class CompiledFilterIRSerializer implements Mutable {
         if (SqlKeywords.isInKeyword(token)) {
             return true;
         }
-        if (Chars.equals(token, "=")) {
+        if (Chars.equals(token, "=") || Chars.equals(token, EqDoubleKeyFunctionFactory.NAME)) {
             return true;
         }
         if (Chars.equals(token, "<>") || Chars.equals(token, "!=")) {
@@ -4766,6 +4799,14 @@ public class CompiledFilterIRSerializer implements Mutable {
                         .put(ColumnType.nameOf(columnTypeTag));
             }
 
+            if (bitEqualityNode != null) {
+                // An operand of __double_key_eq, which isBitComparableColumnPair() admits for two FLOAT or two
+                // DOUBLE columns only. Loading the column as an integer of its width hands its bits to EQ.
+                assert typeCode == F4_TYPE || typeCode == F8_TYPE;
+                putOperand(MEM, typeCode == F8_TYPE ? I8_TYPE : I4_TYPE, index);
+                return;
+            }
+
             // In the case of a top level boolean column, expand it to "boolean_column = true" expression.
             if (predicateContext.singleBooleanColumn && columnTypeTag == ColumnType.BOOLEAN) {
                 // "true" constant
@@ -5654,6 +5695,11 @@ public class CompiledFilterIRSerializer implements Mutable {
         }
         if (Chars.equals(token, "=")) {
             putOperator(EQ);
+            return;
+        }
+        if (Chars.equals(token, EqDoubleKeyFunctionFactory.NAME)) {
+            putOperator(EQ);
+            bitEqualityNode = null;
             return;
         }
         if (Chars.equals(token, "<>") || Chars.equals(token, "!=")) {
