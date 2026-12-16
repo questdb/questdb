@@ -407,7 +407,9 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
             if (timestamp == Numbers.LONG_NULL) {
                 return Numbers.LONG_NULL;
             }
-            return timestampDriver.add(timestamp, period, stride);
+            // the units binding accepts for a constant unit, which TimestampDriver.add() lacks 'H' and 'U' of
+            final TimestampDriver.TimestampAddMethod addMethod = timestampDriver.getAddMethod(period);
+            return addMethod != null ? addMethod.add(timestamp, stride) : Numbers.LONG_NULL;
         }
 
         @Override

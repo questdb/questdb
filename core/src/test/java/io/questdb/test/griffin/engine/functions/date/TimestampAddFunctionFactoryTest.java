@@ -272,6 +272,45 @@ public class TimestampAddFunctionFactoryTest extends AbstractFunctionFactoryTest
     }
 
     @Test
+    public void testUnitFromColumnAddsAsConstantUnit() throws Exception {
+        // every unit binding accepts as a constant adds the same when a column holds it, 'H' and 'U' included
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (u CHAR, ts TIMESTAMP, ts_ns TIMESTAMP_NS)");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('H', '2024-01-10T00:00:00.000000Z', '2024-01-10T00:00:00.000000000Z'),
+                    ('h', '2024-01-10T00:00:00.000000Z', '2024-01-10T00:00:00.000000000Z'),
+                    ('U', '2024-01-10T00:00:00.000000Z', '2024-01-10T00:00:00.000000000Z'),
+                    ('u', '2024-01-10T00:00:00.000000Z', '2024-01-10T00:00:00.000000000Z'),
+                    ('q', '2024-01-10T00:00:00.000000Z', '2024-01-10T00:00:00.000000000Z')
+                    """);
+            final String expected = """
+                    u\tdateadd\tdateadd1
+                    H\t2024-01-10T02:00:00.000000Z\t2024-01-10T02:00:00.000000000Z
+                    h\t2024-01-10T02:00:00.000000Z\t2024-01-10T02:00:00.000000000Z
+                    U\t2024-01-10T00:00:00.000002Z\t2024-01-10T00:00:00.000002000Z
+                    u\t2024-01-10T00:00:00.000002Z\t2024-01-10T00:00:00.000002000Z
+                    q\t\t
+                    """;
+            assertQuery("SELECT u, dateadd(u, 2, ts), dateadd(u, 2, ts_ns) FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+            assertQuery("""
+                    SELECT u, CASE u
+                        WHEN 'H' THEN dateadd('H', 2, ts) WHEN 'h' THEN dateadd('h', 2, ts)
+                        WHEN 'U' THEN dateadd('U', 2, ts) WHEN 'u' THEN dateadd('u', 2, ts)
+                    END dateadd, CASE u
+                        WHEN 'H' THEN dateadd('H', 2, ts_ns) WHEN 'h' THEN dateadd('h', 2, ts_ns)
+                        WHEN 'U' THEN dateadd('U', 2, ts_ns) WHEN 'u' THEN dateadd('u', 2, ts_ns)
+                    END dateadd1 FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expected);
+        });
+    }
+
+    @Test
     public void testUnknownPeriod() throws Exception {
         assertQuery("select dateadd('q', -5, 1587275359886758L)")
                 .fails(15, "invalid time period [unit=q]");
