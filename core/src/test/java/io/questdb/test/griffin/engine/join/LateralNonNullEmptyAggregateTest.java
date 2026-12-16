@@ -321,8 +321,9 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE czw_prices (" + GroupByCallSweep.PRICES_COLUMNS + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO czw_prices SELECT " + GroupByCallSweep.PRICES_VALUES + ", timestamp_sequence('2024-01-01', 1_000_000) FROM long_sequence(3)");
+            execute("CREATE TABLE czw_none (" + GroupByCallSweep.PRICES_COLUMNS + ", ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE o (k INT)");
-            execute("INSERT INTO o VALUES (1), (3), (9)");
+            execute("INSERT INTO o VALUES (1), (3), (9), (NULL)");
             final TreeSet<String> calls = new TreeSet<>();
             final TreeSet<String> functionNames = new TreeSet<>();
             GroupByCallSweep.collectCalls(
@@ -332,24 +333,30 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                     calls,
                     functionNames
             );
-            final TreeSet<String> comparedFunctionNames = new TreeSet<>();
-            for (String call : calls) {
-                final String body = "(SELECT " + call + " a FROM czw_prices p WHERE p.i = ";
-                final String reference = "SELECT 1 k, a FROM " + body + "1) UNION ALL SELECT 3 k, a FROM " + body + "3) UNION ALL SELECT 9 k, a FROM " + body + "9)";
-                try (RecordCursorFactory ignored = select(reference)) {
-                    comparedFunctionNames.add(call.substring(0, call.indexOf('(')));
-                } catch (SqlException e) {
-                    // the aggregate rejects these arguments, e.g. a precision out of range
-                    continue;
+            final String[] joins = {"LEFT JOIN LATERAL # ON true", ", LATERAL #", "CROSS JOIN LATERAL #", "JOIN LATERAL #"};
+            for (String table : new String[]{"czw_prices", "czw_none"}) {
+                final TreeSet<String> comparedFunctionNames = new TreeSet<>();
+                for (String call : calls) {
+                    final String body = "(SELECT " + call + " a FROM " + table + " p WHERE p.i = ";
+                    final String reference = "SELECT NULL::INT k, a FROM " + body + "NULL) UNION ALL SELECT 1 k, a FROM " + body + "1) UNION ALL SELECT 3 k, a FROM "
+                            + body + "3) UNION ALL SELECT 9 k, a FROM " + body + "9)";
+                    try (RecordCursorFactory ignored = select(reference)) {
+                        comparedFunctionNames.add(call.substring(0, call.indexOf('(')));
+                    } catch (SqlException e) {
+                        // the aggregate rejects these arguments, e.g. a precision out of range
+                        continue;
+                    }
+                    for (String join : joins) {
+                        final String lateral = "SELECT o.k, l.a FROM o " + join.replace("#", body + "o.k) l") + " ORDER BY o.k";
+                        try {
+                            assertSqlCursors(reference, lateral);
+                        } catch (AssertionError e) {
+                            throw new AssertionError(lateral, e);
+                        }
+                    }
                 }
-                try {
-                    assertSqlCursors(reference, "SELECT o.k, l.a FROM o LEFT JOIN LATERAL " + body + "o.k) l ON true ORDER BY o.k");
-                    assertSqlCursors(reference, "SELECT o.k, l.a FROM o, LATERAL " + body + "o.k) l ORDER BY o.k");
-                } catch (AssertionError e) {
-                    throw new AssertionError(call, e);
-                }
+                Assert.assertEquals(functionNames, comparedFunctionNames);
             }
-            Assert.assertEquals(functionNames, comparedFunctionNames);
         });
     }
 
@@ -570,6 +577,70 @@ public class LateralNonNullEmptyAggregateTest extends AbstractCairoTest {
                             1\t-4.0\t1.25\t1
                             2\tnull\t\tnull
                             """);
+        });
+    }
+
+    @Test
+    public void testOnAcceptingZeroKeepsZeroCountRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE u (k INT)");
+            execute("INSERT INTO u VALUES (1), (2), (3), (NULL)");
+            execute("CREATE TABLE w (k INT)");
+            execute("INSERT INTO w VALUES (1), (2), (2)");
+            execute("CREATE TABLE we (k INT)");
+            final String allCounts = """
+                    k\tc
+                    null\t0
+                    1\t1
+                    2\t2
+                    3\t0
+                    """;
+            final String zeroCounts = """
+                    k\tc
+                    null\t0
+                    3\t0
+                    """;
+            final String zeroCountsLeft = """
+                    k\tc
+                    null\t0
+                    1\tnull
+                    2\tnull
+                    3\t0
+                    """;
+            final String emptyCounts = """
+                    k\tc
+                    null\t0
+                    1\t0
+                    2\t0
+                    3\t0
+                    """;
+            final String[][] cases = {
+                    {"x.c >= 0", allCounts, allCounts},
+                    {"x.c = 0", zeroCounts, zeroCountsLeft},
+                    {"x.c < 1", zeroCounts, zeroCountsLeft},
+                    {"x.c NOT BETWEEN 1 AND 3", zeroCounts, zeroCountsLeft},
+                    {"x.c < $1", zeroCounts, zeroCountsLeft}
+            };
+            bindVariableService.setLong(0, 1);
+            for (String[] c : cases) {
+                final String counted = "(SELECT count(*) c FROM w WHERE w.k = u.k) x";
+                assertQuery("SELECT u.k, x.c FROM u JOIN LATERAL " + counted + " ON " + c[0] + " ORDER BY u.k").noLeakCheck().returns(c[1]);
+                assertQuery("SELECT u.k, x.c FROM u CROSS JOIN LATERAL " + counted + " WHERE " + c[0] + " ORDER BY u.k").noLeakCheck().returns(c[1]);
+                assertQuery("SELECT u.k, x.c FROM u, LATERAL " + counted + " WHERE " + c[0] + " ORDER BY u.k").noLeakCheck().returns(c[1]);
+                assertQuery("SELECT u.k, x.c FROM u LEFT JOIN LATERAL " + counted + " ON " + c[0] + " ORDER BY u.k").noLeakCheck().returns(c[2]);
+                final String countedEmpty = "(SELECT count(*) c FROM we WHERE we.k = u.k) x";
+                assertQuery("SELECT u.k, x.c FROM u JOIN LATERAL " + countedEmpty + " ON " + c[0] + " ORDER BY u.k").noLeakCheck().returns(emptyCounts);
+                assertQuery("SELECT u.k, x.c FROM u LEFT JOIN LATERAL " + countedEmpty + " ON " + c[0] + " ORDER BY u.k").noLeakCheck().returns(emptyCounts);
+            }
+            assertQuery("SELECT u.k, x.c FROM u JOIN LATERAL (SELECT count(*) c FROM w WHERE w.k = u.k) x ON x.c <= u.k - 3 ORDER BY u.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tc
+                            3\t0
+                            """);
+            assertQuery("SELECT u.k, x.c FROM u JOIN LATERAL (SELECT count_distinct(k) c FROM w WHERE w.k = u.k) x ON x.c = 0 ORDER BY u.k")
+                    .noLeakCheck()
+                    .returns(zeroCounts);
         });
     }
 
