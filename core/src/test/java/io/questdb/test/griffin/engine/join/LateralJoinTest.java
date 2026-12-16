@@ -1491,8 +1491,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                     1\t99.0
                     2\t30.0
                     2\t99.0
-                    3\t99.0
                     3\tnull
+                    3\t99.0
                     """;
             final String expectedCountUnion = """
                     id\tc
@@ -7379,8 +7379,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                         .expectSize()
                         .returns("""
                                 k\ts\td\tz\tds
-                                1\thi\t2.5\t103.5\t101hi
                                 1\t\tnull\tnull\t101
+                                1\thi\t2.5\t103.5\t101hi
                                 2\tok\tnull\tnull\t201ok
                                 """);
 
@@ -18464,12 +18464,12 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("""
                             id\tqty\tamount\txv
+                            1\tnull\t5.0\t100
                             1\t10.0\tnull\t100
                             1\t20.0\tnull\t100
-                            1\tnull\t5.0\t100
+                            2\tnull\t5.0\tnull
                             2\t10.0\tnull\tnull
                             2\t20.0\tnull\tnull
-                            2\tnull\t5.0\tnull
                             """);
         });
     }
@@ -18524,9 +18524,9 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("""
                             id\tqty\tamount\txv
+                            1\tnull\t5.0\t100
                             1\t10.0\tnull\t100
                             1\t20.0\tnull\t100
-                            1\tnull\t5.0\t100
                             """);
         });
     }

@@ -525,10 +525,9 @@ public final class RowExpiryUtil {
         } else {
             // keep the top-N per group by the column; the designated timestamp makes the order total so the
             // boundary is deterministic (and the policy monotonic). NULL handling note: QuestDB has no NULLS
-            // LAST, and where a NULL sorts is TYPE-DEPENDENT -- under DESC a floating-point NULL (NaN) sorts
-            // FIRST (kept while within N) but an integer/timestamp NULL (a MIN sentinel) sorts LAST (expired
-            // first); "<col> IS NULL" is not a legal window sort key so the position cannot be forced. A NULL
-            // row may thus be kept or expired under KEEP <N>; use KEEP HIGHEST/LOWEST (no N) to always keep NULLs.
+            // LAST, and a NULL sorts lowest, so KEEP <N> HIGHEST expires NULL rows first and KEEP <N> LOWEST
+            // keeps them first; "<col> IS NULL" is not a legal window sort key so the position cannot be
+            // forced. Use KEEP HIGHEST/LOWEST (no N) to always keep NULLs.
             sink.putAscii("row_number() OVER (");
             if (k.keys.length() > 0) {
                 sink.putAscii("PARTITION BY ").put(k.keys).putAscii(' ');

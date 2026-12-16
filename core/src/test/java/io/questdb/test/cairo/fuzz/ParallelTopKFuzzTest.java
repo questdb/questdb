@@ -283,9 +283,9 @@ public class ParallelTopKFuzzTest extends AbstractCairoTest {
                 "SELECT * FROM tab WHERE ts in '1970-02' ORDER BY colTop LIMIT 3;",
                 """
                         ts\tkey\tprice\tquantity\tcolTop
-                        1970-02-01T00:00:00.000000Z\tk0\t3100.0\t3100\t3100.0
-                        1970-02-01T00:14:24.000000Z\tk1\t3101.0\t3101\t3101.0
-                        1970-02-01T00:28:48.000000Z\tk2\t3102.0\t3102\t3102.0
+                        1970-02-01T00:00:00.000000Z\tk0\t3100.0\t3100\tnull
+                        1970-02-01T00:14:24.000000Z\tk1\t3101.0\t3101\tnull
+                        1970-02-01T00:28:48.000000Z\tk2\t3102.0\t3102\tnull
                         """
         );
     }

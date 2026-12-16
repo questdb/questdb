@@ -408,12 +408,12 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testKeepTopNNullsSortFirstWithinN() throws Exception {
+    public void testKeepTopNFloatingPointNullSortsLastExpiredFirst() throws Exception {
         // Documents top-N NULL handling for a FLOATING-POINT column (v is DOUBLE): QuestDB has no NULLS LAST
-        // and sorts a float NULL (NaN) FIRST under DESC, so under KEEP <N> HIGHEST the NULL takes a leading
-        // rank and is kept while within N, ahead of real values. Here N=2 with one NULL: NULL=rank1,
-        // 9.0=rank2, so 8.0 and 7.0 expire. (An integer/timestamp NULL sorts LAST under DESC and would be
-        // expired first instead -- the position is type-dependent; use KEEP HIGHEST without N to keep all NULLs.)
+        // and sorts a float NULL (NaN) LAST under DESC, as it does an integer or timestamp NULL, so under
+        // KEEP <N> HIGHEST the NULL takes a trailing rank and is EXPIRED first. Here N=2 with one NULL:
+        // 9.0=rank1, 8.0=rank2, 7.0=rank3, NULL=rank4, so 7.0 and the NULL expire. Use KEEP HIGHEST without N
+        // to keep all NULLs.
         assertMemoryLeak(() -> {
             execute("create table base (k symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
             execute("""
@@ -427,19 +427,20 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertQuery("select k, v from mv order by v").noLeakCheck().returns("""
                     k\tv
+                    A\t8.0
                     A\t9.0
-                    A\tnull
                     """);
+            assertQuery("select count() c from mv where v is null").noRandomAccess().expectSize().noLeakCheck().returns("c\n0\n");
         });
     }
 
     @Test
     public void testKeepTopNIntegerNullSortsLastExpiredFirst() throws Exception {
-        // Type-dependent NULL placement under KEEP <N> HIGHEST. RowExpiryUtil's javadoc: QuestDB has no NULLS
-        // LAST and where a NULL sorts is TYPE-DEPENDENT -- an INTEGER NULL (a MIN sentinel) sorts LAST under
-        // DESC, so it takes a TRAILING rank and is EXPIRED first (unlike a DOUBLE NaN which sorts FIRST and is
-        // kept -- see testKeepTopNNullsSortFirstWithinN). N=2 over an INT column with one NULL: 9=rank1,
-        // 8=rank2, 7=rank3, NULL=rank4(last). Kept = {9, 8}; the NULL and 7 expire. Pinned with explicit rows.
+        // NULL placement under KEEP <N> HIGHEST. QuestDB has no NULLS LAST, and an INTEGER NULL (a MIN
+        // sentinel) sorts LAST under DESC, so it takes a TRAILING rank and is EXPIRED first, as a DOUBLE NULL
+        // does (see testKeepTopNFloatingPointNullSortsLastExpiredFirst). N=2 over an INT column with one NULL:
+        // 9=rank1, 8=rank2, 7=rank3, NULL=rank4(last). Kept = {9, 8}; the NULL and 7 expire. Pinned with
+        // explicit rows.
         assertMemoryLeak(() -> {
             execute("create table base (k symbol, n int, ts timestamp) timestamp(ts) partition by day wal");
             execute("""
@@ -457,14 +458,14 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                     A\t8
                     A\t9
                     """);
-            // The NULL row is NOT visible -- integer NULL expired first under KEEP N (opposite of DOUBLE).
+            // The NULL row is NOT visible -- integer NULL expired first under KEEP N (as is a DOUBLE NULL).
             assertQuery("select count() c from mv where n is null").noRandomAccess().expectSize().noLeakCheck().returns("c\n0\n");
         });
     }
 
     @Test
     public void testKeepTopNTimestampNullSortsLastExpiredFirst() throws Exception {
-        // Same type-dependent NULL placement for a TIMESTAMP value column: a TIMESTAMP NULL (also a MIN
+        // Same NULL placement for a TIMESTAMP value column: a TIMESTAMP NULL (also a MIN
         // sentinel) sorts LAST under DESC and is EXPIRED first under KEEP <N> HIGHEST. N=2 over a TIMESTAMP
         // column 'w' with one NULL: the two largest non-null w survive, the NULL expires. Pinned explicitly.
         assertMemoryLeak(() -> {

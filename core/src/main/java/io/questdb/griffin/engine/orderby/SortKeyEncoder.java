@@ -672,12 +672,11 @@ public class SortKeyEncoder implements QuietCloseable {
         }
     }
 
+    // Natural (compareUnsigned-comparable) key word. NaN and both infinities are NULL in QuestDB: they share one
+    // key, below every finite value. DESC is the bitwise complement, so the two directions mirror each other.
     private static long doubleKey(double value, boolean desc) {
-        final long bits = Double.doubleToLongBits(value);
-        if (desc) {
-            return bits >= 0 ? bits ^ Long.MAX_VALUE : bits;
-        }
-        return bits >= 0 ? bits ^ Long.MIN_VALUE : ~bits;
+        final long bits = Double.doubleToRawLongBits(value);
+        return unsignedKey(Numbers.isNull(value) ? 0 : bits ^ (bits >> 63 | Long.MIN_VALUE), desc);
     }
 
     private static void encodeBoolean(long addr, boolean value, boolean desc) {
@@ -695,23 +694,11 @@ public class SortKeyEncoder implements QuietCloseable {
     }
 
     private static void encodeDouble(long addr, double value, boolean desc) {
-        long bits = Double.doubleToLongBits(value);
-        if (desc) {
-            bits = bits >= 0 ? bits ^ Long.MAX_VALUE : bits;
-        } else {
-            bits = bits >= 0 ? bits ^ Long.MIN_VALUE : ~bits;
-        }
-        Unsafe.putLong(addr, Long.reverseBytes(bits));
+        Unsafe.putLong(addr, Long.reverseBytes(doubleKey(value, desc)));
     }
 
     private static void encodeFloat(long addr, float value, boolean desc) {
-        int bits = Float.floatToIntBits(value);
-        if (desc) {
-            bits = bits >= 0 ? bits ^ Integer.MAX_VALUE : bits;
-        } else {
-            bits = bits >= 0 ? bits ^ Integer.MIN_VALUE : ~bits;
-        }
-        Unsafe.putInt(addr, Integer.reverseBytes(bits));
+        Unsafe.putInt(addr, Integer.reverseBytes(floatKeyBits(value, desc)));
     }
 
     private static void encodeInt(long addr, int value, boolean desc) {
@@ -784,13 +771,14 @@ public class SortKeyEncoder implements QuietCloseable {
     }
 
     private static long floatKey(float value, boolean desc) {
-        int bits = Float.floatToIntBits(value);
-        if (desc) {
-            bits = bits >= 0 ? bits ^ Integer.MAX_VALUE : bits;
-        } else {
-            bits = bits >= 0 ? bits ^ Integer.MIN_VALUE : ~bits;
-        }
-        return Integer.toUnsignedLong(bits) << 32;
+        return Integer.toUnsignedLong(floatKeyBits(value, desc)) << 32;
+    }
+
+    // The FLOAT counterpart of doubleKey().
+    private static int floatKeyBits(float value, boolean desc) {
+        final int bits = Float.floatToRawIntBits(value);
+        final int key = Numbers.isNull(value) ? 0 : bits ^ (bits >> 31 | Integer.MIN_VALUE);
+        return desc ? ~key : key;
     }
 
     private static StaticSymbolTable getStaticSymbolTable(SymbolTable symbolTable) {
@@ -1192,28 +1180,13 @@ public class SortKeyEncoder implements QuietCloseable {
             case ColumnType.DECIMAL32 ->
                     Integer.toUnsignedLong(record.getDecimal32(colIdx) ^ (desc ? 0x7FFFFFFF : 0x80000000));
             case ColumnType.IPv4 -> Integer.toUnsignedLong(desc ? ~record.getIPv4(colIdx) : record.getIPv4(colIdx));
-            case ColumnType.FLOAT -> {
-                int bits = Float.floatToIntBits(record.getFloat(colIdx));
-                if (desc) {
-                    bits = bits >= 0 ? bits ^ Integer.MAX_VALUE : bits;
-                } else {
-                    bits = bits >= 0 ? bits ^ Integer.MIN_VALUE : ~bits;
-                }
-                yield Integer.toUnsignedLong(bits);
-            }
+            case ColumnType.FLOAT -> Integer.toUnsignedLong(floatKeyBits(record.getFloat(colIdx), desc));
             case ColumnType.LONG -> record.getLong(colIdx) ^ (desc ? Long.MAX_VALUE : Long.MIN_VALUE);
             case ColumnType.GEOLONG -> record.getGeoLong(colIdx) ^ (desc ? Long.MAX_VALUE : Long.MIN_VALUE);
             case ColumnType.TIMESTAMP -> record.getTimestamp(colIdx) ^ (desc ? Long.MAX_VALUE : Long.MIN_VALUE);
             case ColumnType.DATE -> record.getDate(colIdx) ^ (desc ? Long.MAX_VALUE : Long.MIN_VALUE);
             case ColumnType.DECIMAL64 -> record.getDecimal64(colIdx) ^ (desc ? Long.MAX_VALUE : Long.MIN_VALUE);
-            case ColumnType.DOUBLE -> {
-                long bits = Double.doubleToLongBits(record.getDouble(colIdx));
-                if (desc) {
-                    yield bits >= 0 ? bits ^ Long.MAX_VALUE : bits;
-                } else {
-                    yield bits >= 0 ? bits ^ Long.MIN_VALUE : ~bits;
-                }
-            }
+            case ColumnType.DOUBLE -> doubleKey(record.getDouble(colIdx), desc);
             default -> throw new AssertionError("unexpected FIXED_8 type: " + ColumnType.nameOf(colType));
         } << shift;
         Unsafe.putLong(destAddr, key);

@@ -7305,12 +7305,12 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("""
                         d
-                        null
                         5.0
                         4.0
                         3.0
                         2.0
                         1.0
+                        null
                         """);
     }
 
@@ -7333,12 +7333,12 @@ public class SqlCompilerImplTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("""
                         f
-                        null
                         5.0
                         4.0
                         3.0
                         2.0
                         1.0
+                        null
                         """);
     }
 
