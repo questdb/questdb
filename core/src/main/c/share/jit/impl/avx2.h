@@ -54,9 +54,8 @@ namespace questdb::avx2 {
         Gp r = c.new_gp32();
         Vec l = get_low(c, x);
         Vec h = get_high(c, x);
-        c.packsswb(l, h); // 16-bit words to bytes
-        c.pmovmskb(r, l);
-        c.and_(r, 0xffff);
+        c.vpacksswb(h, l, h); // 16-bit words to bytes
+        c.vpmovmskb(r, h);
         return r.as<Gp>();
     }
 

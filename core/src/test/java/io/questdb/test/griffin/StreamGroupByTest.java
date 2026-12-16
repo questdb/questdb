@@ -25,6 +25,7 @@ package io.questdb.test.griffin;
 
 import com.sun.management.ThreadMXBean;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
@@ -77,6 +78,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.millitime.Dates;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -4043,6 +4045,57 @@ public class StreamGroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFrameValuesStartAtInitialCapacity() throws Exception {
+        // A parallel SAMPLE BY reduces each frame into a value list with 64 longs (512 bytes) of initial capacity,
+        // closed until the frame needs it and closed again by releaseResults() once the frame is emitted. The reduce
+        // grows it through ensureCapacity() one bucket at a time, so the list starts at 512 bytes and doubles from
+        // there: a frame of G buckets of 8 * stride bytes takes 1 + max(0, ceil(log2(8 * stride * G / 512))) realloc()
+        // calls. Each of the 32 HOUR partitions of 1_000 rows is one frame, so a SAMPLE BY makes
+        // 32 * max(0, ceil(log2(8 * stride * G / 512))) calls more than SAMPLE BY 1h, whose one bucket per frame takes
+        // one call either way. G = 8, 30, 60 and 240 buckets for 450s, 2m, 1m and 15s:
+        // - count(), stride 2 (count, bucket): 128, 480, 960 and 3_840 bytes, 0, 0, 1 and 3 doublings past 512;
+        // - count(), sum(v), stride 3 (count, sum, bucket): 192, 720, 1_440 and 5_760 bytes, 0, 1, 2 and 4 doublings.
+        Assume.assumeTrue(parallel && workers == 0);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10_000);
+        run((engine, compiler, context) -> {
+            engine.execute("CREATE TABLE sb AS (SELECT timestamp_sequence(0, 3_600_000) ts, x v FROM long_sequence(32_000)) "
+                    + "TIMESTAMP(ts) PARTITION BY HOUR", context);
+            final String[] units = {"1h", "450s", "2m", "1m", "15s"};
+            final int[] bucketsPerFrame = {1, 8, 30, 60, 240};
+            assertFrameValueReallocs(compiler, context, "count()", 16, units, bucketsPerFrame, new long[]{0, 0, 0, 32, 96});
+            assertFrameValueReallocs(compiler, context, "count(), sum(v)", 24, units, bucketsPerFrame, new long[]{0, 0, 32, 64, 128});
+
+            // One frame of 10_000 one-row buckets. At bucket 4_096 the reduce predicts the frame's total, 10_000
+            // buckets, and reserves the rest of it with one ensureCapacity() call, which grows the list by the
+            // request beyond its free bytes. The 4_096 buckets of 24 bytes (98_304 bytes) then sit in a list of
+            // 512 * 2^8 = 131_072 bytes, so the reservation takes 131_072 + (10_000 - 4_096) * 24 = 272_768 bytes
+            // = 34_096 longs, 32_768 bytes more than the 240_000 bytes of the buckets. A list grown from a single
+            // bucket would hold exactly 98_304 bytes at that point, and reserve 240_000 bytes.
+            engine.execute("CREATE TABLE burst AS (SELECT timestamp_sequence(0, 1_000_000) ts, x v FROM long_sequence(10_000)) "
+                    + "TIMESTAMP(ts) PARTITION BY DAY", context);
+            try (RecordCursorFactory factory = compiler.compile("SELECT ts, count(), sum(v) FROM burst SAMPLE BY 1s", context).getRecordCursorFactory();
+                 RecordCursor cursor = factory.getCursor(context)) {
+                Assert.assertTrue(cursor.hasNext());
+                final DirectLongList values = ((AsyncStreamGroupByRecordCursorFactory) getGroupBy(factory)).getAtom().getResultValues(0);
+                Assert.assertEquals(30_000, values.size());
+                Assert.assertEquals(34_096, values.getCapacity());
+                final Record record = cursor.getRecord();
+                long rows = 0;
+                long count = 0;
+                long sum = 0;
+                do {
+                    rows++;
+                    count += record.getLong(1);
+                    sum += record.getLong(2);
+                } while (cursor.hasNext());
+                Assert.assertEquals(10_000, rows);
+                Assert.assertEquals(10_000, count);
+                Assert.assertEquals(10_000L * 10_001 / 2, sum);
+            }
+        });
+    }
+
+    @Test
     public void testDispatchWindowRefillsWhileFramesAreCollectable() throws Exception {
         Assume.assumeTrue(parallel && workers > 0);
         final int queueCapacity = 8;
@@ -4683,6 +4736,55 @@ public class StreamGroupByTest extends AbstractCairoTest {
 
     private void assertStream(RecordCursorFactory factory, boolean expected) {
         assertStream(factory, expected, parallel);
+    }
+
+    // Runs SAMPLE BY queries of the aggregates over table sb, one per unit, twice each, and asserts how many more
+    // realloc() calls each run makes than the same run of the first unit, along with the state size, rows and counts.
+    private static void assertFrameValueReallocs(
+            SqlCompiler compiler,
+            SqlExecutionContext context,
+            String aggregates,
+            int stateBytes,
+            String[] units,
+            int[] bucketsPerFrame,
+            long[] expectedExtraReallocs
+    ) throws Exception {
+        final long[][] reallocs = new long[units.length][2];
+        for (int i = 0; i < units.length; i++) {
+            final String sql = "SELECT ts, " + aggregates + " FROM sb SAMPLE BY " + units[i];
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                final ArrayColumnTypes stateTypes = ((AsyncStreamGroupByRecordCursorFactory) getGroupBy(factory)).getAtom().getStateTypes();
+                long bytes = 0;
+                for (int column = 0, n = stateTypes.getColumnCount(); column < n; column++) {
+                    bytes += ColumnType.sizeOf(stateTypes.getColumnType(column));
+                }
+                Assert.assertEquals(sql, stateBytes, bytes);
+                for (int run = 0; run < 2; run++) {
+                    final long reallocCount = Unsafe.getReallocCount();
+                    long rows = 0;
+                    long count = 0;
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        final Record record = cursor.getRecord();
+                        while (cursor.hasNext()) {
+                            rows++;
+                            count += record.getLong(1);
+                        }
+                    }
+                    reallocs[i][run] = Unsafe.getReallocCount() - reallocCount;
+                    Assert.assertEquals(sql, 32L * bucketsPerFrame[i], rows);
+                    Assert.assertEquals(sql, 32_000, count);
+                }
+            }
+        }
+        for (int i = 0; i < units.length; i++) {
+            for (int run = 0; run < 2; run++) {
+                Assert.assertEquals(
+                        aggregates + " SAMPLE BY " + units[i] + ", run " + run + ": realloc() calls minus SAMPLE BY " + units[0] + "'s",
+                        expectedExtraReallocs[i],
+                        reallocs[i][run] - reallocs[0][run]
+                );
+            }
+        }
     }
 
     private void assertStream(RecordCursorFactory factory, boolean expected, boolean expectedParallel) {

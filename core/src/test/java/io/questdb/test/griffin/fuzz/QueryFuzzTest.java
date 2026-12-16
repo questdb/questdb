@@ -1902,6 +1902,17 @@ public class QueryFuzzTest extends AbstractCairoTest {
             LOG.info().$("sharding threshold coin [threshold=").$(shardingThreshold).I$();
         }
 
+        // The page frames of the fuzz tables hold a few dozen rows of about a dozen columns, so the row-id and
+        // column-address lists of a parallel filter never outgrow their default capacities, 256 and 16 longs, and
+        // its result slots never give a grown list back between the passes of a rewound cursor. Capacities of 0 to
+        // 32 longs make the lists grow.
+        final int rowIdListCapacity = rnd.nextInt(33);
+        final int columnListCapacity = rnd.nextInt(33);
+        node1.setProperty(PropertyKey.CAIRO_PAGE_FRAME_ROWID_LIST_CAPACITY, rowIdListCapacity);
+        node1.setProperty(PropertyKey.CAIRO_PAGE_FRAME_COLUMN_LIST_CAPACITY, columnListCapacity);
+        LOG.info().$("page frame list capacity coin [rowIdListCapacity=").$(rowIdListCapacity)
+                .$(", columnListCapacity=").$(columnListCapacity).I$();
+
         if (config.getPageFrameMaxRows() > 0) {
             node1.setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 1);
             node1.setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, config.getPageFrameMaxRows());

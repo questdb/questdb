@@ -82,6 +82,7 @@ import io.questdb.griffin.engine.RecordComparator;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.griffin.engine.functions.bool.BooleanFilterReorderer;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
 import io.questdb.griffin.engine.functions.cast.CastByteToCharFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastByteToDecimalFunctionFactory;
@@ -839,7 +840,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     ) throws SqlException {
         final Function filter = functionParser.parseFunction(expr, metadata, executionContext);
         if (isBoolean(filter.getType())) {
-            return filter;
+            return BooleanFilterReorderer.reorder(filter);
         }
         // a scalar boolean sub-query used directly as a predicate evaluates once per execution
         final Function coerced = BooleanSubQueryFunction.maybeWrap(filter, expr.position);
@@ -3196,6 +3197,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * {@code metadata} must describe the same columns the caller compiled its own copy of
      * {@code filter} against, so every clone resolves a column reference the same way and the rows
      * a query returns cannot depend on which worker reduced a given page frame.
+     * <p>
+     * The caller compiles {@code filter} with {@link #compileBooleanFilter} too: the owner hands its
+     * per-execution state to each copy through {@link Function#offerStateTo}, which pairs functions by
+     * their position in the tree, and {@link #compileBooleanFilter} reorders AND and OR chains.
      */
     @Nullable ObjList<Function> compileWorkerFiltersConditionally(
             SqlExecutionContext executionContext,

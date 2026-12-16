@@ -3178,6 +3178,94 @@ public class CompiledFilterTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testShortAndCharAvx2ToBits16() throws Exception {
+        assertMemoryLeak(() -> {
+            // Exercise 16-bit AVX2 filter mask extraction (to_bits16) across SHORT and CHAR
+            // columns, crossing multiple 16-element AVX2 vector boundaries and scalar tails,
+            // for both row-collecting and count-only queries.
+            execute(
+                    """
+                            CREATE TABLE t (
+                                id INT,
+                                s SHORT,
+                                c CHAR,
+                                ts TIMESTAMP
+                            ) TIMESTAMP(ts)
+                            """
+            );
+            execute(
+                    """
+                            INSERT INTO t
+                            SELECT
+                                x::INT AS id,
+                                CASE
+                                    WHEN x = 1 THEN -32768::SHORT
+                                    WHEN x = 2 THEN 32767::SHORT
+                                    WHEN x = 16 THEN 0::SHORT
+                                    WHEN x = 17 THEN -1::SHORT
+                                    WHEN x = 32 THEN 1::SHORT
+                                    WHEN x = 33 THEN 100::SHORT
+                                    ELSE ((x % 11) - 5)::SHORT
+                                END AS s,
+                                CASE
+                                    WHEN x = 1 THEN ''::CHAR
+                                    WHEN x = 16 THEN 'A'::CHAR
+                                    WHEN x = 17 THEN 'Z'::CHAR
+                                    WHEN x = 32 THEN 'a'::CHAR
+                                    WHEN x = 33 THEN 'z'::CHAR
+                                    ELSE (65 + (x::INT % 26))::CHAR
+                                END AS c,
+                                timestamp_sequence(0, 1_000_000) AS ts
+                            FROM long_sequence(75)
+                            """
+            );
+
+            final String[] queries = {
+                    "SELECT id, s FROM t WHERE s = 100",
+                    "SELECT count() FROM t WHERE s = 100",
+                    "SELECT id, s FROM t WHERE s = -32768 OR s = 32767",
+                    "SELECT count() FROM t WHERE s = -32768 OR s = 32767",
+                    "SELECT id, s FROM t WHERE s < 0",
+                    "SELECT count() FROM t WHERE s < 0",
+                    "SELECT id, s FROM t WHERE s >= 0 AND s <= 2",
+                    "SELECT count() FROM t WHERE s >= 0 AND s <= 2",
+                    "SELECT id, s FROM t WHERE s != 0",
+                    "SELECT id, c FROM t WHERE c = 'A'",
+                    "SELECT count() FROM t WHERE c = 'A'",
+                    "SELECT id, c FROM t WHERE c > 'M'",
+                    "SELECT count() FROM t WHERE c > 'M'",
+                    "SELECT id, c FROM t WHERE c = 'Z'",
+                    "SELECT id, c FROM t WHERE c <= 'D'",
+                    "SELECT count() FROM t WHERE c != 'A'"
+            };
+
+            for (String query : queries) {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                final String expected;
+                try (RecordCursorFactory factory = select(query);
+                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                    expected = sink.toString();
+                }
+
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                if (query.startsWith("SELECT count()")) {
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns(expected);
+                } else {
+                    assertQuery(query)
+                            .noLeakCheck()
+                            .returns(expected);
+                }
+                assertSqlRunWithJit(query);
+            }
+        });
+    }
+
     private void testSelectSingleColumnFilterWithColTops(int jitMode, boolean preTouch) throws Exception {
         // The column order is important here, since we want
         // query and table column indexes to be different.

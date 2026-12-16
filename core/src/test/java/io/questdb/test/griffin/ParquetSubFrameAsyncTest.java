@@ -28,6 +28,7 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -181,6 +182,58 @@ public class ParquetSubFrameAsyncTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRewoundScansOverLargeParquetRowGroupsMatchNative() throws Exception {
+        // A CROSS JOIN reads its right side once per left row, so each pass after the first reduces into the result
+        // slots whose grown lists the tail collects of the previous pass closed. Every pass of both executions of one
+        // factory returns the rows that the same query returned over the native partition.
+        assertMemoryLeak(() -> TestUtils.execute(
+                new WorkerPool(() -> 4),
+                (engine, compiler, sqlExecutionContext) -> {
+                    sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+                    engine.execute("CREATE TABLE trades (sym SYMBOL, price DOUBLE, ts TIMESTAMP) timestamp(ts) PARTITION BY DAY", sqlExecutionContext);
+                    // 20_000 rows in 2024-01-01 => 20 parquet row groups of 1000, each above page.frame.max.rows
+                    engine.execute(
+                            "INSERT INTO trades SELECT rnd_symbol('a','b','c'), rnd_double(), timestamp_sequence('2024-01-01', 1000) FROM long_sequence(20_000)",
+                            sqlExecutionContext
+                    );
+                    // a sentinel in a second partition keeps 2024-01-01 non-active so it can be converted
+                    engine.execute("INSERT INTO trades VALUES ('z', -1.0, '2024-01-02T00:00:00.000000Z')", sqlExecutionContext);
+                    engine.execute("CREATE TABLE prices (sym SYMBOL, price DOUBLE, ts TIMESTAMP) timestamp(ts) PARTITION BY DAY", sqlExecutionContext);
+                    engine.execute(
+                            "INSERT INTO prices SELECT rnd_symbol('a','b','c'), rnd_double(), timestamp_sequence('2024-01-01', 500_000) FROM long_sequence(60)",
+                            sqlExecutionContext
+                    );
+
+                    // A row group's 1_000 rows outgrow the 256-long row-id list: the filter keeps about half of them,
+                    // the window join a value per row.
+                    final String filter = "SELECT * FROM (SELECT x FROM long_sequence(3)) a CROSS JOIN "
+                            + "(SELECT sym, price, ts FROM trades WHERE ts IN '2024-01-01' AND price > 0.5) b";
+                    final String windowJoin = "SELECT * FROM (SELECT x FROM long_sequence(3)) a CROSS JOIN "
+                            + "(SELECT t.sym, t.ts, sum(p.price) wp FROM trades t "
+                            + "WINDOW JOIN prices p ON (t.sym = p.sym) RANGE BETWEEN 1 second preceding AND 1 second following) b";
+                    assertPlanContains(compiler, sqlExecutionContext, filter, "Async Filter");
+                    assertPlanContains(compiler, sqlExecutionContext, filter, "Cross Join");
+                    assertPlanContains(compiler, sqlExecutionContext, windowJoin, "Async Window Fast Join");
+                    assertPlanContains(compiler, sqlExecutionContext, windowJoin, "Cross Join");
+
+                    final StringSink filterOracle = new StringSink();
+                    final StringSink windowJoinOracle = new StringSink();
+                    TestUtils.printSql(compiler, sqlExecutionContext, filter, filterOracle);
+                    TestUtils.printSql(compiler, sqlExecutionContext, windowJoin, windowJoinOracle);
+
+                    engine.execute("ALTER TABLE trades CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'", sqlExecutionContext);
+
+                    Assert.assertTrue("expected non-empty result", filterOracle.length() > 0);
+                    Assert.assertTrue("expected non-empty result", windowJoinOracle.length() > 0);
+                    assertExecutionsMatch(compiler, sqlExecutionContext, filter, filterOracle);
+                    assertExecutionsMatch(compiler, sqlExecutionContext, windowJoin, windowJoinOracle);
+                },
+                configuration,
+                LOG
+        ));
+    }
+
+    @Test
     public void testStreamGroupByDecodesOnce() throws Exception {
         assertMemoryLeak(() -> TestUtils.execute(
                 new WorkerPool(() -> 4),
@@ -268,6 +321,19 @@ public class ParquetSubFrameAsyncTest extends AbstractCairoTest {
                 configuration,
                 LOG
         );
+    }
+
+    // Executes the query twice through one factory, each time with the oracle's rows.
+    private static void assertExecutionsMatch(SqlCompiler compiler, SqlExecutionContext ctx, String sql, StringSink oracle) throws SqlException {
+        final StringSink actual = new StringSink();
+        try (RecordCursorFactory factory = compiler.compile(sql, ctx).getRecordCursorFactory()) {
+            for (int execution = 0; execution < 2; execution++) {
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual, true, false);
+                }
+                TestUtils.assertEquals(oracle, actual);
+            }
+        }
     }
 
     private static void assertPlanContains(SqlCompiler compiler, SqlExecutionContext ctx, String sql, String fragment) throws Exception {

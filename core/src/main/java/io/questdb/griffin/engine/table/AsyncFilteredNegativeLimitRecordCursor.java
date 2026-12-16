@@ -64,10 +64,10 @@ import org.jetbrains.annotations.NotNull;
  */
 class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCursorFactory.RecordFreer, RecordCursor {
     private static final Log LOG = LogFactory.getLog(AsyncFilteredNegativeLimitRecordCursor.class);
-    private final int dispatchLimit;
     // Used for random access: we may have to deserialize Parquet page frame.
     private final PageFrameMemoryPool frameMemoryPool;
     private final boolean hasDescendingOrder;
+    private final AsyncFilterLimitBatcher limitBatcher;
     private final PageFrameMemoryRecord record;
     private int frameIndex;
     private int frameLimit;
@@ -83,6 +83,8 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
     private DirectLongList rows;
 
     public AsyncFilteredNegativeLimitRecordCursor(@NotNull CairoConfiguration configuration, int scanDirection) {
+        // Ahead of the natives below, so that a failure here leaves nothing to free.
+        this.limitBatcher = new AsyncFilterLimitBatcher(configuration.getSqlParallelFilterDispatchLimit());
         // close() only frees these once isOpen (set in of()), so a ctor failure must free the
         // already-allocated natives here; build them into locals so the catch can release them.
         PageFrameMemoryRecord record = null;
@@ -98,7 +100,6 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         this.record = record;
         this.hasDescendingOrder = scanDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
         this.frameMemoryPool = frameMemoryPool;
-        this.dispatchLimit = configuration.getSqlParallelFilterDispatchLimit();
     }
 
     @Override
@@ -214,7 +215,10 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         boolean allFramesActive = true;
         try {
             do {
-                final long cursor = frameSequence.next(dispatchLimit, false);
+                final long cursor = frameSequence.next(
+                        limitBatcher.nextDispatchLimit(frameSequence, rowCount, Math.max(0L, rowLimit - rowCount)),
+                        false
+                );
                 if (cursor > -1) {
                     PageFrameReduceTask task = frameSequence.getTask(cursor);
                     LOG.debug()
@@ -286,6 +290,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AsyncFilteredRecordCurso
         this.frameSequence = frameSequence;
         this.frameIndex = -1;
         this.frameLimit = -1;
+        limitBatcher.clear();
         this.rowLimit = rowLimit;
         this.rows = negativeLimitRows;
         this.rowIndex = negativeLimitRows.getCapacity();

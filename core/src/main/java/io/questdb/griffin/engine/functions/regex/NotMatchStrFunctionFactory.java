@@ -31,7 +31,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.std.Chars;
@@ -74,13 +74,14 @@ public class NotMatchStrFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class NoMatchStrFunction extends BooleanFunction implements UnaryFunction {
+    private static class NoMatchStrFunction extends NegatableBooleanFunction implements UnaryFunction {
         private final Function arg;
         private final Matcher matcher;
 
         public NoMatchStrFunction(Function arg, Matcher matcher) {
             this.arg = arg;
             this.matcher = matcher;
+            this.negated = true;
         }
 
         @Override
@@ -92,6 +93,11 @@ public class NotMatchStrFunctionFactory implements FunctionFactory {
         public boolean getBool(Record rec) {
             CharSequence cs = getArg().getStrA(rec);
             return cs == null || !matcher.reset(cs).find();
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_REGEX, UnaryFunction.super.getComplexity());
         }
 
         @Override

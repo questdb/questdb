@@ -24,15 +24,18 @@
 
 package io.questdb.test.std;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
+import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -200,6 +203,214 @@ public class DirectLongListTest {
     }
 
     @Test
+    public void testEnsureCapacityGrowsLikeAdd() throws Exception {
+        assertMemoryLeak(() -> {
+            // One long at a time, a closed list starts at its initial capacity and doubles from there, as add()
+            // grows it: 1_000 longs from 256 take 256, 512 and 1_024 longs, three realloc() calls.
+            assertOneLongAtATimeGrowth(256, 1_000, 3, 1_024);
+            // Without an initial capacity there is no floor: 1, 2, 4, .., 1_024 longs, eleven calls.
+            assertOneLongAtATimeGrowth(0, 1_000, 11, 1_024);
+
+            // A parallel SAMPLE BY frame's values: 64 longs of initial capacity, a 2-long bucket at a time, placed
+            // by setPos(). 100 buckets need 200 longs: 64, 128 and 256 longs, three calls, where growing from one
+            // bucket would take eight (2, 4, .., 256).
+            try (DirectLongList list = new DirectLongList(64, MemoryTag.NATIVE_LONG_LIST, true)) {
+                final long reallocCount = Unsafe.getReallocCount();
+                for (long bucket = 0; bucket < 100; bucket++) {
+                    list.ensureCapacity(2);
+                    final long valueAddress = list.getAddress() + bucket * 2 * Long.BYTES;
+                    Unsafe.putLong(valueAddress, bucket);
+                    Unsafe.putLong(valueAddress + Long.BYTES, -bucket);
+                    list.setPos((bucket + 1) * 2);
+                }
+                Assert.assertEquals(3, Unsafe.getReallocCount() - reallocCount);
+                Assert.assertEquals(256, list.getCapacity());
+                Assert.assertEquals(200, list.size());
+                for (long bucket = 0; bucket < 100; bucket++) {
+                    Assert.assertEquals(bucket, list.get(2 * bucket));
+                    Assert.assertEquals(-bucket, list.get(2 * bucket + 1));
+                }
+            }
+
+            // A window join's result slot: 256 longs of initial capacity, a 2-long value at a time at the append
+            // address. 1_000 values need 2_000 longs: 256, 512, 1_024 and 2_048 longs, four calls, where growing
+            // from one value would take eleven (2, 4, .., 2_048).
+            try (DirectLongList list = new DirectLongList(256, MemoryTag.NATIVE_LONG_LIST, true)) {
+                final long reallocCount = Unsafe.getReallocCount();
+                for (long value = 0; value < 1_000; value++) {
+                    list.ensureCapacity(2);
+                    Unsafe.putLong(list.getAppendAddress(), value);
+                    Unsafe.putLong(list.getAppendAddress() + Long.BYTES, value * value);
+                    list.skip(2);
+                }
+                Assert.assertEquals(4, Unsafe.getReallocCount() - reallocCount);
+                Assert.assertEquals(2_048, list.getCapacity());
+                Assert.assertEquals(2_000, list.size());
+                for (long value = 0; value < 1_000; value++) {
+                    Assert.assertEquals(value, list.get(2 * value));
+                    Assert.assertEquals(value * value, list.get(2 * value + 1));
+                }
+            }
+
+            // Only a closed list takes the initial capacity: an open list below it doubles from its own capacity.
+            try (DirectLongList list = new DirectLongList(256, MemoryTag.NATIVE_LONG_LIST, true)) {
+                list.setCapacityDiscard(2);
+                list.set(0, 11);
+                list.set(1, 22);
+                list.skip(2);
+                list.ensureCapacity(1);
+                Assert.assertEquals(4, list.getCapacity());
+                list.set(2, 33);
+                list.skip(1);
+                // A request above the doubling grows the capacity by the request: 4 + 10 longs.
+                list.ensureCapacity(10);
+                Assert.assertEquals(14, list.getCapacity());
+                Assert.assertEquals(3, list.size());
+                Assert.assertEquals("[11, 22, 33]", list.toString());
+            }
+        });
+    }
+
+    @Test
+    public void testEnsureCapacityOnClosedList() throws Exception {
+        // A closed list grows to the larger of its initial capacity and the request in one realloc() call, as add()
+        // grows it; a request for zero longs or fewer, LONG NULL included, allocates nothing. The initial capacities
+        // cover no floor (0), tiny lists, a parallel SAMPLE BY frame's values (64 longs), the row-id list default
+        // (256 longs) and the encoded sort's entry buffer (16_384 longs).
+        assertMemoryLeak(() -> {
+            for (long initialCapacity : new long[]{0, 1, 4, 64, 256, 16_384}) {
+                final LongList requests = new LongList();
+                for (long required : new long[]{Numbers.LONG_NULL, -1, 0, 1, initialCapacity - 1, initialCapacity, initialCapacity + 1, 4 * initialCapacity + 3}) {
+                    if (requests.indexOf(required) < 0) {
+                        requests.add(required);
+                    }
+                }
+                for (int i = 0, n = requests.size(); i < n; i++) {
+                    final long required = requests.getQuick(i);
+                    final String description = "initialCapacity=" + initialCapacity + ", required=" + required;
+                    final long expectedCapacity = required > 0 ? Math.max(initialCapacity, required) : 0;
+                    try (DirectLongList list = new DirectLongList(initialCapacity, MemoryTag.NATIVE_LONG_LIST, true)) {
+                        final long memUsed = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_LONG_LIST);
+                        final long reallocCount = Unsafe.getReallocCount();
+                        final long mallocCount = Unsafe.getMallocCount();
+                        final long freeCount = Unsafe.getFreeCount();
+                        list.ensureCapacity(required);
+                        Assert.assertEquals(description, required > 0 ? 1 : 0, Unsafe.getReallocCount() - reallocCount);
+                        Assert.assertEquals(description, 0, Unsafe.getMallocCount() - mallocCount);
+                        Assert.assertEquals(description, 0, Unsafe.getFreeCount() - freeCount);
+                        Assert.assertEquals(description, expectedCapacity, list.getCapacity());
+                        Assert.assertEquals(description, 0, list.size());
+                        Assert.assertEquals(description, expectedCapacity * Long.BYTES, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_LONG_LIST) - memUsed);
+                        if (required <= 0) {
+                            Assert.assertEquals(description, 0, list.getAddress());
+                            continue;
+                        }
+                        Assert.assertNotEquals(description, 0, list.getAddress());
+                        // The requested longs fit at the append address.
+                        final long appendAddress = list.getAppendAddress();
+                        for (long j = 0; j < required; j++) {
+                            Unsafe.putLong(appendAddress + j * Long.BYTES, 3 * j + 1);
+                        }
+                        list.skip(required);
+                        Assert.assertEquals(description, required, list.size());
+                        for (long j = 0; j < required; j++) {
+                            Assert.assertEquals(description, 3 * j + 1, list.get(j));
+                        }
+                        final long freeCountBeforeClose = Unsafe.getFreeCount();
+                        list.close();
+                        Assert.assertEquals(description, 1, Unsafe.getFreeCount() - freeCountBeforeClose);
+                        Assert.assertEquals(description, memUsed, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_LONG_LIST));
+                        // A list that close() emptied starts at its initial capacity again.
+                        list.ensureCapacity(required);
+                        Assert.assertEquals(description, expectedCapacity, list.getCapacity());
+                        Assert.assertEquals(description, 0, list.size());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testEnsureCapacityOnClosedListMemoryLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            // A per-query limit below the initial capacity fails the first growth of a closed list, even for a
+            // request that the limit admits: the failure names the initial capacity, 256 longs = 2_048 bytes, and
+            // leaves the list closed and the tracker empty.
+            try (
+                    LimitedMemoryTracker tracker = new LimitedMemoryTracker(1_024);
+                    DirectLongList list = new DirectLongList(256, MemoryTag.NATIVE_LONG_LIST, true)
+            ) {
+                list.setMemoryTracker(tracker);
+                final long reallocCount = Unsafe.getReallocCount();
+                final long freeCount = Unsafe.getFreeCount();
+                try {
+                    list.ensureCapacity(4);
+                    Assert.fail("expected the per-query limit to fail the initial capacity");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    TestUtils.assertContains(e.getFlyweightMessage(), "size=2048");
+                }
+                Assert.assertEquals(0, list.getAddress());
+                Assert.assertEquals(0, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+                Assert.assertEquals(0, tracker.getUsed());
+                Assert.assertEquals(0, Unsafe.getReallocCount() - reallocCount);
+                list.close();
+                Assert.assertEquals(0, Unsafe.getFreeCount() - freeCount);
+
+                // Once the limit admits the initial capacity the list takes it. A doubling past the limit then
+                // fails on its 2_048 added bytes and keeps the block with its values.
+                tracker.setLimit(2_048);
+                list.ensureCapacity(4);
+                Assert.assertEquals(256, list.getCapacity());
+                Assert.assertEquals(2_048, tracker.getUsed());
+                for (int i = 0; i < 256; i++) {
+                    list.add(i);
+                }
+                try {
+                    list.ensureCapacity(1);
+                    Assert.fail("expected the per-query limit to fail the doubling");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                    TestUtils.assertContains(e.getFlyweightMessage(), "size=2048");
+                }
+                Assert.assertEquals(256, list.getCapacity());
+                Assert.assertEquals(256, list.size());
+                for (int i = 0; i < 256; i++) {
+                    Assert.assertEquals(i, list.get(i));
+                }
+                Assert.assertEquals(2_048, tracker.getUsed());
+                list.close();
+                Assert.assertEquals(0, tracker.getUsed());
+            }
+
+            // The global RSS limit fails a list without a tracker the same way: 131_072 longs = 1 MiB of initial
+            // capacity against 512 KiB of headroom.
+            final long rssMemLimit = Unsafe.getRssMemLimit();
+            try (DirectLongList list = new DirectLongList(131_072, MemoryTag.NATIVE_LONG_LIST, true)) {
+                Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 512 * 1024);
+                try {
+                    list.ensureCapacity(4);
+                    Assert.fail("expected the global RSS limit to fail the initial capacity");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "global RSS memory limit exceeded");
+                    TestUtils.assertContains(e.getFlyweightMessage(), "size=1048576");
+                } finally {
+                    Unsafe.setRssMemLimit(rssMemLimit);
+                }
+                Assert.assertEquals(0, list.getAddress());
+                Assert.assertEquals(0, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+                list.ensureCapacity(4);
+                Assert.assertEquals(131_072, list.getCapacity());
+            }
+        });
+    }
+
+    @Test
     public void testResizeMemLeak() {
         // use logger so that static memory allocation happens before our control measurement
         LOG.info().$("testResizeMemLeak").$();
@@ -295,6 +506,165 @@ public class DirectLongListTest {
     }
 
     @Test
+    public void testAddOnClosedList() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    DirectLongList list = new DirectLongList(4, MemoryTag.NATIVE_LONG_LIST, true);
+                    DirectLongList empty = new DirectLongList(4, MemoryTag.NATIVE_LONG_LIST, true)
+            ) {
+                Assert.assertEquals(0, list.getCapacity());
+                Assert.assertEquals(0, list.getAddress());
+
+                // Adding an empty closed list to a closed list is a no-op.
+                list.addAll(empty);
+                Assert.assertEquals(0, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+
+                // Calling add() on a closed list allocates initialCapacity on demand.
+                for (int i = 0; i < 10; i++) {
+                    list.add(i * 7L);
+                }
+                Assert.assertEquals(10, list.size());
+                Assert.assertTrue(list.getCapacity() >= 10);
+                for (int i = 0; i < 10; i++) {
+                    Assert.assertEquals(i * 7L, list.get(i));
+                }
+
+                // Close and add again with initialCapacity == 0.
+                try (DirectLongList zeroInit = new DirectLongList(0, MemoryTag.NATIVE_LONG_LIST, true)) {
+                    zeroInit.add(99L);
+                    Assert.assertEquals(1, zeroInit.size());
+                    Assert.assertEquals(99L, zeroInit.get(0));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testResetCapacityDiscardsAndClears() throws Exception {
+        assertMemoryLeak(() -> {
+            try (DirectLongList list = new DirectLongList(8, MemoryTag.NATIVE_LONG_LIST)) {
+                for (int i = 0; i < 32; i++) {
+                    list.add(i);
+                }
+                Assert.assertEquals(32, list.getCapacity());
+                Assert.assertEquals(32, list.size());
+
+                list.resetCapacity();
+                Assert.assertEquals(8, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+
+                // Resetting again when already at initialCapacity still clears size.
+                list.add(123L);
+                Assert.assertEquals(1, list.size());
+                list.resetCapacity();
+                Assert.assertEquals(8, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+            }
+
+            try (DirectLongList zeroInit = new DirectLongList(0, MemoryTag.NATIVE_LONG_LIST, true)) {
+                zeroInit.setCapacityDiscard(16);
+                Assert.assertEquals(16, zeroInit.getCapacity());
+                zeroInit.resetCapacity();
+                Assert.assertEquals(0, zeroInit.getCapacity());
+                Assert.assertEquals(0, zeroInit.getAddress());
+                Assert.assertEquals(0, zeroInit.size());
+            }
+        });
+    }
+
+    @Test
+    public void testSetCapacityDiscard() throws Exception {
+        assertMemoryLeak(() -> {
+            try (DirectLongList list = new DirectLongList(8, MemoryTag.NATIVE_LONG_LIST, true)) {
+                // Allocate from closed state.
+                list.setCapacityDiscard(16);
+                Assert.assertEquals(16, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+                for (int i = 0; i < 16; i++) {
+                    list.add(i + 1L);
+                }
+                Assert.assertEquals(16, list.size());
+
+                // Same capacity clears size without reallocating.
+                final long addrBefore = list.getAddress();
+                list.setCapacityDiscard(16);
+                Assert.assertEquals(addrBefore, list.getAddress());
+                Assert.assertEquals(16, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+
+                // Grow and shrink discard existing contents and reset size to 0.
+                list.add(42L);
+                list.setCapacityDiscard(64);
+                Assert.assertEquals(64, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+                list.set(63, 777L);
+                Assert.assertEquals(777L, list.get(63));
+
+                list.setCapacityDiscard(4);
+                Assert.assertEquals(4, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+            }
+        });
+    }
+
+    @Test
+    public void testSetCapacityDiscardMemoryTrackerAndOom() throws Exception {
+        assertMemoryLeak(() -> {
+            // Limit fits 16 longs (128 bytes) but NOT 8 + 16 = 24 longs (192 bytes).
+            // setCapacityDiscard frees old memory before allocating new memory, so growing
+            // 8 -> 16 succeeds under a 128-byte limit, while growing 16 -> 32 fails cleanly
+            // leaving address == 0 so close() does not double-free.
+            final long limitBytes = 16 * Long.BYTES;
+            try (
+                    LimitedMemoryTracker tracker = new LimitedMemoryTracker(limitBytes);
+                    DirectLongList list = new DirectLongList(8, MemoryTag.NATIVE_LONG_LIST, true)
+            ) {
+                list.setMemoryTracker(tracker);
+                list.setCapacityDiscard(8);
+                Assert.assertEquals(8 * Long.BYTES, tracker.getUsed());
+
+                // Succeeds because old 64B is freed before new 128B is charged.
+                list.setCapacityDiscard(16);
+                Assert.assertEquals(16 * Long.BYTES, tracker.getUsed());
+                Assert.assertEquals(16, list.getCapacity());
+
+                // Exceeds 128B limit: throws and leaves list cleanly closed.
+                try {
+                    list.setCapacityDiscard(32);
+                    Assert.fail("expected OOM");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isOutOfMemory());
+                }
+                Assert.assertEquals(0, tracker.getUsed());
+                Assert.assertEquals(0, list.getAddress());
+                Assert.assertEquals(0, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+            }
+        });
+    }
+
+    @Test
+    public void testSetCapacityPreservesRawBufferWhenSizeZero() throws Exception {
+        assertMemoryLeak(() -> {
+            // Raw ring-buffer callers (such as HorizonTimestampIterator) write via set()
+            // without advancing pos (size() == 0) and rely on setCapacity() preserving contents.
+            try (DirectLongList list = new DirectLongList(4, MemoryTag.NATIVE_LONG_LIST)) {
+                for (int i = 0; i < 4; i++) {
+                    list.set(i, 100L + i);
+                }
+                Assert.assertEquals(0, list.size());
+                list.setCapacity(8);
+                Assert.assertEquals(8, list.getCapacity());
+                Assert.assertEquals(0, list.size());
+                for (int i = 0; i < 4; i++) {
+                    Assert.assertEquals(100L + i, list.get(i));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSetCapacityOnClosedList() throws Exception {
         assertMemoryLeak(() -> {
             try (DirectLongList list = new DirectLongList(0, MemoryTag.NATIVE_LONG_LIST, true)) {
@@ -357,6 +727,36 @@ public class DirectLongListTest {
             String str2 = list.toString();
 
             Assert.assertEquals(str1.substring(0, str1.length() - 1) + ", .. ]", str2);
+        }
+    }
+
+    // Fills a closed list one long at a time through ensureCapacity(), and another through add(): both must make the
+    // same realloc() calls and reach the same capacity.
+    private static void assertOneLongAtATimeGrowth(long initialCapacity, int count, long expectedReallocCount, long expectedCapacity) {
+        try (
+                DirectLongList ensured = new DirectLongList(initialCapacity, MemoryTag.NATIVE_LONG_LIST, true);
+                DirectLongList added = new DirectLongList(initialCapacity, MemoryTag.NATIVE_LONG_LIST, true)
+        ) {
+            long reallocCount = Unsafe.getReallocCount();
+            for (int i = 0; i < count; i++) {
+                ensured.ensureCapacity(1);
+                Unsafe.putLong(ensured.getAppendAddress(), i);
+                ensured.skip(1);
+            }
+            Assert.assertEquals("ensureCapacity() from " + initialCapacity, expectedReallocCount, Unsafe.getReallocCount() - reallocCount);
+            reallocCount = Unsafe.getReallocCount();
+            for (int i = 0; i < count; i++) {
+                added.add(i);
+            }
+            Assert.assertEquals("add() from " + initialCapacity, expectedReallocCount, Unsafe.getReallocCount() - reallocCount);
+            Assert.assertEquals(expectedCapacity, ensured.getCapacity());
+            Assert.assertEquals(expectedCapacity, added.getCapacity());
+            Assert.assertEquals(count, ensured.size());
+            Assert.assertEquals(count, added.size());
+            for (int i = 0; i < count; i++) {
+                Assert.assertEquals(i, ensured.get(i));
+                Assert.assertEquals(i, added.get(i));
+            }
         }
     }
 

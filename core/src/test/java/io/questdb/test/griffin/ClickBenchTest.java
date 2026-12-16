@@ -458,7 +458,7 @@ public class ClickBenchTest extends AbstractCairoTest {
                                     Async Group By workers: 1
                                       keys: [SearchPhrase]
                                       values: [min(URL),count(*)]
-                                      filter: (URL like %google% and SearchPhrase is not null)
+                                      filter: (SearchPhrase is not null and URL like %google%)
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: hits
@@ -473,7 +473,7 @@ public class ClickBenchTest extends AbstractCairoTest {
                                     Async Group By workers: 1
                                       keys: [SearchPhrase]
                                       values: [min(URL),min(Title),count(*),count_distinct(UserID)]
-                                      filter: (Title like %Google% and not (URL like %.google.%) and SearchPhrase is not null)
+                                      filter: (SearchPhrase is not null and Title like %Google% and not (URL like %.google.%))
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: hits

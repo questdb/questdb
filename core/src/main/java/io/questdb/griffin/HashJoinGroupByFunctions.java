@@ -27,7 +27,6 @@ package io.questdb.griffin;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
@@ -123,9 +122,8 @@ public final class HashJoinGroupByFunctions implements Closeable, SymbolTableSou
                 workerKeyFunctions = workers.getKeyFunctions();
             }
             if (metadata.getPostJoinFilter() != null) {
-                filter = parser.parseFunction(metadata.getPostJoinFilter(), joined, executionContext);
-                if (filter.getType() != ColumnType.BOOLEAN
-                        || !filter.supportsParallelism() || !filter.isStableWithinExecution()) {
+                filter = generator.compileBooleanFilter(metadata.getPostJoinFilter(), joined, executionContext);
+                if (!filter.supportsParallelism() || !filter.isStableWithinExecution()) {
                     throw SqlException.$(0, "unsupported fused hash join post-join filter");
                 }
                 workerFilters = generator.compileWorkerFiltersConditionally(executionContext,

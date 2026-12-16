@@ -3271,7 +3271,7 @@ public class PivotTest extends AbstractSqlParserTest {
                                 Async Group By workers: 1
                                   keys: [country,name,year]
                                   values: [sum(population)]
-                                  filter: (population%2=0 and year in [2000,2010,2020])
+                                  filter: (year in [2000,2010,2020] and population%2=0)
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: cities

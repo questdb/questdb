@@ -37,7 +37,7 @@ import io.questdb.test.griffin.fuzz.expr.FuzzExpr;
 
 /**
  * Single-table {@code SELECT [DISTINCT] expr[, expr]* FROM t [WHERE p]
- * [ORDER BY key[, key]* [ASC|DESC]] [LIMIT N]}. Projection entries are
+ * [ORDER BY key[, key]* [ASC|DESC]] [LIMIT N | LIMIT -N | LIMIT lo, hi]}. Projection entries are
  * typed expressions produced by {@link ExpressionGenerator}. A
  * {@code SELECT *} shape is still emitted occasionally for wildcard
  * coverage. ORDER BY prefers projection aliases when they exist; when
@@ -90,9 +90,21 @@ public final class SimpleClause {
         // safe to compare row-for-row vs. row-count-only.
         boolean hasLimit = rnd.nextBoolean();
         if (hasLimit) {
-            sql.put(" LIMIT ").put(1 + rnd.nextInt(50));
+            appendLimit(sql, rnd);
         }
         return new GeneratedQuery(sql.toString(), !hasLimit);
+    }
+
+    // LIMIT N on half the draws. LIMIT -N takes the last rows, which a filter scans backward for, and
+    // LIMIT lo, hi skips rows before it returns any, which a filter learns only from the outer LIMIT.
+    private static void appendLimit(StringSink sink, Rnd rnd) {
+        final int n = 1 + rnd.nextInt(50);
+        sink.put(" LIMIT ");
+        switch (rnd.nextInt(4)) {
+            case 0 -> sink.put(-n);
+            case 1 -> sink.put(rnd.nextInt(n)).put(", ").put(n);
+            default -> sink.put(n);
+        }
     }
 
     private static void appendOrderBy(

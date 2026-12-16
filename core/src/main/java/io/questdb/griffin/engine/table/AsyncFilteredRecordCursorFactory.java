@@ -237,9 +237,19 @@ public class AsyncFilteredRecordCursorFactory extends AbstractRecordCursorFactor
         return cursor;
     }
 
+    @TestOnly
+    public int getDispatchedTaskCount() {
+        return frameSequence.getDispatchedTaskCount();
+    }
+
     @Override
     public @NotNull Function getFilter() {
         return filter;
+    }
+
+    @TestOnly
+    public int getReducedTaskCount() {
+        return frameSequence.getReducedTaskCount();
     }
 
     // Stable iff the retained filter and the base are stable.

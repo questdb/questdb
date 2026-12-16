@@ -55,6 +55,8 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     int COMPLEXITY_MAX = 10_000;
     int COMPLEXITY_NONE = 0;
     int COMPLEXITY_REGEX = 50;
+    int COMPLEXITY_STRING_AFFIX = 5;
+    int COMPLEXITY_STRING_EQ = 3;
     int COMPLEXITY_STRING_OP = 10;
     int COMPLEXITY_SUBQUERY = 1000;
 

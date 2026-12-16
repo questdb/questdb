@@ -248,7 +248,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           functions: [name,age,address,ts,dateadd('m',-1,ts1),dateadd('m',1,ts1)]
                             SelectedRecord
                                 Nested Loop Left Join
-                                  filter: (a.ts>=dateadd('m',-1,b2.ts) and b.age=10)
+                                  filter: (b.age=10 and a.ts>=dateadd('m',-1,b2.ts))
                                     Nested Loop Left Join
                                       filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
                                         PageFrame
@@ -304,7 +304,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           functions: [name,age,address,ts,dateadd('m',-1,ts1),dateadd('m',1,ts1)]
                             SelectedRecord
                                 Nested Loop Left Join
-                                  filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts and a.age=10)
+                                  filter: (a.age=10 and a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: table_1
@@ -324,7 +324,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .assertsPlan("""
                         SelectedRecord
                             Nested Loop Left Join
-                              filter: (a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts and b.age=10)
+                              filter: (b.age=10 and a.ts>=dateadd('m',-1,b.ts) and dateadd('m',1,b.ts)>=a.ts)
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: table_1
@@ -8270,7 +8270,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                     Count
                         Async Group By workers: 1
                           keys: [s]
-                          filter: (s like %abc% and s is not null)
+                          filter: (s is not null and s like %abc%)
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: test
@@ -8324,7 +8324,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         Async Group By workers: 1
                           keys: [substring]
                           keyFunctions: [substring(s,1,1)]
-                          filter: (s like %abc% and substring is not null and substring(s,1,1) is not null)
+                          filter: (substring is not null and s like %abc% and substring(s,1,1) is not null)
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: test
@@ -11959,7 +11959,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("create table tab ( l long, ts timestamp);")
                 .assertsPlan("""
                         Async JIT Filter workers: 1
-                          filter: ((100<l and l<1000) or l=20)
+                          filter: (l=20 or (100<l and l<1000))
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: tab
@@ -11972,7 +11972,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("create table tab ( l long, ts timestamp);")
                 .assertsPlan("""
                         Async JIT Filter workers: 1
-                          filter: ((100<l and l<1000) or 123=ts)
+                          filter: (123=ts or (100<l and l<1000))
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: tab
@@ -11985,7 +11985,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("create table tab ( l long, ts timestamp) timestamp (ts);")
                 .assertsPlan("""
                         Async JIT Filter workers: 1
-                          filter: ((100<l and l<1000) or 2021-01-01T00:00:00.000000Z<ts)
+                          filter: (2021-01-01T00:00:00.000000Z<ts or (100<l and l<1000))
                             PageFrame
                                 Row forward scan
                                 Frame forward scan on: tab
@@ -12499,7 +12499,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                           values: [max(ts)]
                             SelectedRecord
                                 Async Filter workers: 1
-                                  filter: (l::short<i and l<0)
+                                  filter: (l<0 and l::short<i)
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: a

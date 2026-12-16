@@ -211,6 +211,11 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_REGEX, BinaryFunction.super.getComplexity());
+        }
+
+        @Override
         public Function getLeft() {
             return value;
         }
@@ -283,6 +288,11 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" like ");
@@ -310,6 +320,11 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
         public boolean getBool(Record rec) {
             CharSequence cs = value.getStrA(rec);
             return Chars.endsWith(cs, pattern);
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_AFFIX, UnaryFunction.super.getComplexity());
         }
 
         @Override
@@ -345,6 +360,11 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_OP, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" ilike ");
@@ -372,6 +392,11 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
         public boolean getBool(Record rec) {
             CharSequence cs = value.getStrA(rec);
             return Chars.endsWithLowerCase(cs, pattern);
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_AFFIX, UnaryFunction.super.getComplexity());
         }
 
         @Override
@@ -404,6 +429,11 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
         }
 
         @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_AFFIX, UnaryFunction.super.getComplexity());
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" ilike ");
@@ -430,6 +460,11 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
         public boolean getBool(Record rec) {
             CharSequence cs = value.getStrA(rec);
             return cs != null && matcher.reset(cs).matches();
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_REGEX, UnaryFunction.super.getComplexity());
         }
 
         @Override
@@ -467,6 +502,11 @@ public abstract class AbstractLikeStrFunctionFactory implements FunctionFactory 
         public boolean getBool(Record rec) {
             CharSequence cs = value.getStrA(rec);
             return Chars.startsWith(cs, pattern);
+        }
+
+        @Override
+        public int getComplexity() {
+            return Function.addComplexity(COMPLEXITY_STRING_AFFIX, UnaryFunction.super.getComplexity());
         }
 
         @Override

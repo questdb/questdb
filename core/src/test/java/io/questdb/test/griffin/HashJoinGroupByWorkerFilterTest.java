@@ -26,11 +26,17 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.HashJoinGroupByFunctions;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.functions.bool.StaticSymbolKeys;
+import io.questdb.griffin.engine.functions.regex.AbstractLikeSymbolFunctionFactory;
+import io.questdb.griffin.engine.functions.regex.MatchSymbolFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
 import io.questdb.griffin.engine.table.AsyncHashJoinGroupByAtom;
 import io.questdb.mp.WorkerPoolMode;
@@ -50,6 +56,7 @@ import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.context;
 import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.fused;
 import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.ordinary;
 import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.plan;
+import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.result;
 
 /**
  * A regex holds a {@link java.util.regex.Matcher}, so a build filter that uses one is not thread
@@ -57,6 +64,13 @@ import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.plan;
  * and an outer join's ON condition on the build alone, and a build in rounds runs each frame through
  * the copy of the slot that took the frame. These tests run that build on real workers, where a
  * shared filter would race, and compare the rows with the ordinary plan's.
+ * <p>
+ * A WHERE conjunct over the null-extended side of an outer join runs after the join, on the owner's
+ * post-join filter or a worker's copy of it. The owner resolves the keys of each SYMBOL predicate
+ * once per execution and hands them to each copy position by position, so every copy must hold the
+ * same predicates in the same order as the owner. The post-join tests put a predicate that sorts
+ * later ahead of two SYMBOL predicates of one class, which a copy ordered differently from the owner
+ * would answer with the other predicate's keys.
  */
 public class HashJoinGroupByWorkerFilterTest extends AbstractCairoTest {
     // An INNER join builds b, the smaller input, and runs the WHERE regex as its scan's filter, over
@@ -116,6 +130,102 @@ public class HashJoinGroupByWorkerFilterTest extends AbstractCairoTest {
                     ORDER BY p.g
                     """
     };
+    // ids 1, 3 and 6 of p pass. QuestDB's NULL NOT IN ('x', 'y') is true, so id 6 does.
+    private static final String POST_JOIN_IDS_1_3_6 = """
+            g\tn\tv
+            0:INT\t400:LONG\t25600.0:DOUBLE
+            1:INT\t800:LONG\t4000.0:DOUBLE
+            """;
+    // r holds 400 rows of each id from 0 to 9, and g is the id's parity, so each expected row counts
+    // 400 pairs per p id that passes. r's ids 8 and 9 have no p row, so they join a NULL-extended one.
+    // The last three values count what the first execution of a fresh factory resolves: dictionary
+    // scans of the LIKE and ILIKE patterns that are bound or other than a plain prefix, suffix or
+    // infix, dictionary scans of the regex patterns, and IN list resolutions. The owner resolves
+    // each predicate once, and every copy takes the owner's keys.
+    private static final PostJoinQuery[] POST_JOIN_QUERIES = {
+            // All three conjuncts cost the same, and the negation sorts last.
+            new PostJoinQuery("""
+                    SELECT r.g, count() n, sum(p.v) v
+                    FROM r LEFT JOIN p ON r.id = p.id
+                    WHERE p.s0 NOT IN ('x', 'y') AND p.s1 LIKE 'a%' AND p.s2 LIKE 'b%'
+                    ORDER BY r.g
+                    """, "(p.s1 like a% and p.s2 like b% and not (p.s0 in [x,y]))", POST_JOIN_IDS_1_3_6, 0, 0, 1),
+            new PostJoinQuery("""
+                    SELECT r.g, count() n, sum(p.v) v
+                    FROM r LEFT JOIN p ON r.id = p.id
+                    WHERE p.s0 NOT IN ('x', 'y') AND p.s1 IN ('a1', 'a2') AND p.s2 IN ('b1', 'b2')
+                    ORDER BY r.g
+                    """, null, POST_JOIN_IDS_1_3_6, 0, 0, 3),
+            new PostJoinQuery("""
+                    SELECT r.g, count() n, sum(p.v) v
+                    FROM r LEFT JOIN p ON r.id = p.id
+                    WHERE p.s0 NOT IN ('x', 'y') AND p.s1 ~ '^a' AND p.s2 ~ '^b'
+                    ORDER BY r.g
+                    """, null, POST_JOIN_IDS_1_3_6, 0, 2, 1),
+            new PostJoinQuery("""
+                    SELECT r.g, count() n, sum(p.v) v
+                    FROM r LEFT JOIN p ON r.id = p.id
+                    WHERE p.s0 NOT IN ('x', 'y') AND p.s1 ILIKE 'A%' AND p.s2 ILIKE 'B%'
+                    ORDER BY r.g
+                    """, null, POST_JOIN_IDS_1_3_6, 0, 0, 1),
+            // Four conjuncts and no grouping key: only id 3 passes.
+            new PostJoinQuery("""
+                    SELECT count() n, sum(p.v) v
+                    FROM r LEFT JOIN p ON r.id = p.id
+                    WHERE p.s0 NOT IN ('x', 'y') AND p.v > 1 AND p.s1 LIKE '%2' AND p.s2 LIKE '%1'
+                    """, null, """
+                    n\tv
+                    400:LONG\t3200.0:DOUBLE
+                    """, 0, 0, 1),
+            // The planner runs a RIGHT join as a LEFT one with its inputs swapped.
+            new PostJoinQuery("""
+                    SELECT r.g, count() n, sum(p.v) v
+                    FROM p RIGHT JOIN r ON r.id = p.id
+                    WHERE p.s0 NOT IN ('x', 'y') AND p.s1 LIKE 'a%' AND p.s2 LIKE 'b%'
+                    ORDER BY r.g
+                    """, null, POST_JOIN_IDS_1_3_6, 0, 0, 1),
+            new PostJoinQuery("""
+                    WITH q AS (
+                        SELECT r.g, count() n, sum(p.v) v
+                        FROM r LEFT JOIN p ON r.id = p.id
+                        WHERE p.s0 NOT IN ('x', 'y') AND p.s1 LIKE 'a%' AND p.s2 LIKE 'b%'
+                    )
+                    SELECT * FROM q ORDER BY g
+                    """, null, POST_JOIN_IDS_1_3_6, 0, 0, 1),
+            // An OR chain puts the negation first. ids 0, 2, 4, 6 and 5 pass, and so do the NULL-extended
+            // rows of ids 8 and 9, whose NULL s0 passes NOT IN.
+            new PostJoinQuery("""
+                    SELECT r.g, count() n, sum(p.v) v
+                    FROM r LEFT JOIN p ON r.id = p.id
+                    WHERE p.s1 LIKE 'c%' OR p.s2 LIKE 'd%' OR NOT (p.s0 IN ('z0', 'z1'))
+                    GROUP BY r.g
+                    ORDER BY r.g
+                    """, "((not (p.s0 in [z0,z1]) or p.s1 like c%) or p.s2 like d%)", """
+                    g\tn\tv
+                    0:INT\t2000:LONG\t34000.0:DOUBLE
+                    1:INT\t800:LONG\t12800.0:DOUBLE
+                    """, 0, 0, 1),
+            // No s2 value starts with q, so the key set of s2 LIKE 'q%' is empty.
+            new PostJoinQuery("""
+                    SELECT r.g, count() n, sum(p.v) v
+                    FROM r LEFT JOIN p ON r.id = p.id
+                    WHERE p.s0 NOT IN ('x', 'y') AND p.s1 LIKE 'a%' AND p.s2 LIKE 'q%'
+                    ORDER BY r.g
+                    """, null, "g\tn\tv\n", 0, 0, 1)
+    };
+    // p's dictionaries number their keys in row order: s1 holds c1=0, a1=1, c2=2, a2=3 and s2 holds
+    // d1=0, b1=1, b2=2, d2=3, so a key set resolved for one column selects other rows of the other.
+    private static final String POST_JOIN_ROWS = """
+            INSERT INTO p VALUES
+                (0, 'z0', 'c1', 'd1', 1.0),
+                (1, 'z1', 'a1', 'b1', 2.0),
+                (2, 'x', 'c2', 'b2', 4.0),
+                (3, 'z0', 'a2', 'b1', 8.0),
+                (4, 'y', 'a1', 'b2', 16.0),
+                (5, 'z1', 'a2', 'd2', 32.0),
+                (6, NULL, 'a1', 'b1', 64.0),
+                (7, 'z0', NULL, 'b2', 128.0)
+            """;
     private static final int WORKER_COUNT = 4;
 
     @Override
@@ -155,6 +265,21 @@ public class HashJoinGroupByWorkerFilterTest extends AbstractCairoTest {
         assertWorkerFilters(null, OUTER_QUERIES, true);
     }
 
+    @Test
+    public void testPostJoinSymbolFilterWithFiberWorkers() throws Exception {
+        assertPostJoinSymbolFilters(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testPostJoinSymbolFilterWithLegacyWorkers() throws Exception {
+        assertPostJoinSymbolFilters(WorkerPoolMode.LEGACY);
+    }
+
+    @Test
+    public void testPostJoinSymbolFilterWithOwnerWorkStealing() throws Exception {
+        assertPostJoinSymbolFilters(null);
+    }
+
     // Each slot must filter through a function of its own: the owner's and every worker's are
     // distinct objects, none of them thread safe.
     private static void assertDistinctCopies(String label, Function owner, ObjList<Function> copies) {
@@ -170,6 +295,46 @@ public class HashJoinGroupByWorkerFilterTest extends AbstractCairoTest {
             for (int j = 0; j < i; j++) {
                 Assert.assertNotSame(label, copies.getQuick(j), copy);
             }
+        }
+    }
+
+    // Executes a fresh fused factory: first counting the SYMBOL key resolutions that the owner makes
+    // for itself and its copies, then twice more, which gives a copy that took the wrong keys more
+    // frames to show on. Each execution must match the hand count and the ordinary plan.
+    private static void assertPostJoinExecutions(
+            CairoEngine db,
+            PostJoinQuery query,
+            RecordCursorFactory factory,
+            SqlExecutionContextImpl context
+    ) throws Exception {
+        Assert.assertEquals(query.sql, query.rows, ordinary(db, query.sql, context));
+        final String label = query.sql + '\n' + plan(factory, context);
+        Assert.assertTrue(label, label.contains("Hash Join Group By"));
+        if (query.postJoinFilter != null) {
+            Assert.assertTrue(label, label.contains("postJoinFilter: " + query.postJoinFilter));
+        }
+        assertPostJoinFilterCopies(label, fused(factory).getAtom().getFunctions());
+        Assert.assertEquals(label, query.rows, resultCountingSymbolKeyResolutions(factory, context));
+        Assert.assertEquals(label, query.likeScans, AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.get());
+        Assert.assertEquals(label, query.regexScans, MatchSymbolFunctionFactory.testSymbolKeyScans.get());
+        Assert.assertEquals(label, query.inResolutions, StaticSymbolKeys.testResolutions.get());
+        for (int run = 0; run < 2; run++) {
+            Assert.assertEquals(label, query.rows, result(factory, context));
+        }
+        Assert.assertNull(label, context.getMemoryTracker());
+    }
+
+    // Every worker filters through a copy of its own, which holds the owner's predicates in the
+    // owner's order. Before the first execution no predicate has offered its keys, so the plans
+    // compare the trees alone.
+    private static void assertPostJoinFilterCopies(String label, HashJoinGroupByFunctions functions) {
+        Assert.assertEquals(label, WORKER_COUNT, functions.getWorkerCount());
+        final Function owner = functions.getFilter(-1);
+        Assert.assertNotNull(label, owner);
+        for (int slot = 0; slot < WORKER_COUNT; slot++) {
+            final Function copy = functions.getFilter(slot);
+            Assert.assertNotSame(label, owner, copy);
+            Assert.assertEquals(label + "\nslot " + slot, filterPlan(owner), filterPlan(copy));
         }
     }
 
@@ -225,6 +390,115 @@ public class HashJoinGroupByWorkerFilterTest extends AbstractCairoTest {
         return field.get(target);
     }
 
+    private static String filterPlan(Function filter) {
+        final TextPlanSink sink = new TextPlanSink();
+        sink.val(filter);
+        return sink.getSink().toString();
+    }
+
+    // Executes the factory with the counters of SYMBOL key resolutions reset, and counting.
+    private static String resultCountingSymbolKeyResolutions(RecordCursorFactory factory, SqlExecutionContext context) throws Exception {
+        AbstractLikeSymbolFunctionFactory.testSymbolKeyScans.set(0);
+        MatchSymbolFunctionFactory.testSymbolKeyScans.set(0);
+        StaticSymbolKeys.testResolutions.set(0);
+        AbstractLikeSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = true;
+        MatchSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = true;
+        StaticSymbolKeys.isResolutionCounterEnabled = true;
+        try {
+            return result(factory, context);
+        } finally {
+            AbstractLikeSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
+            MatchSymbolFunctionFactory.isSymbolKeyScanCounterEnabled = false;
+            StaticSymbolKeys.isResolutionCounterEnabled = false;
+        }
+    }
+
+    // A LIKE with a bound pattern resolves its keys when the factory opens a cursor, from the value
+    // bound to that execution, so each execution offers the copies the keys of its own values.
+    private void assertPostJoinBindVariables(CairoEngine db, SqlExecutionContextImpl context) throws Exception {
+        final String sql = """
+                SELECT r.g, count() n, sum(p.v) v
+                FROM r LEFT JOIN p ON r.id = p.id
+                WHERE p.s1 LIKE $1 AND p.s2 LIKE $2 AND p.s0 <> 'x'
+                ORDER BY r.g
+                """;
+        // ids 1, 3, 4 and 6 pass. QuestDB's NULL <> 'x' is true, so id 6 does.
+        final PostJoinQuery abQuery = new PostJoinQuery(sql, null, """
+                g\tn\tv
+                0:INT\t800:LONG\t32000.0:DOUBLE
+                1:INT\t800:LONG\t4000.0:DOUBLE
+                """, 2, 0, 0);
+        bindVariableService.clear();
+        bindVariableService.setStr(0, "a%");
+        bindVariableService.setStr(1, "b%");
+        try (RecordCursorFactory factory = db.select(sql, context)) {
+            assertPostJoinExecutions(db, abQuery, factory, context);
+            bindVariableService.setStr(0, "c%");
+            bindVariableService.setStr(1, "d%");
+            // Only id 0 passes.
+            final String cdRows = """
+                    g\tn\tv
+                    0:INT\t400:LONG\t400.0:DOUBLE
+                    """;
+            Assert.assertEquals(cdRows, ordinary(db, sql, context));
+            Assert.assertEquals(cdRows, result(factory, context));
+            Assert.assertEquals(cdRows, result(factory, context));
+            bindVariableService.setStr(0, "a%");
+            bindVariableService.setStr(1, "b%");
+            Assert.assertEquals(abQuery.rows, ordinary(db, sql, context));
+            Assert.assertEquals(abQuery.rows, result(factory, context));
+        } finally {
+            bindVariableService.clear();
+        }
+    }
+
+    private void assertPostJoinSymbolFilters(@Nullable WorkerPoolMode mode) throws Exception {
+        assertMemoryLeak(() -> {
+            final TestWorkerPool pool = mode == null ? null : new TestWorkerPool(WORKER_COUNT, mode);
+            TestUtils.execute(pool, (db, compiler, ignored) -> {
+                db.execute("CREATE TABLE r (id INT, g INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ignored);
+                db.execute("CREATE TABLE p (id INT, s0 SYMBOL, s1 SYMBOL, s2 SYMBOL, v DOUBLE)", ignored);
+                db.execute("""
+                        INSERT INTO r
+                        SELECT (x % 10)::INT, (x % 2)::INT, timestamp_sequence('2020-01-01', 60_000_000L)
+                        FROM long_sequence(4_000)
+                        """, ignored);
+                db.execute(POST_JOIN_ROWS, ignored);
+                bindVariableService.clear();
+                try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(db, WORKER_COUNT)) {
+                    context.with(AllowAllSecurityContext.INSTANCE, bindVariableService, null, -1, null);
+                    context.setParallelGroupByEnabled(true);
+                    context.setParallelHashJoinGroupByEnabled(true);
+                    // Frames of up to 40 rows give r's probe 100 frame tasks.
+                    context.changePageFrameSizes(40, 40);
+                    final PostJoinQuery first = POST_JOIN_QUERIES[0];
+                    try (RecordCursorFactory firstFactory = db.select(first.sql, context)) {
+                        assertPostJoinExecutions(db, first, firstFactory, context);
+                        for (int i = 1; i < POST_JOIN_QUERIES.length; i++) {
+                            final PostJoinQuery query = POST_JOIN_QUERIES[i];
+                            try (RecordCursorFactory factory = db.select(query.sql, context)) {
+                                assertPostJoinExecutions(db, query, factory, context);
+                            }
+                        }
+                        assertPostJoinBindVariables(db, context);
+
+                        // New dictionary keys between executions of the same factory. Id 8 stops
+                        // joining a NULL-extended row, and passes.
+                        db.execute("INSERT INTO p VALUES (8, 'z2', 'a3', 'b3', 256.0)", ignored);
+                        final String rows = """
+                                g\tn\tv
+                                0:INT\t800:LONG\t128000.0:DOUBLE
+                                1:INT\t800:LONG\t4000.0:DOUBLE
+                                """;
+                        Assert.assertEquals(rows, ordinary(db, first.sql, context));
+                        Assert.assertEquals(rows, result(firstFactory, context));
+                        Assert.assertEquals(rows, result(firstFactory, context));
+                    }
+                }
+            }, configuration, LOG);
+        });
+    }
+
     private void assertWorkerFilters(@Nullable WorkerPoolMode mode, String[] queries, boolean isOuter) throws Exception {
         assertMemoryLeak(() -> {
             final TestWorkerPool pool = mode == null ? null : new TestWorkerPool(WORKER_COUNT, mode);
@@ -258,5 +532,16 @@ public class HashJoinGroupByWorkerFilterTest extends AbstractCairoTest {
                 }
             }, configuration, LOG);
         });
+    }
+
+    // postJoinFilter is the plan of the fused filter in cost order, or null where the test leaves it out.
+    private record PostJoinQuery(
+            String sql,
+            @Nullable String postJoinFilter,
+            String rows,
+            long likeScans,
+            long regexScans,
+            long inResolutions
+    ) {
     }
 }

@@ -41,6 +41,7 @@ import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
@@ -50,6 +51,7 @@ import io.questdb.griffin.engine.table.HorizonJoinProjectionRecordCursorFactory;
 import io.questdb.griffin.engine.table.HorizonJoinSlaveState;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -2498,6 +2500,73 @@ public class HorizonJoinProjectionTest extends AbstractCairoTest {
                         .fails(115, "WHERE clause of HORIZON JOIN can only reference left-hand side columns");
             }
         });
+    }
+
+    @Test
+    public void testProjectionOuterLimitDispatchesAsScanWithoutLimit() throws Exception {
+        // A LIMIT over the parallel projection stays in LimitRecordCursorFactory, which does not announce a limited
+        // read to the projection. The projection then dispatches as a scan without LIMIT: when the reader first waits
+        // for task 0, the 32-slot queue bounds the window, not the dispatch limit of 4, so the window holds all 30
+        // frames of 10 trades.
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 32);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 4);
+        setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MAX_ROWS, 10);
+        setProperty(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MIN_ROWS, 10);
+        // A new engine, so that its reduce queue takes the capacity above.
+        assertMemoryLeak(() -> TestUtils.execute(null, (engine, compiler, context) -> {
+            engine.execute("DROP TABLE IF EXISTS t", context);
+            engine.execute("DROP TABLE IF EXISTS q", context);
+            engine.execute(
+                    "CREATE TABLE t AS (SELECT timestamp_sequence('2026-01-01', 1_000_000) ts, 'A'::SYMBOL sym, x::DOUBLE price FROM long_sequence(300)) TIMESTAMP(ts) PARTITION BY DAY",
+                    context
+            );
+            engine.execute(
+                    "CREATE TABLE q AS (SELECT timestamp_sequence('2026-01-01', 1_000_000) ts, 'A'::SYMBOL sym, x::DOUBLE bid FROM long_sequence(300)) TIMESTAMP(ts) PARTITION BY DAY",
+                    context
+            );
+            context.setParallelHorizonJoinEnabled(true);
+            try (RecordCursorFactory factory = compiler.compile(
+                    "SELECT t.price, q.bid FROM t HORIZON JOIN q ON (sym) LIST (0s) AS h LIMIT 5",
+                    context
+            ).getRecordCursorFactory()) {
+                TestUtils.assertFactoryInTree(factory, LimitRecordCursorFactory.class);
+                AsyncHorizonJoinProjectionRecordCursorFactory projection = null;
+                for (RecordCursorFactory f = factory; f != null && projection == null; f = f.getBaseFactory()) {
+                    if (f instanceof AsyncHorizonJoinProjectionRecordCursorFactory p) {
+                        projection = p;
+                    }
+                }
+                Assert.assertNotNull("no parallel projection in the factory tree", projection);
+                final AsyncHorizonJoinProjectionRecordCursorFactory parallelProjection = projection;
+                // The tasks dispatched when the reader first waits for each task.
+                final IntList windows = new IntList();
+                PageFrameSequence.setReducedCheckHookForTesting(taskIndex -> {
+                    if (taskIndex == windows.size()) {
+                        windows.add(parallelProjection.getDispatchedTaskCount());
+                    }
+                });
+                final StringSink actual = new StringSink();
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    CursorPrinter.println(cursor, factory.getMetadata(), actual);
+                } finally {
+                    PageFrameSequence.setReducedCheckHookForTesting(null);
+                }
+                // Each trade matches the quote of its own second.
+                TestUtils.assertEquals(
+                        """
+                                price\tbid
+                                1.0\t1.0
+                                2.0\t2.0
+                                3.0\t3.0
+                                4.0\t4.0
+                                5.0\t5.0
+                                """,
+                        actual
+                );
+                Assert.assertEquals(1, windows.size());
+                Assert.assertEquals(30, windows.getQuick(0));
+            }
+        }, configuration, LOG));
     }
 
     @Test

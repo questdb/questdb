@@ -73,6 +73,16 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  * columns and may filter (the fused planner resolves columns through it), a {@code LATEST ON}
  * sub-query, or a {@code LIMIT} sub-query (a barrier the fused planner must refuse).
  * <p>
+ * A WHERE conjunct over the null-extended input of an outer join runs after the join, as the fused
+ * plan's post-join filter, which compiles its conjuncts in cost order and gives each worker a copy
+ * that takes the SYMBOL keys the owner's predicates resolved, position by position. One query in four
+ * puts a SYMBOL predicate under NOT ahead of two SYMBOL predicates of one kind over one input, the
+ * null-extended one of an outer join, before that input's other conjuncts: cost order moves the
+ * negation behind the pair, so a copy compiled in another order than the owner's would take the keys
+ * of the wrong predicate. Every input otherwise takes at most one single-side WHERE predicate: each
+ * one more can fail to compile or keep the ordinary plan, which would thin out the fused plan's share
+ * of the comparisons that QueryFuzzTest guards.
+ * <p>
  * Most queries reference only the column types and aggregates the fused plan reads. That set is
  * per input rather than global: the build's row heap copies fixed-size columns only, while the
  * probe's columns never reach it, so a STRING or VARCHAR reference joins the set of an input the
@@ -165,6 +175,10 @@ public final class HashJoinGroupByClause {
     private static final String[] SAMPLE_BY_INTERVALS = {"1h", "6h", "1d"};
     private static final long[] SAMPLE_BY_INTERVAL_MICROS = {Micros.HOUR_MICROS, 6 * Micros.HOUR_MICROS, Micros.DAY_MICROS};
     private static final String SYMBOL_KEY = "sym";
+    // The kinds of the SYMBOL predicate pair that appendSymbolRun() emits.
+    private static final PredicateGenerator.SymbolPredicate[] SYMBOL_RUN_PAIR_PREDICATES = {
+            PredicateGenerator.SymbolPredicate.LIKE, PredicateGenerator.SymbolPredicate.ILIKE, PredicateGenerator.SymbolPredicate.REGEX
+    };
     private static final String VARCHAR_KEY = "vk";
     private static final String[] VARIANCE_FUNCTIONS = {"stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop"};
     // The last three are the weighted stddev functions, which appendAggregate() also emits with an abs() weight.
@@ -277,8 +291,17 @@ public final class HashJoinGroupByClause {
         }
 
         final ObjList<String> conjuncts = new ObjList<>();
+        final boolean hasSymbolRun = rnd.nextInt(4) == 0;
+        // An INNER or a FULL join null-extends either input or none, so the run reads either.
+        final boolean isSymbolRunLeft = hasSymbolRun && (isRightJoin || (!isLeftJoin && rnd.nextBoolean()));
+        if (isSymbolRunLeft) {
+            appendSymbolRun(conjuncts, rnd, l, LEFT_ALIAS, ctx);
+        }
         if (rnd.nextBoolean()) {
             conjuncts.add(predicate(rnd, l, LEFT_ALIAS, ctx));
+        }
+        if (hasSymbolRun && !isSymbolRunLeft) {
+            appendSymbolRun(conjuncts, rnd, r, RIGHT_ALIAS, ctx);
         }
         if (rnd.nextBoolean()) {
             conjuncts.add(predicate(rnd, r, RIGHT_ALIAS, ctx));
@@ -476,6 +499,21 @@ public final class HashJoinGroupByClause {
         } else {
             sql.put(RIGHT_ALIAS).put('.').put(rightColumn).put(" = ").put(LEFT_ALIAS).put('.').put(leftColumn);
         }
+    }
+
+    // A SYMBOL predicate under NOT, then two SYMBOL predicates of one kind, all over the input. With
+    // literal patterns every one reads one column, so the three cost the same, and cost order moves the
+    // negation behind the pair.
+    // The pair is never two IN lists: over an indexed column, two disjoint lists let the planner prove
+    // the scan empty and skip compiling the other conjuncts, so a conjunct that fails to compile fails
+    // the query on one storage only and the storage axis reports the difference.
+    private static void appendSymbolRun(ObjList<String> conjuncts, Rnd rnd, Input input, String alias, BindContext ctx) {
+        final PredicateGenerator generator = new PredicateGenerator(rnd, 1);
+        final PredicateGenerator.SymbolPredicate[] negated = PredicateGenerator.SymbolPredicate.values();
+        conjuncts.add("NOT (" + generator.generateSymbolPredicate(input.columns, alias, ctx, negated[rnd.nextInt(negated.length)]) + ')');
+        final PredicateGenerator.SymbolPredicate predicate = SYMBOL_RUN_PAIR_PREDICATES[rnd.nextInt(SYMBOL_RUN_PAIR_PREDICATES.length)];
+        conjuncts.add(generator.generateSymbolPredicate(input.columns, alias, ctx, predicate));
+        conjuncts.add(generator.generateSymbolPredicate(input.columns, alias, ctx, predicate));
     }
 
     private static boolean hasValue(String[] values, String value) {

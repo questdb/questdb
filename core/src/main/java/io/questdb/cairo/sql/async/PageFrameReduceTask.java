@@ -60,11 +60,15 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
     // sub-frame keeps using filteredRows directly with no copy. See runReduce.
     private final DirectLongList accumulatedRows;
     private final DirectLongList auxAddresses;
+    // Initial capacity, in longs, of dataAddresses and auxAddresses.
+    private final int columnListCapacity;
     private final DirectLongList dataAddresses;
     private final StringSink errorMsg = new StringSink();
     private final DirectLongList filteredRows; // Used for TYPE_FILTER, TYPE_WINDOW_JOIN and TYPE_HORIZON_JOIN.
     private final PageFrameMemoryPool frameMemoryPool;
     private final long frameQueueCapacity;
+    // Initial capacity, in longs, of filteredRows and accumulatedRows.
+    private final int rowIdListCapacity;
     // Per-sub-frame logical matching-row count (what the reducer reports via setFilteredRowCount).
     private final LongList subFrameRowCounts = new LongList();
     // Per-sub-frame start offset into the run's rows list, with a trailing total (size subFrameCount + 1).
@@ -87,6 +91,8 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
     // still fills it with the filtered row indexes.
     private boolean isCountOnly;
     private boolean isOutOfMemory;
+    // A completion-tracked sequence's result slot rather than a reduce queue task, see clearList().
+    private boolean isResultSlot;
     // Number of sub-frames in this run (>= 1). A native frame or an unsplit parquet row group is 1.
     private int subFrameCount;
     // The run index in the dispatch/collect protocol (one task == one row-group run).
@@ -96,11 +102,13 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
     public PageFrameReduceTask(CairoConfiguration configuration, int memoryTag) {
         try {
             this.frameQueueCapacity = configuration.getPageFrameReduceQueueCapacity();
-            this.filteredRows = new DirectLongList(configuration.getPageFrameReduceRowIdListCapacity(), memoryTag);
+            this.rowIdListCapacity = configuration.getPageFrameReduceRowIdListCapacity();
+            this.columnListCapacity = configuration.getPageFrameReduceColumnListCapacity();
+            this.filteredRows = new DirectLongList(rowIdListCapacity, memoryTag);
             // Only a run of several sub-frames fills it, so it allocates on first use.
-            this.accumulatedRows = new DirectLongList(configuration.getPageFrameReduceRowIdListCapacity(), memoryTag, true);
-            this.dataAddresses = new DirectLongList(configuration.getPageFrameReduceColumnListCapacity(), memoryTag);
-            this.auxAddresses = new DirectLongList(configuration.getPageFrameReduceColumnListCapacity(), memoryTag);
+            this.accumulatedRows = new DirectLongList(rowIdListCapacity, memoryTag, true);
+            this.dataAddresses = new DirectLongList(columnListCapacity, memoryTag);
+            this.auxAddresses = new DirectLongList(columnListCapacity, memoryTag);
             this.frameMemoryPool = new PageFrameMemoryPool(configuration, 0L);
         } catch (Throwable th) {
             close();
@@ -165,12 +173,12 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         filteredRowCount = 0;
         subFrameCount = 0;
         isCountOnly = false;
-        filteredRows.resetCapacity();
+        clearList(filteredRows, rowIdListCapacity);
         accumulatedRows.close();
         subFrameRowCounts.clear();
         subFrameRowOffsets.clear();
-        dataAddresses.resetCapacity();
-        auxAddresses.resetCapacity();
+        clearList(dataAddresses, columnListCapacity);
+        clearList(auxAddresses, columnListCapacity);
         frameMemoryPool.clear();
     }
 
@@ -314,10 +322,9 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
             frameMemoryPool.of(frameSequence.getPageFrameAddressCache());
         }
         frameMemory = null;
-        // A result slot frees its lists between queries, see releaseMemory().
-        filteredRows.reopen();
-        dataAddresses.reopen();
-        auxAddresses.reopen();
+        // A result slot frees its lists between queries (see releaseMemory()) and its grown lists between
+        // passes (see clear()); let callers allocate them on demand so count-only and JIT paths avoid
+        // wasted reopen+resize cycles.
         filteredRows.clear();
         accumulatedRows.clear();
         subFrameRowCounts.clear();
@@ -355,7 +362,9 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         if (!isCountOnly) {
             final long rowCount = getFrameRowCount();
             if (filteredRows.getCapacity() < rowCount) {
-                filteredRows.setCapacity(rowCount);
+                final long maxRowCount = frameSequence.getPageFrameAddressCache().getMaxFrameRowCount();
+                assert maxRowCount >= rowCount;
+                filteredRows.setCapacityDiscard(Math.min(maxRowCount, Math.max(rowCount, filteredRows.getCapacity() << 1)));
             }
         }
     }
@@ -396,7 +405,7 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
                 // Grow-only: the sub-frames of a split run have varying match counts, so an unconditional
                 // setCapacity would shrink-then-grow (realloc) on every collect. Match populateJitData.
                 if (filteredRows.getCapacity() < len) {
-                    filteredRows.setCapacity(len);
+                    filteredRows.setCapacityDiscard(len);
                 }
                 Vect.memcpy(filteredRows.getAddress(), accumulatedRows.getAddress() + (offset << 3), len << 3);
                 filteredRows.setPos(len);
@@ -489,8 +498,8 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         frameSequence = null;
         frameMemory = null;
 
-        // We have to reset capacity only on max all queue items
-        // What we are avoiding here is resetting capacity on 1000 tasks given our queue size
+        // We have to give back the lists that grew (see clear()) only on max all queue items
+        // What we are avoiding here is giving them back on 1000 tasks given our queue size
         // is 32 items. If our particular producer resizes queue items to 10x of the initial size
         // we let these sizes stick until produce starts to wind down.
         if (forceCollect || taskIndex >= taskCount - frameQueueCapacity) {
@@ -517,14 +526,33 @@ public class PageFrameReduceTask implements QuietCloseable, Mutable {
         return rowCount;
     }
 
-    // Frees the native memory and keeps the task for reuse: of() reopens the lists. A completion-tracked sequence keeps
-    // its result slots while its factory sits in the cache, so they hold no memory meanwhile. Returns the cleanup
-    // failure chain, as the Misc best-effort methods do.
+    void markAsResultSlot() {
+        isResultSlot = true;
+    }
+
+    // Frees the native memory and keeps the task for reuse: the reducers allocate the lists again on demand. A
+    // completion-tracked sequence keeps its result slots while its factory sits in the cache, so they hold no memory
+    // meanwhile. Returns the cleanup failure chain, as the Misc best-effort methods do.
     Throwable releaseMemory(Throwable cleanupFailure) {
         filteredRows.close();
         accumulatedRows.close();
         dataAddresses.close();
         auxAddresses.close();
         return Misc.clearBestEffort(cleanupFailure, frameMemoryPool);
+    }
+
+    // A result slot frees a list that grew past its initial capacity, so clear() never allocates there: the next pass
+    // or query grows the list again on demand, and releaseMemory() would free it at the end of the query anyway. The
+    // engine keeps a queue task for every query, so it goes back to the capacity the engine allocated.
+    private void clearList(DirectLongList list, int initialCapacity) {
+        if (isResultSlot) {
+            if (list.getCapacity() > initialCapacity) {
+                list.close();
+            } else {
+                list.clear();
+            }
+        } else if (list.getCapacity() > 0) {
+            list.resetCapacity();
+        }
     }
 }
