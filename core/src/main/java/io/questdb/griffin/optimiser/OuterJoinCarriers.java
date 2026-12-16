@@ -260,11 +260,8 @@ final class OuterJoinCarriers implements Mutable {
             final BoundExpression isSlaveRow = context.bindCall("=", position, ctx.column(nestedOutput, markerId, position),
                     planNodes.constants.next().ofNull(position), nestedOutput);
             final BoundExpression slaveCarrier = ctx.column(nestedOutput, slaveIds.getQuick(i), position);
-            BoundExpression carrier = ctx.caseWhen(isSlaveRow, slaveCarrier,
+            final BoundExpression carrier = ctx.caseWhen(isSlaveRow, slaveCarrier,
                     ctx.column(nestedOutput, carrierIds.getQuick(i), position), nestedOutput, position);
-            if (ColumnType.isSymbol(slaveCarrier.getDataType()) && !ColumnType.isSymbol(carrier.getDataType())) {
-                carrier = context.bindCall("cast", position, carrier, planNodes.types.next().of(ColumnType.SYMBOL, position), nestedOutput);
-            }
             project.getExpressions().add(carrier);
             final int carrierId = context.newColumnId();
             output.add(carrierId, ctx.outerRefName(outerIds.getQuick(i)), carrier.getDataType(), false);

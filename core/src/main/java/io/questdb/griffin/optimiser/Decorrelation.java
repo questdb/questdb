@@ -913,9 +913,6 @@ final class Decorrelation implements OptimiserPass {
             BoundExpression lifted = value;
             if (markedSelectionIds.contains(columnId)) {
                 lifted = ctx.caseWhen(ctx.column(join.getOutput(), markerId, position), value, planNodes.constants.next().ofNull(position), join.getOutput(), position);
-                if (ColumnType.isSymbol(value.getDataType()) && !ColumnType.isSymbol(lifted.getDataType())) {
-                    lifted = context.bindCall("cast", position, lifted, planNodes.types.next().of(ColumnType.SYMBOL, position), join.getOutput());
-                }
             }
             for (int s = 1, m = join.getInputs().size(); s < m; s++) {
                 final JoinInput input = join.getInputs().getQuick(s);

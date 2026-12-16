@@ -450,11 +450,7 @@ final class ScalarCompensation implements Mutable {
     }
 
     private BoundExpression guarded(BoundExpression condition, BoundExpression value, OutputSchema input, int position) throws SqlException {
-        final BoundExpression result = ctx.caseWhen(condition, value, planNodes.constants.next().ofNull(position), input, position);
-        if (ColumnType.isSymbol(value.getDataType()) && !ColumnType.isSymbol(result.getDataType())) {
-            return context.bindCall("cast", position, result, planNodes.types.next().of(ColumnType.SYMBOL, position), input);
-        }
-        return result;
+        return ctx.caseWhen(condition, value, planNodes.constants.next().ofNull(position), input, position);
     }
 
     private boolean isWrappedScalarColumn(BoundExpression expression, LogicalPlan input) {
@@ -500,17 +496,13 @@ final class ScalarCompensation implements Mutable {
         assert markerIndex > -1 : "the scalar projection carries no row marker";
         final OutputSchema output = project.getOutput();
         final BoundExpression column = planNodes.columns.next().of(output.getColumnId(index), output.getColumnType(index), position);
-        final BoundExpression result = ctx.caseWhen(
+        return ctx.caseWhen(
                 planNodes.columns.next().of(scalarMarkerIds.getQuick(markerIndex), ColumnType.BOOLEAN, position),
                 column,
                 value,
                 input,
                 position
         );
-        if (ColumnType.isSymbol(value.getDataType()) && !ColumnType.isSymbol(result.getDataType())) {
-            return context.bindCall("cast", position, result, planNodes.types.next().of(ColumnType.SYMBOL, position), input);
-        }
-        return result;
     }
 
     /**

@@ -311,20 +311,26 @@ final class DecorrelationContext implements Mutable {
     }
 
     /**
-     * CASE WHEN {@code condition} THEN {@code then} ELSE {@code otherwise} END over the input.
+     * CASE WHEN {@code condition} THEN {@code then} ELSE {@code otherwise} END over the input, cast to SYMBOL when a
+     * branch is a SYMBOL the CASE returns as text, so that the value keeps the type of the column it stands for.
      */
     BoundExpression caseWhen(BoundExpression condition, BoundExpression then, BoundExpression otherwise, OutputSchema input, int position)
             throws SqlException {
         final ObjList<BoundExpression> arguments = context.getCallArguments();
         final int base = arguments.size();
+        final BoundExpression result;
         try {
             arguments.add(condition);
             arguments.add(then);
             arguments.add(otherwise);
-            return context.bindCall("case", position, base, input);
+            result = context.bindCall("case", position, base, input);
         } finally {
             arguments.setPos(base);
         }
+        if ((ColumnType.isSymbol(then.getDataType()) || ColumnType.isSymbol(otherwise.getDataType())) && !ColumnType.isSymbol(result.getDataType())) {
+            return context.bindCall("cast", position, result, planNodes.types.next().of(ColumnType.SYMBOL, position), input);
+        }
+        return result;
     }
 
     void collectColumnIds(BoundExpression expression, IntList sink) {

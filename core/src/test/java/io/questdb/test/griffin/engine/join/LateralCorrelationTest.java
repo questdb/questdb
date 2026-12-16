@@ -1773,6 +1773,69 @@ public class LateralCorrelationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCorrelatedSpliceInputOverLargerOuterTable() throws Exception {
+        // more outer keys than input rows, so the join of the input with the outer keys could hash either side, and
+        // only hashing the keys keeps the input in the timestamp order the SPLICE join reads
+        assertMemoryLeak(() -> {
+            for (String type : new String[]{"INT", "SYMBOL"}) {
+                execute("CREATE TABLE o_big AS (SELECT x::" + type + " k FROM long_sequence(40))");
+                execute("CREATE TABLE ts_a (ts TIMESTAMP, x INT, k " + type + ") TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO ts_a VALUES
+                        ('2025-01-01T00:00:00.000000Z', 0, '1'),
+                        ('2025-01-01T00:00:00.000000Z', 0, '2'),
+                        ('2025-01-01T00:01:00.000000Z', 2, '1'),
+                        ('2025-01-01T00:01:00.000000Z', 5, '2'),
+                        ('2025-01-01T00:02:00.000000Z', 5, '1'),
+                        ('2025-01-01T00:03:00.000000Z', 9, '3')
+                        """);
+                execute("CREATE TABLE ts_s (ts TIMESTAMP, y INT) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("""
+                        INSERT INTO ts_s VALUES
+                        ('2025-01-01T00:00:00.000000Z', 100),
+                        ('2025-01-01T00:00:30.000000Z', 150),
+                        ('2025-01-01T00:01:00.000000Z', 200),
+                        ('2025-01-01T00:02:30.000000Z', 250)
+                        """);
+                final StringBuilder oracle = new StringBuilder("SELECT * FROM (");
+                for (int k = 1; k <= 40; k++) {
+                    if (k > 1) {
+                        oracle.append(" UNION ALL ");
+                    }
+                    oracle.append("SELECT '").append(k).append("'::").append(type)
+                            .append(" k, a.x, s.y FROM (SELECT ts, x FROM ts_a WHERE k = '").append(k).append("') a SPLICE JOIN ts_s s");
+                }
+                oracle.append(") ORDER BY k, x, y");
+                final String sql = """
+                        SELECT o_big.k, lat.x, lat.y FROM o_big CROSS JOIN LATERAL (
+                            SELECT a.x, s.y FROM (SELECT ts, x FROM ts_a WHERE ts_a.k = o_big.k) a SPLICE JOIN ts_s s
+                        ) lat ORDER BY k, x, y
+                        """;
+                assertSqlCursors(oracle.toString(), sql);
+                assertQuery("SELECT * FROM (" + sql + ") WHERE k::VARCHAR IN ('1', '3')")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("""
+                                k\tx\ty
+                                1\t0\t100
+                                1\t0\t150
+                                1\t2\t200
+                                1\t5\t200
+                                1\t5\t250
+                                3\tnull\t100
+                                3\tnull\t150
+                                3\tnull\t200
+                                3\tnull\t250
+                                3\t9\t250
+                                """);
+                execute("DROP TABLE o_big");
+                execute("DROP TABLE ts_a");
+                execute("DROP TABLE ts_s");
+            }
+        });
+    }
+
+    @Test
     public void testCorrelatedSpliceInputWithBindVariableAndNewRows() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o_sp (k INT)");
