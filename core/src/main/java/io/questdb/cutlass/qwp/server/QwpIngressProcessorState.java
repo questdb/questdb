@@ -211,6 +211,15 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     // Survives per-message clears until the receive pass records its completion time.
     private boolean hasProcessedDataInRecvPass;
     private long highestProcessedSequence = -1;
+    /**
+     * Per-connection opt-in flag for STATUS_OK_WITH_HINTS ack frames.
+     * Set at handshake time when the client sends
+     * {@code X-QWP-Request-Hints: credits}; once enabled, all subsequent
+     * acks include a producer-credits trailer queried from the engine's
+     * QWP egress extension. False by default keeps the wire format
+     * unchanged for clients that haven't opted in.
+     */
+    private boolean hintsEnabled;
     private boolean isDurableProgressSnapshotFullyUploaded;
     // True while the durable-ack frame being sent (or parked mid-send) belongs
     // to the additive LOCAL stream of a LOCAL|REPLICATED grant. onDurableAckSent
@@ -1081,6 +1090,10 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         return handshakeFlushPending;
     }
 
+    public boolean isHintsEnabled() {
+        return hintsEnabled;
+    }
+
     public boolean isOk() {
         return currentStatus == Status.OK;
     }
@@ -1615,6 +1628,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         // uploads complete later, there is nobody left to notify.
         durableAckEnabled = false;
         durableAckTiers = DurabilityTier.NONE;
+        hintsEnabled = false;
         pendingAckSeqTxns.clear();
         pendingDurableSeqTxns.clear();
         resumeAckSeqTxns.clear();
@@ -2021,6 +2035,10 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
         this.highestProcessedSequence = highestProcessedSequence;
         tudCache.clearCommittedMatViewRows();
+    }
+
+    public void setHintsEnabled(boolean hintsEnabled) {
+        this.hintsEnabled = hintsEnabled;
     }
 
     public void setNegotiatedVersion(byte negotiatedVersion) {

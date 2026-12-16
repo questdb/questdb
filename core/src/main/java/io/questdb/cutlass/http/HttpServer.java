@@ -558,6 +558,26 @@ public class HttpServer implements Closeable {
     }
 
     /**
+     * Exposes the connection dispatcher so server-initiated push paths
+     * (e.g. an {@link io.questdb.cutlass.qwp.server.egress.QwpEgressExtension}
+     * that needs to wake an idle WebSocket fd) can call
+     * {@link IODispatcher#registerChannel(io.questdb.network.IOContext, int)}.
+     * <p>
+     * A server split into worker groups runs one dispatcher per group, and each
+     * connection belongs to the dispatcher of the group that accepted it. No
+     * single dispatcher can wake every connection then, so this method throws
+     * when the server has more than one group.
+     *
+     * @throws IllegalStateException when the server has more than one dispatcher
+     */
+    public IODispatcher<HttpConnectionContext> getDispatcher() {
+        if (dispatchers.size() != 1) {
+            throw new IllegalStateException("HTTP server has one dispatcher per worker group [groups=" + dispatchers.size() + ']');
+        }
+        return dispatchers.getQuick(0);
+    }
+
+    /**
      * The connections that group {@code group}'s dispatcher holds.
      */
     @TestOnly

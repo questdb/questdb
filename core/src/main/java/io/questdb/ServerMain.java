@@ -361,6 +361,22 @@ public class ServerMain implements Closeable {
     }
 
     /**
+     * Returns the running HTTP server, or {@code null} if it has not been
+     * started yet (or HTTP is disabled). Subclasses use this to wire
+     * server-initiated push handlers that need access to the dispatcher
+     * to wake idle connections.
+     */
+    protected HttpServer getHttpServer() {
+        if (orchestrator != null) {
+            Component c = orchestrator.getComponent("web-http");
+            if (c instanceof WebHttpEnvelope webHttp) {
+                return webHttp.server;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Returns the port the min-http listener is bound to, or -1 if not yet bound (envelope
      * still in INIT/STARTING) or if min-http is disabled via config. Test seam for Phase 6
      * Plan C integration tests that drive POST /lifecycle/switch via java.net.http.HttpClient

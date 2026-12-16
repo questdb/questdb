@@ -458,11 +458,11 @@ public class TableSequencerAPI implements QuietCloseable {
     }
 
     public void notifySegmentClosed(TableToken tableToken, long txn, int walId, int segmentId) {
-        engine.getWalListener().segmentClosed(tableToken, txn, walId, segmentId);
+        engine.getWalListeners().segmentClosed(tableToken, txn, walId, segmentId);
     }
 
     public void notifyWalClosed(TableToken tableToken, long txn, int walId) {
-        engine.getWalListener().walClosed(tableToken, txn, walId);
+        engine.getWalListeners().walClosed(tableToken, txn, walId);
     }
 
     @TestOnly

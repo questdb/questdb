@@ -125,7 +125,7 @@ public class TableSequencerImpl implements TableSequencer {
                 try {
                     final long timestamp = microClock.getTicks();
                     createSequencerFiles(configuration, walDirectoryPolicy, metadata, tableTransactionLog, path, rootLen, tableStruct, tableToken, tableId, timestamp);
-                    engine.getWalListener().tableCreated(tableToken, timestamp);
+                    engine.getWalListeners().tableCreated(tableToken, timestamp);
                 } finally {
                     unlockWrite();
                 }
@@ -274,7 +274,7 @@ public class TableSequencerImpl implements TableSequencer {
         }
         metadata.dropTable();
         notifyTxnCommitted(Long.MAX_VALUE);
-        engine.getWalListener().tableDropped(tableToken, txn, timestamp);
+        engine.getWalListeners().tableDropped(tableToken, txn, timestamp);
     }
 
     public int getCurrentWalId() {
@@ -502,9 +502,9 @@ public class TableSequencerImpl implements TableSequencer {
                 if (!seqTxnTracker.isSuspended()) {
                     engine.notifyLiveViewBaseTableCommit(tableToken, txn);
                     if (!tableToken.equals(oldTableToken)) {
-                        engine.getWalListener().tableRenamed(tableToken, txn, timestamp, oldTableToken);
+                        engine.getWalListeners().tableRenamed(tableToken, txn, timestamp, oldTableToken);
                     } else {
-                        engine.getWalListener().nonDataTxnCommitted(tableToken, txn, timestamp);
+                        engine.getWalListeners().nonDataTxnCommitted(tableToken, txn, timestamp);
                     }
                 }
             } else {
@@ -582,7 +582,7 @@ public class TableSequencerImpl implements TableSequencer {
         }
 
         notifyTxnCommitted(txn);
-        engine.getWalListener().dataTxnCommitted(tableToken, txn, timestamp, walId, segmentId, segmentTxn);
+        engine.getWalListeners().dataTxnCommitted(tableToken, txn, timestamp, walId, segmentId, segmentTxn);
         return txn;
     }
 

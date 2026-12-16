@@ -97,13 +97,14 @@ import io.questdb.cairo.view.ViewStateStoreImpl;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMR;
 import io.questdb.cairo.vm.api.MemoryMARW;
+import io.questdb.cairo.wal.CompositeWalListener;
 import io.questdb.cairo.wal.DefaultDurableAckRegistry;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
 import io.questdb.cairo.wal.LocalDurabilityPolicy;
 import io.questdb.cairo.wal.LocalDurableAckRegistry;
-import io.questdb.cairo.wal.DefaultWalListener;
 import io.questdb.cairo.wal.DurableAckRegistry;
 import io.questdb.cairo.wal.QdbrWalLocker;
+import io.questdb.cairo.wal.SegmentPurgeBlocker;
 import io.questdb.cairo.wal.UnsupportedWalTxnTypeHandler;
 import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalDirectoryPolicy;
@@ -123,6 +124,8 @@ import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
+import io.questdb.cutlass.qwp.server.egress.DefaultQwpEgressExtension;
+import io.questdb.cutlass.qwp.server.egress.QwpEgressExtension;
 import io.questdb.cutlass.text.CopyExportContext;
 import io.questdb.cutlass.text.CopyImportContext;
 import io.questdb.griffin.CompiledQuery;
@@ -411,7 +414,9 @@ public class CairoEngine implements Closeable, WriterSource {
     // volatile: assigned by completeInit() on the orchestrator thread, read by worker threads
     // and hydration threads; volatile ensures safe cross-thread publication after completeInit.
     private volatile MetadataCache metadataCache;
+    private volatile @NotNull QwpEgressExtension qwpEgressExtension = DefaultQwpEgressExtension.INSTANCE;
     private volatile Runnable recentWriteTrackerHydrationCallback;
+    private volatile @NotNull SegmentPurgeBlocker segmentPurgeBlocker = SegmentPurgeBlocker.DEFAULT;
     // volatile: see metadataCache comment above.
     private volatile SettingsStore settingsStore;
     // volatile: see metadataCache comment above.
@@ -423,10 +428,11 @@ public class CairoEngine implements Closeable, WriterSource {
     private volatile Runnable viewCompileRetryCallback;
     private @NotNull ViewStateStore viewStateStore = NoOpViewStateStore.INSTANCE;
     private @NotNull WalDirectoryPolicy walDirectoryPolicy = DefaultWalDirectoryPolicy.INSTANCE;
-    // volatile: walListener is reassigned by PrimaryRoleState.openLoops on the lifecycle thread
-    // and read by TableSequencerImpl and TableSequencerAPI on sequencer/apply threads; no
-    // implicit fence between writer and readers.
-    private volatile @NotNull WalListener walListener = DefaultWalListener.INSTANCE;
+    // Fans each WAL event out to the primary listener and to the listeners added via addWalListener().
+    // The primary listener is reassigned by PrimaryRoleState.openLoops on the lifecycle thread and read
+    // by TableSequencerImpl and TableSequencerAPI on sequencer/apply threads; the composite holds it,
+    // and the list of added listeners, in volatile fields.
+    private final @NotNull CompositeWalListener walListener = new CompositeWalListener();
     private @NotNull WalLocker walLocker;
     // WAL writers whose last commit still awaits its device flush, under a group-commit window above 0. The
     // WalPurgeJob flusher sweeps it, so an idle writer's last commit becomes durable within the window. Empty
@@ -2646,8 +2652,16 @@ public class CairoEngine implements Closeable, WriterSource {
         return queryRegistry;
     }
 
+    public @NotNull QwpEgressExtension getQwpEgressExtension() {
+        return qwpEgressExtension;
+    }
+
     public @NotNull QwpServerInfoProvider getQwpServerInfoProvider() {
         return configuration.getQwpServerInfoProvider();
+    }
+
+    public @NotNull SegmentPurgeBlocker getSegmentPurgeBlocker() {
+        return segmentPurgeBlocker;
     }
 
     public TableReader getReader(CharSequence tableName) {
@@ -3034,7 +3048,21 @@ public class CairoEngine implements Closeable, WriterSource {
         return walDirectoryPolicy;
     }
 
+    /**
+     * Returns the primary WAL listener, the one {@link #setWalListener(WalListener)}
+     * installed. WAL event sources notify through {@link #getWalListeners()} instead,
+     * which also reaches the listeners added via {@link #addWalListener(WalListener)}.
+     */
     public @NotNull WalListener getWalListener() {
+        return walListener.getPrimary();
+    }
+
+    /**
+     * Returns the listener that fans each WAL event out to the primary listener, see
+     * {@link #getWalListener()}, and to every listener added via
+     * {@link #addWalListener(WalListener)}. WAL event sources notify through it.
+     */
+    public @NotNull WalListener getWalListeners() {
         return walListener;
     }
 
@@ -4326,6 +4354,14 @@ public class CairoEngine implements Closeable, WriterSource {
         this.viewWalWriterPool.setPoolListener(poolListener);
     }
 
+    public void setQwpEgressExtension(@NotNull QwpEgressExtension extension) {
+        this.qwpEgressExtension = extension;
+    }
+
+    public void setSegmentPurgeBlocker(@NotNull SegmentPurgeBlocker blocker) {
+        this.segmentPurgeBlocker = blocker;
+    }
+
     @TestOnly
     public void setReaderListener(ReaderPool.ReaderListener readerListener) {
         readerPool.setTableReaderListener(readerListener);
@@ -4386,8 +4422,30 @@ public class CairoEngine implements Closeable, WriterSource {
         this.walDirectoryPolicy = walDirectoryPolicy;
     }
 
+    /**
+     * Registers a WAL listener next to the primary listener, see
+     * {@link #setWalListener(WalListener)}. Any number of listeners can be added;
+     * each one receives every WAL event until {@link #removeWalListener(WalListener)}
+     * removes it. Adding a listener that is already registered has no effect.
+     */
+    public void addWalListener(@NotNull WalListener listener) {
+        walListener.add(listener);
+    }
+
+    public void removeWalListener(@NotNull WalListener listener) {
+        walListener.remove(listener);
+    }
+
+    /**
+     * Replaces the primary WAL listener, the engine's single-listener slot that
+     * {@link #getWalListener()} returns. The replacement is a single volatile
+     * write, so each WAL event reaches exactly one of the old and the new
+     * primary listener. Listeners registered via
+     * {@link #addWalListener(WalListener)} stay registered, even when the same
+     * instance is also set as the primary listener.
+     */
     public void setWalListener(@NotNull WalListener walListener) {
-        this.walListener = walListener;
+        this.walListener.setPrimary(walListener);
     }
 
     @TestOnly
@@ -6348,7 +6406,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     walWriter.commitRebaseSeed();
                 }
 
-                getWalListener().tableCreated(newToken, configuration.getMicrosecondClock().getTicks());
+                getWalListeners().tableCreated(newToken, configuration.getMicrosecondClock().getTicks());
             } catch (Throwable th) {
                 try {
                     // Discard the half-built new dir ONLY while the old table is still intact. Once the swap

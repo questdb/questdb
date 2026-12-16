@@ -455,6 +455,20 @@ public class QwpIngressUpgradeProcessorOnHeadersReadyTest extends AbstractCairoT
     }
 
     @Test
+    public void testOnHeadersReadyEnablesHintsOnlyForCreditsValue() throws Exception {
+        // X-QWP-Request-Hints: credits opts the connection into
+        // STATUS_OK_WITH_HINTS acks; the value compares case-insensitively.
+        // An absent header or any other value keeps plain STATUS_OK acks.
+        assertMemoryLeak(() -> {
+            assertHintsStateAfterHandshake(null, false);
+            assertHintsStateAfterHandshake("credits", true);
+            assertHintsStateAfterHandshake("CREDITS", true);
+            assertHintsStateAfterHandshake("credit", false);
+            assertHintsStateAfterHandshake("true", false);
+        });
+    }
+
+    @Test
     public void testOnHeadersReadyEnablesDurableAckWhenHeaderTrueAndRegistryEnabled() throws Exception {
         assertMemoryLeak(() -> assertDurableAckStateAfterHandshake(null, "true", new FakeEnabledDurableAckRegistry(), true, false));
     }
@@ -1147,6 +1161,36 @@ public class QwpIngressUpgradeProcessorOnHeadersReadyTest extends AbstractCairoT
 
     // Drives one handshake that names an owner in X-QWP-Owned-By against a send buffer too small for the reject,
     // and asserts that the upgrade fails hard before it sends anything or allocates processor state.
+    private static void assertHintsStateAfterHandshake(String hintsHeaderValue, boolean expectedEnabled) throws Exception {
+        HttpFullFatServerConfiguration httpConfig = new DefaultHttpServerConfiguration(configuration);
+        QwpIngressUpgradeProcessor processor = new QwpIngressUpgradeProcessor(engine, httpConfig);
+        LocalValue<QwpIngressProcessorState> lv = getLV();
+
+        long bufferAddr = Unsafe.malloc(HANDSHAKE_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+        try (
+                MockHttpRequestHeader header = new MockHttpRequestHeader();
+                TestableContext context = new TestableContext(httpConfig, header, new MockRawSocket(bufferAddr, HANDSHAKE_BUFFER_SIZE))
+        ) {
+            header.setHeader("Upgrade", "websocket");
+            header.setHeader("Connection", "Upgrade");
+            header.setHeader("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
+            header.setHeader("Sec-WebSocket-Version", "13");
+            if (hintsHeaderValue != null) {
+                header.setHeader("X-QWP-Request-Hints", hintsHeaderValue);
+            }
+
+            processor.onHeadersReady(context);
+            processor.onRequestComplete(context);
+
+            Assert.assertTrue("handshake must have switched protocol", context.isSwitchProtocolCalled());
+            QwpIngressProcessorState state = lv.get(context);
+            Assert.assertNotNull("state must be populated after successful handshake", state);
+            Assert.assertEquals("hints header value: " + hintsHeaderValue, expectedEnabled, state.isHintsEnabled());
+        } finally {
+            Unsafe.free(bufferAddr, HANDSHAKE_BUFFER_SIZE, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
     private static void assertOwnedByRejectDoesNotFitBuffer(
             SecurityContext securityContext,
             String ownedByHeaderValue,
