@@ -317,6 +317,7 @@ import io.questdb.griffin.engine.orderby.EncodedSortRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.LimitedSizeSortedLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.LongTopKRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
+import io.questdb.griffin.engine.orderby.SortColumn;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.engine.orderby.SortKeyMaterializingRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortedLightRecordCursorFactory;
@@ -407,6 +408,7 @@ import io.questdb.griffin.model.HorizonJoinContext;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.IntrinsicModel;
 import io.questdb.griffin.model.JoinContext;
+import io.questdb.griffin.model.OrderDirection;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.QueryModelGenerationState;
@@ -1803,8 +1805,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         for (int j = 0; j < windowOrderSize; j++) {
             ExpressionNode node = windowExpr.getOrderBy().getQuick(j);
             int direction = windowExpr.getOrderByDirection().getQuick(j);
+            // The callers ask only when the base followed the ORDER BY advice. Only scans claim that, and only for a
+            // timestamp or a symbol, both of which sort NULL lowest, so a placement that repeats the plain direction
+            // matches it.
             if (!Chars.equalsIgnoreCase(node.token, orderHash.keys().get(j))
-                    || orderHash.get(node.token) != direction) {
+                    || OrderDirection.toPlain(orderHash.get(node.token)) != direction) {
                 return false;
             }
         }
@@ -2332,9 +2337,22 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return new MasterSymbolKeyColumnTypes(masterMetadata, columnIndexBound);
     }
 
+    // The callers read the direction of a timestamp or a symbol, both of which sort NULL lowest, so a placement that
+    // repeats the plain direction becomes that direction. Any other placement matches neither ASC nor DESC.
     private static int getOrderByDirectionOrDefault(IQueryModel model, int index) {
         final IntList direction = model.getOrderByDirectionAdvice();
-        return index >= direction.size() ? IQueryModel.ORDER_DIRECTION_ASCENDING : direction.getQuick(index);
+        return index >= direction.size() ? IQueryModel.ORDER_DIRECTION_ASCENDING : OrderDirection.toPlain(direction.getQuick(index));
+    }
+
+    // Returns the position of the ORDER BY term of a column, for an error about that column.
+    private static int getOrderByPosition(IQueryModel model, CharSequence column) {
+        final ObjList<ExpressionNode> nodes = model.getOrderBy();
+        for (int j = 0, y = nodes.size(); j < y; j++) {
+            if (Chars.equals(column, nodes.getQuick(j).token)) {
+                return nodes.getQuick(j).position;
+            }
+        }
+        return 0;
     }
 
     private static @Nullable String getViewName(ExpressionNode viewExpr) {
@@ -2433,6 +2451,25 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             current = current.getTailWindowBase();
         }
         return null;
+    }
+
+    // A factory that followed the ORDER BY advice ordered its rows by direction alone. It did not place the NULLs of a
+    // term whose placement the sort keeps, see isNullOrderKept().
+    private static boolean hasKeptNullOrder(RecordCursorFactory factory, IQueryModel model) {
+        final LowerCaseCharSequenceIntHashMap orderHash = model.getOrderHash();
+        final ObjList<CharSequence> columns = orderHash.keys();
+        final RecordMetadata metadata = factory.getMetadata();
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final CharSequence column = columns.getQuick(i);
+            final int direction = orderHash.get(column);
+            if (OrderDirection.hasNullOrder(direction)) {
+                final int columnIndex = SqlUtil.getColumnIndexQuiet(metadata, column);
+                if (columnIndex > -1 && isNullOrderKept(factory, columnIndex, direction)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // RIGHT and FULL joins return their unmatched rows after reading every row of the scan, and a SPLICE join
@@ -2910,6 +2947,28 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         };
     }
 
+    /**
+     * Tells whether a sort must keep the NULL placement written for a column. It drops the placement when the
+     * direction has none, when it repeats where the type sorts NULL anyway, and when the column is a table's
+     * designated timestamp, which holds no NULL. The timestamp mark alone proves nothing: {@code TIMESTAMP(col)} and a
+     * sorted subquery set it on columns that hold NULL, so only {@link RecordCursorFactory#hasTableScanTimestamp()}
+     * counts.
+     */
+    private static boolean isNullOrderKept(RecordCursorFactory factory, int columnIndex, int direction) {
+        if (!OrderDirection.hasNullOrder(direction)) {
+            return false;
+        }
+        final RecordMetadata metadata = factory.getMetadata();
+        if (SortKeyEncoder.isDefaultNullOrder(
+                metadata.getColumnType(columnIndex),
+                OrderDirection.isDescending(direction),
+                OrderDirection.isNullsFirst(direction)
+        )) {
+            return false;
+        }
+        return columnIndex != metadata.getTimestampIndex() || !factory.hasTableScanTimestamp();
+    }
+
     private static boolean isOnNestedChain(IQueryModel chain, IQueryModel model) {
         for (IQueryModel current = chain; current != null; current = current.getNestedModel()) {
             if (current == model) {
@@ -3232,7 +3291,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final boolean isOrderedByKey = orderBy.size() > 0 && SqlUtil.getColumnIndexQuiet(metadata, orderBy.getQuick(0).token) == timestampIndex;
         final boolean isDescending = isOrderedByKey
                 && orderByDirection.size() > 0
-                && orderByDirection.getQuick(0) == IQueryModel.ORDER_DIRECTION_DESCENDING;
+                && OrderDirection.toPlain(orderByDirection.getQuick(0)) == IQueryModel.ORDER_DIRECTION_DESCENDING;
         final boolean isBackward = isDescending && isBackwardScanSupported && !(isSampleByBucket && hasFillValues(fillModel));
         if (isSampleByBucket || isBackward || (isOrderedByKey && !isDescending)) {
             metadata.setTimestampIndex(timestampIndex);
@@ -3865,10 +3924,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             long lo
     ) throws SqlException {
         final int baseTimestampIndex = baseMetadata.getTimestampIndex();
-        final int baseOrderedByTimestampIndex = isTimestamp(baseMetadata.getColumnType(baseFirstOrderByIdx))
+        // A first key that keeps its NULL placement does not order the rows by the timestamp, see generateOrderBy().
+        final boolean isFirstNullOrderKept = SortColumn.hasNullOrder(baseOrderByFilter.getQuick(0));
+        final int baseOrderedByTimestampIndex = !isFirstNullOrderKept && isTimestamp(baseMetadata.getColumnType(baseFirstOrderByIdx))
                 ? baseFirstOrderByIdx : -1;
         final GenericRecordMetadata baseOrderedMetadata;
-        if (baseFirstOrderByIdx == baseTimestampIndex) {
+        if (baseFirstOrderByIdx == baseTimestampIndex && !isFirstNullOrderKept) {
             baseOrderedMetadata = GenericRecordMetadata.copyOf(baseMetadata);
         } else {
             baseOrderedMetadata = GenericRecordMetadata.copyOfSansTimestamp(baseMetadata);
@@ -6626,9 +6687,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (lastSeenOrderByModel.getOrderBy().size() != 1) {
             return null;
         }
-        // Ensure sort direction is ascending
+        // Ensure sort direction is ascending; the sort key is a timestamp, whose NULL sorts lowest, so ASC NULLS FIRST
+        // is ascending too
         IntList dirs = lastSeenOrderByModel.getOrderByDirection();
-        int dir = (dirs.size() > 0) ? dirs.getQuick(0) : IQueryModel.ORDER_DIRECTION_ASCENDING;
+        int dir = (dirs.size() > 0) ? OrderDirection.toPlain(dirs.getQuick(0)) : IQueryModel.ORDER_DIRECTION_ASCENDING;
         if (dir != IQueryModel.ORDER_DIRECTION_ASCENDING) {
             return null;
         }
@@ -14442,7 +14504,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // Rows that already arrive in ORDER BY order skip the sort, unless SPLICE JOIN or the single-threaded HORIZON
         // JOIN reads them by row id and only the sort can give them random access.
         final boolean isRowIdSortRequired = isRowIdSortRequired(recordCursorFactory, model);
-        if (recordCursorFactory.followedOrderByAdvice() && !isRowIdSortRequired) {
+        if (recordCursorFactory.followedOrderByAdvice() && !isRowIdSortRequired && !hasKeptNullOrder(recordCursorFactory, model)) {
             return recordCursorFactory;
         }
         // A limited sort factory takes over the LIMIT functions, and the code that builds it nulls
@@ -14471,30 +14533,28 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     // check if the column type is supported
                     final int columnType = metadata.getColumnType(index);
                     if (!isComparable(columnType)) {
-                        // find position of offending column
-                        ObjList<ExpressionNode> nodes = model.getOrderBy();
-                        int position = 0;
-                        for (int j = 0, y = nodes.size(); j < y; j++) {
-                            if (Chars.equals(column, nodes.getQuick(j).token)) {
-                                position = nodes.getQuick(j).position;
-                                break;
-                            }
-                        }
-                        throw SqlException.$(position, ColumnType.nameOf(columnType)).put(" is not a supported type in ORDER BY clause");
+                        throw SqlException.$(getOrderByPosition(model, column), ColumnType.nameOf(columnType)).put(" is not a supported type in ORDER BY clause");
                     }
 
                     // we also maintain a unique set of column indexes for better performance
                     if (intHashSet.add(index)) {
-                        if (orderByColumnNameToIndexMap.get(column) == IQueryModel.ORDER_DIRECTION_DESCENDING) {
-                            listColumnFilterA.add(-index - 1);
+                        final int direction = orderByColumnNameToIndexMap.get(column);
+                        final boolean isDesc = OrderDirection.isDescending(direction);
+                        final boolean isKept = isNullOrderKept(recordCursorFactory, index, direction);
+                        if (isKept) {
+                            listColumnFilterA.add(SortColumn.encode(index, isDesc, OrderDirection.isNullsFirst(direction)));
                         } else {
-                            listColumnFilterA.add(index + 1);
+                            listColumnFilterA.add(SortColumn.encode(index, isDesc));
                         }
-                        if (i == 0 && isTimestamp(metadata.getColumnType(index))) {
+                        // a kept placement puts the NULLs where the timestamp order does not have them, so the
+                        // output claims no timestamp order
+                        if (i == 0 && !isKept && isTimestamp(metadata.getColumnType(index))) {
                             orderedByTimestampIndex = index;
                         }
                     }
                 }
+                final int firstEntry = listColumnFilterA.getQuick(0);
+                final boolean isFirstNullOrderKept = SortColumn.hasNullOrder(firstEntry);
 
                 boolean preSortedByTs = false;
                 // if first column index is the same as timestamp of underlying record cursor factory
@@ -14502,24 +14562,29 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // 1. if we only have one column to order by - the cursor would already be ordered
                 //    by timestamp (either ASC or DESC); we have nothing to do
                 // 2. metadata of the new cursor will have the timestamp
-                if (timestampIndex != -1) {
+                // A scan delivers no NULL placement, so a first key that keeps one needs the sort.
+                if (timestampIndex != -1 && !isFirstNullOrderKept) {
                     CharSequence column = orderByColumnNames.getQuick(0);
                     int index = SqlUtil.getColumnIndexQuiet(metadata, column);
                     if (index == timestampIndex) {
+                        // read the direction from the entry, which no longer holds a placement that changes nothing
+                        final int direction = SortColumn.isDesc(firstEntry)
+                                ? IQueryModel.ORDER_DIRECTION_DESCENDING
+                                : IQueryModel.ORDER_DIRECTION_ASCENDING;
                         if (orderByColumnCount == 1) {
-                            if (directionMatchesScan(orderByColumnNameToIndexMap.get(column), recordCursorFactory.getScanDirection())
+                            if (directionMatchesScan(direction, recordCursorFactory.getScanDirection())
                                     && !isRowIdSortRequired) {
                                 return recordCursorFactory;
                             }
                         } else { // orderByColumnCount > 1
-                            preSortedByTs = directionMatchesScan(orderByColumnNameToIndexMap.get(column), recordCursorFactory.getScanDirection());
+                            preSortedByTs = directionMatchesScan(direction, recordCursorFactory.getScanDirection());
                         }
                     }
                 }
 
                 GenericRecordMetadata orderedMetadata;
                 int firstOrderByColumnIndex = SqlUtil.getColumnIndexQuiet(metadata, orderByColumnNames.getQuick(0));
-                if (firstOrderByColumnIndex == timestampIndex) {
+                if (firstOrderByColumnIndex == timestampIndex && !isFirstNullOrderKept) {
                     orderedMetadata = GenericRecordMetadata.copyOf(metadata);
                 } else {
                     orderedMetadata = GenericRecordMetadata.copyOfSansTimestamp(metadata);
@@ -14527,8 +14592,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
                 loFunc = getLoFunction(model, executionContext);
                 hiFunc = getHiFunction(model, executionContext);
-                final boolean isEncodedSortSupported = configuration.isSqlOrderBySortEnabled()
+                // The generated comparator cannot place NULLs, so a kept placement takes the encoded sort whatever
+                // the setting.
+                final boolean hasKeptNullOrder = SortColumn.hasNullOrder(listColumnFilterA);
+                final boolean isEncodedSortSupported = (configuration.isSqlOrderBySortEnabled() || hasKeptNullOrder)
                         && SortKeyEncoder.isSupported(metadata, listColumnFilterA);
+                if (hasKeptNullOrder && !isEncodedSortSupported) {
+                    throw orderByTypeNotEncodable(model, metadata, orderByColumnNames);
+                }
 
                 if (recordCursorFactory.recordCursorSupportsRandomAccess()) {
                     if (canSortAndLimitBeOptimized(model, executionContext, loFunc, hiFunc)) {
@@ -14537,7 +14608,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                             if (lo > 0 && lo <= Integer.MAX_VALUE) {
                                 // Long top K has decent performance even though being single-threaded,
                                 // so we prefer it over the parallel top K factory.
-                                if (listColumnFilterA.size() == 1) {
+                                // LongTopK knows only ASC and DESC
+                                if (listColumnFilterA.size() == 1 && !isFirstNullOrderKept) {
                                     final int index = listColumnFilterA.getQuick(0);
                                     final int columnIndex = (index > 0 ? index : -index) - 1;
                                     if (recordCursorFactory.recordCursorSupportsLongTopK(columnIndex)) {
@@ -14581,13 +14653,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                         boolean allKeysResolved = true;
                                         for (int i = 0, n = listColumnFilterA.size(); i < n; i++) {
                                             int signed = listColumnFilterA.getQuick(i);
-                                            int projectedIdx = (signed > 0 ? signed : -signed) - 1;
+                                            int projectedIdx = SortColumn.columnIndex(signed);
                                             int baseIdx = recordCursorFactory.translateOrderByColumnToBase(projectedIdx);
                                             if (baseIdx < 0) {
                                                 allKeysResolved = false;
                                                 break;
                                             }
-                                            baseOrderByFilter.add(signed > 0 ? (baseIdx + 1) : -(baseIdx + 1));
+                                            baseOrderByFilter.add(SortColumn.hasNullOrder(signed)
+                                                    ? SortColumn.encode(baseIdx, SortColumn.isDesc(signed), SortColumn.isNullsFirst(signed))
+                                                    : SortColumn.encode(baseIdx, SortColumn.isDesc(signed)));
                                             if (i == 0) {
                                                 baseFirstOrderByIdx = baseIdx;
                                             }
@@ -14728,6 +14802,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 getLimitPosition(model),
                                 listColumnFilterA.copy(),
                                 firstOrderByColumnIndex == timestampIndex
+                                        && !isFirstNullOrderKept
                                         && recordCursorFactory.getScanDirection() != RecordCursorFactory.SCAN_DIRECTION_OTHER
                                         ? timestampIndex : -1,
                                 RecordSinkFactory.getInstance(configuration, asm, orderedMetadata, entityColumnFilter),
@@ -20138,6 +20213,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 || hasNonNoneFill(model)) {
             return false;
         }
+        // LongTopK knows only ASC and DESC. The key is a LONG or a timestamp, whose NULL sorts lowest, so a placement
+        // that repeats the plain direction is that direction.
+        if (OrderDirection.hasNullOrder(OrderDirection.toPlain(orderByModel.getOrderByDirection().getQuick(0)))) {
+            return false;
+        }
         ExpressionNode column = orderByModel.getOrderBy().getQuick(0);
         for (IQueryModel current = orderByModel; current != model; current = current.getNestedModel()) {
             final IQueryModel nested = current.getNestedModel();
@@ -20740,10 +20820,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    // A placement that differs from the plain direction is not the order a scan delivers.
     private boolean isOrderByDesignatedTimestampOnly(IQueryModel model) {
         return model.getOrderByAdvice().size() == 1
                 && model.getTimestamp() != null
-                && Chars.equalsIgnoreCase(model.getOrderByAdvice().getQuick(0).token, model.getTimestamp().token);
+                && Chars.equalsIgnoreCase(model.getOrderByAdvice().getQuick(0).token, model.getTimestamp().token)
+                && !OrderDirection.hasNullOrder(getOrderByDirectionOrDefault(model, 0));
     }
 
     // SPLICE JOIN and the single-threaded HORIZON JOIN read the rows of rowIdOrderByModel by row id. Its sort supplies
@@ -21017,6 +21099,23 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
         }
+    }
+
+    // Only the encoded sort places NULLs, so a kept NULL placement needs every ORDER BY key to be encodable. Names the
+    // first key that is not. listColumnFilterB holds one key at a time; the caller throws right after.
+    private SqlException orderByTypeNotEncodable(IQueryModel model, RecordMetadata metadata, ObjList<CharSequence> orderByColumnNames) {
+        CharSequence column = orderByColumnNames.getQuick(0);
+        for (int i = 0, n = orderByColumnNames.size(); i < n; i++) {
+            final CharSequence candidate = orderByColumnNames.getQuick(i);
+            listColumnFilterB.clear();
+            listColumnFilterB.add(SqlUtil.getColumnIndexQuiet(metadata, candidate) + 1);
+            if (!SortKeyEncoder.isSupported(metadata, listColumnFilterB)) {
+                column = candidate;
+                break;
+            }
+        }
+        final int columnType = metadata.getColumnType(SqlUtil.getColumnIndexQuiet(metadata, column));
+        return SqlException.$(getOrderByPosition(model, column), ColumnType.nameOf(columnType)).put(" is not a supported type in ORDER BY clause");
     }
 
     private int prepareLatestByColumnIndexes(ObjList<ExpressionNode> latestBy, RecordMetadata myMeta) throws SqlException {
