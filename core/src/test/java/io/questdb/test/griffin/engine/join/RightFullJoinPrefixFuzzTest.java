@@ -34,6 +34,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -91,14 +92,14 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
     // the end of the predicate of appendFoldedPredicate()
     private static final String FOLDED_PREDICATE_END = " IS NULL AND false) OR $1 > 0)";
     // queries of the fuzz test whose flat form reads a later table in the ON clause of an INNER join
-    private static final int FORWARD_READ_QUERY_COUNT = 300;
+    private static final int FORWARD_READ_QUERY_COUNT = Integer.getInteger(FuzzConfig.QUERIES_PROP, 300);
     // a FULL join whose slave a later INNER join ties to an earlier table, with WHERE on the slave only
     private static final Pattern FULL_JOIN_SLAVE_ONLY_REJECTED = Pattern.compile(
             "FULL JOIN t(\\d) ON [^J]*\\d JOIN t(\\d) ON c\\d = c\\2 AND c\\1 = c\\2 [^W]*WHERE c\\1 > 0$"
     );
     // queries that the generator coverage test draws from a fixed seed
     private static final int IMPLIED_KEY_CORPUS_SIZE = 1_000;
-    private static final int IMPLIED_KEY_QUERY_COUNT = 300;
+    private static final int IMPLIED_KEY_QUERY_COUNT = Integer.getInteger(FuzzConfig.QUERIES_PROP, 300);
     // a conjunct of an ON clause of the flat form that compares bare columns of two tables, a join key
     private static final Pattern KEY_CONJUNCT = Pattern.compile("(?<![+-] )[cv](\\d) = [cv](\\d)(?= AND |$)");
     // LIMIT shapes that the LIMIT coverage test draws from a fixed seed
@@ -108,7 +109,7 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
     // LIMIT n, LIMIT -n and LIMIT lo, hi, see appendLimit()
     private static final Pattern LIMIT_FIRST_ROWS = Pattern.compile(" LIMIT \\d+$");
     private static final Pattern LIMIT_LAST_ROWS = Pattern.compile(" LIMIT -\\d+$");
-    private static final int LIMIT_QUERY_COUNT = 300;
+    private static final int LIMIT_QUERY_COUNT = Integer.getInteger(FuzzConfig.QUERIES_PROP, 300);
     private static final Pattern LIMIT_RANGE = Pattern.compile(" LIMIT \\d+, \\d+$");
     private static final Log LOG = LogFactory.getLog(RightFullJoinPrefixFuzzTest.class);
     // queries that the multi-table conjunct coverage test draws from a fixed seed
@@ -119,12 +120,12 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
     private static final Pattern MULTI_TABLE_SUM_ON_RIGHT = Pattern.compile("c(\\d) = c(\\d) [+-] c(\\d)");
     // index of the reference query in the array that generateQueries() returns
     private static final int NESTED = 1;
-    private static final int NESTED_QUERY_COUNT = 300;
+    private static final int NESTED_QUERY_COUNT = Integer.getInteger(FuzzConfig.QUERIES_PROP, 300);
     // queries that the ordering edge shape coverage test draws from a fixed seed
     private static final int ORDERING_EDGE_CORPUS_SIZE = 1_000;
     private static final int PREFIX_SUB_QUERY = 2;
     // the reordering that the prefix form checks needs four joins of particular types to line up
-    private static final int PREFIX_SUB_QUERY_COUNT = 1_000;
+    private static final int PREFIX_SUB_QUERY_COUNT = Integer.getInteger(FuzzConfig.QUERIES_PROP, 1_000);
     private static final int TABLE_COUNT = 10;
     // values of the INT bind variables of the WHERE-heavy queries
     private static final int[] WHERE_BIND_VALUES = {Numbers.INT_NULL, 0, 1, 2};
@@ -136,7 +137,7 @@ public class RightFullJoinPrefixFuzzTest extends AbstractCairoTest {
     private static final Pattern WHERE_ON_FIRST_TABLE = Pattern.compile("^SELECT \\* FROM t(\\d) .* WHERE (coalesce\\()?[cs]\\1[ ,]");
     // the table that the first predicate of a WHERE reads, see appendWherePredicate()
     private static final Pattern WHERE_TABLE = Pattern.compile(" WHERE (coalesce\\()?[cs](\\d)[ ,]");
-    private static final int WHERE_QUERY_COUNT = 300;
+    private static final int WHERE_QUERY_COUNT = Integer.getInteger(FuzzConfig.QUERIES_PROP, 300);
     // a WHERE predicate on a SYMBOL column
     // a WHERE predicate that reads several columns of a table, see appendWherePredicate()
     private static final Pattern WHERE_SEVERAL_COLUMN_PREDICATE = Pattern.compile(" WHERE .*(c(\\d) [-+] v\\2 |c(\\d) \\* length\\(s\\3\\)|coalesce\\(c(\\d), v\\4,)");
