@@ -73,11 +73,14 @@ import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongHashSet;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.nanotime.NanosFormatUtils;
@@ -567,6 +570,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     private static final int SPARSE_DEPARTURE_KEEP = 1;
     private static final int SPARSE_DEPARTURE_SHAPES = 3;
     private static final int SPARSE_DEPARTURE_TRUNCATE = 0;
+    // Salt the sequence of runOverlappingWriters apart from the run's, so the run draws what it drew before the
+    // overlapping writers existed.
+    private static final long OVERLAPPING_WRITERS_SALT0 = 0x3C6EF372FE94F82BL;
+    private static final long OVERLAPPING_WRITERS_SALT1 = 0x510E527FADE682D1L;
     // Salt the draw of a runSeedResumeFuzz run's page frame sizes apart from the run's sequence, so the run draws what
     // it drew before the draw existed.
     private static final long SEED_RESUME_PAGE_FRAME_SALT0 = 0xA54FF53A510E527FL;
@@ -863,6 +870,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // observeFrontierRootPass and dropTheFrontierRootsDay.
     private int frontierRootResumes;
     private int frontierRootEpisodes;
+    // What the runs of runOverlappingWriters reached over a test: the checkpoints their rebuilds kept
+    // below a late row, the repairs that resumed from one, and the restarts that met one on disk.
+    private int lowerRootResumes;
+    private int lowerRootRestarts;
+    private int lowerRootsKept;
     // Set while testFuzzDepartedOwedRootEpisodes or a pinned-seed test of it runs: every run
     // filters its view, and a departure that leaves a row above the root its repair anchors on,
     // with no root above that row, fails the repair's closing seal, which owes the row a root: the
@@ -1607,6 +1619,13 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             for (int v = 0; v < variantCount(); v++) {
                 runFuzz(rnd, v, 140, true, true, false, rnd.nextBoolean());
             }
+            // avg(x) over a ROWS frame, which no repair localizes: its overlapping commits resume
+            // from the checkpoint the first of them keeps below its late row.
+            final Rnd overlapRnd = overlappingWritersRnd(rnd);
+            for (int i = 0; i < 6; i++) {
+                runOverlappingWriters(overlapRnd, 4);
+            }
+            assertReachedLowerRoots();
         });
     }
 
@@ -2232,6 +2251,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             for (int i = 0; i < STAT_RANGE_VARIANTS.length; i++) {
                 runStatFuzz(rnd, STAT_RANGE_VARIANTS[i]);
             }
+            assertReachedLowerRoots();
         });
     }
 
@@ -2255,6 +2275,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             for (int i = 0; i < STAT_X_CEILING_VARIANTS.length; i++) {
                 runStatFuzz(rnd, STAT_X_CEILING_VARIANTS[i]);
             }
+            assertReachedLowerRoots();
         });
     }
 
@@ -2270,6 +2291,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             for (int i = 0; i < STAT_ROWS_VARIANTS.length; i++) {
                 runStatFuzz(rnd, STAT_ROWS_VARIANTS[i]);
             }
+            assertReachedLowerRoots();
         });
     }
 
@@ -2469,6 +2491,39 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             values.put(", ");
         }
         values.put('(').put(ts).put("::timestamp, '").put(SYMBOLS[symIdx]).put("', ").put(iv).put(", ").put(xv).put(')');
+    }
+
+    // Appends one (ts, sym, i, x) row of runOverlappingWriters, i and x now and then NULL.
+    private static void appendOverlappingRow(Rnd rnd, StringSink values, long ts, int symIdx) {
+        if (values.length() > 0) {
+            values.put(", ");
+        }
+        values.put('(').put(ts).put("::timestamp, '").put(SYMBOLS[symIdx]).put("', ");
+        if (rnd.nextInt(10) == 0) {
+            values.put("NULL, ");
+        } else {
+            values.put(rnd.nextInt(2_001) - 1_000).put(", ");
+        }
+        if (rnd.nextInt(10) == 0) {
+            values.put("NULL)");
+        } else {
+            values.put(rnd.nextDouble() * 1_000).put(')');
+        }
+    }
+
+    // As above at a step of the writers' grid, unless the key has a row there already, so (ts, sym) stays unique.
+    private static void appendOverlappingRow(
+            Rnd rnd,
+            StringSink values,
+            long start,
+            long stepMicros,
+            int step,
+            int symIdx,
+            LongHashSet usedKeys
+    ) {
+        if (usedKeys.add((long) step * SYMBOLS.length + symIdx)) {
+            appendOverlappingRow(rnd, values, start + step * stepMicros, symIdx);
+        }
     }
 
     // Appends one (ts, sym, i, x) row through a WalWriter. A negative symIdx writes
@@ -2791,6 +2846,11 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
     // The owed-seal episode's own random sequence, drawn from the run's without advancing it.
     private static Rnd owedSealEpisodeRnd(Rnd rnd) {
         return new Rnd(rnd.getSeed0() ^ OWED_SEAL_EPISODE_SALT0, rnd.getSeed1() ^ OWED_SEAL_EPISODE_SALT1);
+    }
+
+    // The overlapping writers' own random sequence, drawn from the run's without advancing it.
+    private static Rnd overlappingWritersRnd(Rnd rnd) {
+        return new Rnd(rnd.getSeed0() ^ OVERLAPPING_WRITERS_SALT0, rnd.getSeed1() ^ OVERLAPPING_WRITERS_SALT1);
     }
 
     // The sequence an episode draws a lock on _timeline for a retire from, drawn from the episode's
@@ -3341,6 +3401,17 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
     }
 
+    // Allocates past what the view's refresh memory limit has left, which takes back the memory of the checkpoint the
+    // rebuild has staged.
+    private static void reclaimRefreshMemory() {
+        final MemoryTracker tracker = engine.getLiveViewRegistry().getViewInstance("lv").getMemoryTracker();
+        if (tracker.getReclaimerCount() > 0) {
+            final long size = tracker.getLimit() - tracker.getUsed() + 1;
+            final long address = Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT, tracker);
+            Unsafe.free(address, size, MemoryTag.NATIVE_DEFAULT, tracker);
+        }
+    }
+
     private static void removeTimelineIfAny(LiveViewInstance instance) {
         try (
                 Path dir = new Path().of(configuration.getDbRoot())
@@ -3767,6 +3838,24 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 .$(", headMiss=").$(headMissFrontierTruncateCrashes)
                 .$(", rebuilt=").$(rebuiltFrontierTruncateCrashes)
                 .$(", blocked=").$(blockedFrontierTruncateCrashes).I$();
+    }
+
+    // The view against its recompute, as close as the oracle of its variant demands.
+    private void assertViewMatches(int oracle, String oracleSql) throws Exception {
+        switch (oracle) {
+            case ORACLE_BIT_EXACT ->
+                    assertViewPrintsLikePlain("(lv) ORDER BY 1, 2", "(" + oracleSql + ") ORDER BY 1, 2", "ts");
+            case ORACLE_FLOATING_CEILING ->
+                    assertAllRowsWithinFloatingCeiling("(lv) ORDER BY 1, 2", "(" + oracleSql + ") ORDER BY 1, 2");
+            default -> TestUtils.assertSqlCursors(
+                    engine,
+                    sqlExecutionContext,
+                    "(" + oracleSql + ") ORDER BY 1, 2",
+                    "(lv) ORDER BY 1, 2",
+                    LOG,
+                    true
+            );
+        }
     }
 
     /**
@@ -4661,6 +4750,14 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
                 }
             }
         }
+    }
+
+    private void assertReachedLowerRoots() {
+        LOG.info().$("LV fuzz lower roots: kept=").$(lowerRootsKept).$(", resumes=").$(lowerRootResumes)
+                .$(", restarts=").$(lowerRootRestarts).$();
+        Assert.assertTrue("no rebuild kept a checkpoint below its late row", lowerRootsKept > 0);
+        Assert.assertTrue("no repair resumed from a checkpoint a rebuild kept below its late row", lowerRootResumes > 0);
+        Assert.assertTrue("no restart met a checkpoint a rebuild kept below its late row", lowerRootRestarts > 0);
     }
 
     // The frontier-root episodes of a batch: see dropTheFrontierRootsDay.
@@ -7074,6 +7171,16 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
     }
 
+    // Commits the rows to the base and its shadow, unless every one of them met its key on the grid.
+    private void insertOverlappingRows(StringSink values) throws Exception {
+        if (values.length() > 0) {
+            execute("INSERT INTO base VALUES " + values);
+            execute("INSERT INTO base_shadow VALUES " + values);
+            drainWalQueue();
+            values.clear();
+        }
+    }
+
     private void insertCommit(
             StringSink sink,
             int[] order,
@@ -7122,6 +7229,15 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             sink.put(')');
         }
         execute(sink);
+    }
+
+    // Whether the view's oldest checkpoint is the one a rebuild kept below its late row at the timestamp. Such a
+    // checkpoint is the second its timeline allocated.
+    private boolean isLowestRoot(long lowerRootTs) {
+        final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+        return lowerRootTs != Numbers.LONG_NULL
+                && checkpointTimelineIds(instance).getQuick(0) == 1
+                && snapshotCheckpointLadder(instance).getQuick(0) == lowerRootTs;
     }
 
     // Whether the run's view is registered and ACTIVE: neither seeding nor gone.
@@ -9211,6 +9327,167 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         }
     }
 
+    // Two writers of one base whose commits overlap in event time, over a view of the variant under the
+    // production rows cadence. Writer A appends and writer B trails it by a drawn lag, so every commit
+    // of both reaches below the newest row of the one before: the first such commit rebuilds the view
+    // and keeps a checkpoint below its late row, and the ones after it resume. Some runs also draw a
+    // late row below every one so far, an un-flushed lead under the late rows, a restart, a fault at
+    // the kept checkpoint's freeze or publication, an allocation that takes its memory back, and the
+    // loss of the base's first day, whose keys no later row has. The view is compared with its
+    // recompute over base_shadow, which keeps that day, after every commit.
+    private void runOverlappingWriters(Rnd rnd, int variant) throws Exception {
+        final long rowsCadence = engine.getConfiguration().getLiveViewCheckpointRows();
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
+        // Fits every view here; only the hook that fills it up breaches it.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 268_435_456);
+        final int frame = 1 + rnd.nextInt(MAX_FRAME);
+        final int symCount = 1 + rnd.nextInt(SYMBOLS.length - 1);
+        final int stepSeconds = new int[]{1, 7, 45}[rnd.nextInt(3)];
+        final int lag = 2 + rnd.nextInt(60);
+        final int commits = 5 + rnd.nextInt(21);
+        final int historyRows = rnd.nextInt(200);
+        final boolean isInMemory = rnd.nextBoolean();
+        final boolean isSeeded = rnd.nextBoolean();
+        final int dropAt = rnd.nextInt(3) == 0 ? rnd.nextInt(commits) : -1;
+        final String projection = projection(variant, frame);
+        final String oracleSql = "SELECT " + projection + " FROM base_shadow";
+        final int oracle = oracleOf(variant);
+        LOG.info().$("LV fuzz overlapping writers: variant=").$(variant).$(", n=").$(frame).$(", symCount=").$(symCount)
+                .$(", stepSeconds=").$(stepSeconds).$(", lag=").$(lag).$(", commits=").$(commits)
+                .$(", historyRows=").$(historyRows).$(", inMem=").$(isInMemory).$(", seeded=").$(isSeeded)
+                .$(", dropAt=").$(dropAt).$();
+
+        execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, i LONG, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        execute("CREATE TABLE base_shadow (ts TIMESTAMP, sym SYMBOL, i LONG, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+        // A day of 30 rows under the keys no later row has, then the history of both writers. Timestamps
+        // are whole steps from the second day's start on, so rows of different keys tie often.
+        final long start = MicrosTimestampDriver.floor("2026-01-02T00:00:00.000000Z");
+        final long stepMicros = stepSeconds * 1_000_000L;
+        final LongHashSet usedKeys = new LongHashSet();
+        final StringSink values = new StringSink();
+        for (int k = 0; k < 30; k++) {
+            appendOverlappingRow(rnd, values, start - (31 - k) * stepMicros, symCount + rnd.nextInt(SYMBOLS.length - symCount));
+        }
+        int front = 0;
+        for (; front < historyRows; front++) {
+            appendOverlappingRow(rnd, values, start, stepMicros, front, rnd.nextInt(symCount), usedKeys);
+        }
+        final String createSql = "CREATE LIVE VIEW lv FLUSH EVERY 100ms " + (isInMemory ? "IN MEMORY 60s " : "")
+                + "START FROM BEGINNING AS SELECT " + projection + " FROM base";
+        LiveViewRefreshJob job = null;
+        try {
+            if (!isSeeded) {
+                execute(createSql);
+                drainWalQueue();
+            }
+            insertOverlappingRows(values);
+            if (isSeeded) {
+                execute(createSql);
+            }
+            job = new LiveViewRefreshJob(0, engine, 1);
+            driveSeedToCompletion(job, "lv");
+            driveRefreshToQuiescence(job);
+
+            // The timestamp of the checkpoint the last rebuild kept below its late row, or LONG_NULL.
+            long lowerRootTs = Numbers.LONG_NULL;
+            int lowest = Math.max(0, front - lag);
+            for (int c = 0; c < commits; c++) {
+                final boolean hadLowerRoot = isLowestRoot(lowerRootTs);
+                switch (rnd.nextInt(10)) {
+                    case 0 -> {
+                        job = Misc.free(job);
+                        job = restartViews();
+                        driveRefreshToQuiescence(job);
+                        assertRestoredFromTimeline("lv");
+                        if (hadLowerRoot) {
+                            lowerRootRestarts++;
+                        }
+                    }
+                    case 1 -> hooks(job).setSimulateHeadMissLowerRootFreezeStart(() -> {
+                        throw CairoException.critical(0).put("simulated lower root freeze fault");
+                    });
+                    case 2 -> hooks(job).setSimulateHeadMissLowerRootPublicationStart(() -> {
+                        throw CairoException.critical(0).put("simulated lower root publication fault");
+                    });
+                    case 3 -> hooks(job).setSimulateHeadMissHeadSealStart(LiveViewFuzzTest::reclaimRefreshMemory);
+                    default -> {
+                    }
+                }
+
+                final int mark = events.mark();
+                final int rowsA = 1 + rnd.nextInt(20);
+                for (int k = 0; k < rowsA; k++) {
+                    appendOverlappingRow(rnd, values, start, stepMicros, front + k, rnd.nextInt(symCount), usedKeys);
+                }
+                if (rnd.nextBoolean()) {
+                    insertOverlappingRows(values);
+                    if (isInMemory && rnd.nextBoolean()) {
+                        pinnedRefreshCycle(job);
+                    }
+                }
+                final int rowsB = 1 + rnd.nextInt(20);
+                for (int k = 0; k < rowsB; k++) {
+                    appendOverlappingRow(rnd, values, start, stepMicros, Math.max(0, front - lag) + k, rnd.nextInt(symCount), usedKeys);
+                }
+                if (rnd.nextInt(6) == 0) {
+                    lowest = rnd.nextInt(lowest + 1);
+                    appendOverlappingRow(rnd, values, start, stepMicros, lowest, rnd.nextInt(symCount), usedKeys);
+                }
+                insertOverlappingRows(values);
+                if (c == dropAt) {
+                    execute("ALTER TABLE base DROP PARTITION LIST '2026-01-01'");
+                }
+                front += rowsA;
+                driveRefreshToQuiescence(job);
+
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                final LiveViewEventRecorder logged = events.since(mark);
+                final int kept = logged.count(LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_KEPT);
+                if (kept > 0) {
+                    lowerRootsKept += kept;
+                    lowerRootTs = snapshotCheckpointLadder(instance).getQuick(0);
+                } else if (hadLowerRoot) {
+                    lowerRootResumes += logged.count(LiveViewEvent.O3_RESUME_REPLAY_COMPLETED, ", anchorCheckpointId=1, ");
+                }
+                final LiveViewRefreshStats stats = job.getStatsForTest();
+                Assert.assertTrue(
+                        "more lower roots than rebuilds",
+                        stats.get(LiveViewRefreshStats.HEAD_MISS_LOWER_ROOT_COUNT)
+                                + stats.get(LiveViewRefreshStats.HEAD_MISS_LOWER_ROOT_DROP_COUNT) <= countHeadMissRepairs(job)
+                );
+                assertRepairRootsAmongTheTwoNewest(instance);
+                assertViewMatches(oracle, oracleSql);
+                assertNoRefreshFaults("lv");
+            }
+
+            // The checkpoints on disk, the lower one included, carry the view over a restart.
+            final boolean hasLowerRoot = isLowestRoot(lowerRootTs);
+            job = Misc.free(job);
+            job = restartViews();
+            driveRefreshToQuiescence(job);
+            assertRestoredFromTimeline("lv");
+            if (hasLowerRoot) {
+                lowerRootRestarts++;
+            }
+            for (int k = 0; k < 3; k++) {
+                appendOverlappingRow(rnd, values, start, stepMicros, front - 2 + k, rnd.nextInt(symCount), usedKeys);
+            }
+            insertOverlappingRows(values);
+            driveRefreshToQuiescence(job);
+            assertViewMatches(oracle, oracleSql);
+            assertCatalogueMatchesDisk(engine.getLiveViewRegistry().getViewInstance("lv"));
+            assertNoRefreshFaults("lv");
+        } finally {
+            Misc.free(job);
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, (String) null);
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, rowsCadence);
+        }
+        execute("DROP LIVE VIEW lv");
+        execute("DROP TABLE base");
+        execute("DROP TABLE base_shadow");
+        drainWalQueue();
+    }
+
     // One run of a statistical-family variant. Restoring the state codecs is what these runs are
     // for, so every run restarts at least once over a view that holds rows, unless its view stays
     // empty, and every such restart must restore the checkpoint timeline. On top of the random
@@ -9224,6 +9501,10 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
         final int maxLateness = o3 && rnd.nextBoolean() ? 1 + rnd.nextInt(20) : 0;
         runFuzz(rnd, variant, 120 + rnd.nextInt(160), o3, true, rnd.nextBoolean(), rnd.nextBoolean(),
                 false, false, maxLateness, true);
+        final Rnd overlapRnd = overlappingWritersRnd(rnd);
+        for (int i = 0; i < 2; i++) {
+            runOverlappingWriters(overlapRnd, variant);
+        }
     }
 
     private void runFuzz(
@@ -9585,20 +9866,7 @@ public class LiveViewFuzzTest extends AbstractLiveViewTest {
             // even over timestamp ties - gives both sides a total order; genericStringMatch
             // tolerates SYMBOL-vs-STRING on passthrough. The variant's oracle decides how close
             // its doubles must come.
-            switch (inMemReadBack ? ORACLE_CURSORS : oracleOf(variant)) {
-                case ORACLE_BIT_EXACT ->
-                        assertViewPrintsLikePlain("(lv) ORDER BY 1, 2", "(" + oracleSql + ") ORDER BY 1, 2", "ts");
-                case ORACLE_FLOATING_CEILING ->
-                        assertAllRowsWithinFloatingCeiling("(lv) ORDER BY 1, 2", "(" + oracleSql + ") ORDER BY 1, 2");
-                default -> TestUtils.assertSqlCursors(
-                        engine,
-                        sqlExecutionContext,
-                        "(" + oracleSql + ") ORDER BY 1, 2",
-                        "(lv) ORDER BY 1, 2",
-                        LOG,
-                        true
-                );
-            }
+            assertViewMatches(inMemReadBack ? ORACLE_CURSORS : oracleOf(variant), oracleSql);
             assertNoRefreshFaults("lv");
             if (isRestartForced) {
                 assertEveryRestartRestoredSince(events, runMark, restoringRestarts);

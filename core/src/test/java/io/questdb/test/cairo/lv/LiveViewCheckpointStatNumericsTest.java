@@ -167,9 +167,10 @@ public class LiveViewCheckpointStatNumericsTest extends AbstractLiveViewTest {
         // must print exactly what the plain query prints. `lv` starts from the beginning and
         // `lvs` from a literal 100 seconds in, so `lvs`'s plain query restates the boundary.
         //
-        // A rebuild leaves no root below the rebuilt head either, so each later late row
-        // rebuilds from the boundary again, until in-order commits seal new roots above it.
-        // The restart then restores both views from the roots those commits sealed.
+        // A rebuild seals a root at the rebuilt head and one at the last row below the late
+        // row, if the view holds one there. A later late row above that root resumes from it;
+        // one at or below it rebuilds from the boundary again. The restart then restores both
+        // views from the roots the in-order commits after the late rows sealed.
         final String startFrom = "2026-01-01T00:01:40.000000Z";
         final String plain = "(SELECT ts, sym, " + CANCELLING_PROJECTION.formatted("") + ") ORDER BY sym, ts";
         final String literalPlain = "(SELECT ts, sym, "
@@ -194,24 +195,33 @@ public class LiveViewCheckpointStatNumericsTest extends AbstractLiveViewTest {
                 assertViewPrintsLikePlain(view, plain);
                 assertViewPrintsLikePlain(literalView, literalPlain);
 
-                // 0.5s sits below every root of `lv`, whose first root seals at 59s, and below
-                // `lvs`'s boundary; 30.5s sits below every root of `lv` again, now that the
-                // first rebuild left none; 101.5s sits just above `lvs`'s boundary, which seals
-                // its first root at 119s.
+                // 0.5s sits below every root of `lv`, whose first root seals at 59s, so `lv`
+                // rebuilds and roots the row at 0s, which the late rows at 30.5s and 101.5s resume
+                // from. A row at 0s itself has no root below it and no row either, so the rebuild
+                // it takes leaves the head alone, and the second row at 30.5s rebuilds once more.
+                // `lvs` holds no row below any of them but 101.5s, which sits just above its
+                // boundary and below its first root, at 119s.
                 final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
                 Assert.assertNotNull(instance);
                 final LiveViewInstance literalInstance = engine.getLiveViewRegistry().getViewInstance("lvs");
                 Assert.assertNotNull(literalInstance);
-                final int[] lateSeconds = {0, 30, 101};
-                final String[] lateSymbols = {"btc", "eth", "btc"};
-                final double[] latePrices = {65_001.37, 3_100.07, 64_999.99};
-                final double[] lateSizes = {1.234, 2.5, 0.5};
-                for (int k = 0; k < lateSeconds.length; k++) {
+                final String[] lateTimestamps = {lateTimestamp(0), lateTimestamp(30), lateTimestamp(101), timestamp(0), lateTimestamp(30)};
+                final String[] lateSymbols = {"btc", "eth", "btc", "sol", "btc"};
+                final double[] latePrices = {65_001.37, 3_100.07, 64_999.99, 150.11, 65_000.41};
+                final double[] lateSizes = {1.234, 2.5, 0.5, 7.75, 0.125};
+                final boolean[] isResumed = {false, true, true, false, false};
+                for (int k = 0; k < lateTimestamps.length; k++) {
                     final long boundaryRows = instance.getO3BoundaryReplayRows();
                     final long literalBoundaryRows = literalInstance.getO3BoundaryReplayRows();
-                    commitLateRow(job, lateSeconds[k], lateSymbols[k], latePrices[k], lateSizes[k]);
+                    commitLate(job, "INSERT INTO fx (ts, sym, px, qty) VALUES ('" + lateTimestamps[k] + "', '" + lateSymbols[k] + "', "
+                            + latePrices[k] + ", " + lateSizes[k] + ")");
                     driveRefreshToQuiescence(job);
-                    assertBoundaryRebuild(instance, boundaryRows);
+                    if (isResumed[k]) {
+                        assertRepairDisposition(instance, "resume from anchor");
+                        Assert.assertEquals("a resume re-emits no row from the boundary", boundaryRows, instance.getO3BoundaryReplayRows());
+                    } else {
+                        assertBoundaryRebuild(instance, boundaryRows);
+                    }
                     assertBoundaryRebuild(literalInstance, literalBoundaryRows);
                     assertViewPrintsLikePlain(view, plain);
                     assertViewPrintsLikePlain(literalView, literalPlain);
@@ -605,13 +615,7 @@ public class LiveViewCheckpointStatNumericsTest extends AbstractLiveViewTest {
     // timestamp, so it ties with no existing row and both orderings stay deterministic - and,
     // given a job, gives it a turn.
     private void commitLateRow(LiveViewRefreshJob job, int second) throws Exception {
-        commitLateRow(job, second, "btc", 65_001.37, 1.234);
-    }
-
-    // Commits one trade for `sym` half a second past an in-order second, as above.
-    private void commitLateRow(LiveViewRefreshJob job, int second, String sym, double px, double qty) throws Exception {
-        commitLate(job, "INSERT INTO fx (ts, sym, px, qty) VALUES ('" + lateTimestamp(second) + "', '" + sym + "', "
-                + px + ", " + qty + ")");
+        commitLate(job, "INSERT INTO fx (ts, sym, px, qty) VALUES ('" + lateTimestamp(second) + "', 'btc', 65001.37, 1.234)");
     }
 
     // Commits one trade for `sym`, with a DECIMAL as well, half a second past an in-order

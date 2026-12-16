@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -45,7 +46,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
     private LiveViewWindow anchorWindow;
     private RecordCursor base;
     private ObjList<LiveViewCheckpointTimelineEntry> boundaries;
-    private LiveViewCheckpointTimelineStoreWriter.RepairCapture capture;
+    private BoundaryCapture capture;
     private int captured;
     // What every freeze asks first, or null when the caller freezes every boundary. See
     // setFreezeBudget().
@@ -162,7 +163,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
 
     /**
      * @param base           the replay's source cursor, filter included
-     * @param capture        the repair capture the frozen roots land in
+     * @param capture        what the frozen roots land in
      * @param boundaries     the logical boundaries to re-version, ascending
      * @param positions      per-boundary live-view row positions, or null when the
      *                       caller stamps a running position through
@@ -176,7 +177,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
      */
     public void of(
             RecordCursor base,
-            LiveViewCheckpointTimelineStoreWriter.RepairCapture capture,
+            BoundaryCapture capture,
             ObjList<LiveViewCheckpointTimelineEntry> boundaries,
             @Nullable LongList positions,
             ObjList<WindowFunction> functions,
@@ -209,7 +210,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
      */
     public void of(
             RecordCursor base,
-            LiveViewCheckpointTimelineStoreWriter.RepairCapture capture,
+            BoundaryCapture capture,
             ObjList<LiveViewCheckpointTimelineEntry> boundaries,
             @Nullable LongList positions,
             ObjList<WindowFunction> functions,
@@ -329,6 +330,30 @@ final class BoundaryFreezingCursor implements RecordCursor {
         if (session != null) {
             session.recordProgress(captured);
         }
+    }
+
+    /**
+     * Takes the state at each boundary this cursor reaches: a repair capture that re-versions
+     * the timeline's roots, or the one root a rebuild stages below its late rows.
+     */
+    @FunctionalInterface
+    interface BoundaryCapture {
+        /**
+         * Called where the boundary freezes: every row at or below it folded, none above it.
+         *
+         * @param entry                  the boundary
+         * @param functions              the live compiled window functions, standing at exactly
+         *                               {@code entry.maxTimestamp}
+         * @param anchorWindow           the live anchor window, or null
+         * @param effectiveLvRowPosition the live-view row position at the boundary, as the
+         *                               caller of {@link #of} supplies it
+         */
+        void capture(
+                @NotNull LiveViewCheckpointTimelineEntry entry,
+                @NotNull ObjList<WindowFunction> functions,
+                @Nullable LiveViewWindow anchorWindow,
+                long effectiveLvRowPosition
+        );
     }
 
     /**

@@ -1,0 +1,810 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+package io.questdb.test.cairo.lv;
+
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.SingleColumnType;
+import io.questdb.cairo.lv.LiveViewCheckpointContracts;
+import io.questdb.cairo.lv.LiveViewCheckpointDependency;
+import io.questdb.cairo.lv.LiveViewCheckpointFunctionIdentity;
+import io.questdb.cairo.lv.LiveViewCheckpointGenerationPin;
+import io.questdb.cairo.lv.LiveViewCheckpointLayout;
+import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
+import io.questdb.cairo.lv.LiveViewCheckpointRowPositionDeltaReader;
+import io.questdb.cairo.lv.LiveViewCheckpointSegmentDirectoryReader;
+import io.questdb.cairo.lv.LiveViewCheckpointSuperblock;
+import io.questdb.cairo.lv.LiveViewCheckpointTimelineReader;
+import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreReader;
+import io.questdb.cairo.lv.LiveViewCheckpointTimelineStoreWriter;
+import io.questdb.cairo.lv.LiveViewStatePageReader;
+import io.questdb.cairo.lv.LiveViewStatePageWriter;
+import io.questdb.cairo.map.Map;
+import io.questdb.cairo.map.MapKey;
+import io.questdb.cairo.map.MapRecord;
+import io.questdb.cairo.map.MapRecordCursor;
+import io.questdb.cairo.map.MapValue;
+import io.questdb.cairo.map.OrderedMap;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.WindowSPI;
+import io.questdb.griffin.engine.functions.window.BaseWindowFunction;
+import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.MemoryTrackerWorkload;
+import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
+import org.junit.Before;
+import org.junit.Test;
+
+import java.io.File;
+import java.util.TreeMap;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Coverage for {@link LiveViewCheckpointTimelineStoreWriter#insertBelowHead}, the publication that adds one staged root
+ * below a timeline's only root, and for the root staged for it. The cases drive the writer with a stub whose per-key
+ * state each of them controls; {@link LiveViewHeadMissLowerRootTest} covers the rebuild that stages and publishes one.
+ */
+public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
+    private static final long BASE_SEQ_TXN = 5;
+    private static final long CUT = 1_500_000;
+    private static final long DEFINITION_TXN = 7;
+    private static final long HEAD_TS = 2_000_000;
+    private static final long LIFECYCLE_IDENTITY = 301;
+    private static final long LOWER_TS = 1_000_000;
+    private static final long LV_SEQ_TXN = 3;
+    // Past the inline budget, so every key's state takes a data page.
+    private static final int PAGE_STATE_BYTES = 32;
+
+    @Before
+    public void setUp() {
+        super.setUp();
+        try (Path dir = checkpointsDir(); Path path = new Path()) {
+            final FilesFacade ff = configuration.getFilesFacade();
+            ff.mkdirs(LiveViewCheckpointLayout.metaDirPath(path, dir).slash(), configuration.getMkDirMode());
+            ff.mkdirs(LiveViewCheckpointLayout.dataDirPath(path, dir).slash(), configuration.getMkDirMode());
+        }
+    }
+
+    @Test
+    public void testFailedPublicationLeavesTheHeadAlone() throws Exception {
+        assertMemoryLeak(() -> {
+            for (int stage : new int[]{
+                    LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_DATA_PUBLISH,
+                    LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_METADATA_PUBLISH
+            }) {
+                withStagedRoot(PAGE_STATE_BYTES, (writer, stub, root) -> {
+                    writer.setTestFailureStage(stage);
+                    assertInsertFails(writer, stub, root, "test failure after live view checkpoint "
+                            + (stage == LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_DATA_PUBLISH ? "data" : "metadata") + " publication");
+                    writer.setTestFailureStage(0);
+                    assertTimeline(1, "2000000 id=0 position=4\n");
+                    Assert.assertEquals("[]", stub.carried.toString());
+                    Assert.assertEquals("{1=11, 2=20, 3=30}", restore(HEAD_TS, 0, PAGE_STATE_BYTES));
+
+                    // The writer goes on: the next root publishes over what the failure left.
+                    try (LiveViewCheckpointTimelineStoreWriter.StagedRoot retried = stage(writer, stub, null)) {
+                        Assert.assertNotNull(insert(writer, stub, retried));
+                    }
+                    assertTimeline(2, "1000000 id=1 position=2\n2000000 id=0 position=4\n");
+                    Assert.assertEquals("{1=11, 2=20, 3=30}", restore(LOWER_TS, 1, PAGE_STATE_BYTES));
+                });
+            }
+        });
+    }
+
+    @Test
+    public void testFailureAfterTheSuperblockLeavesBothRoots() throws Exception {
+        assertMemoryLeak(() -> withStagedRoot(PAGE_STATE_BYTES, (writer, stub, root) -> {
+            writer.setTestFailureStage(LiveViewCheckpointTimelineStoreWriter.TEST_FAIL_AFTER_SUPERBLOCK_PUBLISH);
+            assertInsertFails(writer, stub, root, "test failure after live view checkpoint superblock publication");
+            writer.setTestFailureStage(0);
+            assertTimeline(2, "1000000 id=1 position=2\n2000000 id=0 position=4\n");
+            Assert.assertEquals("{1=10, 2=20}", restore(LOWER_TS, 1, PAGE_STATE_BYTES));
+            Assert.assertEquals("{1=11, 2=20, 3=30}", restore(HEAD_TS, 0, PAGE_STATE_BYTES));
+        }));
+    }
+
+    @Test
+    public void testInlineStateNeedsNoDataSegment() throws Exception {
+        assertMemoryLeak(() -> withStagedRoot(Long.BYTES, (writer, stub, root) -> {
+            final long logicalBytes = superblock(block -> block.logicalStateBytes);
+            final LiveViewCheckpointTimelineStoreWriter.WatermarkResult result = insert(writer, stub, root);
+            Assert.assertEquals(2, result.getGeneration());
+            assertTimeline(2, "1000000 id=1 position=2\n2000000 id=0 position=4\n");
+            Assert.assertEquals("[]", dataSegments().toString());
+            Assert.assertEquals(0, superblock(block -> block.dataBytes));
+            // Two keys of one LONG state against the head's three.
+            Assert.assertEquals(logicalBytes / 3 * 5, superblock(block -> block.logicalStateBytes));
+            Assert.assertEquals("{1=10, 2=20}", restore(LOWER_TS, 1, Long.BYTES));
+            Assert.assertEquals("{1=11, 2=20, 3=30}", restore(HEAD_TS, 0, Long.BYTES));
+        }));
+    }
+
+    @Test
+    public void testPageStatePublishesOneDataSegment() throws Exception {
+        assertMemoryLeak(() -> withStagedRoot(PAGE_STATE_BYTES, (writer, stub, root) -> {
+            Assert.assertTrue(root.isStaged());
+            final long metadataBytes = superblock(block -> block.metadataBytes);
+            final long dataBytes = superblock(block -> block.dataBytes);
+            final long nextSegmentId = superblock(block -> block.nextSegmentId);
+            final String headSegments = dataSegments().toString();
+
+            final LiveViewCheckpointTimelineStoreWriter.WatermarkResult result = insert(writer, stub, root);
+            Assert.assertEquals(2, result.getGeneration());
+            Assert.assertEquals(BASE_SEQ_TXN, result.getWalPurgeFloor());
+            assertTimeline(2, "1000000 id=1 position=2\n2000000 id=0 position=4\n");
+
+            // The data segment takes the first id the head left, and holds the images of two keys.
+            final ObjList<String> segments = dataSegments();
+            Assert.assertEquals(2, segments.size());
+            Assert.assertNotEquals(headSegments, segments.toString());
+            Assert.assertEquals(nextSegmentId, Long.parseLong(segments.getQuick(1).substring(LiveViewCheckpointLayout.DATA_SEGMENT_PREFIX.length())));
+            Assert.assertEquals(dataBytes + 2 * PAGE_STATE_BYTES, superblock(block -> block.dataBytes));
+
+            Assert.assertEquals(2, superblock(block -> block.nextCheckpointId));
+            Assert.assertEquals(0, superblock(block -> block.retiredCheckpointCount));
+            Assert.assertEquals(BASE_SEQ_TXN, superblock(block -> block.normalizedBaseSeqTxn));
+            Assert.assertEquals(LV_SEQ_TXN, superblock(block -> block.coveredLvSeqTxn));
+            Assert.assertEquals(DEFINITION_TXN, superblock(block -> block.definitionTxn));
+            Assert.assertEquals(Numbers.LONG_NULL, superblock(block -> block.seedCursorOffset));
+            Assert.assertTrue(superblock(block -> block.metadataBytes) > metadataBytes);
+            Assert.assertEquals("[1:2]", stub.carried.toString());
+
+            Assert.assertEquals("{1=10, 2=20}", restore(LOWER_TS, 1, PAGE_STATE_BYTES));
+            Assert.assertEquals("{1=11, 2=20, 3=30}", restore(HEAD_TS, 0, PAGE_STATE_BYTES));
+
+            // A seal goes on above both, and the lower root stays.
+            stub.putState(4, 40);
+            seal(writer, stub, 3_000_000, 5);
+            assertTimeline(3, """
+                    1000000 id=1 position=2
+                    2000000 id=0 position=4
+                    3000000 id=2 position=5
+                    """);
+            Assert.assertEquals("{1=10, 2=20}", restore(LOWER_TS, 1, PAGE_STATE_BYTES));
+            Assert.assertEquals("{1=11, 2=20, 3=30, 4=40}", restore(3_000_000, 2, PAGE_STATE_BYTES));
+        }));
+    }
+
+    @Test
+    public void testPendingRetirementsLeaveWithTheLowerRoot() throws Exception {
+        // A sweep after the head's seal leaves catalogue entries to drop with the next publication, which is the lower
+        // root's.
+        assertMemoryLeak(() -> {
+            try (
+                    StateStub stub = new StateStub(PAGE_STATE_BYTES);
+                    LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration);
+                    Path dir = checkpointsDir()
+            ) {
+                stub.putState(1, 10);
+                stub.putState(2, 20);
+                try (LiveViewCheckpointTimelineStoreWriter.StagedRoot root = stage(writer, stub, null)) {
+                    // Four seals, each of a batch that reaches down to the cut: each replaces the root before it.
+                    for (int i = 0; i < 4; i++) {
+                        stub.putState(1, 11 + i);
+                        seal(writer, stub, HEAD_TS - 3 + i, 4, CUT);
+                    }
+                    writer.sweep(dir, DEFINITION_TXN, 0, LIFECYCLE_IDENTITY, true);
+                    Assert.assertTrue("the sweep must leave entries without a file", cataloguedDataSegments().size() > dataSegments().size());
+                    Assert.assertNotNull(insert(writer, stub, root, HEAD_TS, superblock(block -> block.nextCheckpointId) - 1));
+                    Assert.assertEquals(dataSegments().toString(), cataloguedDataSegments().toString());
+                }
+                Assert.assertEquals("{1=10, 2=20}", restore(LOWER_TS, superblock(block -> block.nextCheckpointId) - 1, PAGE_STATE_BYTES));
+            }
+        });
+    }
+
+    @Test
+    public void testReclaimFreesTheStagedPages() throws Exception {
+        // The staged pages are on the view's tracker. A reclaim returns them and nothing publishes; a second one and the
+        // close find nothing left.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 16_777_216);
+        assertMemoryLeak(() -> {
+            final MemoryTracker tracker = acquireRefreshTracker();
+            try (
+                    StateStub stub = new StateStub(PAGE_STATE_BYTES);
+                    LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration)
+            ) {
+                stub.putState(1, 10);
+                stub.putState(2, 20);
+                try (LiveViewCheckpointTimelineStoreWriter.StagedRoot root = stage(writer, stub, tracker)) {
+                    Assert.assertEquals(1, tracker.getReclaimerCount());
+                    Assert.assertTrue("the staged pages must be on the tracker", tracker.getUsed() > 0);
+                    stub.putState(1, 11);
+                    stub.putState(3, 30);
+                    seal(writer, stub, HEAD_TS, 4);
+                    root.reclaim();
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertTrue(root.isDropped());
+                    root.reclaim();
+                    Assert.assertNull(insert(writer, stub, root));
+                    Assert.assertEquals(0, tracker.getReclaimerCount());
+                }
+                Assert.assertEquals(0, tracker.getUsed());
+                assertTimeline(1, "2000000 id=0 position=4\n");
+                Assert.assertEquals(0, writer.getLeasedRepairScratchCountForTest());
+            } finally {
+                tracker.close();
+            }
+        });
+    }
+
+    @Test
+    public void testReclaimRacesTheClaim() throws Exception {
+        // Another worker's allocation reclaims the staged pages while the rebuild claims them to publish. One of the two
+        // wins whole: the pages are gone and no root publishes, or the root publishes with its state intact.
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 16_777_216);
+        assertMemoryLeak(() -> {
+            for (int i = 0; i < 50; i++) {
+                final MemoryTracker tracker = acquireRefreshTracker();
+                try (
+                        StateStub stub = new StateStub(PAGE_STATE_BYTES);
+                        LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration)
+                ) {
+                    stub.putState(1, 10);
+                    stub.putState(2, 20);
+                    final CyclicBarrier barrier = new CyclicBarrier(2);
+                    final AtomicReference<Throwable> error = new AtomicReference<>();
+                    final boolean isPublished;
+                    try (LiveViewCheckpointTimelineStoreWriter.StagedRoot root = stage(writer, stub, tracker)) {
+                        stub.putState(1, 11);
+                        stub.putState(3, 30);
+                        seal(writer, stub, HEAD_TS, 4);
+                        final Thread reclaimer = new Thread(() -> {
+                            try {
+                                barrier.await();
+                                root.reclaim();
+                            } catch (Throwable e) {
+                                error.set(e);
+                            } finally {
+                                Path.clearThreadLocals();
+                            }
+                        });
+                        reclaimer.start();
+                        barrier.await();
+                        isPublished = insert(writer, stub, root) != null;
+                        reclaimer.join();
+                        Assert.assertNull(error.get());
+                        Assert.assertEquals(isPublished, !root.isDropped());
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                    if (isPublished) {
+                        assertTimeline(2, "1000000 id=1 position=2\n2000000 id=0 position=4\n");
+                        Assert.assertEquals("{1=10, 2=20}", restore(LOWER_TS, 1, PAGE_STATE_BYTES));
+                    } else {
+                        assertTimeline(1, "2000000 id=0 position=4\n");
+                    }
+                } finally {
+                    tracker.close();
+                }
+                clearCheckpointsDir();
+            }
+        });
+    }
+
+    @Test
+    public void testRowPositionCountsWhatLaterRepairsMoved() throws Exception {
+        // A repair's row-position delta applies to every root at or above its timestamp, and the caller names the position
+        // the lower root has with it. Here three rows arrive at the lower root's timestamp after the head's seal.
+        assertMemoryLeak(() -> withStagedRoot(PAGE_STATE_BYTES, (writer, stub, root) -> {
+            try (Path dir = checkpointsDir()) {
+                try (LiveViewCheckpointTimelineStoreWriter.RepairCapture capture = writer.beginRepair(dir, null, null, true)) {
+                    writer.publishRepair(capture, DEFINITION_TXN, BASE_SEQ_TXN, LV_SEQ_TXN, 0, LIFECYCLE_IDENTITY, true, LOWER_TS, 3);
+                }
+            }
+            assertTimeline(2, "2000000 id=0 position=7\n");
+            Assert.assertNotNull(insert(writer, stub, root));
+            assertTimeline(3, "1000000 id=1 position=2\n2000000 id=0 position=7\n");
+        }));
+    }
+
+    @Test
+    public void testScalarStatePublishesItsPage() throws Exception {
+        // A function without a key keeps its one state in a page of the data segment.
+        assertMemoryLeak(() -> {
+            try (
+                    StateStub stub = new StateStub(PAGE_STATE_BYTES, true);
+                    StateStub restored = new StateStub(PAGE_STATE_BYTES, true);
+                    LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration)
+            ) {
+                stub.scalarState = 10;
+                try (LiveViewCheckpointTimelineStoreWriter.StagedRoot root = stage(writer, stub, null)) {
+                    stub.scalarState = 11;
+                    seal(writer, stub, HEAD_TS, 4);
+                    Assert.assertNotNull(insert(writer, stub, root));
+                }
+                assertTimeline(2, "1000000 id=1 position=2\n2000000 id=0 position=4\n");
+                Assert.assertEquals(2, dataSegments().size());
+                Assert.assertEquals(2 * PAGE_STATE_BYTES, superblock(block -> block.dataBytes));
+                restore(LOWER_TS, 1, restored);
+                Assert.assertEquals(10, restored.scalarState);
+                restore(HEAD_TS, 0, restored);
+                Assert.assertEquals(11, restored.scalarState);
+            }
+        });
+    }
+
+    @Test
+    public void testStagedRootWithoutARowBelowTheCut() throws Exception {
+        // The cut is at or below the view's first row: nothing to keep, and that is no drop.
+        assertMemoryLeak(() -> {
+            try (
+                    StateStub stub = new StateStub(PAGE_STATE_BYTES);
+                    LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration);
+                    LiveViewCheckpointTimelineStoreWriter.StagedRoot root = writer.stageRoot("v", new LiveViewTestRefreshHooks(), null, CUT)
+            ) {
+                root.capture(root.getBoundaries().getQuick(0), functions(stub), null, Numbers.LONG_NULL);
+                Assert.assertFalse(root.isStaged());
+                Assert.assertFalse(root.isDropped());
+                Assert.assertEquals(0, writer.getLeasedRepairScratchCountForTest());
+                // Rows above the cut come after the freeze and belong to no lower root.
+                root.stamp(1, CUT);
+                Assert.assertFalse(root.isStaged());
+            }
+        });
+    }
+
+    @Test
+    public void testTheStagedRootMustStandRightBelowTheOnlyRoot() throws Exception {
+        assertMemoryLeak(() -> {
+            // No generation at all.
+            try (
+                    StateStub stub = new StateStub(PAGE_STATE_BYTES);
+                    LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration)
+            ) {
+                stub.putState(1, 10);
+                try (LiveViewCheckpointTimelineStoreWriter.StagedRoot root = stage(writer, stub, null)) {
+                    assertInsertFails(writer, stub, root, "cannot add a root to a live view checkpoint timeline with no valid generation");
+                }
+                Assert.assertEquals("[]", dataSegments().toString());
+            }
+            withStagedRoot(PAGE_STATE_BYTES, (writer, stub, root) -> {
+                assertInsertFails(writer, stub, root, DEFINITION_TXN + 1, 0, HEAD_TS, 0, "live view checkpoint lower root definition identity mismatch");
+                assertHeadUntouched();
+            });
+            withStagedRoot(PAGE_STATE_BYTES, (writer, stub, root) -> {
+                assertInsertFails(writer, stub, root, DEFINITION_TXN, 1, HEAD_TS, 0, "live view checkpoint lower root definition identity mismatch");
+                assertHeadUntouched();
+            });
+            withStagedRoot(PAGE_STATE_BYTES, (writer, stub, root) -> {
+                assertInsertFails(writer, stub, root, DEFINITION_TXN, 0, HEAD_TS + 1, 0,
+                        "live view checkpoint lower root names a head that is not the newest root [maxTimestamp=2000001, checkpointId=0]");
+                assertHeadUntouched();
+            });
+            withStagedRoot(PAGE_STATE_BYTES, (writer, stub, root) -> {
+                assertInsertFails(writer, stub, root, DEFINITION_TXN, 0, HEAD_TS, 1,
+                        "live view checkpoint lower root names a head that is not the newest root [maxTimestamp=2000000, checkpointId=1]");
+                assertHeadUntouched();
+            });
+            // A second root stands in the timeline.
+            withStagedRoot(PAGE_STATE_BYTES, (writer, stub, root) -> {
+                seal(writer, stub, 3_000_000, 5);
+                assertInsertFails(writer, stub, root, DEFINITION_TXN, 0, 3_000_000, 1,
+                        "live view checkpoint lower root needs a timeline that holds its head alone [headTimestamp=3000000, lowerTimestamp=1000000]");
+                assertTimeline(2, "2000000 id=0 position=4\n3000000 id=1 position=5\n");
+            });
+            // The head stands at the staged root's timestamp, and below it.
+            for (long headTs : new long[]{LOWER_TS, LOWER_TS - 1}) {
+                try (
+                        StateStub stub = new StateStub(PAGE_STATE_BYTES);
+                        LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration)
+                ) {
+                    stub.putState(1, 10);
+                    try (LiveViewCheckpointTimelineStoreWriter.StagedRoot root = stage(writer, stub, null)) {
+                        seal(writer, stub, headTs, 4);
+                        assertInsertFails(writer, stub, root, DEFINITION_TXN, 0, headTs, 0,
+                                "live view checkpoint lower root needs a timeline that holds its head alone [headTimestamp=" + headTs + ", lowerTimestamp=1000000]");
+                    }
+                    assertTimeline(1, headTs + " id=0 position=4\n");
+                }
+                clearCheckpointsDir();
+            }
+        });
+    }
+
+    // The data segments the published catalogue names, ascending by id.
+    private static ObjList<String> cataloguedDataSegments() {
+        final ObjList<String> names = new ObjList<>();
+        try (
+                Path dir = checkpointsDir();
+                LiveViewCheckpointMetaStore metaStore = new LiveViewCheckpointMetaStore(configuration);
+                LiveViewCheckpointSegmentDirectoryReader directory = new LiveViewCheckpointSegmentDirectoryReader(configuration);
+                Path path = new Path()
+        ) {
+            metaStore.of(dir);
+            try (LiveViewCheckpointGenerationPin pin = metaStore.pin()) {
+                directory.of(dir, pin.getSegmentDirectoryRootRef());
+                directory.iterateAll(entry -> {
+                    if (!entry.isMetadata()) {
+                        names.add(new File(LiveViewCheckpointLayout.dataSegmentPath(path, dir, entry.segmentId).toString()).getName());
+                    }
+                });
+            }
+        }
+        return names;
+    }
+
+    private static Path checkpointsDir() {
+        return new Path().of(configuration.getDbRoot()).concat("lv_insert_below_head").concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
+    }
+
+    // The published data segments, ascending by id.
+    private static ObjList<String> dataSegments() {
+        final TreeMap<Long, String> segments = new TreeMap<>();
+        try (Path dir = checkpointsDir(); Path dataDir = new Path()) {
+            final String[] files = new File(LiveViewCheckpointLayout.dataDirPath(dataDir, dir).toString()).list();
+            Assert.assertNotNull(files);
+            for (String file : files) {
+                if (!file.endsWith(LiveViewCheckpointLayout.TMP_SUFFIX)) {
+                    segments.put(Long.parseLong(file.substring(LiveViewCheckpointLayout.DATA_SEGMENT_PREFIX.length())), file);
+                }
+            }
+        }
+        final ObjList<String> names = new ObjList<>();
+        segments.values().forEach(names::add);
+        return names;
+    }
+
+    private static ObjList<WindowFunction> functions(StateStub stub) {
+        final ObjList<WindowFunction> functions = new ObjList<>();
+        functions.add(stub);
+        return functions;
+    }
+
+    private static LiveViewCheckpointTimelineStoreWriter.WatermarkResult insert(
+            LiveViewCheckpointTimelineStoreWriter writer,
+            StateStub stub,
+            LiveViewCheckpointTimelineStoreWriter.StagedRoot root
+    ) {
+        return insert(writer, stub, root, HEAD_TS, 0);
+    }
+
+    private static LiveViewCheckpointTimelineStoreWriter.WatermarkResult insert(
+            LiveViewCheckpointTimelineStoreWriter writer,
+            StateStub stub,
+            LiveViewCheckpointTimelineStoreWriter.StagedRoot root,
+            long headTs,
+            long headId
+    ) {
+        try (Path dir = checkpointsDir()) {
+            return writer.insertBelowHead(dir, DEFINITION_TXN, 0, LIFECYCLE_IDENTITY, headTs, headId, 2, functions(stub), null, root);
+        }
+    }
+
+    // The state of every key the root holds, read into a fresh function.
+    private static String restore(long maxTimestamp, long checkpointId, int stateBytes) {
+        try (StateStub restored = new StateStub(stateBytes)) {
+            restore(maxTimestamp, checkpointId, restored);
+            return restored.states();
+        }
+    }
+
+    private static void restore(long maxTimestamp, long checkpointId, StateStub restored) {
+        try (
+                Path dir = checkpointsDir();
+                LiveViewCheckpointTimelineStoreReader reader = new LiveViewCheckpointTimelineStoreReader(configuration)
+        ) {
+            reader.of(dir);
+            reader.restore(maxTimestamp, checkpointId, DEFINITION_TXN, functions(restored), null);
+        }
+    }
+
+    private static void seal(LiveViewCheckpointTimelineStoreWriter writer, StateStub stub, long maxTimestamp, long position) {
+        seal(writer, stub, maxTimestamp, position, maxTimestamp);
+    }
+
+    private static void seal(LiveViewCheckpointTimelineStoreWriter writer, StateStub stub, long maxTimestamp, long position, long batchMinTimestamp) {
+        try (Path dir = checkpointsDir()) {
+            writer.append(
+                    dir, functions(stub), null, DEFINITION_TXN, LV_SEQ_TXN, BASE_SEQ_TXN, LV_SEQ_TXN, 0, LIFECYCLE_IDENTITY, true,
+                    maxTimestamp, position, batchMinTimestamp, Numbers.LONG_NULL, null, null
+            );
+        }
+    }
+
+    // Freezes the stub's state at the second of two rows, the last below the cut.
+    private static LiveViewCheckpointTimelineStoreWriter.StagedRoot stage(
+            LiveViewCheckpointTimelineStoreWriter writer,
+            StateStub stub,
+            MemoryTracker tracker
+    ) {
+        final LiveViewCheckpointTimelineStoreWriter.StagedRoot root = writer.stageRoot("v", new LiveViewTestRefreshHooks(), tracker, CUT);
+        Assert.assertEquals(1, root.getBoundaries().size());
+        Assert.assertEquals(CUT - 1, root.getBoundaries().getQuick(0).maxTimestamp);
+        root.stamp(1, LOWER_TS - 500_000);
+        root.stamp(2, LOWER_TS);
+        root.capture(root.getBoundaries().getQuick(0), functions(stub), null, Numbers.LONG_NULL);
+        // The replay goes on, and its rows no longer reach the staged root.
+        root.stamp(3, CUT);
+        Assert.assertTrue(root.isStaged());
+        Assert.assertFalse(root.isDropped());
+        return root;
+    }
+
+    private static long superblock(SuperblockField field) {
+        try (Path dir = checkpointsDir(); LiveViewCheckpointSuperblock superblock = new LiveViewCheckpointSuperblock(configuration)) {
+            superblock.of(dir);
+            Assert.assertTrue(superblock.isValid());
+            return field.get(superblock);
+        }
+    }
+
+    private MemoryTracker acquireRefreshTracker() {
+        return engine.getMemoryTrackerProvider().acquire(AllowAllSecurityContext.INSTANCE, 1, MemoryTrackerWorkload.LIVE_VIEW_REFRESH);
+    }
+
+    private void assertHeadUntouched() {
+        assertTimeline(1, "2000000 id=0 position=4\n");
+        Assert.assertEquals("only the head's segment may be on disk", 1, dataSegments().size());
+        Assert.assertEquals("{1=11, 2=20, 3=30}", restore(HEAD_TS, 0, PAGE_STATE_BYTES));
+    }
+
+    private void assertInsertFails(
+            LiveViewCheckpointTimelineStoreWriter writer,
+            StateStub stub,
+            LiveViewCheckpointTimelineStoreWriter.StagedRoot root,
+            String message
+    ) {
+        assertInsertFails(writer, stub, root, DEFINITION_TXN, 0, HEAD_TS, 0, message);
+    }
+
+    private void assertInsertFails(
+            LiveViewCheckpointTimelineStoreWriter writer,
+            StateStub stub,
+            LiveViewCheckpointTimelineStoreWriter.StagedRoot root,
+            long definitionTxn,
+            long historyEpoch,
+            long headTs,
+            long headId,
+            String message
+    ) {
+        try (Path dir = checkpointsDir()) {
+            writer.insertBelowHead(dir, definitionTxn, historyEpoch, LIFECYCLE_IDENTITY, headTs, headId, 2, functions(stub), null, root);
+            Assert.fail("expected: " + message);
+        } catch (CairoException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), message);
+        }
+    }
+
+    // The selected generation and its roots, oldest first, each with its position after the row-position deltas.
+    private void assertTimeline(long generation, String expected) {
+        final StringSink actual = new StringSink();
+        try (
+                Path dir = checkpointsDir();
+                LiveViewCheckpointMetaStore metaStore = new LiveViewCheckpointMetaStore(configuration);
+                LiveViewCheckpointTimelineReader timeline = new LiveViewCheckpointTimelineReader(configuration);
+                LiveViewCheckpointRowPositionDeltaReader deltas = new LiveViewCheckpointRowPositionDeltaReader(configuration)
+        ) {
+            metaStore.of(dir);
+            Assert.assertTrue(metaStore.isValid());
+            try (LiveViewCheckpointGenerationPin pin = metaStore.pin()) {
+                Assert.assertEquals(generation, pin.getGeneration());
+                timeline.of(dir);
+                deltas.of(dir);
+                timeline.iterateAll(pin.getTimelineRootRef(), entry -> actual.put(entry.maxTimestamp).put(" id=").put(entry.checkpointId)
+                        .put(" position=").put(deltas.effectivePosition(pin.getRowPositionDeltaRootRef(), entry)).put('\n'));
+            }
+        }
+        TestUtils.assertEquals(expected, actual);
+    }
+
+    private void clearCheckpointsDir() {
+        try (Path dir = checkpointsDir(); Path path = new Path()) {
+            final FilesFacade ff = configuration.getFilesFacade();
+            ff.rmdir(path.of(dir).slash());
+            ff.mkdirs(LiveViewCheckpointLayout.metaDirPath(path, dir).slash(), configuration.getMkDirMode());
+            ff.mkdirs(LiveViewCheckpointLayout.dataDirPath(path, dir).slash(), configuration.getMkDirMode());
+        }
+    }
+
+    /**
+     * Stages a root with the states {1=10, 2=20} at {@link #LOWER_TS}, seals the head with {1=11, 2=20, 3=30} at
+     * {@link #HEAD_TS}, and runs the code in an empty layout of its own.
+     */
+    private void withStagedRoot(int stateBytes, StagedRootCode code) throws Exception {
+        try (
+                StateStub stub = new StateStub(stateBytes);
+                LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration)
+        ) {
+            stub.putState(1, 10);
+            stub.putState(2, 20);
+            try (LiveViewCheckpointTimelineStoreWriter.StagedRoot root = stage(writer, stub, null)) {
+                stub.putState(1, 11);
+                stub.putState(3, 30);
+                seal(writer, stub, HEAD_TS, 4);
+                assertTimeline(1, "2000000 id=0 position=4\n");
+                code.run(writer, stub, root);
+            }
+            Assert.assertEquals("the staged root must return its scratch", 0, writer.getLeasedRepairScratchCountForTest());
+        }
+        clearCheckpointsDir();
+    }
+
+    @FunctionalInterface
+    private interface StagedRootCode {
+        void run(
+                LiveViewCheckpointTimelineStoreWriter writer,
+                StateStub stub,
+                LiveViewCheckpointTimelineStoreWriter.StagedRoot root
+        ) throws Exception;
+    }
+
+    @FunctionalInterface
+    private interface SuperblockField {
+        long get(LiveViewCheckpointSuperblock superblock);
+    }
+
+    /**
+     * A function over a LONG key with one LONG of state, imaged in {@code stateBytes} bytes: 8 go into the partition
+     * entry, more into a data page.
+     */
+    private static final class StateStub extends BaseWindowFunction {
+        private static final ColumnTypes TYPES = new SingleColumnType(ColumnType.LONG);
+        // Every generation move the writer announced, as from:to.
+        private final ObjList<String> carried = new ObjList<>();
+        // Whether the function has one state and no key, kept in scalarState rather than in the map.
+        private final boolean isScalar;
+        private final Map map = new OrderedMap(1_024, TYPES, TYPES, 16, 0.7, 8);
+        private final int stateBytes;
+        private long scalarState;
+
+        private StateStub(int stateBytes) {
+            this(stateBytes, false);
+        }
+
+        private StateStub(int stateBytes, boolean isScalar) {
+            super(null);
+            this.stateBytes = stateBytes;
+            this.isScalar = isScalar;
+            setCheckpointCompilerMetadata(
+                    new LiveViewCheckpointFunctionIdentity("w0", "state_stub()", 0, "k", "ts asc", "state-stub-v1"),
+                    new LiveViewCheckpointDependency(
+                            LiveViewCheckpointContracts.DependencyKind.FIXED_ANCHOR_SEGMENT,
+                            "k",
+                            "ts asc",
+                            0,
+                            0,
+                            0,
+                            ColumnType.TIMESTAMP,
+                            false,
+                            false,
+                            false,
+                            LiveViewCheckpointDependency.StructuralConvergence.EXACT,
+                            LiveViewCheckpointDependency.NumericConvergence.EXACT
+                    )
+            );
+        }
+
+        @Override
+        public int checkpointStateFixedLength() {
+            return stateBytes == Long.BYTES ? stateBytes : -1;
+        }
+
+        @Override
+        public int checkpointStateFormatVersion() {
+            return 1;
+        }
+
+        @Override
+        public void close() {
+            super.close();
+            Misc.free(map);
+        }
+
+        @Override
+        public void freezeCheckpointState(LiveViewStatePageWriter sink, MapValue value) {
+            final long state = isScalar ? scalarState : value.getLong(0);
+            for (int i = 0; i < stateBytes; i += Long.BYTES) {
+                sink.putLong(state + i);
+            }
+        }
+
+        @Override
+        public ColumnTypes getCheckpointKeyColumnTypes() {
+            return TYPES;
+        }
+
+        @Override
+        public int getCheckpointKeyStartIndex() {
+            return 1;
+        }
+
+        @Override
+        public String getName() {
+            return "state_stub";
+        }
+
+        @Override
+        public Map getPartitionMap() {
+            return isScalar ? null : map;
+        }
+
+        @Override
+        public int getType() {
+            return ColumnType.LONG;
+        }
+
+        @Override
+        public void onCheckpointBaselineCarried(long fromGeneration, long toGeneration) {
+            carried.add(fromGeneration + ":" + toGeneration);
+        }
+
+        @Override
+        public void onCheckpointRestoreBegin() {
+            map.clear();
+        }
+
+        @Override
+        public void pass1(Record record, long recordOffset, WindowSPI spi) {
+        }
+
+        @Override
+        public long restoreCheckpointState(LiveViewStatePageReader source, long offset, MapValue value) {
+            final long state = source.getLong(offset);
+            for (int i = 0; i < stateBytes; i += Long.BYTES) {
+                Assert.assertEquals(state + i, source.getLong(offset + i));
+            }
+            if (isScalar) {
+                scalarState = state;
+            } else {
+                value.putLong(0, state);
+            }
+            return stateBytes;
+        }
+
+        @Override
+        public boolean supportsCheckpointState() {
+            return true;
+        }
+
+        private void putState(long key, long state) {
+            final MapKey mapKey = map.withKey();
+            mapKey.putLong(key);
+            mapKey.createValue().putLong(0, state);
+        }
+
+        private String states() {
+            final TreeMap<Long, Long> states = new TreeMap<>();
+            try (MapRecordCursor cursor = map.getCursor()) {
+                final MapRecord record = cursor.getRecord();
+                while (cursor.hasNext()) {
+                    states.put(record.getLong(1), record.getValue().getLong(0));
+                }
+            }
+            return states.toString();
+        }
+    }
+}

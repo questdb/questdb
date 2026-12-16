@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.lv.LiveViewCheckpointDataSegmentReader;
 import io.questdb.cairo.lv.LiveViewCheckpointDataSegmentWriter;
@@ -33,10 +34,13 @@ import io.questdb.cairo.lv.LiveViewCheckpointMetaSegmentWriter;
 import io.questdb.cairo.lv.LiveViewCheckpointPageRef;
 import io.questdb.cairo.lv.LiveViewCheckpointStateCodec;
 import io.questdb.cairo.lv.LiveViewCheckpointStatePageRef;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -136,6 +140,37 @@ public class LiveViewCheckpointDataSegmentTest extends AbstractCairoTest {
                             Double.doubleToRawLongBits(42.5),
                             Unsafe.getLong(target.valuesAddress() + (long) i * Long.BYTES)
                     );
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCommitFlushesAsTheCommitModeSays() throws Exception {
+        final int[] flushes = {0};
+        final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
+            @Override
+            public void msync(long addr, long len, boolean async) {
+                Assert.assertFalse(async);
+                flushes[0]++;
+                super.msync(addr, len, false);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            final String[] modes = {"nosync", "async", "sync", "adaptive"};
+            final int[] expectedFlushes = {0, 0, 1, 1};
+            for (int i = 0; i < modes.length; i++) {
+                setProperty(PropertyKey.CAIRO_COMMIT_MODE, modes[i]);
+                flushes[0] = 0;
+                final WrittenPage page = writeLongPage(30 + i, 42 + i);
+                Assert.assertEquals(modes[i], expectedFlushes[i], flushes[0]);
+                try (
+                        LiveViewCheckpointDataSegmentReader reader = new LiveViewCheckpointDataSegmentReader(configuration);
+                        Path dir = new Path()
+                ) {
+                    reader.of(checkpointsDir(dir), 30 + i, page.fileLength);
+                    reader.openPage(page.ref, PAGE_KIND, CODEC, FLAGS, 1, Long.BYTES);
+                    Assert.assertEquals(42 + i, reader.getLong(0));
                 }
             }
         });
@@ -301,6 +336,144 @@ public class LiveViewCheckpointDataSegmentTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStagedPagesAreChargedToTheTracker() throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 1_048_576);
+        assertMemoryLeak(() -> {
+            final LiveViewCheckpointStatePageRef ref = new LiveViewCheckpointStatePageRef();
+            final MemoryTracker tracker = engine.getMemoryTrackerProvider().acquire(
+                    AllowAllSecurityContext.INSTANCE,
+                    1,
+                    MemoryTrackerWorkload.LIVE_VIEW_REFRESH
+            );
+            try (LiveViewCheckpointDataSegmentWriter staged = new LiveViewCheckpointDataSegmentWriter(configuration)) {
+                // A discard and a close both give the pages back, and a discarded writer stages again.
+                for (int i = 0; i < 2; i++) {
+                    staged.ofStaged(tracker);
+                    Assert.assertTrue(staged.isEmpty());
+                    writeLongs(staged, ref, 0, 25_000);
+                    Assert.assertTrue("200,000 bytes must be on the tracker", tracker.getUsed() >= 200_000);
+                    staged.discard();
+                    Assert.assertEquals(0, tracker.getUsed());
+                }
+                staged.ofStaged(tracker);
+                writeLongs(staged, ref, 0, 1);
+                Assert.assertTrue(tracker.getUsed() > 0);
+                staged.close();
+                Assert.assertEquals(0, tracker.getUsed());
+
+                // Past the limit the page fails, and what was written before it still goes back.
+                staged.ofStaged(tracker);
+                try {
+                    writeLongs(staged, ref, 0, 200_000);
+                    Assert.fail("expected a memory limit breach");
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isOutOfMemory());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                }
+                staged.discard();
+                Assert.assertEquals(0, tracker.getUsed());
+            } finally {
+                tracker.close();
+            }
+        });
+    }
+
+    @Test
+    public void testStagedPagesMatchAFileSegment() throws Exception {
+        // The staged pages outgrow the writer's first 64 KiB. Their references carry the offsets, lengths and framing of
+        // a file segment's and no segment id a reader takes, and their bytes make the same file.
+        assertMemoryLeak(() -> {
+            final int[] pageRows = {1, 10_000, 3, 5_000};
+            final LiveViewCheckpointStatePageRef[] fileRefs = new LiveViewCheckpointStatePageRef[pageRows.length];
+            final LiveViewCheckpointStatePageRef[] stagedRefs = new LiveViewCheckpointStatePageRef[pageRows.length];
+            final long fileLength;
+            try (
+                    LiveViewCheckpointDataSegmentWriter writer = new LiveViewCheckpointDataSegmentWriter(configuration);
+                    LiveViewCheckpointDataSegmentWriter staged = new LiveViewCheckpointDataSegmentWriter(configuration);
+                    Path dir = new Path()
+            ) {
+                writer.of(checkpointsDir(dir), 21);
+                staged.ofStaged(null);
+                for (int i = 0; i < pageRows.length; i++) {
+                    writeLongs(writer, fileRefs[i] = new LiveViewCheckpointStatePageRef(), 100 * i, pageRows[i]);
+                    writeLongs(staged, stagedRefs[i] = new LiveViewCheckpointStatePageRef(), 100 * i, pageRows[i]);
+                }
+                for (int i = 0; i < pageRows.length; i++) {
+                    final long address = staged.addressOfPage(stagedRefs[i].getOffset(), stagedRefs[i].getStoredLength());
+                    Assert.assertEquals(100 * i, Unsafe.getLong(address));
+                    Assert.assertEquals(100 * i + pageRows[i] - 1, Unsafe.getLong(address + (pageRows[i] - 1) * 8L));
+                }
+                fileLength = writer.commit();
+
+                writer.of(checkpointsDir(dir), 22);
+                writer.appendStaged(staged);
+                Assert.assertEquals(fileLength, writer.commit());
+            }
+            Assert.assertEquals(15_004 * Long.BYTES, fileLength);
+            try (Path expected = new Path(); Path actual = new Path()) {
+                TestUtils.assertFileContentsEquals(dataPath(expected, 21), dataPath(actual, 22));
+            }
+            try (
+                    LiveViewCheckpointDataSegmentReader reader = new LiveViewCheckpointDataSegmentReader(configuration);
+                    Path dir = new Path()
+            ) {
+                reader.of(checkpointsDir(dir), 22, fileLength);
+                for (int i = 0; i < pageRows.length; i++) {
+                    final LiveViewCheckpointStatePageRef ref = stagedRefs[i];
+                    Assert.assertFalse(ref.isNull());
+                    assertPageRejected(reader, ref, "segment mismatch");
+                    ref.of(22, ref.getOffset(), ref.getStoredLength(), ref.getDecodedLength(), ref.getPageKind(), ref.getCodec(), ref.getRowCount(), ref.getFlags());
+                    Assert.assertEquals(fileRefs[i].getOffset(), ref.getOffset());
+                    Assert.assertEquals(fileRefs[i].getStoredLength(), ref.getStoredLength());
+                    reader.openPage(ref, PAGE_KIND, CODEC, FLAGS, pageRows[i], pageRows[i] * Long.BYTES);
+                    Assert.assertEquals(100 * i, reader.getLong(0));
+                    Assert.assertEquals(100 * i + pageRows[i] - 1, reader.getLong((pageRows[i] - 1) * 8L));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testStagedSegmentRefusesToCommit() throws Exception {
+        assertMemoryLeak(() -> {
+            final LiveViewCheckpointStatePageRef ref = new LiveViewCheckpointStatePageRef();
+            try (
+                    LiveViewCheckpointDataSegmentWriter staged = new LiveViewCheckpointDataSegmentWriter(configuration);
+                    Path dir = new Path()
+            ) {
+                staged.ofStaged(null);
+                writeLongs(staged, ref, 7, 1);
+                try {
+                    staged.commit();
+                    Assert.fail("expected the staged segment to refuse a commit");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "staged live view checkpoint data segment has no file to commit");
+                }
+                // The writer is still open and holds its page, so neither mode may open it again.
+                Assert.assertEquals(7, Unsafe.getLong(staged.addressOfPage(0, Long.BYTES)));
+                try {
+                    staged.ofStaged(null);
+                    Assert.fail("expected an open writer to refuse a second open");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "live view checkpoint data segment writer already open");
+                }
+                try {
+                    staged.of(checkpointsDir(dir), 23);
+                    Assert.fail("expected an open writer to refuse a second open");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "live view checkpoint data segment writer already open");
+                }
+                // Once discarded, the same writer writes a file.
+                staged.discard();
+                staged.of(checkpointsDir(dir), 23);
+                writeLongs(staged, ref, 8, 1);
+                Assert.assertEquals(23, ref.getSegmentId());
+                Assert.assertEquals(Long.BYTES, staged.commit());
+            }
+        });
+    }
+
+    @Test
     public void testStatFailureIsIoErrorNotCorruption() throws Exception {
         // A negative stat result covers two different worlds. A MISSING segment is
         // structural invalidity - the directory references a file that is not there -
@@ -461,6 +634,15 @@ public class LiveViewCheckpointDataSegmentTest extends AbstractCairoTest {
             Assert.assertEquals(CairoException.LV_CHECKPOINT_TIMELINE_INVALID, e.getErrno());
             TestUtils.assertContains(e.getFlyweightMessage(), message);
         }
+    }
+
+    // One page of count ascending longs from first on.
+    private static void writeLongs(LiveViewCheckpointDataSegmentWriter writer, LiveViewCheckpointStatePageRef ref, long first, int count) {
+        final MemoryA page = writer.beginPage();
+        for (int i = 0; i < count; i++) {
+            page.putLong(first + i);
+        }
+        writer.endPage(ref, count * Long.BYTES, PAGE_KIND, CODEC, count, FLAGS);
     }
 
     private WrittenPage writeLongPage(long segmentId, long value) {

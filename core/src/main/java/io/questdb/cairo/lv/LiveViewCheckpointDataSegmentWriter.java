@@ -27,16 +27,20 @@ package io.questdb.cairo.lv;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryA;
+import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 
@@ -45,18 +49,31 @@ import java.io.Closeable;
  * segment. The file contains payload bytes only: all framing is held by
  * checksummed {@link LiveViewCheckpointStatePageRef metadata references}, and no
  * production CRC is calculated over data bytes.
+ * <p>
+ * A segment can also be {@link #ofStaged staged}: its pages then stay in native memory and
+ * never get a file of their own. A publication {@link #appendStaged copies} them into the
+ * segment it writes, or {@link #discard()} frees them.
  */
 public class LiveViewCheckpointDataSegmentWriter implements Closeable {
-
+    /**
+     * What every reference to a page of a staged segment names until the pages land in a
+     * file. It is neither an id a file can have nor the null reference's.
+     */
+    public static final long STAGED_SEGMENT_ID = LiveViewCheckpointStatePageRef.NULL_SEGMENT_ID - 1;
+    private static final long PAGE_SIZE = 64 * 1024;
     private final Path checkpointsDirCopy = new Path();
     private final int commitMode;
     private final FilesFacade ff;
+    private final MemoryMARW fileMem = Vm.getCMARWInstance();
     private final Path finalPath = new Path();
-    private final MemoryMARW mem = Vm.getCMARWInstance();
     private final Path tmpPath = new Path();
     private boolean isOpen;
+    // Where the open segment's pages go: fileMem, or stagedMem for a staged segment.
+    private MemoryARW mem = fileMem;
     private long pageOffset = -1;
     private long segmentId = -1;
+    // Created by the first staged segment, which most writers never open.
+    private MemoryCARWImpl stagedMem;
 
     public LiveViewCheckpointDataSegmentWriter(@NotNull CairoConfiguration configuration) {
         commitMode = configuration.getCommitMode();
@@ -83,6 +100,17 @@ public class LiveViewCheckpointDataSegmentWriter implements Closeable {
     }
 
     /**
+     * Copies every page of {@code staged} to the start of this still empty segment, so each
+     * page keeps its offset and its references need this segment's id alone.
+     */
+    public void appendStaged(@NotNull LiveViewCheckpointDataSegmentWriter staged) {
+        assert staged.isStaged() && staged.pageOffset == -1 : "no complete staged segment to append";
+        assert isEmpty() && pageOffset == -1 : "staged pages must keep their offsets";
+        final long length = staged.mem.getAppendOffset();
+        mem.putBlockOfBytes(staged.mem.addressOf(0), length);
+    }
+
+    /**
      * Starts a payload at the current append offset. Calls must be paired with
      * {@link #endPage}.
      */
@@ -98,7 +126,8 @@ public class LiveViewCheckpointDataSegmentWriter implements Closeable {
 
     @Override
     public void close() {
-        Misc.free(mem);
+        Misc.free(fileMem);
+        Misc.free(stagedMem);
         Misc.free(tmpPath);
         Misc.free(finalPath);
         Misc.free(checkpointsDirCopy);
@@ -114,17 +143,20 @@ public class LiveViewCheckpointDataSegmentWriter implements Closeable {
      */
     public long commit() {
         ensureOpen();
+        if (isStaged()) {
+            throw CairoException.critical(0).put("staged live view checkpoint data segment has no file to commit");
+        }
         if (pageOffset != -1) {
             throw CairoException.critical(0).put("live view checkpoint data page in progress at commit");
         }
-        final long fileLength = mem.getAppendOffset();
+        final long fileLength = fileMem.getAppendOffset();
         if (fileLength <= 0) {
             throw CairoException.critical(0).put("cannot publish empty live view checkpoint data segment");
         }
         if (commitMode != CommitMode.NOSYNC) {
-            mem.sync(commitMode == CommitMode.ASYNC);
+            fileMem.sync(commitMode == CommitMode.ASYNC);
         }
-        mem.close(true, Vm.TRUNCATE_TO_POINTER);
+        fileMem.close(true, Vm.TRUNCATE_TO_POINTER);
         // The close shrinks the file to the bytes written, but it ignores a refused truncate
         // (Vm.bestEffortTruncate). The data segment reader accepts only the exact length the
         // catalogue records, so publishing the longer file would seal a root no restore can read.
@@ -170,14 +202,20 @@ public class LiveViewCheckpointDataSegmentWriter implements Closeable {
      * whose functions all shared their pages with the previous boundary writes
      * no payload at all, and an empty segment cannot be published: the format
      * has no representation for a zero-length data file, and nothing would
-     * reference it.
+     * reference it. A staged segment frees its memory, which may hold a page in
+     * progress: the allocation that failed the page leaves it that way.
      */
     public void discard() {
         if (!isOpen) {
             return;
         }
-        mem.close(false);
-        ff.removeQuiet(tmpPath.$());
+        if (isStaged()) {
+            stagedMem.close();
+            stagedMem.setMemoryTracker(null);
+        } else {
+            fileMem.close(false);
+            ff.removeQuiet(tmpPath.$());
+        }
         reset();
     }
 
@@ -253,10 +291,10 @@ public class LiveViewCheckpointDataSegmentWriter implements Closeable {
         }
         checkpointsDirCopy.of(checkpointsDir);
         LiveViewCheckpointLayout.dataSegmentTmpPath(tmpPath, checkpointsDir, segmentId);
-        mem.of(
+        fileMem.of(
                 ff,
                 tmpPath.$(),
-                64 * 1024,
+                PAGE_SIZE,
                 -1,
                 MemoryTag.MMAP_DEFAULT,
                 CairoConfiguration.O_NONE,
@@ -267,14 +305,38 @@ public class LiveViewCheckpointDataSegmentWriter implements Closeable {
         this.isOpen = true;
     }
 
+    /**
+     * Opens a segment that lives in native memory alone, charged to {@code memoryTracker}
+     * when there is one. Its pages read and end like a file's; only the id their references
+     * name is {@link #STAGED_SEGMENT_ID}.
+     */
+    public void ofStaged(@Nullable MemoryTracker memoryTracker) {
+        if (isOpen) {
+            throw CairoException.critical(0).put("live view checkpoint data segment writer already open");
+        }
+        if (stagedMem == null) {
+            stagedMem = new MemoryCARWImpl(PAGE_SIZE, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+        }
+        stagedMem.setMemoryTracker(memoryTracker);
+        mem = stagedMem;
+        segmentId = STAGED_SEGMENT_ID;
+        pageOffset = -1;
+        isOpen = true;
+    }
+
     private void ensureOpen() {
         if (!isOpen) {
             throw CairoException.critical(0).put("live view checkpoint data segment writer is not open");
         }
     }
 
+    private boolean isStaged() {
+        return mem == stagedMem;
+    }
+
     private void reset() {
         isOpen = false;
+        mem = fileMem;
         pageOffset = -1;
         segmentId = -1;
     }

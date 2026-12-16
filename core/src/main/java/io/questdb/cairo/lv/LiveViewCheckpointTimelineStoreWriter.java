@@ -185,9 +185,9 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
     /**
      * Throws once the superblock has committed, so the caller observes a failed
      * publication over a durably advanced generation. Unlike the stages above,
-     * {@link #publishCompaction} is the only path that honours it -
-     * compaction is the only publication that stages a data segment an abort
-     * could unlink.
+     * only {@link #publishCompaction} and {@link #insertBelowHead} honour it: a
+     * compaction stages a data segment an abort could unlink, and a root published
+     * below the head must serve the next late row although its publication failed.
      */
     @TestOnly
     public static final int TEST_FAIL_AFTER_SUPERBLOCK_PUBLISH = 3;
@@ -974,6 +974,225 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
             }
         }
         return true;
+    }
+
+    /**
+     * Publishes {@code stagedRoot} under the one root the timeline holds, as a watermark
+     * advance that carries a root: the generation steps up by one, its base and live-view
+     * coordinates carry forward, and the newest root stays the newest.
+     * <p>
+     * An unlocalized head-miss rebuild calls this right after it sealed its head. The rebuild
+     * retired the timeline with its commit, so the head alone would leave nothing below the
+     * next late row, which would then rebuild the whole history again; the staged root is the
+     * one such a row resumes from. Both roots hold folds of the same base snapshot, which is
+     * why one pair of coordinates covers both.
+     * <p>
+     * The publication refuses unless the newest root is the one the caller names, it is the
+     * only one, and the staged root sits below it: another publication in between would make
+     * the caller's row count wrong. As in {@link #publishWatermark}, it carries out the
+     * catalogue entries a purge sweep left pending, and every runtime target whose
+     * incremental baseline names the generation this one replaces moves onto the new one.
+     *
+     * @param headMaxTimestamp       the {@code maxTimestamp} of the head the rebuild sealed
+     * @param headCheckpointId       the {@code checkpointId} of that head
+     * @param effectiveLvRowPosition how many live-view rows sit at or below the staged root
+     * @param functions              the runtime's window functions, whose baselines move
+     * @param anchorWindow           the runtime's anchored window, or null when it has none
+     * @param stagedRoot             the root to publish, whose pages this takes over
+     * @return the publication's outcome, or null when an allocation reclaimed the staged
+     * pages first, which publishes nothing
+     */
+    public @Nullable WatermarkResult insertBelowHead(
+            @Transient @NotNull Path checkpointsDir,
+            long definitionTxn,
+            long historyEpoch,
+            long lifecycleIdentity,
+            long headMaxTimestamp,
+            long headCheckpointId,
+            long effectiveLvRowPosition,
+            @NotNull ObjList<WindowFunction> functions,
+            @Nullable LiveViewWindow anchorWindow,
+            @NotNull StagedRoot stagedRoot
+    ) {
+        if (!stagedRoot.claim()) {
+            return null;
+        }
+        final FrozenBoundary boundary = stagedRoot.boundary;
+        final long maxTimestamp = stagedRoot.maxTimestamp;
+        final PublicationScratch shells = acquirePublicationShells(stagedRoot.memoryTracker);
+        try {
+            final LiveViewCheckpointMetaStore metaStore = shells.metaStore;
+            final LiveViewCheckpointTimelineReader timelineReader = shells.timelineReader;
+            final LiveViewCheckpointRowPositionDeltaReader deltaReader = shells.deltaReader;
+            final LiveViewCheckpointSegmentDirectoryWriter directoryWriter = shells.directoryWriter;
+            final RootBuilders roots = shells.roots;
+            final LiveViewCheckpointTimelineWriter timelineWriter = shells.timelineWriter;
+            metaStore.of(checkpointsDir);
+            timelineReader.of(checkpointsDir);
+            deltaReader.of(checkpointsDir);
+            timelineWriter.of(checkpointsDir);
+            directoryWriter.of(checkpointsDir);
+
+            if (!metaStore.isValid()) {
+                throw CairoException.critical(0)
+                        .put("cannot add a root to a live view checkpoint timeline with no valid generation");
+            }
+            final LiveViewCheckpointSuperblock superblock = metaStore.getSuperblock();
+            if (superblock.definitionTxn != definitionTxn || superblock.historyEpoch != historyEpoch) {
+                throw CairoException.critical(CairoException.LV_CHECKPOINT_TIMELINE_INVALID)
+                        .put("live view checkpoint lower root definition identity mismatch");
+            }
+            final LiveViewCheckpointPageRef oldTimelineRoot = copyInto(superblock.timelineRootRef, shells.oldTimelineRoot);
+            final LiveViewCheckpointTimelineEntry head = shells.headEntry.of(Numbers.LONG_NULL, Numbers.LONG_NULL, 0, 0, 0);
+            timelineReader.last(oldTimelineRoot, head);
+            if (head.maxTimestamp != headMaxTimestamp || head.checkpointId != headCheckpointId) {
+                throw CairoException.critical(0)
+                        .put("live view checkpoint lower root names a head that is not the newest root")
+                        .put(" [maxTimestamp=").put(headMaxTimestamp)
+                        .put(", checkpointId=").put(headCheckpointId).put(']');
+            }
+            if (maxTimestamp >= head.maxTimestamp
+                    || timelineReader.predecessor(oldTimelineRoot, head.maxTimestamp, shells.previousEntry)) {
+                throw CairoException.critical(0)
+                        .put("live view checkpoint lower root needs a timeline that holds its head alone")
+                        .put(" [headTimestamp=").put(head.maxTimestamp)
+                        .put(", lowerTimestamp=").put(maxTimestamp).put(']');
+            }
+            boolean hasPriorOrphanRisk = purgeState.beginPublication(lifecycleIdentity);
+
+            final long previousGeneration = superblock.generation;
+            final long generation = checkedIncrement(previousGeneration, "generation");
+            final long checkpointId = superblock.nextCheckpointId;
+            final long nextCheckpointId = checkedIncrement(checkpointId, "checkpoint id");
+            final LiveViewCheckpointPageRef oldDirectoryRoot =
+                    copyInto(superblock.segmentDirectoryRootRef, shells.oldDirectoryRoot);
+            directoryWriter.begin(oldDirectoryRoot);
+            registerPendingDirectorySegment(directoryWriter, superblock);
+            retireCatalogueEntries(directoryWriter, purgeState.getPendingRetirements(lifecycleIdentity));
+
+            long nextSegmentId = skipPublishedSegmentIds(checkpointsDir, superblock.nextSegmentId);
+            final boolean hasData = !stagedRoot.dataWriter.isEmpty();
+            final long dataSegmentId;
+            final long dataSegmentBytes;
+            if (hasData) {
+                dataSegmentId = nextSegmentId++;
+                final LiveViewCheckpointDataSegmentWriter dataWriter = shells.dataWriter;
+                dataWriter.of(checkpointsDir, dataSegmentId);
+                dataWriter.appendStaged(stagedRoot.dataWriter);
+                dataSegmentBytes = dataWriter.commit();
+                boundary.ofSegment(dataSegmentId);
+            } else {
+                dataSegmentId = Numbers.LONG_NULL;
+                dataSegmentBytes = 0;
+            }
+            if (testFailureStage == TEST_FAIL_AFTER_DATA_PUBLISH) {
+                throw CairoException.critical(0).put("test failure after live view checkpoint data publication");
+            }
+
+            // From empty, like the first root of a history: the freeze imaged every live key.
+            roots.of(checkpointsDir, nextSegmentId);
+            shells.oldStateRootRef.clear();
+            final LiveViewCheckpointPageRef checkpointRootRef = shells.checkpointRootRef;
+            final LongList referencedSegmentIds = shells.reusedSegmentIds;
+            referencedSegmentIds.clear();
+            roots.buildRoot(
+                    boundary,
+                    shells.oldStateRootRef,
+                    null,
+                    null,
+                    checkpointId,
+                    maxTimestamp,
+                    definitionTxn,
+                    checkpointRootRef,
+                    referencedSegmentIds
+            );
+            nextSegmentId = roots.nextSegmentId;
+            long metadataBytesAdded = roots.metadataBytesAdded;
+            registerBoundarySegments(directoryWriter, roots.writtenMetaSegments, referencedSegmentIds);
+            if (hasData) {
+                directoryWriter.addSegment(dataSegmentId, dataSegmentBytes, 1);
+                dropSegmentId(referencedSegmentIds, dataSegmentId);
+            }
+            assert referencedSegmentIds.size() == 0 : "a root built from empty names a segment it did not write";
+
+            final long prefixCorrection =
+                    deltaReader.prefixSum(superblock.rowPositionDeltaRootRef, maxTimestamp, checkpointId);
+            final LiveViewCheckpointTimelineEntry entry = shells.entries(1).getQuick(0).of(
+                    maxTimestamp,
+                    checkpointId,
+                    superblock.coveredLvSeqTxn,
+                    effectiveLvRowPosition - prefixCorrection,
+                    boundary.logicalStateBytes
+            );
+            copy(checkpointRootRef, entry.rootRef);
+            nextSegmentId = skipPublishedSegmentIds(checkpointsDir, nextSegmentId);
+            final long timelineSegmentId = nextSegmentId++;
+            final LiveViewCheckpointPageRef newTimelineRoot = shells.newTimelineRoot;
+            // An insert by key, wherever the key belongs; here that is in front of the head.
+            timelineWriter.append(oldTimelineRoot, entry, timelineSegmentId, newTimelineRoot);
+            metadataBytesAdded = checkedAdd(metadataBytesAdded, timelineWriter.getLastSegmentBytes());
+            registerMetadataSegment(
+                    directoryWriter,
+                    timelineSegmentId,
+                    timelineWriter.getLastSegmentBytes(),
+                    timelineWriter.getLastSegmentPageCount()
+            );
+            directoryWriter.releaseMetadataPages(timelineWriter.getLastReleasedSegmentIds(), generation);
+
+            nextSegmentId = skipPublishedSegmentIds(checkpointsDir, nextSegmentId);
+            final long directorySegmentId = nextSegmentId++;
+            final LiveViewCheckpointPageRef newDirectoryRoot = shells.newDirectoryRoot;
+            directoryWriter.publish(directorySegmentId, generation, newDirectoryRoot);
+            hasPriorOrphanRisk |= persistRetirementQueue(
+                    shells,
+                    checkpointsDir,
+                    definitionTxn,
+                    historyEpoch,
+                    lifecycleIdentity,
+                    directoryWriter,
+                    newDirectoryRoot,
+                    generation
+            );
+            metadataBytesAdded = checkedAdd(metadataBytesAdded, directoryWriter.getLastSegmentBytes());
+            if (testFailureStage == TEST_FAIL_AFTER_METADATA_PUBLISH) {
+                throw CairoException.critical(0).put("test failure after live view checkpoint metadata publication");
+            }
+
+            superblock.generation = generation;
+            superblock.nextCheckpointId = nextCheckpointId;
+            superblock.nextSegmentId = nextSegmentId;
+            superblock.metadataBytes = checkedAdd(superblock.metadataBytes, metadataBytesAdded);
+            superblock.dataBytes = checkedAdd(superblock.dataBytes, dataSegmentBytes);
+            superblock.logicalStateBytes = checkedAdd(superblock.logicalStateBytes, boundary.logicalStateBytes);
+            carryPendingDirectorySegment(directoryWriter, superblock, directorySegmentId);
+            // The base and live-view coordinates and the row-position delta index carry forward.
+            copy(newTimelineRoot, superblock.timelineRootRef);
+            copy(newDirectoryRoot, superblock.segmentDirectoryRootRef);
+            metaStore.publish();
+            purgeState.finishPublication(lifecycleIdentity, hasPriorOrphanRisk);
+            purgeState.clearPendingRetirements(lifecycleIdentity);
+            if (testFailureStage == TEST_FAIL_AFTER_SUPERBLOCK_PUBLISH) {
+                throw CairoException.critical(0).put("test failure after live view checkpoint superblock publication");
+            }
+
+            if (anchorWindow != null) {
+                anchorWindow.onCheckpointBaselineCarried(previousGeneration, generation);
+            }
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                functions.getQuick(i).onCheckpointBaselineCarried(previousGeneration, generation);
+            }
+            return shells.watermarkResult.of(
+                    generation,
+                    metaStore.getWalPurgeFloor(),
+                    shells.watermarkStats.of(superblock, checkedAdd(dataSegmentBytes, metadataBytesAdded))
+            );
+        } catch (Throwable th) {
+            // The next sweep proposes the entries again, as it does after a failed seal.
+            purgeState.clearPendingRetirements(lifecycleIdentity);
+            throw th;
+        } finally {
+            releasePublicationShells();
+        }
     }
 
     /**
@@ -1903,6 +2122,24 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
     @TestOnly
     public void setTestFailureStage(int testFailureStage) {
         this.testFailureStage = testFailureStage;
+    }
+
+    /**
+     * Stages the root a rebuild will publish below its head, once, at the last row it folds
+     * below {@code cutTimestamp}. The caller binds it as a {@link BoundaryFreezingCursor}'s
+     * capture over {@link StagedRoot#getBoundaries()}, stamps it with every row it emits,
+     * hands it to {@link #insertBelowHead} after the head sealed, and closes it on every path.
+     *
+     * @param memoryTracker the refresh's tracker, which counts the staged pages, or null
+     * @param cutTimestamp  the lowest timestamp a later resume must replay from
+     */
+    public StagedRoot stageRoot(
+            @NotNull CharSequence viewName,
+            @NotNull LiveViewRefreshHooks hooks,
+            @Nullable MemoryTracker memoryTracker,
+            long cutTimestamp
+    ) {
+        return new StagedRoot(viewName, hooks, memoryTracker, cutTimestamp);
     }
 
     /**
@@ -3953,12 +4190,9 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
             frozenPartitionIndex.release();
             frozenKeys.release();
             frozenPayloads.release();
-            keyBuffer.clear();
-            keyBuffer.setMemoryTracker(null);
+            releaseTrackedBuffers();
             ringEntry.clear();
             ringEntry.trimWidthCaches();
-            stateBuffer.clear();
-            stateBuffer.setMemoryTracker(null);
             releaseGroupedFreezeScratch(incrementalMemberImages);
             releaseGroupedFreezeScratch(completeMemberImages);
             incrementalMembers.clear();
@@ -4032,6 +4266,17 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
             for (int m = 0, n = memberImages.size(); m < n; m++) {
                 memberImages.getQuick(m).clear();
             }
+        }
+
+        /**
+         * Frees the two buffers the tracker counts. Only a freeze uses them, so an operation
+         * that has frozen its last boundary and keeps the frozen graph needs them no more.
+         */
+        private void releaseTrackedBuffers() {
+            keyBuffer.clear();
+            keyBuffer.setMemoryTracker(null);
+            stateBuffer.clear();
+            stateBuffer.setMemoryTracker(null);
         }
     }
 
@@ -4134,6 +4379,21 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
         private long logicalStateBytes;
         private FrozenWindowState windowState;
 
+        private static void stampSegment(LiveViewCheckpointStatePageRef ref, long segmentId) {
+            assert ref.getSegmentId() == LiveViewCheckpointDataSegmentWriter.STAGED_SEGMENT_ID
+                    : "a staged root names a page it did not stage";
+            ref.of(
+                    segmentId,
+                    ref.getOffset(),
+                    ref.getStoredLength(),
+                    ref.getDecodedLength(),
+                    ref.getPageKind(),
+                    ref.getCodec(),
+                    ref.getRowCount(),
+                    ref.getFlags()
+            );
+        }
+
         private FrozenBoundary of() {
             functions.clear();
             oldEntry.clear();
@@ -4141,6 +4401,25 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
             logicalStateBytes = 0;
             windowState = null;
             return this;
+        }
+
+        /**
+         * Points every state page reference at the segment the staged pages landed in. The
+         * window state holds no page reference: its payloads are inline.
+         */
+        private void ofSegment(long segmentId) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                final FrozenFunction function = functions.getQuick(i);
+                if (function.scalarStateRef != null) {
+                    stampSegment(function.scalarStateRef, segmentId);
+                }
+                for (int p = 0, m = function.partitions.size(); p < m; p++) {
+                    final FrozenPartition partition = function.partitions.getQuick(p);
+                    for (int r = 0; r < partition.statePageRefCount; r++) {
+                        stampSegment(partition.statePageRefs[r], segmentId);
+                    }
+                }
+            }
         }
     }
 
@@ -4985,10 +5264,11 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
     }
 
     /**
-     * One watermark publication's outcome, in a flyweight the writer owns and refills. It
-     * stays valid until the same writer's next {@link #publishWatermark}, which is enough
-     * for every caller: a refresh turn reads what it needs before it publishes again. Do
-     * not retain it across publications or hand it to another thread.
+     * The outcome of a publication that kept the newest root: a watermark advance or a root
+     * added below the head. It is a flyweight the writer owns and refills, so it stays valid
+     * until the same writer's next {@link #publishWatermark} or {@link #insertBelowHead},
+     * which is enough for every caller: a refresh turn reads what it needs before it
+     * publishes again. Do not retain it across publications or hand it to another thread.
      */
     public static final class WatermarkResult {
         private long generation;
@@ -5327,7 +5607,7 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
      * key outside {@code Q} the replay never carried would otherwise be dropped, and
      * one it did carry would otherwise be re-imaged from a truncated history.
      */
-    public class RepairCapture implements Closeable {
+    public class RepairCapture implements BoundaryFreezingCursor.BoundaryCapture, Closeable {
         private final ObjList<FrozenBoundary> boundaries = new ObjList<>();
         // The view of the boundary below the one being frozen, rebound per boundary:
         // a non-chaining capture reads only the newest staged boundary, so one shell
@@ -5404,6 +5684,7 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
          * @param effectiveLvRowPosition replay-derived cumulative live-view row
          *                               position at the boundary
          */
+        @Override
         public void capture(
                 @NotNull LiveViewCheckpointTimelineEntry entry,
                 @NotNull ObjList<WindowFunction> functions,
@@ -6327,6 +6608,218 @@ public class LiveViewCheckpointTimelineStoreWriter implements Closeable {
                 }
             }
 
+        }
+    }
+
+    /**
+     * The root a rebuild freezes below its late rows and holds in memory until the rebuild's
+     * head has sealed; see {@link #stageRoot}.
+     * <p>
+     * The rebuild replaces the view's rows and retires its timeline in one commit, so a root
+     * that outlives the commit can only be published after it, while the state it images is
+     * gone by then: the replay has folded the late rows and everything above them. What the
+     * freeze produces therefore waits here - the state pages in a
+     * {@link LiveViewCheckpointDataSegmentWriter#ofStaged staged segment}, and the keys, the
+     * payloads and the holders that name them in the freeze scratch this leases. Nothing of it
+     * is on disk before {@link #insertBelowHead}.
+     * <p>
+     * The root only saves later repairs a rebuild, so it never fails the one that stages it:
+     * {@link #capture} swallows what the freeze throws, and an allocation that would break the
+     * refresh memory limit frees the pages instead of failing. Either way
+     * {@link #isDropped()} says so and the line it owes the log says why.
+     * <p>
+     * Everything runs on the refresh worker except {@link #reclaim()}, which any thread that
+     * allocates against the tracker may call. The object's monitor and {@link #state} order
+     * that call with the worker's claim: whoever moves the state out of
+     * {@link #STATE_STAGED} owns the pages.
+     */
+    public final class StagedRoot implements BoundaryFreezingCursor.BoundaryCapture, Closeable, MemoryTracker.Reclaimer {
+        // The worker took the pages back, to publish or to free them.
+        private static final int STATE_CLAIMED = 0;
+        // Given up: the freeze or the publication failed, or an allocation took the pages.
+        private static final int STATE_DROPPED = 1;
+        // The replay reached the cut with no row below it, so there is no state to root.
+        private static final int STATE_EMPTY = 2;
+        // The replay has not reached the cut.
+        private static final int STATE_OPEN = 3;
+        // Frozen, and waiting for the head.
+        private static final int STATE_STAGED = 4;
+        private final ObjList<LiveViewCheckpointTimelineEntry> boundaries = new ObjList<>(1);
+        private final LiveViewRefreshHooks hooks;
+        private final MemoryTracker memoryTracker;
+        private final CharSequence viewName;
+        private FrozenBoundary boundary;
+        // Holds the staged pages; created by the freeze, inside the try that must not fail the rebuild.
+        private LiveViewCheckpointDataSegmentWriter dataWriter;
+        // Whether an allocation took the pages and the line that says so is still owed.
+        private boolean isReclaimed;
+        private long maxTimestamp = Numbers.LONG_NULL;
+        private long rowCount;
+        private FreezeScratch scratch;
+        private volatile int state = STATE_OPEN;
+
+        private StagedRoot(
+                @NotNull CharSequence viewName,
+                @NotNull LiveViewRefreshHooks hooks,
+                @Nullable MemoryTracker memoryTracker,
+                long cutTimestamp
+        ) {
+            this.viewName = viewName;
+            this.hooks = hooks;
+            this.memoryTracker = memoryTracker;
+            // The freezing cursor freezes a boundary ahead of the first row above it, so one a
+            // tick below the cut freezes right where the replay reaches the cut.
+            boundaries.add(new LiveViewCheckpointTimelineEntry().of(cutTimestamp - 1, Numbers.LONG_NULL, 0, 0, 0));
+        }
+
+        /**
+         * Freezes the runtime as a complete image, with no predecessor to share with and no
+         * baseline to move: the head's seal and the rows still to come see the runtime as if
+         * this had never run. The root takes the row count and the timestamp of the last
+         * {@link #stamp}, not {@code effectiveLvRowPosition} and not the boundary's timestamp,
+         * which no row may hold: a resume must find every row at or below a root in it.
+         */
+        @Override
+        public void capture(
+                @NotNull LiveViewCheckpointTimelineEntry entry,
+                @NotNull ObjList<WindowFunction> functions,
+                @Nullable LiveViewWindow anchorWindow,
+                long effectiveLvRowPosition
+        ) {
+            assert state == STATE_OPEN : "a staged live view checkpoint root freezes once";
+            if (rowCount == 0) {
+                state = STATE_EMPTY;
+                return;
+            }
+            try {
+                hooks.beforeHeadMissLowerRootFreeze();
+                dataWriter = new LiveViewCheckpointDataSegmentWriter(configuration);
+                dataWriter.ofStaged(memoryTracker);
+                scratch = acquireRepairScratch(memoryTracker);
+                activateRepairScratch(scratch);
+                boundary = freezeBoundary(dataWriter, functions, anchorWindow, null, null, Numbers.LONG_NULL);
+                scratch.releaseTrackedBuffers();
+                state = STATE_STAGED;
+                if (memoryTracker != null && !memoryTracker.addReclaimer(this) && memoryTracker.getLimit() > 0) {
+                    // Nothing could ask for the pages back, so they could fail the refresh.
+                    throw CairoException.nonCritical().put("refresh memory tracker has no free reclaimer slot");
+                }
+            } catch (Throwable t) {
+                drop(t);
+            }
+        }
+
+        @Override
+        public void close() {
+            claim();
+            if (isReclaimed) {
+                isReclaimed = false;
+                LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_DROPPED.info(LOG).$("live view O3 head miss dropped the root below its late rows, the refresh memory limit needed its pages [view=")
+                        .$safe(viewName).I$();
+            }
+            release();
+        }
+
+        /**
+         * @return the one boundary the freezing cursor freezes for this root
+         */
+        public ObjList<LiveViewCheckpointTimelineEntry> getBoundaries() {
+            return boundaries;
+        }
+
+        public long getMaxTimestamp() {
+            return maxTimestamp;
+        }
+
+        /**
+         * @return how many of the rebuild's rows sit at or below the root
+         */
+        public long getRowCount() {
+            return rowCount;
+        }
+
+        /**
+         * @return whether the rebuild staged a root and lost it: its freeze or its publication
+         * failed, or an allocation took its pages. A rebuild with no row to root, or one whose
+         * head did not seal, drops nothing
+         */
+        public boolean isDropped() {
+            return state == STATE_DROPPED;
+        }
+
+        public boolean isStaged() {
+            return state == STATE_STAGED;
+        }
+
+        /**
+         * Frees the staged pages for an allocation that would break a limit without them. The
+         * frozen keys and payloads stay until {@link #close()}: no tracker counts them.
+         */
+        @Override
+        public synchronized void reclaim() {
+            if (state == STATE_STAGED) {
+                state = STATE_DROPPED;
+                isReclaimed = true;
+                dataWriter.discard();
+                MemoryTracker.publishResourceMemoryCurrentThread();
+            }
+        }
+
+        /**
+         * Records the row the replay just emitted. The last one ahead of the freeze is the
+         * root's own; the ones after it change nothing.
+         */
+        public void stamp(long rowCount, long timestamp) {
+            if (state == STATE_OPEN) {
+                this.rowCount = rowCount;
+                this.maxTimestamp = timestamp;
+            }
+        }
+
+        /**
+         * Gives the root up over {@code t}, which this logs first: a CairoException is its
+         * thread's flyweight, and the cleanup may raise another.
+         */
+        void drop(@NotNull Throwable t) {
+            LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_DROPPED.error(LOG).$("live view O3 head miss dropped the root below its late rows [view=")
+                    .$safe(viewName)
+                    .$(", error=").$(t).I$();
+            claim();
+            isReclaimed = false;
+            state = STATE_DROPPED;
+            release();
+        }
+
+        /**
+         * Takes the pages back from the tracker's reach.
+         *
+         * @return false when there are none to take
+         */
+        private boolean claim() {
+            if (memoryTracker != null) {
+                memoryTracker.removeReclaimer(this);
+            }
+            // A call that began before the removal may still run; the monitor waits it out.
+            synchronized (this) {
+                if (state != STATE_STAGED) {
+                    return false;
+                }
+                state = STATE_CLAIMED;
+                return true;
+            }
+        }
+
+        private void release() {
+            boundary = null;
+            try {
+                dataWriter = Misc.free(dataWriter);
+            } finally {
+                if (scratch != null) {
+                    final FreezeScratch leased = scratch;
+                    scratch = null;
+                    releaseRepairScratch(leased);
+                }
+            }
         }
     }
 

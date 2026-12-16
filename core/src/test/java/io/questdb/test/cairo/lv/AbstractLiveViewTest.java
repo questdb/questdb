@@ -35,6 +35,7 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts;
 import io.questdb.cairo.lv.LiveViewCheckpointFunctionDirectory;
 import io.questdb.cairo.lv.LiveViewCheckpointFunctionRoot;
@@ -1740,6 +1741,24 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
             sink.put(" -> ").put(ladder.getQuick(i + 1)).put('\n');
         }
         TestUtils.assertEquals("checkpoint ladder of live view '" + instance.getDefinition().getViewName() + "'", expected, sink);
+    }
+
+    /**
+     * Asserts every logical root of {@code instance}'s checkpoint timeline, ascending, one line each as
+     * {@code maxTimestamp id=checkpointId position=effective row position}, with the timestamp printed in the precision of
+     * the view's base. The ids tell apart roots two repairs sealed at the same timestamp.
+     */
+    protected void assertCheckpointRoots(LiveViewInstance instance, String expected) {
+        final LongList ids = checkpointTimelineIds(instance);
+        final LongList ladder = snapshotCheckpointLadder(instance);
+        Assert.assertEquals(2 * ids.size(), ladder.size());
+        final TimestampDriver driver = ColumnType.getTimestampDriver(instance.getDefinition().getBaseTimestampType());
+        final StringSink sink = new StringSink();
+        for (int i = 0, n = ids.size(); i < n; i++) {
+            driver.append(sink, ladder.getQuick(2 * i));
+            sink.put(" id=").put(ids.getQuick(i)).put(" position=").put(ladder.getQuick(2 * i + 1)).put('\n');
+        }
+        TestUtils.assertEquals("checkpoint roots of live view '" + instance.getDefinition().getViewName() + "'", expected, sink);
     }
 
     /**

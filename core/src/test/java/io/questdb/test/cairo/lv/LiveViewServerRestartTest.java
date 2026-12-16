@@ -1070,9 +1070,9 @@ public class LiveViewServerRestartTest extends AbstractBootstrapTest {
                         backfillStatRound(serverMain, conn, workload, backfiller);
                     }
                     // A late row moves every later ROWS frame of its symbol, so the ROWS view
-                    // repairs it with a full replay from the applied base, which leaves it a
-                    // single root. In-order rounds with no late rows let both views seal a ladder
-                    // for the restart to pick from.
+                    // repairs it with a resume from a root below the late row, or with a full replay
+                    // from the applied base, which leaves it two roots. In-order rounds with no late
+                    // rows let both views seal a ladder for the restart to pick from.
                     for (int round = 0; round < STAT_TAIL_ROUNDS; round++) {
                         streamStatRound(serverMain, conn, workload, streamer);
                     }

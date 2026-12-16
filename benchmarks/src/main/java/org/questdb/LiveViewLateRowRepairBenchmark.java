@@ -80,10 +80,10 @@ import java.util.stream.Stream;
  * the late rows and drives the refresh job to quiescence. The scenario reads
  * {@code view:keys:roots:late}:
  * <ul>
- *     <li>view - ROWS (sum over 2 preceding rows), RANGE24H (sum over 24 hours), RANGE1M (sum over
- *     one minute), TWO_ROWS (a ROWS sum and a ROWS avg), ANCHOR_RANK, ANCHOR_LAG, ANCHOR_EXCLUDE_AVG
- *     (avg over an EXCLUDE CURRENT ROW frame), ANCHOR_SUM (the one family whose chain stays
- *     incremental);</li>
+ *     <li>view - ROWS (sum over 2 preceding rows), AVG_ROWS and STDDEV_ROWS (the same frame),
+ *     RANGE24H (sum over 24 hours), RANGE1M (sum over one minute), STDDEV_RANGE1M, TWO_ROWS (a ROWS
+ *     sum and a ROWS avg), ANCHOR_RANK, ANCHOR_LAG, ANCHOR_EXCLUDE_AVG (avg over an EXCLUDE CURRENT
+ *     ROW frame), ANCHOR_SUM (the one family whose chain stays incremental);</li>
  *     <li>late - ONE (one row on an existing key below the first root), NEW_BELOW / NEW_ACROSS /
  *     NEW_SPREAD (100,000 rows on keys the view never held, below the first root, across it, or
  *     spread over every root), OLD (100,000 rows on the existing keys), DENSE (one row, after
@@ -96,7 +96,15 @@ import java.util.stream.Stream;
  *     above), SEGMENT_START_DENSE (the roots as DENSE's), CLOSED_SEGMENT (a row in the next day
  *     closes the repaired one first, so the repair converges below the frontier), and
  *     LATE_WITH_CURRENT (a row below the first root and one above the frontier in one commit, for
- *     a bounded RANGE view the late row localizes behind the end of the table).</li>
+ *     a bounded RANGE view the late row localizes behind the end of the table). The last shapes
+ *     start with 1,000,000 rows of history, 1 ms apart, which the view's creation seeds under the
+ *     default checkpoint cadence, so one root stands at the newest row (R is 1); their base has no
+ *     DEDUP, which lets a commit stay in memory until the next flush. They are OVERLAP (100 commits
+ *     as JITTERY's, so each reaches below the newest root of the one before), OVERLAP_LEAD (50 pairs
+ *     of commits, the first in order and left in memory when the second arrives and reaches 0.5 s
+ *     below the newest root), REBUILD (one row below the only root, on the key of the newest row)
+ *     and REBUILD_LEAD (the same over one commit left in memory, which makes a view that would
+ *     repair its open segment rebuild as well).</li>
  * </ul>
  * <pre>
  * mvn -pl benchmarks -am package -o -DskipTests
@@ -114,6 +122,7 @@ import java.util.stream.Stream;
 public class LiveViewLateRowRepairBenchmark {
     // 2026-01-01T00:00:00Z
     private static final long DAY_ZERO_MICROS = 1_767_225_600_000_000L;
+    private static final long HISTORY_ROWS = 1_000_000;
     private static final long LATE_ROWS = 100_000;
     @Param({
             "ROWS:100000:1:ONE",
@@ -144,7 +153,23 @@ public class LiveViewLateRowRepairBenchmark {
             "ANCHOR_LAG:100000:13:SEGMENT_START",
             "ANCHOR_LAG:1000:120:SEGMENT_START_DENSE",
             "RANGE1M:100000:13:LATE_WITH_CURRENT",
-            "ANCHOR_SUM:100000:13:CLOSED_SEGMENT"
+            "ANCHOR_SUM:100000:13:CLOSED_SEGMENT",
+            "STDDEV_RANGE1M:1000:1:OVERLAP",
+            "STDDEV_RANGE1M:100000:1:OVERLAP",
+            "STDDEV_ROWS:1000:1:OVERLAP",
+            "STDDEV_ROWS:100000:1:OVERLAP",
+            "AVG_ROWS:1000:1:OVERLAP",
+            "AVG_ROWS:100000:1:OVERLAP",
+            "ANCHOR_SUM:1000:1:OVERLAP_LEAD",
+            "ANCHOR_SUM:100000:1:OVERLAP_LEAD",
+            "STDDEV_RANGE1M:1000:1:REBUILD",
+            "STDDEV_RANGE1M:100000:1:REBUILD",
+            "STDDEV_ROWS:1000:1:REBUILD",
+            "STDDEV_ROWS:100000:1:REBUILD",
+            "AVG_ROWS:1000:1:REBUILD",
+            "AVG_ROWS:100000:1:REBUILD",
+            "ANCHOR_SUM:1000:1:REBUILD_LEAD",
+            "ANCHOR_SUM:100000:1:REBUILD_LEAD"
     })
     public String scenario;
     private CairoEngine engine;
@@ -188,19 +213,32 @@ public class LiveViewLateRowRepairBenchmark {
             case "OLD" ->
                     execute("INSERT INTO base SELECT (" + (firstRootTs() - 30 * Micros.SECOND_MICROS) + " + x)::timestamp,"
                             + " ('s' || (((x - 1) % " + keys + ") + 1))::symbol, 1.0 FROM long_sequence(" + LATE_ROWS + ")");
-            case "JITTERY" -> {
-                long frontier = rootTs(roots);
-                for (int batch = 0; batch < 100; batch++) {
-                    // 1,000 rows over the 1.5 s below the new frontier, half a second under the old one.
-                    final long newFrontier = frontier + Micros.SECOND_MICROS;
-                    execute("INSERT INTO base SELECT (" + (newFrontier - 1_500_000L) + " + x * 1_500)::timestamp,"
-                            + " ('s' || (x % " + keys + " + 1))::symbol, 1.0 FROM long_sequence(1000)");
+            case "JITTERY", "OVERLAP" -> {
+                for (int batch = 1; batch <= 100; batch++) {
+                    insertOverlappingBatch(batch);
                     drainWal();
                     drainLiveView();
-                    frontier = newFrontier;
                 }
                 return instance.getLvRowsTotal();
             }
+            case "OVERLAP_LEAD" -> {
+                for (int pair = 0; pair < 50; pair++) {
+                    // 1,000 rows in the second above the frontier, then 1,000 from half a second
+                    // below it to half a second above them.
+                    final long frontier = frontierTs() + pair * 1_500_000L;
+                    execute("INSERT INTO base SELECT (" + frontier + " + x * 1_000)::timestamp,"
+                            + " ('s' || (x % " + keys + " + 1))::symbol, 1.0 FROM long_sequence(1000)");
+                    drainWal();
+                    refreshWithoutFlush();
+                    execute("INSERT INTO base SELECT (" + (frontier - 499_500) + " + x * 2_000)::timestamp,"
+                            + " ('s' || (x % " + keys + " + 1))::symbol, 1.0 FROM long_sequence(1000)");
+                    drainWal();
+                    drainLiveView();
+                }
+                return instance.getLvRowsTotal();
+            }
+            // Between the two newest rows of the history, on the key of the newest.
+            case "REBUILD", "REBUILD_LEAD" -> execute("INSERT INTO base VALUES (" + (frontierTs() - 501) + "::timestamp, 's1', 1.0)");
             default -> throw new IllegalArgumentException("unknown late shape: " + late);
         }
         drainWal();
@@ -216,7 +254,8 @@ public class LiveViewLateRowRepairBenchmark {
         roots = Integer.parseInt(parts[2]);
         late = parts[3];
         root = Files.createTempDirectory("lv-late-row-repair-");
-        isProductionCadence = false;
+        final boolean isHistorySeeded = late.startsWith("OVERLAP") || late.startsWith("REBUILD");
+        isProductionCadence = isHistorySeeded;
         final CairoConfiguration configuration = new DefaultCairoConfiguration(root.toString()) {
             @Override
             public long getLiveViewCheckpointMaxDurationMicros() {
@@ -240,11 +279,27 @@ public class LiveViewLateRowRepairBenchmark {
                 null, null, -1, null
         );
         execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL CAPACITY 262144 NOCACHE, x DOUBLE)"
-                + " TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts, sym)");
+                + " TIMESTAMP(ts) PARTITION BY DAY WAL" + (isHistorySeeded ? "" : " DEDUP UPSERT KEYS(ts, sym)"));
+        if (isHistorySeeded) {
+            execute("INSERT INTO base SELECT (" + (frontierTs() - 1 - HISTORY_ROWS * Micros.MILLI_MICROS) + " + x * 1_000)::timestamp,"
+                    + " ('s' || (x % " + keys + " + 1))::symbol, (x % 101)::double FROM long_sequence(" + HISTORY_ROWS + ")");
+            drainWal();
+        }
         execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + viewSql(view));
         instance = engine.getLiveViewRegistry().getViewInstance("lv");
         job = new LiveViewRefreshJob(0, engine, 1);
         drainLiveView();
+        if (isHistorySeeded) {
+            if (timelineEntries() != 1) {
+                throw new IllegalStateException("the seed must leave one root, it left " + timelineEntries());
+            }
+            if ("REBUILD_LEAD".equals(late)) {
+                execute("INSERT INTO base VALUES (" + (frontierTs() + Micros.SECOND_MICROS) + "::timestamp, 's1', 1.0)");
+                drainWal();
+                refreshWithoutFlush();
+            }
+            return;
+        }
         // The anchor: every key in one commit, the last at 01:00, a minute below the first root.
         execute("INSERT INTO base SELECT (" + (DAY_ZERO_MICROS + Micros.HOUR_MICROS - keys) + " + x)::timestamp,"
                 + " ('s' || x)::symbol, 1.0 FROM long_sequence(" + keys + ")");
@@ -271,8 +326,9 @@ public class LiveViewLateRowRepairBenchmark {
 
     @TearDown(Level.Iteration)
     public void tearDown() throws IOException, SqlException {
-        if ("JITTERY".equals(late)) {
-            System.out.println("JITTERY " + scenario + ": timeline entries " + timelineEntries()
+        if ("JITTERY".equals(late) || late.startsWith("OVERLAP") || late.startsWith("REBUILD")) {
+            System.out.println(scenario + ": base rows read by late-row repairs " + instance.getO3ReplayScanRows()
+                    + ", timeline entries " + timelineEntries()
                     + ", checkpoint files " + checkpointFileCount());
         }
         job = Misc.free(job);
@@ -310,10 +366,16 @@ public class LiveViewLateRowRepairBenchmark {
         return switch (view) {
             case "ROWS" ->
                     "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) s FROM base";
+            case "AVG_ROWS" ->
+                    "SELECT ts, sym, x, avg(x) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) a FROM base";
+            case "STDDEV_ROWS" ->
+                    "SELECT ts, sym, x, stddev(x) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) d FROM base";
             case "RANGE24H" ->
                     "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts RANGE BETWEEN '24' HOUR PRECEDING AND CURRENT ROW) s FROM base";
             case "RANGE1M" ->
                     "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts RANGE BETWEEN '1' MINUTE PRECEDING AND CURRENT ROW) s FROM base";
+            case "STDDEV_RANGE1M" ->
+                    "SELECT ts, sym, x, stddev(x) OVER (PARTITION BY sym ORDER BY ts RANGE BETWEEN '1' MINUTE PRECEDING AND CURRENT ROW) d FROM base";
             case "TWO_ROWS" ->
                     "SELECT ts, sym, x, sum(x) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) s,"
                             + " avg(x) OVER (PARTITION BY sym ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) a FROM base";
@@ -370,6 +432,30 @@ public class LiveViewLateRowRepairBenchmark {
 
     private long firstRootTs() {
         return rootTs(1);
+    }
+
+    // Where the in-order data ends before the measured call.
+    private long frontierTs() {
+        return rootTs(roots);
+    }
+
+    private void insertOverlappingBatch(int batch) throws SqlException {
+        // 1,000 rows over the 1.5 s below the new frontier, half a second under the old one.
+        final long newFrontier = frontierTs() + batch * Micros.SECOND_MICROS;
+        execute("INSERT INTO base SELECT (" + (newFrontier - 1_500_000L) + " + x * 1_500)::timestamp,"
+                + " ('s' || (x % " + keys + " + 1))::symbol, 1.0 FROM long_sequence(1000)");
+    }
+
+    // Refreshes the view and leaves the rows in memory, as a commit does that lands within
+    // FLUSH EVERY of the last flush.
+    private void refreshWithoutFlush() {
+        instance.setLastFlushTimeUs(engine.getConfiguration().getMicrosecondClock().getTicks() + Micros.HOUR_MICROS);
+        while (job.run()) {
+            // drain
+        }
+        if (instance.getLeadRowCount() == 0) {
+            throw new IllegalStateException("the commit must stay in memory");
+        }
     }
 
     private long timelineEntries() throws SqlException {
