@@ -2224,26 +2224,26 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 "Node Type": "SelectedRecord",
                                 "Plans": [
                                 {
-                                    "Node Type": "Filter",
-                                    "filter": "0<a.l+b.l",
+                                    "Node Type": "Hash Join",
+                                    "condition": "b.l=a.l",
                                     "Plans": [
                                     {
-                                        "Node Type": "Hash Join",
-                                        "condition": "b.l=a.l",
+                                        "Node Type": "PageFrame",
                                         "Plans": [
                                         {
-                                            "Node Type": "PageFrame",
-                                            "Plans": [
-                                            {
-                                                "Node Type": "Row forward scan"
-                                            },
-                                            {
-                                                "Node Type": "Frame forward scan",
-                                                "on": "a"
-                                            } ]
+                                            "Node Type": "Row forward scan"
                                         },
                                         {
-                                            "Node Type": "Hash",
+                                            "Node Type": "Frame forward scan",
+                                            "on": "a"
+                                        } ]
+                                    },
+                                    {
+                                        "Node Type": "Hash",
+                                        "Plans": [
+                                        {
+                                            "Node Type": "Filter",
+                                            "filter": "0<l+l",
                                             "Plans": [
                                             {
                                                 "Node Type": "Async JIT Filter",
@@ -2262,7 +2262,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                         "on": "a"
                                                     } ]
                                                 } ]
-                                        } ]
+                                            } ]
                                     } ]
                                 } ]
                             }
@@ -2840,13 +2840,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .assertsPlan("""
                                 SelectedRecord
-                                    Filter filter: 0<a.l+b.l
-                                        Hash Join
-                                          condition: b.l=a.l
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                    Hash Join
+                                      condition: b.l=a.l
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            Filter filter: 0<l+l
                                                 Async JIT Filter workers: 1
                                                   limit: 4
                                                   filter: 10<l
@@ -2911,7 +2911,8 @@ public class ExplainPlanTest extends AbstractCairoTest {
             execute("create table taba (a1 int, a2 long)");
             execute("create table tabb (b1 int, b2 long)");
             // a1 + 10 < b1 - 10 drops each row the outer join NULL-extends, whichever side holds NULL, so every
-            // outer join runs as the INNER join does, which reads the keys a1 and a2 as b1 and b2
+            // outer join runs as the INNER join does, which reads the keys a1 and a2 as b1 and b2 and so filters
+            // tabb before it hashes it
             for (String joinType : new String[]{"LEFT", "RIGHT", "FULL", "INNER"}) {
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=b2 and abs(a2+1) = abs(b2) " + "where a1+10 < b1 - 10")
                         .noLeakCheck()
@@ -2919,14 +2920,15 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 SelectedRecord
                                     Hash Join Light
                                       condition: b1=a1 and b2=a2
-                                      filter: (abs(tabb.b2+1)=abs(tabb.b2) and tabb.b1+10<tabb.b1-10)
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: taba
                                         Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: tabb
+                                            Async Filter workers: 1
+                                              filter: (abs(b2+1)=abs(b2) and b1+10<b1-10)
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tabb
                                 """);
             }
         });
@@ -4803,10 +4805,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
     @Test
     public void testInnerJoinFilterOnSecondTablePushedThroughView() throws Exception {
         // A subquery wraps an INNER join. The WHERE filters by the SECOND (slave) table's join key.
-        // The predicate reaches the slave scan (tb: index scan, filter bkey='x'), but the first table
-        // stays a full scan - a constant pinned to the slave side is not propagated back to the
-        // master. This matches the plan of the equivalent inline query: the optimiser behaves the
-        // same with or without the enclosing view.
+        // The predicate reaches the slave scan (tb: index scan, filter bkey='x'), and the join key
+        // carries it back to the master scan (ta: index scan, filter akey='x'). This matches the plan
+        // of the equivalent inline query: the optimiser behaves the same with or without the view.
         assertQuery("""
                 SELECT * FROM (
                   SELECT a.akey AS ka, b.bkey AS kb, b.bv
@@ -4818,8 +4819,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             Hash Join Light
                               condition: b.bkey=a.akey
                               symbolKeyJoin: true
-                                PageFrame
-                                    Row forward scan
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: akey deferred: true
+                                      filter: akey='x'
                                     Frame forward scan on: ta
                                 Hash
                                     DeferredSingleSymbolFilterPageFrame
@@ -6086,8 +6088,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             Hash Join Light
                               condition: b.bkey=a.akey
                               symbolKeyJoin: true
-                                PageFrame
-                                    Row forward scan
+                                DeferredSingleSymbolFilterPageFrame
+                                    Index forward scan on: akey deferred: true
+                                      filter: akey='x'
                                     Frame forward scan on: ta
                                 Hash
                                     DeferredSingleSymbolFilterPageFrame
@@ -6590,11 +6593,13 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 """.formatted(leftFilteredFactoryType));
 
                 // A T2 predicate that rejects NULL narrows T2's scan to an interval and drops the rows that LEFT and
-                // FULL extend with a NULL T2. LEFT becomes an INNER join, across which the predicate copies onto T3.
+                // FULL extend with a NULL T2. LEFT becomes an INNER join, across whose keys the predicate copies onto
+                // T1 and T3.
                 final String intervalScan = """
                         Interval forward scan on: tab
                           intervals: [("1970-01-01T00:00:00.000001Z","1970-01-01T00:00:00.000001Z")]
                         """;
+                final String innerScan = "LEFT".equals(joinType) ? intervalScan : "Frame forward scan on: tab\n";
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T2.created=1")
                         .noLeakCheck()
                         .assertsPlan("""
@@ -6605,18 +6610,20 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                           condition: T2.created=T1.created
                                             PageFrame
                                                 Row forward scan
-                                                Frame forward scan on: tab
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
                                 """.formatted("LEFT".equals(joinType) ? "Hash Join Light" : "Hash Right Outer Join Light")
+                                + innerScan.indent(16)
+                                + """
+                                Hash
+                                    PageFrame
+                                        Row forward scan
+                                """.indent(12)
                                 + intervalScan.indent(20)
                                 + """
                                 Hash
                                     PageFrame
                                         Row forward scan
                                 """.indent(8)
-                                + ("LEFT".equals(joinType) ? intervalScan : "Frame forward scan on: tab\n").indent(16));
+                                + innerScan.indent(16));
 
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T3.value=1")
                         .noLeakCheck()

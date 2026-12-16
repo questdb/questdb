@@ -255,7 +255,7 @@ public class TransitiveFilterTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testOnlyOriginalFactsPropagateAndSlaveFactsDoNotReverse() throws Exception {
+    public void testOriginalFactsPropagateAndSlaveFactsReachMasters() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
             assertRowsAndPlan(query("r.k=1"), "lid\trid\n1\t11\n",
@@ -265,9 +265,11 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                 SelectedRecord
                                     Hash Join Light
                                       condition: r.k=l.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: lp_trans_l
+                                        Async JIT Filter workers: 1
+                                          filter: k=1
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: lp_trans_l
                                         Hash
                                             Async JIT Filter workers: 1
                                               filter: k=1
@@ -436,9 +438,11 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_r
                                         Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: lp_trans_l
+                                            Async JIT Filter workers: 1
+                                              filter: k=1
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: lp_trans_l
                             """);
             assertRowsOnly("SELECT l.id lid,r.id rid,x.id xid FROM lp_trans_l l "
                     + "JOIN lp_trans_r r ON r.k=x.k JOIN lp_trans_l x ON l.k=x.k "
@@ -454,9 +458,11 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                       condition: x.k=r.k
                                         Hash Join Light
                                           condition: r.k=l.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: lp_trans_l
+                                            Async JIT Filter workers: 1
+                                              filter: k=1
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: lp_trans_l
                                             Hash
                                                 Async JIT Filter workers: 1
                                                   filter: k=1
@@ -613,9 +619,11 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                                         Row forward scan
                                                         Frame forward scan on: lp_trans_r
                                         Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: lp_trans_l
+                                            Async JIT Filter workers: 1
+                                              filter: k=1
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: lp_trans_l
                             """);
         });
     }
@@ -1169,6 +1177,211 @@ public class TransitiveFilterTest extends AbstractCairoTest {
                                             Frame forward scan on: lp_trans_t
                             """);
         });
+    }
+
+    @Test
+    public void testKeyClassFactsReachEveryInnerInput() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyClassRows();
+            final String chain = """
+                    Encode sort
+                      keys: [ax, bx, cx]
+                        SelectedRecord
+                            Hash Join Light
+                              condition: c.k=b.k
+                                Hash Join Light
+                                  condition: b.k=a.k
+                                    Async JIT Filter workers: 1
+                                      filter: k=5
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: kc_a
+                                    Hash
+                                        Async JIT Filter workers: 1
+                                          filter: k=5
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: kc_b
+                                Hash
+                                    Async JIT Filter workers: 1
+                                      filter: k=5
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: kc_c
+                    """;
+            final String chainRows = "ax\tbx\tcx\n50\t4\t500\n50\t60\t500\n";
+            assertRowsAndPlan("SELECT a.x ax,b.x bx,c.x cx FROM kc_a a JOIN kc_b b ON a.k=b.k JOIN kc_c c ON b.k=c.k "
+                    + "WHERE a.k=5 ORDER BY ax,bx,cx", chainRows, chain);
+            assertRowsAndPlan("SELECT a.x ax,b.x bx,c.x cx FROM kc_a a JOIN kc_b b ON b.k=a.k JOIN kc_c c ON c.k=b.k "
+                    + "WHERE c.k=5 ORDER BY ax,bx,cx", chainRows, chain);
+            assertRowsAndPlan("SELECT a.x ax,b.x bx,c.x cx FROM kc_a a,kc_b b,kc_c c "
+                    + "WHERE a.k=b.k AND b.k=c.k AND b.k=5 ORDER BY ax,bx,cx", chainRows, chain);
+            assertRowsAndPlan("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE b.k=2 ORDER BY ax,bx",
+                    "ax\tbx\n20\t25\n",
+                    """
+                            Encode sort
+                              keys: [ax, bx]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: b.k=a.k
+                                        Async JIT Filter workers: 1
+                                          filter: k=2
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: kc_a
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: k=2
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: kc_b
+                            """);
+            assertRowsAndPlan("SELECT a.x ax,b.x bx,c.x cx FROM kc_a a JOIN kc_b b ON a.s=b.s JOIN kc_c c ON b.s=c.s "
+                            + "WHERE c.s='r' ORDER BY ax,bx,cx", chainRows,
+                    """
+                            Encode sort
+                              keys: [ax, bx, cx]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: c.s=b.s
+                                      symbolKeyJoin: true
+                                        Hash Join Light
+                                          condition: b.s=a.s
+                                          symbolKeyJoin: true
+                                            Async JIT Filter workers: 1
+                                              filter: s='r'
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: kc_a
+                                            Hash
+                                                Async JIT Filter workers: 1
+                                                  filter: s='r'
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: kc_b
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: s='r'
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: kc_c
+                            """);
+            // a LEFT join NULL-extends b, so the class of b.k and c.k holds no fact on a.k
+            assertRowsAndPlan("SELECT a.x ax,b.x bx,c.x cx FROM kc_a a LEFT JOIN kc_b b ON a.k=b.k JOIN kc_c c ON b.k=c.k "
+                            + "WHERE a.k=5 ORDER BY ax,bx,cx", chainRows,
+                    """
+                            Encode sort
+                              keys: [ax, bx, cx]
+                                SelectedRecord
+                                    Hash Join Light
+                                      condition: c.k=b.k
+                                        Hash Left Outer Join Light
+                                          condition: b.k=a.k
+                                            Async JIT Filter workers: 1
+                                              filter: k=5
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: kc_a
+                                            Hash
+                                                Async JIT Filter workers: 1
+                                                  filter: k=5
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: kc_b
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: kc_c
+                            """);
+            try (RecordCursorFactory factory = select("SELECT a.x ax,b.x bx,c.x cx FROM kc_a a JOIN kc_b b ON a.k=b.k "
+                    + "JOIN kc_c c ON b.k=c.k WHERE a.k=$1 ORDER BY ax,bx,cx")) {
+                for (int value : new int[]{5, Numbers.INT_NULL, 3, 5}) {
+                    bindVariableService.setInt(0, value);
+                    final String rows = value == 5 ? chainRows : value == 3 ? "ax\tbx\tcx\n" : "ax\tbx\tcx\n30\t35\t300\n";
+                    assertRowsOnly(factory, rows);
+                }
+            }
+            execute("CREATE TABLE kc_t1(ts TIMESTAMP,x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE kc_t2(ts TIMESTAMP,x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO kc_t1 VALUES ('2024-01-01',1),('2024-01-02',2)");
+            execute("INSERT INTO kc_t2 VALUES ('2024-01-01',11),('2024-01-02',12)");
+            assertRowsAndPlan("SELECT a.x ax,b.x bx FROM kc_t1 a JOIN kc_t2 b ON a.ts=b.ts WHERE b.ts='2024-01-02'",
+                    "ax\tbx\n2\t12\n",
+                    """
+                            SelectedRecord
+                                Hash Join Light
+                                  condition: b.ts=a.ts
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: kc_t1
+                                          intervals: [("2024-01-02T00:00:00.000000Z","2024-01-02T00:00:00.000000Z")]
+                                    Hash
+                                        PageFrame
+                                            Row forward scan
+                                            Interval forward scan on: kc_t2
+                                              intervals: [("2024-01-02T00:00:00.000000Z","2024-01-02T00:00:00.000000Z")]
+                            """);
+        });
+    }
+
+    @Test
+    public void testKeySubstitutedFilterMovesIntoSlaveScan() throws Exception {
+        assertMemoryLeak(() -> {
+            createKeyClassRows();
+            final String plan = """
+                    Encode sort
+                      keys: [ax, bx]
+                        SelectedRecord
+                            Hash Join Light
+                              condition: b.k=a.k
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: kc_a
+                                Hash
+                                    Async JIT Filter workers: 1
+                                      filter: k<x
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: kc_b
+                    """;
+            assertRowsAndPlan("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE b.x>a.k ORDER BY ax,bx",
+                    "ax\tbx\n20\t25\n50\t60\n", plan);
+            assertRowsAndPlan("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k AND b.x>a.k ORDER BY ax,bx",
+                    "ax\tbx\n20\t25\n50\t60\n", plan);
+            // a.x is no key column, and a.k=b.k is the key itself
+            assertRowsOnly("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE b.x>a.x ORDER BY ax,bx",
+                    "ax\tbx\n20\t25\n30\t35\n50\t60\n");
+            assertRowsOnly("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE a.k=b.k ORDER BY ax,bx",
+                    "ax\tbx\n10\t1\n20\t25\n30\t35\n50\t4\n50\t60\n");
+            // a LEFT join keeps the master rows the residual rejects, so the residual stays on the join
+            assertRowsOnly("SELECT a.x ax,b.x bx FROM kc_a a LEFT JOIN kc_b b ON a.k=b.k AND b.x>a.k ORDER BY ax,bx",
+                    "ax\tbx\n10\tnull\n20\t25\n30\tnull\n50\t60\n");
+            // an unstable conjunct stays above the join
+            assertQuery("SELECT a.x ax,b.x bx FROM kc_a a JOIN kc_b b ON a.k=b.k WHERE b.x>a.k+rnd_int(0,1,0)")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Filter filter: a.k+rnd_int(0,1,0)<b.x
+                                    Hash Join Light
+                                      condition: b.k=a.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: kc_b
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: kc_a
+                            """);
+        });
+    }
+
+    private void createKeyClassRows() throws Exception {
+        execute("CREATE TABLE kc_a(k INT,s SYMBOL,x INT)");
+        execute("CREATE TABLE kc_b(k INT,s SYMBOL,x INT)");
+        execute("CREATE TABLE kc_c(k INT,s SYMBOL,x INT)");
+        execute("INSERT INTO kc_a VALUES (1,'p',10),(2,'q',20),(null,null,30),(5,'r',50)");
+        execute("INSERT INTO kc_b VALUES (1,'p',1),(2,'q',25),(null,null,35),(5,'r',4),(5,'r',60)");
+        execute("INSERT INTO kc_c VALUES (1,'p',100),(5,'r',500),(null,null,300)");
     }
 
     private void assertOuterJoinRows(String kind, String on, String where, String rows) throws Exception {

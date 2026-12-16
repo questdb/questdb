@@ -10678,7 +10678,7 @@ public class JoinTest extends AbstractCairoTest {
     public void testJoinKeyMovedOntoFirstTableFiltersAfterLatestOn() throws Exception {
         // LATEST ON picks the latest trade of each grp before the joins, so the join on i.sym = t.sym with i.sym = 'A'
         // reads the trades that LATEST ON picked. With t.sym = 'A' in the scan of trades, LATEST ON would pick trade A
-        // of g1, older than trade B.
+        // of g1, older than trade B: the key carries i.sym = 'A' onto t.sym only above LATEST ON.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE trades (sym SYMBOL, grp SYMBOL, px DOUBLE, tts TIMESTAMP) TIMESTAMP(tts) PARTITION BY DAY");
             execute("""
@@ -10698,8 +10698,7 @@ public class JoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanContaining(
                             "condition: i.sym=t.sym\n",
-                            "LatestByDeferredListValuesFiltered\n                        Frame backward scan on: trades\n",
-                            "filter: sym='A'"
+                            "Filter filter: sym='A'\n                        LatestByDeferredListValuesFiltered\n                            Frame backward scan on: trades\n"
                     )
                     .returns("""
                             sym\tpx\tlot
@@ -10715,13 +10714,13 @@ public class JoinTest extends AbstractCairoTest {
                     sym\tpx\tlot
                     A\t30.0\t100
                     """;
-            // trades runs first, and the planner derives i.sym = 'A' only onto inputs that run after instruments, so
-            // LATEST ON reads every sym; testDerivedKeyFilterSelectsLatestOnPartitionOfJoinInput covers the other order
+            // trades runs first, and the key carries i.sym = 'A' back onto t.sym, the partition key, so LATEST ON
+            // reads partition A alone
             assertQuery("SELECT t.sym, t.px, i.lot FROM trades t" + joins + " LATEST ON tts PARTITION BY sym ORDER BY t.px")
                     .noLeakCheck()
                     .withPlanContaining(
                             "condition: i.sym=t.sym\n",
-                            "LatestByDeferredListValuesFiltered\n                        Frame backward scan on: trades\n",
+                            "LatestByValueDeferredFiltered\n                      symbolFilter: sym='A'\n                        Frame backward scan on: trades\n",
                             "filter: sym='A'"
                     )
                     .returns(expectedBySym);
@@ -26230,8 +26229,9 @@ public class JoinTest extends AbstractCairoTest {
                 for (int inputCount : new int[]{150, 300}) {
                     try (RecordCursorFactory ignore = compiler.compile(wideJoinWithPushedFacts(inputCount, 1), sqlExecutionContext).getRecordCursorFactory()) {
                         // the join's own derivation and one per fact of the outer filter each read every step twice:
-                        // to find the first step that takes derived filters, then to derive them
-                        Assert.assertEquals(inputCount * (2L * inputCount - 1), compiler.getTransitiveJoinStepCount());
+                        // to find the first step that takes derived filters, then to derive them; the key classes
+                        // of the outer filter's facts read every step after the first twice more, once for all facts
+                        Assert.assertEquals(inputCount * (2L * inputCount - 1) + 2L * (inputCount - 1), compiler.getTransitiveJoinStepCount());
                     }
                 }
             }

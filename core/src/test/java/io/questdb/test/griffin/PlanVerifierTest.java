@@ -1861,7 +1861,10 @@ public class PlanVerifierTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE sf_a (id INT, w INT)");
             execute("CREATE TABLE sf_b (id INT, x INT)");
-            assertAlgorithmContradicts("SELECT a.id, b.id FROM sf_a a JOIN sf_b b ON a.id = b.id AND a.id < b.x", JoinPlan.class, join -> {
+            // a bind variable keeps the conjunct on the join, where the step reads a.id as b.id
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            assertAlgorithmContradicts("SELECT a.id, b.id FROM sf_a a JOIN sf_b b ON a.id = b.id AND a.id < b.x + $1", JoinPlan.class, join -> {
                 final JoinInput step = join.getOrderedInputs().getLast();
                 Assert.assertNotNull(step.getSlaveFilter());
                 Assert.assertNull(step.getJoinedRowFilter());
