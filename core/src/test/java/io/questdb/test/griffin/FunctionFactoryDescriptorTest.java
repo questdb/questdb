@@ -330,7 +330,10 @@ public class FunctionFactoryDescriptorTest {
                 nonPropagatingArithmetic.add(factory.getSignature());
             }
         }
-        Assert.assertEquals("[%, *, +, -, /, hour]", propagating.toString());
+        Assert.assertEquals(
+                "[%, *, +, -, /, array_sort, base64, hour, json_extract, md5, regexp_replace, sha1, sha256, to_char]",
+                propagating.toString()
+        );
         // an array combined with a NULL scalar yields an array of NULL elements, not a NULL array
         Assert.assertEquals("[*(D[]D), +(D[]D), -(DD[]), -(D[]D), /(DD[]), /(D[]D)]", nonPropagatingArithmetic.toString());
     }
