@@ -1494,6 +1494,40 @@ public class LateralCorrelationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCorrelationEqualityInSpliceMasterRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, x INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, NULL), (3, 3)");
+            execute("CREATE TABLE sa (id INT, x INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO sa VALUES (1, 3, 1::timestamp), (2, 1, 3::timestamp), (3, NULL, 6::timestamp)");
+            execute("CREATE TABLE sb (id INT, k INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO sb VALUES (20, 3, 2::timestamp), (21, 3, 4::timestamp), (22, 1, 5::timestamp), (23, NULL, 7::timestamp)");
+            final String splice = "(SELECT * FROM sa WHERE sa.x = o.x) aa SPLICE JOIN sb";
+            for (String join : new String[]{"o JOIN LATERAL", "o CROSS JOIN LATERAL", "o, LATERAL"}) {
+                assertSpliceCorrelationRejected("SELECT o.id, l.aid, l.bid FROM " + join + " (SELECT aa.id aid, sb.id bid FROM " + splice + ") l ORDER BY 1, 2, 3");
+            }
+            assertSpliceCorrelationRejected("SELECT o.id, l.aid, l.bid FROM o LEFT JOIN LATERAL (SELECT aa.id aid, sb.id bid FROM " + splice + ") l ON true ORDER BY 1, 2, 3");
+            assertSpliceCorrelationRejected("SELECT o.id, l.c FROM o CROSS JOIN LATERAL (SELECT count(*) c FROM " + splice + ") l ORDER BY 1");
+            assertSpliceCorrelationRejected("SELECT o.id, l.* FROM o JOIN LATERAL (SELECT * FROM " + splice + ") l");
+            assertSpliceCorrelationRejected("SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (SELECT aa.id aid, sb.id bid FROM " + splice + " ON aa.x = sb.k) l");
+            assertSpliceCorrelationRejected("SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (SELECT sa.id aid, bb.id bid FROM sa SPLICE JOIN (SELECT * FROM sb WHERE sb.k = o.x) bb) l");
+            assertQuery("SELECT o.id, l.aid, l.bid FROM o JOIN LATERAL (SELECT sa.id aid, sb.id bid FROM sa SPLICE JOIN sb WHERE sa.x = o.x) l ORDER BY 1, 2, 3")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\taid\tbid
+                            1\t2\t20
+                            1\t2\t21
+                            1\t2\t22
+                            2\t3\t22
+                            2\t3\t23
+                            3\t1\tnull
+                            3\t1\t20
+                            """);
+        });
+    }
+
+    @Test
     public void testCountOverRightJoinWithEmptyPreservedSide() throws Exception {
         assertMemoryLeak(() -> {
             createOrdersTradesRefunds();
