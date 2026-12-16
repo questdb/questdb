@@ -218,6 +218,21 @@ public class CrossJoinCountTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEmptiedSlaveJoinCachesOnlyFilteredMaster() throws Exception {
+        assertWithCounted(() -> {
+            // the LEFT join emits each row of its master once, NULL-extended, so only a filter in that master
+            // makes its rewind compute rows again
+            String query = "SELECT * FROM t1 CROSS JOIN (SELECT t0.c, t2.k FROM t0 LEFT JOIN t2 ON t0.c = t2.k AND 1 = 0)";
+            assertQuery(query).noLeakCheck().assertsPlanContaining("Empty table");
+            assertQuery(query).noLeakCheck().assertsPlanNotContaining("Materialize");
+            assertEvaluations(query, 10 * T0_ROWS, 0);
+            query = "SELECT * FROM t1 CROSS JOIN (SELECT f.c, t2.k FROM (SELECT * FROM t0 WHERE counted(c) = 1) f LEFT JOIN t2 ON f.c = t2.k AND 1 = 0)";
+            assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize");
+            assertEvaluations(query, 10 * 100, T0_ROWS);
+        });
+    }
+
+    @Test
     public void testFilteredSlaveEmpty() throws Exception {
         assertWithCounted(() -> {
             final String query = "SELECT * FROM t1 CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = -1)";
@@ -407,6 +422,33 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                 assertQuery("SELECT * FROM t1 CROSS JOIN " + slave).noLeakCheck().assertsPlanContaining("Cross Join");
                 assertQuery("SELECT * FROM t1 CROSS JOIN " + slave).noLeakCheck().assertsPlanNotContaining("Materialize");
             }
+        });
+    }
+
+    @Test
+    public void testRowlessSlaveStaysUncached() throws Exception {
+        assertWithCounted(() -> {
+            // a slave that holds no row rewinds for free: an empty catalogue, an empty interval, or a join of an empty
+            // input that no step NULL-extends
+            final String emptyT0 = "(SELECT * FROM t0 WHERE 1 = 2)";
+            final String emptyInterval = "(SELECT * FROM t0 WHERE ts IN '2024-01-02' AND ts IN '2024-01-03')";
+            for (String slave : new String[]{
+                    "(SELECT rngtypid FROM pg_range() WHERE counted(rngtypid) = 1)",
+                    "(SELECT r.rngtypid, t2.k FROM pg_range() r JOIN t2 ON r.rngtypid = t2.k WHERE counted(t2.k) = 1)",
+                    "(SELECT c FROM t0 WHERE ts IN '2024-01-02' AND ts IN '2024-01-03' AND counted(c) = 1)",
+                    "(SELECT f.c, t2.k FROM " + emptyInterval + " f JOIN t2 ON f.c = t2.k)",
+                    "(SELECT f.c, t2.k FROM " + emptyT0 + " f JOIN t2 ON f.c = t2.k WHERE counted(t2.k) = 1)",
+                    "(SELECT f.c, t2.k FROM " + emptyT0 + " f LEFT JOIN t2 ON f.c = t2.k WHERE counted(t2.k) = 1)"
+            }) {
+                final String query = "SELECT * FROM t1 CROSS JOIN " + slave;
+                assertQuery(query).noLeakCheck().assertsPlanContaining("Empty table");
+                assertQuery(query).noLeakCheck().assertsPlanNotContaining("Materialize");
+                assertEvaluations(query, 0, 0);
+            }
+            // a RIGHT join emits the rows of its slave without a master row
+            final String query = "SELECT * FROM t1 CROSS JOIN (SELECT f.c, t2.k FROM " + emptyT0 + " f RIGHT JOIN t2 ON f.c = t2.k WHERE counted(t2.k) >= 0)";
+            assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize");
+            assertEvaluations(query, 10 * 20, 20);
         });
     }
 

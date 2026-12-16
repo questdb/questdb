@@ -1312,172 +1312,16 @@ public class LimitTest extends AbstractCairoTest {
 
     @Test
     public void testLimitReachesTrailingCrossJoinInput() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE a AS (SELECT x aid, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE b AS (SELECT x bid FROM long_sequence(3))");
-            execute("CREATE TABLE c AS (SELECT x cid FROM long_sequence(2))");
-            assertQuery("SELECT a.aid, b.bid FROM a CROSS JOIN b JOIN c ON b.bid = c.cid WHERE a.aid > 1 LIMIT -5")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .withPlan("""
-                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
-                                SelectedRecord
-                                    Cross Join
-                                        Hash Join Light
-                                          condition: c.cid=b.bid
-                                            Last Rows
-                                              limit: 5
-                                                PageFrame
-                                                    Row backward scan
-                                                    Frame backward scan on: b
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: c
-                                        Async JIT Filter workers: 1
-                                          limit: 5
-                                          filter: 1<aid
-                                            PageFrame
-                                                Row backward scan
-                                                Frame backward scan on: a
-                            """)
-                    .returns("""
-                            aid\tbid
-                            16\t2
-                            17\t2
-                            18\t2
-                            19\t2
-                            20\t2
-                            """);
-            assertQuery("SELECT a.aid, b.bid FROM a CROSS JOIN b JOIN c ON b.bid = c.cid WHERE a.aid > 1 LIMIT 5")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .withPlan("""
-                            Limit value: 5 skip-rows-max: 0 take-rows-max: 5
-                                SelectedRecord
-                                    Cross Join
-                                        Hash Join Light
-                                          condition: c.cid=b.bid
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: b
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: c
-                                        Async JIT Filter workers: 1
-                                          limit: 5
-                                          filter: 1<aid
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                            """)
-                    .returns("""
-                            aid\tbid
-                            2\t1
-                            3\t1
-                            4\t1
-                            5\t1
-                            6\t1
-                            """);
-            assertQuery("SELECT b.bid, a.aid FROM b CROSS JOIN a WHERE a.aid > 1 LIMIT -5")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .withPlan("""
-                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
-                                SelectedRecord
-                                    Cross Join
-                                        Last Rows
-                                          limit: 5
-                                            PageFrame
-                                                Row backward scan
-                                                Frame backward scan on: b
-                                        Async JIT Filter workers: 1
-                                          limit: 5
-                                          filter: 1<aid
-                                            PageFrame
-                                                Row backward scan
-                                                Frame backward scan on: a
-                            """)
-                    .returns("""
-                            bid\taid
-                            3\t16
-                            3\t17
-                            3\t18
-                            3\t19
-                            3\t20
-                            """);
-            // the filter of a returns no more rows from its end than the maximum negative LIMIT
-            assertQuery("SELECT count() FROM (SELECT b.bid, a.aid FROM b CROSS JOIN a WHERE a.aid > 1 LIMIT -10_001)")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("""
-                            count
-                            57
-                            """);
-            // the filter reads both inputs, so it may reject the last rows of a
-            assertQuery("SELECT b.bid, a.aid FROM b CROSS JOIN a WHERE a.aid > b.bid * 6 LIMIT -5")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .withPlan("""
-                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
-                                SelectedRecord
-                                    Filter filter: b.bid*6<a.aid
-                                        Cross Join
-                                            Last Rows
-                                              limit: 5
-                                                PageFrame
-                                                    Row backward scan
-                                                    Frame backward scan on: b
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                            """)
-                    .returns("""
-                            bid\taid
-                            2\t18
-                            2\t19
-                            2\t20
-                            3\t19
-                            3\t20
-                            """);
-            // a is not the last input, so the last rows read more of a than the LIMIT
-            assertQuery("SELECT b.bid, a.aid, c.cid FROM b CROSS JOIN a CROSS JOIN c WHERE a.aid > 1 LIMIT -5")
-                    .noLeakCheck()
-                    .noRandomAccess()
-                    .expectSize()
-                    .withPlan("""
-                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
-                                SelectedRecord
-                                    Cross Join
-                                        Cross Join
-                                            Last Rows
-                                              limit: 5
-                                                PageFrame
-                                                    Row backward scan
-                                                    Frame backward scan on: b
-                                            Async JIT Filter workers: 1
-                                              filter: 1<aid
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: a
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: c
-                            """)
-                    .returns("""
-                            bid\taid\tcid
-                            3\t18\t2
-                            3\t19\t1
-                            3\t19\t2
-                            3\t20\t1
-                            3\t20\t2
-                            """);
-        });
+        assertLimitReachesTrailingCrossJoinInput();
+    }
+
+    @Test
+    public void testLimitReachesTrailingCrossJoinInputPastJoinBudget() throws Exception {
+        // a join budget below one row of a makes each copy of a stream a again, so every rewind of the CROSS JOIN reads
+        // the filtered a, and its pushed LIMIT, again
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 4);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
+        assertLimitReachesTrailingCrossJoinInput();
     }
 
     @Test
@@ -3691,6 +3535,179 @@ public class LimitTest extends AbstractCairoTest {
                     "'2024-01-01T00', '2024-01-01T01', '2024-01-01T02', '2024-01-01T03'");
             drainWalQueue();
             assertMultiFrameReverseLimitMatchesFilteredOracle();
+        });
+    }
+
+    private void assertLimitReachesTrailingCrossJoinInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (SELECT x aid, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b AS (SELECT x bid FROM long_sequence(3))");
+            execute("CREATE TABLE c AS (SELECT x cid FROM long_sequence(2))");
+            assertQuery("SELECT a.aid, b.bid FROM a CROSS JOIN b JOIN c ON b.bid = c.cid WHERE a.aid > 1 LIMIT -5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
+                                SelectedRecord
+                                    Cross Join
+                                        Hash Join Light
+                                          condition: c.cid=b.bid
+                                            Last Rows
+                                              limit: 5
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: b
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: c
+                                        Materialize
+                                            Async JIT Filter workers: 1
+                                              limit: 5
+                                              filter: 1<aid
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: a
+                            """)
+                    .returns("""
+                            aid\tbid
+                            16\t2
+                            17\t2
+                            18\t2
+                            19\t2
+                            20\t2
+                            """);
+            assertQuery("SELECT a.aid, b.bid FROM a CROSS JOIN b JOIN c ON b.bid = c.cid WHERE a.aid > 1 LIMIT 5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            Limit value: 5 skip-rows-max: 0 take-rows-max: 5
+                                SelectedRecord
+                                    Cross Join
+                                        Hash Join Light
+                                          condition: c.cid=b.bid
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: c
+                                        Materialize
+                                            Async JIT Filter workers: 1
+                                              limit: 5
+                                              filter: 1<aid
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                            """)
+                    .returns("""
+                            aid\tbid
+                            2\t1
+                            3\t1
+                            4\t1
+                            5\t1
+                            6\t1
+                            """);
+            assertQuery("SELECT b.bid, a.aid FROM b CROSS JOIN a WHERE a.aid > 1 LIMIT -5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
+                                SelectedRecord
+                                    Cross Join
+                                        Last Rows
+                                          limit: 5
+                                            PageFrame
+                                                Row backward scan
+                                                Frame backward scan on: b
+                                        Materialize
+                                            Async JIT Filter workers: 1
+                                              limit: 5
+                                              filter: 1<aid
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: a
+                            """)
+                    .returns("""
+                            bid\taid
+                            3\t16
+                            3\t17
+                            3\t18
+                            3\t19
+                            3\t20
+                            """);
+            // the filter of a returns no more rows from its end than the maximum negative LIMIT
+            assertQuery("SELECT count() FROM (SELECT b.bid, a.aid FROM b CROSS JOIN a WHERE a.aid > 1 LIMIT -10_001)")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            57
+                            """);
+            // the filter reads both inputs, so it may reject the last rows of a
+            assertQuery("SELECT b.bid, a.aid FROM b CROSS JOIN a WHERE a.aid > b.bid * 6 LIMIT -5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
+                                SelectedRecord
+                                    Filter filter: b.bid*6<a.aid
+                                        Cross Join
+                                            Last Rows
+                                              limit: 5
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: b
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                            """)
+                    .returns("""
+                            bid\taid
+                            2\t18
+                            2\t19
+                            2\t20
+                            3\t19
+                            3\t20
+                            """);
+            // a is not the last input, so the last rows read more of a than the LIMIT
+            assertQuery("SELECT b.bid, a.aid, c.cid FROM b CROSS JOIN a CROSS JOIN c WHERE a.aid > 1 LIMIT -5")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlan("""
+                            Limit value: -5 skip-rows: baseRows-5 take-rows-max: 5
+                                SelectedRecord
+                                    Cross Join
+                                        Cross Join
+                                            Last Rows
+                                              limit: 5
+                                                PageFrame
+                                                    Row backward scan
+                                                    Frame backward scan on: b
+                                            Materialize
+                                                Async JIT Filter workers: 1
+                                                  filter: 1<aid
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: c
+                            """)
+                    .returns("""
+                            bid\taid\tcid
+                            3\t18\t2
+                            3\t19\t1
+                            3\t19\t2
+                            3\t20\t1
+                            3\t20\t2
+                            """);
         });
     }
 

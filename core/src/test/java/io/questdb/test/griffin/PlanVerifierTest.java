@@ -1323,6 +1323,19 @@ public class PlanVerifierTest extends AbstractCairoTest {
                 Assert.assertFalse(PlanToFactoryRules.isRewindRecomputingRows(scan));
                 scan.setOutputCopy(RowCopy.JOIN_CACHE);
             }, PlanVerifier.OUTPUT_COPY);
+            // a LEFT join that empties its slave passes on the rows of its scanned master, and a join of an input
+            // that holds no row returns none
+            for (String slave : new String[]{
+                    "(SELECT c.k, d.k dk FROM jc_c c LEFT JOIN jc_b d ON c.k = d.k AND 1 = 0)",
+                    "(SELECT c.k, d.k dk FROM (SELECT * FROM jc_c WHERE 1 = 2) c JOIN jc_b d ON c.k = d.k WHERE d.k > 1)"
+            }) {
+                assertAlgorithmContradicts("SELECT * FROM jc_b CROSS JOIN " + slave, JoinPlan.class, join -> {
+                    final LogicalPlan input = join.getOrderedInputs().getQuick(1).getInput();
+                    Assert.assertNull(input.getOutputCopy());
+                    Assert.assertFalse(PlanToFactoryRules.isRewindRecomputingRows(input));
+                    input.setOutputCopy(RowCopy.JOIN_CACHE);
+                }, PlanVerifier.OUTPUT_COPY, (plan, invariant, node) -> assertFails(plan, invariant, "ProjectPlan"));
+            }
         });
     }
 

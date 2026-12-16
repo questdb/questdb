@@ -964,19 +964,29 @@ public final class PlanToFactoryRules {
      * True when rewinding the plan computes its rows again rather than only reading them again: the plan passes on,
      * see {@link PhysicalProperties#isRowPassedThrough}, rows a filter selects, which evaluates its predicate over every
      * row of its input again, or the rows of a join, which joins its inputs again. A scan reads its rows again, and an
-     * operator that holds its rows, such as a sort or a hash GROUP BY, replays them.
+     * operator that holds its rows, such as a sort or a hash GROUP BY, replays them. A plan that returns no rows, see
+     * {@link #isRowless}, rewinds for free, and a join whose every step after the first joins a slave the generator
+     * empties, see {@link #isSlaveEmptied}, passes on the rows of its first input, NULL-extended, so its rewind
+     * recomputes what that input's does.
      */
     public static boolean isRewindRecomputingRows(LogicalPlan plan) {
-        while (!(plan instanceof JoinPlan)) {
-            if (plan instanceof FilterPlan filter && isRowFiltering(filter)) {
+        if (isRowless(plan)) {
+            return false;
+        }
+        while (true) {
+            if (plan instanceof JoinPlan join) {
+                if (!isEverySlaveEmptied(join)) {
+                    return true;
+                }
+                plan = join.getOrderedInputs().getQuick(0).getInput();
+            } else if (plan instanceof FilterPlan filter && isRowFiltering(filter)) {
                 return true;
-            }
-            if (!PhysicalProperties.isRowPassedThrough(plan)) {
+            } else if (PhysicalProperties.isRowPassedThrough(plan)) {
+                plan = plan.inputAt(0);
+            } else {
                 return false;
             }
-            plan = plan.inputAt(0);
         }
-        return true;
     }
 
     /**
@@ -1741,6 +1751,19 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Whether the generator empties the slave of every step of the join after its first, see {@link #isSlaveEmptied}.
+     */
+    private static boolean isEverySlaveEmptied(JoinPlan join) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            if (!isSlaveEmptied(ordered.getQuick(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * True when the full-fat ASOF or LT join cannot carry the slave of the temporal step: its map value cannot hold a
      * slave column, see {@link #fullFatTemporalRejectedColumn}, or no copy holds one, see {@link #copyRejectedColumn}.
      */
@@ -1764,6 +1787,45 @@ public final class PlanToFactoryRules {
 
     private static boolean isRowCopied(@Nullable SortPlan.Algorithm algorithm) {
         return algorithm != null && algorithm.isRowCopied();
+    }
+
+    /**
+     * Whether the plan returns no rows, as planning knows once it planned the plan: it is known empty, see
+     * {@link PhysicalProperties#isKnownEmpty}, or passes on, see {@link PhysicalProperties#isRowPassedThrough}, the rows
+     * of a scan whose access path reads none, of a filter folded to false, or of a join whose first input returns none
+     * and no step of which emits rows without a master row, see {@link JoinKind#isMasterNulling}: the factory of such a
+     * join reads no slave once it finds its master empty.
+     */
+    private static boolean isRowless(LogicalPlan plan) {
+        if (PhysicalProperties.isKnownEmpty(plan)) {
+            return true;
+        }
+        while (true) {
+            switch (plan) {
+                case ScanPlan scan -> {
+                    return scan.getAccessPath() == ScanPlan.AccessPath.EMPTY;
+                }
+                case FilterPlan filter when (isFusedFilter(filter) ? fusedScan(filter).getResidualAlgorithm()
+                        : filter.getAlgorithm()) == FilterPlan.Algorithm.FOLDED_FALSE -> {
+                    return true;
+                }
+                case JoinPlan join -> {
+                    final ObjList<JoinInput> ordered = join.getOrderedInputs();
+                    for (int i = 1, n = ordered.size(); i < n; i++) {
+                        if (ordered.getQuick(i).getJoinType().isMasterNulling()) {
+                            return false;
+                        }
+                    }
+                    plan = ordered.getQuick(0).getInput();
+                }
+                default -> {
+                    if (!PhysicalProperties.isRowPassedThrough(plan)) {
+                        return false;
+                    }
+                    plan = plan.inputAt(0);
+                }
+            }
+        }
     }
 
     private static boolean isSlaveRowCopied(JoinInput step) {

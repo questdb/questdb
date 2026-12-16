@@ -12957,15 +12957,14 @@ public class JoinTest extends AbstractCairoTest {
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: b
-                                    Materialize
-                                        SelectedRecord
-                                            Hash Join Light
-                                              condition: c.y=a.k
-                                                Empty table
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: c
+                                    SelectedRecord
+                                        Hash Join Light
+                                          condition: c.y=a.k
+                                            Empty table
+                                            Hash
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: c
                             """);
             assertJoinFilterEvaluationCount(query, 0, 0);
             // the empty a empties a CROSS join, which the projection passes to the LEFT join

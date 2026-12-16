@@ -5765,12 +5765,13 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: customers
-                                        Async JIT Filter workers: 1
-                                          limit: 10
-                                          filter: (name ~ X and age=30)
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: customers
+                                        Materialize
+                                            Async JIT Filter workers: 1
+                                              limit: 10
+                                              filter: (name ~ X and age=30)
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: customers
                             """);
             assertColumnNames("with cust as (customers where name ~ 'X') select * from cust c cross join cust c1 where c1.age = 30  limit 10", "customerId", "name", "age", "customerId1", "name1", "age1");
         });
@@ -12738,36 +12739,37 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: suppliers
-                                    SelectedRecord
-                                        Hash Join Light
-                                          condition: products.supplier=suppliers.supplier and products.productId=orders.orderId
+                                    Materialize
+                                        SelectedRecord
                                             Hash Join Light
-                                              condition: suppliers.supplier=orders.orderId
+                                              condition: products.supplier=suppliers.supplier and products.productId=orders.orderId
                                                 Hash Join Light
-                                                  condition: d.productId=orders.orderId
+                                                  condition: suppliers.supplier=orders.orderId
                                                     Hash Join Light
-                                                      condition: customers.customerId=orders.customerId
+                                                      condition: d.productId=orders.orderId
+                                                        Hash Join Light
+                                                          condition: customers.customerId=orders.customerId
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: orders
+                                                            Hash
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: customers
+                                                        Hash
+                                                            Async JIT Filter workers: 1
+                                                              filter: orderId=productId
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: orderDetails
+                                                    Hash
                                                         PageFrame
                                                             Row forward scan
-                                                            Frame forward scan on: orders
-                                                        Hash
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: customers
-                                                    Hash
-                                                        Async JIT Filter workers: 1
-                                                          filter: orderId=productId
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: orderDetails
+                                                            Frame forward scan on: suppliers
                                                 Hash
                                                     PageFrame
                                                         Row forward scan
-                                                        Frame forward scan on: suppliers
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: products
+                                                        Frame forward scan on: products
                             """)
                     .returns("orderId\tproductId\torderId1\tcustomerId\tcustomerId1\torderId11\tproductId1\tsupplier\tproductId11\tsupplier1\n");
         });
