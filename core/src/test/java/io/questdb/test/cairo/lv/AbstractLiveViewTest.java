@@ -108,6 +108,9 @@ import org.junit.Before;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.lang.management.LockInfo;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
@@ -684,6 +687,21 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
             }
             Os.pause();
         }
+    }
+
+    /**
+     * Is the thread blocked entering the monitor of the object?
+     */
+    protected static boolean isBlockedOn(Thread thread, Object monitor) {
+        if (thread.getState() != Thread.State.BLOCKED) {
+            return false;
+        }
+        final ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.threadId());
+        if (info == null) {
+            return false;
+        }
+        final LockInfo lock = info.getLockInfo();
+        return lock != null && lock.getIdentityHashCode() == System.identityHashCode(monitor);
     }
 
     /**

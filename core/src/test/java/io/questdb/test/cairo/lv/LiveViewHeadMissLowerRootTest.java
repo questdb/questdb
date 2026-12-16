@@ -639,16 +639,22 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
                 final LiveViewInstance instance = view();
                 final AtomicReference<Throwable> dropError = new AtomicReference<>();
                 final AtomicReference<Thread> dropper = new AtomicReference<>();
+                // The refresh swallows what its hook throws, so the hook records and the test asserts after the turn.
+                final AtomicInteger leasedScratches = new AtomicInteger(-1);
+                final AtomicBoolean isDropMarked = new AtomicBoolean();
                 hooks(job).setSimulateHeadMissHeadSealStart(() -> {
-                    Assert.assertEquals("the root must be staged", 1, checkpointTimelineStoreWriter(job).getLeasedRepairScratchCountForTest());
+                    leasedScratches.set(checkpointTimelineStoreWriter(job).getLeasedRepairScratchCountForTest());
                     dropper.set(startThread("lv-dropper", dropError, () -> engine.dropLiveView("v", AllowAllSecurityContext.INSTANCE)));
                     awaitDropped(instance, THREAD_JOIN_MILLIS);
+                    isDropMarked.set(true);
                 });
                 execute("INSERT INTO base VALUES " + LATE_ROW);
                 drainWalQueue();
                 setCurrentMicros(currentMicros + 250_000);
                 drainJob(job);
+                Assert.assertEquals("the root must be staged", 1, leasedScratches.get());
                 joinWithoutError(dropper.get(), dropError);
+                Assert.assertTrue("the DROP must mark the view while the root is staged", isDropMarked.get());
                 Assert.assertFalse(engine.getLiveViewRegistry().hasView("v"));
                 Assert.assertEquals(0, checkpointTimelineStoreWriter(job).getLeasedRepairScratchCountForTest());
             }
@@ -1188,9 +1194,12 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
         withFixture(job -> {
             final MemoryTracker tracker = view().getMemoryTracker();
             final long[] ballast = new long[2];
+            // A ballast over the limit would drop the root with the same message, before any freeze.
+            final AtomicBoolean isLimitSpent = new AtomicBoolean();
             hooks(job).setSimulateHeadMissLowerRootFreezeStart(() -> {
                 ballast[1] = tracker.getLimit() - tracker.getUsed() - 1_024;
                 ballast[0] = Unsafe.malloc(ballast[1], MemoryTag.NATIVE_DEFAULT, tracker);
+                isLimitSpent.set(ballast[0] != 0);
             });
             hooks(job).setSimulateHeadMissHeadSealStart(() -> ballast[0] = Unsafe.free(ballast[0], ballast[1], MemoryTag.NATIVE_DEFAULT, tracker));
             try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
@@ -1198,6 +1207,7 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
                 commit(job, LATE_ROW);
                 events.assertLogged(LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_DROPPED, "query memory limit exceeded [workload=LIVE_VIEW_REFRESH");
             }
+            Assert.assertTrue("the ballast must fit, for the freeze to breach the limit", isLimitSpent.get());
             Assert.assertEquals(0, ballast[0]);
             assertHeadStandsAlone(job, 1);
             assertNextLateRowGetsItsLowerRoot(job);
@@ -1465,18 +1475,27 @@ public class LiveViewHeadMissLowerRootTest extends AbstractLiveViewTest {
                 others.add(() -> {
                 });
             }
+            // The freeze swallows what its hook throws and drops the root, so the hook records and the test asserts after
+            // the commit.
+            final AtomicInteger reclaimers = new AtomicInteger(-1);
             hooks(job).setSimulateHeadMissLowerRootFreezeStart(() -> {
                 for (int i = 0, n = others.size(); i < n; i++) {
-                    Assert.assertTrue(tracker.addReclaimer(others.getQuick(i)));
+                    tracker.addReclaimer(others.getQuick(i));
                 }
-                Assert.assertEquals(MemoryTracker.MAX_RECLAIMER_COUNT, tracker.getReclaimerCount());
+                reclaimers.set(tracker.getReclaimerCount());
             });
             hooks(job).setSimulateHeadMissHeadSealStart(() -> {
                 for (int i = 0, n = others.size(); i < n; i++) {
                     tracker.removeReclaimer(others.getQuick(i));
                 }
             });
-            commit(job, LATE_ROW);
+            try (LiveViewEventRecorder events = new LiveViewEventRecorder()) {
+                events.start();
+                commit(job, LATE_ROW);
+                events.assertLogged(LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_DROPPED, "refresh memory tracker has no free reclaimer slot");
+                events.assertOnlyOnce(LiveViewEvent.O3_HEAD_MISS_LOWER_ROOT_DROPPED);
+            }
+            Assert.assertEquals("the other reclaimers must hold every slot", MemoryTracker.MAX_RECLAIMER_COUNT, reclaimers.get());
             Assert.assertEquals(0, tracker.getReclaimerCount());
             assertHeadStandsAlone(job, 1);
             assertNextLateRowGetsItsLowerRoot(job);

@@ -62,9 +62,13 @@ import io.questdb.std.MemoryTrackerWorkload;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -72,7 +76,9 @@ import org.junit.Test;
 
 import java.io.File;
 import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -99,6 +105,29 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
             ff.mkdirs(LiveViewCheckpointLayout.metaDirPath(path, dir).slash(), configuration.getMkDirMode());
             ff.mkdirs(LiveViewCheckpointLayout.dataDirPath(path, dir).slash(), configuration.getMkDirMode());
         }
+    }
+
+    @Test
+    public void testClaimWaitsForTheReclaim() throws Exception {
+        // The reclaim is first: the rebuild that comes to publish waits until the pages are gone, and publishes nothing.
+        assertMemoryLeak(() -> withTrackedRoot((tracker, writer, stub, root) -> {
+            claimDuringAReclaim(tracker, root, () -> Assert.assertNull(insert(writer, stub, root)));
+            assertHeadUntouched();
+        }));
+    }
+
+    @Test
+    public void testCloseWaitsForTheReclaim() throws Exception {
+        // A rebuild whose head did not seal closes the staged root without publishing it. The close frees the pages too,
+        // so it must wait for a reclaim that is already freeing them.
+        assertMemoryLeak(() -> withTrackedRoot((tracker, writer, stub, root) -> {
+            claimDuringAReclaim(tracker, root, root::close);
+            Assert.assertEquals(0, writer.getLeasedRepairScratchCountForTest());
+            assertHeadUntouched();
+            // A thread that took the root from the tracker before the close may ask it as late as this.
+            root.reclaim();
+            Assert.assertEquals(0, tracker.getUsed());
+        }));
     }
 
     @Test
@@ -153,6 +182,38 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
             Assert.assertEquals(logicalBytes / 3 * 5, superblock(block -> block.logicalStateBytes));
             Assert.assertEquals("{1=10, 2=20}", restore(LOWER_TS, 1, Long.BYTES));
             Assert.assertEquals("{1=11, 2=20, 3=30}", restore(HEAD_TS, 0, Long.BYTES));
+        }));
+    }
+
+    @Test
+    public void testLateReclaimLeavesThePagesOfAPublication() throws Exception {
+        // A thread that took the root from the tracker before the claim may ask for the pages after it. Here it does when
+        // the publication opens its data segment, right before it copies them there.
+        final AtomicReference<Runnable> onDataSegmentOpen = new AtomicReference<>();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRW(LPSZ name, int opts) {
+                if (Utf8s.containsAscii(name, LiveViewCheckpointLayout.DATA_SEGMENT_PREFIX) && Utf8s.endsWithAscii(name, LiveViewCheckpointLayout.TMP_SUFFIX)) {
+                    final Runnable action = onDataSegmentOpen.getAndSet(null);
+                    if (action != null) {
+                        action.run();
+                    }
+                }
+                return super.openRW(name, opts);
+            }
+        };
+        assertMemoryLeak(ff, () -> withTrackedRoot((tracker, writer, stub, root) -> {
+            final long stagedBytes = tracker.getUsed();
+            final long[] used = {-1, -1};
+            onDataSegmentOpen.set(() -> {
+                used[0] = tracker.getUsed();
+                root.reclaim();
+                used[1] = tracker.getUsed();
+            });
+            Assert.assertNotNull(insert(writer, stub, root));
+            Assert.assertArrayEquals("the reclaim must free nothing", new long[]{stagedBytes, stagedBytes}, used);
+            Assert.assertFalse(root.isDropped());
+            assertBothRoots();
         }));
     }
 
@@ -268,54 +329,64 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
     @Test
     public void testReclaimRacesTheClaim() throws Exception {
         // Another worker's allocation reclaims the staged pages while the rebuild claims them to publish. One of the two
-        // wins whole: the pages are gone and no root publishes, or the root publishes with its state intact.
-        setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 16_777_216);
+        // wins whole: the pages are gone and no root publishes, or the root publishes with its state intact. The
+        // scheduler picks the winner, so testClaimWaitsForTheReclaim, testReclaimWaitsForTheClaim and
+        // testLateReclaimLeavesThePagesOfAPublication force each order. Here the two start together in a third of the
+        // rounds, and in the others one of them starts later, by more each round: whichever side the machine favours, some
+        // rounds bring the two close.
         assertMemoryLeak(() -> {
             for (int i = 0; i < 50; i++) {
-                final MemoryTracker tracker = acquireRefreshTracker();
-                try (
-                        StateStub stub = new StateStub(PAGE_STATE_BYTES);
-                        LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration)
-                ) {
-                    stub.putState(1, 10);
-                    stub.putState(2, 20);
+                final long delayNanos = i * 400L;
+                final long reclaimDelayNanos = i % 3 == 1 ? delayNanos : 0;
+                final long claimDelayNanos = i % 3 == 2 ? delayNanos : 0;
+                withTrackedRoot((tracker, writer, stub, root) -> {
                     final CyclicBarrier barrier = new CyclicBarrier(2);
                     final AtomicReference<Throwable> error = new AtomicReference<>();
-                    final boolean isPublished;
-                    try (LiveViewCheckpointTimelineStoreWriter.StagedRoot root = stage(writer, stub, tracker)) {
-                        stub.putState(1, 11);
-                        stub.putState(3, 30);
-                        seal(writer, stub, HEAD_TS, 4);
-                        final Thread reclaimer = new Thread(() -> {
-                            try {
-                                barrier.await();
-                                root.reclaim();
-                            } catch (Throwable e) {
-                                error.set(e);
-                            } finally {
-                                Path.clearThreadLocals();
-                            }
-                        });
-                        reclaimer.start();
-                        barrier.await();
-                        isPublished = insert(writer, stub, root) != null;
-                        reclaimer.join();
-                        Assert.assertNull(error.get());
-                        Assert.assertEquals(isPublished, !root.isDropped());
-                    }
-                    Assert.assertEquals(0, tracker.getUsed());
+                    final Thread reclaimer = AbstractLiveViewTest.startThread("lv-reclaimer", error, () -> {
+                        TestUtils.await(barrier);
+                        busyWait(reclaimDelayNanos);
+                        root.reclaim();
+                    });
+                    barrier.await();
+                    busyWait(claimDelayNanos);
+                    final boolean isPublished = insert(writer, stub, root) != null;
+                    AbstractLiveViewTest.joinWithoutError(reclaimer, error);
+                    Assert.assertEquals(isPublished, !root.isDropped());
                     if (isPublished) {
-                        assertTimeline(2, "1000000 id=1 position=2\n2000000 id=0 position=4\n");
-                        Assert.assertEquals("{1=10, 2=20}", restore(LOWER_TS, 1, PAGE_STATE_BYTES));
+                        assertBothRoots();
                     } else {
-                        assertTimeline(1, "2000000 id=0 position=4\n");
+                        assertHeadUntouched();
                     }
-                } finally {
-                    tracker.close();
-                }
-                clearCheckpointsDir();
+                });
             }
         });
+    }
+
+    @Test
+    public void testReclaimWaitsForTheClaim() throws Exception {
+        // The claim is first, though an allocation past the limit has already asked the root for its pages. The
+        // allocation waits for the claim, gets nothing and fails alone, and the root publishes with its state intact.
+        assertMemoryLeak(() -> withTrackedRoot((tracker, writer, stub, root) -> {
+            final long stagedBytes = tracker.getUsed();
+            final AtomicBoolean isRoomMade = new AtomicBoolean(true);
+            final AtomicReference<Throwable> error = new AtomicReference<>();
+            final Thread allocator;
+            final LiveViewCheckpointTimelineStoreWriter.WatermarkResult result;
+            final boolean isAllocatorWaiting;
+            synchronized (root) {
+                allocator = AbstractLiveViewTest.startThread("lv-allocator", error, () -> isRoomMade.set(AbstractLiveViewTest.reclaimRefreshMemory(tracker)));
+                awaitBlockedOn(allocator, root);
+                result = insert(writer, stub, root);
+                isAllocatorWaiting = AbstractLiveViewTest.isBlockedOn(allocator, root);
+            }
+            AbstractLiveViewTest.joinWithoutError(allocator, error);
+            Assert.assertTrue("the allocation must wait for the root", isAllocatorWaiting);
+            Assert.assertNotNull(result);
+            Assert.assertFalse("a claimed root must make no room", isRoomMade.get());
+            Assert.assertFalse(root.isDropped());
+            Assert.assertEquals("the staged pages stay until the root closes", stagedBytes, tracker.getUsed());
+            assertBothRoots();
+        }));
     }
 
     @Test
@@ -529,6 +600,25 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
         });
     }
 
+    // Spins until the thread blocks entering the monitor of the staged root, which the caller holds. Gives up before
+    // AbstractLiveViewTest.joinWithoutError() does, so that this is the failure a test reports.
+    private static void awaitBlockedOn(Thread thread, LiveViewCheckpointTimelineStoreWriter.StagedRoot root) {
+        final long deadlineNanos = System.nanoTime() + AbstractLiveViewTest.THREAD_JOIN_MILLIS / 2 * 1_000_000L;
+        while (!AbstractLiveViewTest.isBlockedOn(thread, root)) {
+            if (thread.getState() == Thread.State.TERMINATED || System.nanoTime() > deadlineNanos) {
+                Assert.fail(thread.getName() + " never waited for the staged root [state=" + thread.getState() + ']');
+            }
+            Os.pause();
+        }
+    }
+
+    private static void busyWait(long nanos) {
+        final long deadlineNanos = System.nanoTime() + nanos;
+        while (System.nanoTime() < deadlineNanos) {
+            Thread.onSpinWait();
+        }
+    }
+
     // The data segments the published catalogue names, ascending by id.
     private static ObjList<String> cataloguedDataSegments() {
         final ObjList<String> names = new ObjList<>();
@@ -553,6 +643,34 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
 
     private static Path checkpointsDir() {
         return new Path().of(configuration.getDbRoot()).concat("lv_insert_below_head").concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
+    }
+
+    // Runs the claim, which takes the pages of the staged root, on this thread while a reclaim holds the root's monitor.
+    // The reclaim frees the pages only once the claim has left the tracker and waits for the monitor, so it wins.
+    private static void claimDuringAReclaim(
+            MemoryTracker tracker,
+            LiveViewCheckpointTimelineStoreWriter.StagedRoot root,
+            Runnable claim
+    ) throws InterruptedException {
+        final Thread claimer = Thread.currentThread();
+        final CountDownLatch reclaimStarted = new CountDownLatch(1);
+        final AtomicReference<Throwable> error = new AtomicReference<>();
+        final Thread reclaimer = AbstractLiveViewTest.startThread("lv-reclaimer", error, () -> {
+            synchronized (root) {
+                reclaimStarted.countDown();
+                awaitBlockedOn(claimer, root);
+                Assert.assertEquals("the claim must leave the tracker before it waits", 0, tracker.getReclaimerCount());
+                root.reclaim();
+            }
+        });
+        reclaimStarted.await();
+        try {
+            claim.run();
+        } finally {
+            AbstractLiveViewTest.joinWithoutError(reclaimer, error);
+        }
+        Assert.assertTrue(root.isDropped());
+        Assert.assertEquals(0, tracker.getUsed());
     }
 
     // The published data segments, ascending by id.
@@ -722,6 +840,13 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
         return engine.getMemoryTrackerProvider().acquire(AllowAllSecurityContext.INSTANCE, 1, MemoryTrackerWorkload.LIVE_VIEW_REFRESH);
     }
 
+    // The lower root of withStagedRoot() stands below its head, and both give their state back.
+    private void assertBothRoots() {
+        assertTimeline(2, "1000000 id=1 position=2\n2000000 id=0 position=4\n");
+        Assert.assertEquals("{1=10, 2=20}", restore(LOWER_TS, 1, PAGE_STATE_BYTES));
+        Assert.assertEquals("{1=11, 2=20, 3=30}", restore(HEAD_TS, 0, PAGE_STATE_BYTES));
+    }
+
     // Every data and boundary segment counts the published roots that name it, and those no root names count none.
     private void assertCatalogueCountsRoots() {
         final TreeMap<Long, Long> expected = new TreeMap<>();
@@ -808,13 +933,18 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
      * {@link #HEAD_TS}, and runs the code in an empty layout of its own.
      */
     private void withStagedRoot(int stateBytes, StagedRootCode code) throws Exception {
+        withStagedRoot(stateBytes, null, code);
+    }
+
+    // The staged pages are on the tracker, and closing the root must leave none of them there.
+    private void withStagedRoot(int stateBytes, MemoryTracker tracker, StagedRootCode code) throws Exception {
         try (
                 StateStub stub = new StateStub(stateBytes);
                 LiveViewCheckpointTimelineStoreWriter writer = new LiveViewCheckpointTimelineStoreWriter(configuration)
         ) {
             stub.putState(1, 10);
             stub.putState(2, 20);
-            try (LiveViewCheckpointTimelineStoreWriter.StagedRoot root = stage(writer, stub, null)) {
+            try (LiveViewCheckpointTimelineStoreWriter.StagedRoot root = stage(writer, stub, tracker)) {
                 stub.putState(1, 11);
                 stub.putState(3, 30);
                 seal(writer, stub, HEAD_TS, 4);
@@ -822,8 +952,27 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
                 code.run(writer, stub, root);
             }
             Assert.assertEquals("the staged root must return its scratch", 0, writer.getLeasedRepairScratchCountForTest());
+            if (tracker != null) {
+                Assert.assertEquals(0, tracker.getUsed());
+                Assert.assertEquals(0, tracker.getReclaimerCount());
+            }
         }
         clearCheckpointsDir();
+    }
+
+    // Like withStagedRoot(), with the staged pages on a view's tracker, whose limit can ask for them back.
+    private void withTrackedRoot(TrackedRootCode code) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 16_777_216);
+        final MemoryTracker tracker = acquireRefreshTracker();
+        try {
+            withStagedRoot(PAGE_STATE_BYTES, tracker, (writer, stub, root) -> {
+                Assert.assertEquals(1, tracker.getReclaimerCount());
+                Assert.assertTrue("the staged pages must be on the tracker", tracker.getUsed() > 0);
+                code.run(tracker, writer, stub, root);
+            });
+        } finally {
+            tracker.close();
+        }
     }
 
     @FunctionalInterface
@@ -838,6 +987,16 @@ public class LiveViewCheckpointInsertBelowHeadTest extends AbstractCairoTest {
     @FunctionalInterface
     private interface SuperblockField {
         long get(LiveViewCheckpointSuperblock superblock);
+    }
+
+    @FunctionalInterface
+    private interface TrackedRootCode {
+        void run(
+                MemoryTracker tracker,
+                LiveViewCheckpointTimelineStoreWriter writer,
+                StateStub stub,
+                LiveViewCheckpointTimelineStoreWriter.StagedRoot root
+        ) throws Exception;
     }
 
     /**
