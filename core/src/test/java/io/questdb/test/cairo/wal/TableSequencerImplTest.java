@@ -188,7 +188,7 @@ public class TableSequencerImplTest extends AbstractCairoTest {
             @Override
             public long openRW(LPSZ name, int opts) {
                 final long fd = super.openRW(name, opts);
-                if (fd > -1 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                if (fd > -1 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME_META_INX)) {
                     txnLogFds.add(fd);
                     txnLogOpenCount.incrementAndGet();
                 }
@@ -253,7 +253,7 @@ public class TableSequencerImplTest extends AbstractCairoTest {
             @Override
             public long openRW(LPSZ name, int opts) {
                 final long fd = super.openRW(name, opts);
-                if (fd > -1 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                if (fd > -1 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME_META_INX)) {
                     txnLogFds.add(fd);
                     txnLogOpenCount.incrementAndGet();
                 }
@@ -345,7 +345,7 @@ public class TableSequencerImplTest extends AbstractCairoTest {
             @Override
             public long openRW(LPSZ name, int opts) {
                 final long fd = super.openRW(name, opts);
-                if (fd > -1 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                if (fd > -1 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME_META_INX)) {
                     txnLogFds.add(fd);
                     txnLogOpenCount.incrementAndGet();
                     if (isOpenHoldArmed.compareAndSet(true, false)) {
@@ -457,7 +457,7 @@ public class TableSequencerImplTest extends AbstractCairoTest {
             @Override
             public long openRW(LPSZ name, int opts) {
                 final long fd = super.openRW(name, opts);
-                if (fd >= 0 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME)) {
+                if (fd >= 0 && Utf8s.endsWithAscii(name, WalUtils.TXNLOG_FILE_NAME_META_INX)) {
                     txnLogFds.put(fd, Boolean.TRUE);
                 }
                 return fd;
