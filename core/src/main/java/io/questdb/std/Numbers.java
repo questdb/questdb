@@ -644,6 +644,34 @@ public final class Numbers {
         return Boolean.compare(isNull(a), isNull(b));
     }
 
+    /**
+     * Compares two doubles for sorting, with NULL (NaN, Infinity and -Infinity)
+     * ordered lowest. NULL values compare equal to each other.
+     * <p>
+     * {@link #compare(double, double)} cannot do this: {@code DoubleList}
+     * searches lists sorted by {@code Arrays.sort()}, which puts NaN last.
+     */
+    public static int compareNullLowest(double a, double b) {
+        if (isNull(a) || isNull(b)) {
+            return Boolean.compare(isNull(b), isNull(a));
+        }
+        return compare(a, b);
+    }
+
+    /**
+     * Compares two floats for sorting, with NULL (NaN, Infinity and -Infinity)
+     * ordered lowest. NULL values compare equal to each other.
+     * <p>
+     * {@link #compare(float, float)} cannot do this, for the same reason as
+     * {@link #compareNullLowest(double, double)}.
+     */
+    public static int compareNullLowest(float a, float b) {
+        if (isNull(a) || isNull(b)) {
+            return Boolean.compare(isNull(b), isNull(a));
+        }
+        return compare(a, b);
+    }
+
     public static int compareUnsigned(byte a, byte b) {
         return Byte.toUnsignedInt(a) - Byte.toUnsignedInt(b);
     }
