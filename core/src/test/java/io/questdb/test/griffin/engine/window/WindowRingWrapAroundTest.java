@@ -67,7 +67,10 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
     @Test
     public void testDecimalWindowRingWrapAround() throws Exception {
         assertMemoryLeak(() -> {
-            setProperty(PropertyKey.CAIRO_SQL_WINDOW_INITIAL_RANGE_BUFFER_SIZE, 3);
+            setProperty(PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, 3);
+            setProperty(PropertyKey.CAIRO_SQL_WINDOW_STORE_PAGE_SIZE, 128);
+            Assert.assertEquals(3, configuration.getSqlWindowInitialRangeBufferSize());
+            Assert.assertEquals(128, configuration.getSqlWindowStorePageSize());
             final ObjList<Row> rows = createTestTable();
 
             final String[] decimalCols = {"dec8", "dec16", "dec32", "dec64", "dec128", "dec256"};
@@ -142,7 +145,10 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
     @Test
     public void testNumericWindowRingWrapAround() throws Exception {
         assertMemoryLeak(() -> {
-            setProperty(PropertyKey.CAIRO_SQL_WINDOW_INITIAL_RANGE_BUFFER_SIZE, 3);
+            setProperty(PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, 3);
+            setProperty(PropertyKey.CAIRO_SQL_WINDOW_STORE_PAGE_SIZE, 128);
+            Assert.assertEquals(3, configuration.getSqlWindowInitialRangeBufferSize());
+            Assert.assertEquals(128, configuration.getSqlWindowStorePageSize());
             final ObjList<Row> rows = createTestTable();
 
             for (String spec : FRAME_SPECS) {
@@ -156,7 +162,6 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                         "last_value(d) IGNORE NULLS OVER (" + spec + "), " +
                         "nth_value(d, 2) OVER (" + spec + "), " +
                         "count(d) OVER (" + spec + "), " +
-                        "ksum(d) OVER (" + spec + "), " +
                         "stddev_samp(d) OVER (" + spec + "), " +
                         "covar_samp(d, d2) OVER (" + spec + "), " +
                         "max(l) OVER (" + spec + "), " +
@@ -165,11 +170,21 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                         "last_value(l) IGNORE NULLS OVER (" + spec + "), " +
                         "nth_value(l, 2) OVER (" + spec + "), " +
                         "max(dt) OVER (" + spec + "), " +
+                        "min(dt) OVER (" + spec + "), " +
                         "first_value(dt) IGNORE NULLS OVER (" + spec + "), " +
                         "last_value(dt) IGNORE NULLS OVER (" + spec + "), " +
                         "nth_value(dt, 2) OVER (" + spec + ") " +
                         "FROM tab";
                 verifyNumericQuery(sql, rows, spec);
+            }
+
+            // KSumOverRangeFrameFunction uses a fixed buffer of pageSize / 16 entries.
+            // Page size 512 (capacity 32) fits the 17-row burst while still wrapping unpartitioned
+            // RANGE across 84 rows; partitioned RANGE still starts at initialRangeBufferSize = 3.
+            setProperty(PropertyKey.CAIRO_SQL_WINDOW_STORE_PAGE_SIZE, 512);
+            Assert.assertEquals(512, configuration.getSqlWindowStorePageSize());
+            for (String spec : FRAME_SPECS) {
+                verifyKSumQuery("SELECT ksum(d) OVER (" + spec + ") FROM tab", rows, spec);
             }
         });
     }
@@ -356,29 +371,79 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
     }
 
     private ObjList<Row> createTestTable() throws Exception {
-        // 30 rows with decreasing runs (deque eviction), spikes (backward pops across wrap),
-        // bursty timestamps (mid-wrap ring expansion with firstIdx > 0), and interspersed NULLs.
+        // 84 rows across 6 phases (44 in k=0, 40 in k=1):
+        // 1-2: decreasing run + 17-row burst wrap rings and max deques and trigger mid-wrap expansion
+        //      up to cap 16 while staying under 32 rows for unpartitioned ksum (pageSize = 512).
+        // 3-4: increasing run wraps min deques and aligns global index 56 and k=0 index 26 to 11 mod 15,
+        //      so equal values + 3 NULLs wrap LastNotNullValue* prevRingIndex(0, size) for sizes 3 and 5.
+        // 5-6: increasing burst with dips (-99, -98) and mini-run with spikes (99, 97) trigger
+        //      mid-wrap min-deque expansion and backward deque pops across wrap boundaries.
         final long[] ts = {
+                // Phase 1
                 1_000_000L, 2_000_000L, 3_000_000L, 4_000_000L, 5_000_000L,
                 6_000_000L, 7_000_000L, 8_000_000L, 9_000_000L, 10_000_000L,
-                10_100_000L, 10_200_000L, 10_300_000L, 10_400_000L, 10_500_000L,
-                10_600_000L, 10_700_000L, 10_800_000L, 15_000_000L, 16_000_000L,
-                17_000_000L, 18_000_000L, 19_000_000L, 20_000_000L, 20_100_000L,
-                20_200_000L, 20_300_000L, 20_400_000L, 25_000_000L, 26_000_000L
+                11_000_000L, 12_000_000L, 13_000_000L, 14_000_000L, 15_000_000L,
+                16_000_000L, 17_000_000L, 18_000_000L, 19_000_000L, 20_000_000L,
+                21_000_000L, 22_000_000L,
+                // Phase 2
+                28_000_000L, 28_100_000L, 28_200_000L, 28_300_000L, 28_400_000L,
+                28_500_000L, 28_600_000L, 28_700_000L, 28_800_000L, 28_900_000L,
+                29_000_000L, 29_100_000L, 29_200_000L, 29_300_000L, 29_400_000L,
+                29_500_000L, 29_600_000L,
+                // Phase 3
+                35_000_000L, 36_000_000L, 37_000_000L, 38_000_000L, 39_000_000L,
+                40_000_000L, 41_000_000L, 42_000_000L, 43_000_000L, 44_000_000L,
+                45_000_000L, 46_000_000L, 47_000_000L, 48_000_000L, 49_000_000L,
+                50_000_000L, 51_000_000L,
+                // Phase 4
+                59_000_000L, 60_000_000L, 61_000_000L, 62_000_000L, 63_000_000L,
+                64_000_000L, 65_000_000L, 66_000_000L, 67_000_000L,
+                // Phase 5
+                73_000_000L, 73_100_000L, 73_200_000L, 73_300_000L, 73_400_000L,
+                73_500_000L, 73_600_000L, 73_700_000L, 73_800_000L, 73_900_000L,
+                74_000_000L, 74_100_000L, 74_200_000L,
+                // Phase 6
+                80_000_000L, 80_100_000L, 80_200_000L, 80_300_000L, 80_400_000L,
+                80_500_000L
         };
         final int[] ks = {
+                // Phase 1
                 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
-                0, 0, 0, 0, 0, 0, 1, 1, 0, 1,
-                0, 1, 0, 1, 1, 1, 1, 1, 0, 1
+                0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+                0, 1,
+                // Phase 2
+                0, 0, 0, 0, 0, 0, 0, 0, 1, 1,
+                1, 1, 1, 1, 1, 1, 1,
+                // Phase 3
+                0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+                0, 1, 0, 1, 1, 1, 1,
+                // Phase 4
+                0, 0, 0, 0, 0, 0, 0, 0, 0,
+                // Phase 5
+                0, 0, 0, 0, 0, 1, 1, 1, 1, 1,
+                1, 1, 0,
+                // Phase 6
+                0, 0, 1, 1, 0, 1
         };
         // Values in tenths (so dec8 DECIMAL(2,1) stays in [-9.9, 9.9]), Integer.MIN_VALUE = NULL
         final int[] tenths = {
-                90, 80, 70, 60, Integer.MIN_VALUE,
-                50, 40, 30, 20, 10,
-                85, 75, 65, 55, Integer.MIN_VALUE,
-                95, 45, 35, 25, 15,
-                5, 92, 82, 72, 62,
-                52, Integer.MIN_VALUE, 98, 12, 2
+                // Phase 1
+                98, 96, 94, 92, 90, 88, 86, 84, 82, 80,
+                78, 76, 74, 72, 70, 68, 66, 64, 62, 60,
+                58, 56,
+                // Phase 2
+                54, 52, 50, 48, 46, 44, 42, 40, 38, 36,
+                34, 32, 30, 28, 26, 24, 22,
+                // Phase 3
+                -96, -91, -86, -81, -76, -71, -66, -61, -56, -51,
+                -46, -41, -36, -31, -26, -21, -16,
+                // Phase 4
+                42, 42, 42, 42, Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE, 15, -15,
+                // Phase 5
+                -80, -70, -60, -50, -40, -30, -20, -10, 0, 10,
+                20, -99, -98,
+                // Phase 6
+                75, 65, 55, 45, 99, 97
         };
 
         execute("""
@@ -425,7 +490,7 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                 sb.append(d).append(", ")
                         .append(d2).append(", ")
                         .append(l).append(", ")
-                        .append(iv).append("::DATE, ")
+                        .append('(').append(iv).append(")::DATE, ")
                         .append(dec1).append("m, ")
                         .append(dec1).append("m, ")
                         .append(dec2).append("m, ")
@@ -495,6 +560,30 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
         }
     }
 
+    private void verifyKSumQuery(String sql, ObjList<Row> rows, String spec) throws Exception {
+        try (RecordCursorFactory factory = select(sql);
+             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            final Record rec = cursor.getRecord();
+            int rowIdx = 0;
+            while (cursor.hasNext()) {
+                final ObjList<Row> frame = frameRows(rows, rowIdx, spec);
+                double sumD = 0.0;
+                int countD = 0;
+                for (int i = 0, n = frame.size(); i < n; i++) {
+                    final Row r = frame.getQuick(i);
+                    if (Numbers.isFinite(r.d)) {
+                        sumD += r.d;
+                        countD++;
+                    }
+                }
+                final double expected = countD == 0 ? Double.NaN : sumD;
+                assertDoubleEq(expected, rec.getDouble(0), "ksum(d) " + spec + " @ row=" + rowIdx);
+                rowIdx++;
+            }
+            Assert.assertEquals(rows.size(), rowIdx);
+        }
+    }
+
     private void verifyNumericQuery(String sql, ObjList<Row> rows, String spec) throws Exception {
         try (RecordCursorFactory factory = select(sql);
              RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -519,6 +608,7 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                 long nthL = frame.size() >= 2 ? frame.getQuick(1).l : Numbers.LONG_NULL;
 
                 int maxI = Numbers.INT_NULL;
+                int minI = Numbers.INT_NULL;
                 int firstNonNullI = Numbers.INT_NULL;
                 int lastNonNullI = Numbers.INT_NULL;
                 int nthI = frame.size() >= 2 ? frame.getQuick(1).i : Numbers.INT_NULL;
@@ -557,6 +647,9 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                         if (maxI == Numbers.INT_NULL || r.i > maxI) {
                             maxI = r.i;
                         }
+                        if (minI == Numbers.INT_NULL || r.i < minI) {
+                            minI = r.i;
+                        }
                         if (firstNonNullI == Numbers.INT_NULL) {
                             firstNonNullI = r.i;
                         }
@@ -564,7 +657,6 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                     }
                 }
                 double avgD = countD == 0 ? Double.NaN : sumD / countD;
-                double ksumD = countD == 0 ? Double.NaN : sumD;
                 double stddevD = Double.NaN;
                 double covarD = Double.NaN;
                 if (countD >= 2) {
@@ -599,15 +691,15 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
                 assertDoubleEq(lastNonNullD, rec.getDouble(6), "last_nn(d) " + ctx);
                 assertDoubleEq(nthD, rec.getDouble(7), "nth(d) " + ctx);
                 Assert.assertEquals("count(d) " + ctx, countD, rec.getLong(8));
-                assertDoubleEq(ksumD, rec.getDouble(9), "ksum(d) " + ctx);
-                assertDoubleEq(stddevD, rec.getDouble(10), "stddev(d) " + ctx);
-                assertDoubleEq(covarD, rec.getDouble(11), "covar(d,d2) " + ctx);
-                Assert.assertEquals("max(l) " + ctx, maxL, rec.getLong(12));
-                Assert.assertEquals("min(l) " + ctx, minL, rec.getLong(13));
-                Assert.assertEquals("first_nn(l) " + ctx, firstNonNullL, rec.getLong(14));
-                Assert.assertEquals("last_nn(l) " + ctx, lastNonNullL, rec.getLong(15));
-                Assert.assertEquals("nth(l) " + ctx, nthL, rec.getLong(16));
-                Assert.assertEquals("max(dt) " + ctx, maxI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) maxI, rec.getDate(17));
+                assertDoubleEq(stddevD, rec.getDouble(9), "stddev(d) " + ctx);
+                assertDoubleEq(covarD, rec.getDouble(10), "covar(d,d2) " + ctx);
+                Assert.assertEquals("max(l) " + ctx, maxL, rec.getLong(11));
+                Assert.assertEquals("min(l) " + ctx, minL, rec.getLong(12));
+                Assert.assertEquals("first_nn(l) " + ctx, firstNonNullL, rec.getLong(13));
+                Assert.assertEquals("last_nn(l) " + ctx, lastNonNullL, rec.getLong(14));
+                Assert.assertEquals("nth(l) " + ctx, nthL, rec.getLong(15));
+                Assert.assertEquals("max(dt) " + ctx, maxI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) maxI, rec.getDate(16));
+                Assert.assertEquals("min(dt) " + ctx, minI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) minI, rec.getDate(17));
                 Assert.assertEquals("first_nn(dt) " + ctx, firstNonNullI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) firstNonNullI, rec.getDate(18));
                 Assert.assertEquals("last_nn(dt) " + ctx, lastNonNullI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) lastNonNullI, rec.getDate(19));
                 Assert.assertEquals("nth(dt) " + ctx, nthI == Numbers.INT_NULL ? Numbers.LONG_NULL : (long) nthI, rec.getDate(20));
