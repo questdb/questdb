@@ -52,6 +52,7 @@ import io.questdb.std.DirectLongList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
+import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.test.AbstractCairoTest;
@@ -341,6 +342,125 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                     decoder.overrideConsumedInput = -2;
                     Assert.assertEquals(5, pool.countRows(0));
                     Assert.assertEquals(3, pool.countRows(0, 3));
+                    Assert.assertEquals(0, pool.getCachedFrameCount());
+                }
+                Assert.assertEquals(decoder.allocatedResources, decoder.releasedResources);
+            } finally {
+                decoder.freeData();
+                Unsafe.free(baseBuf, (long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(state, customFrameStateBytes(), MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testCountRowsTrailingTransientFrameAndFaultCleanup() throws Exception {
+        assertMemoryLeak(() -> {
+            final int rows = 10;
+            final long state = allocCustomFrameState(
+                    rows,
+                    PartitionFrameState.WINDOW_HAS_DELTA | PartitionFrameState.WINDOW_ROW_COUNT_INEXACT
+            );
+            final long baseBuf = Unsafe.malloc((long) rows * Long.BYTES, MemoryTag.NATIVE_DEFAULT);
+            final SyntheticCustomDecoder decoder = new SyntheticCustomDecoder(rows);
+            try {
+                final CairoConfiguration customConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public PartitionFrameDecoder newPartitionFrameDecoder() {
+                        return decoder;
+                    }
+                };
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                metadata.add(new TableColumnMetadata("v1", ColumnType.LONG));
+                metadata.setTimestampIndex(0);
+                decoder.survivorsPerFrame = new int[]{6};
+                decoder.columnCount = 2;
+
+                final PageFrame exactFrame = new SyntheticCustomFrame(0, 0, rows, rows, baseBuf, (long) rows * Long.BYTES, 2);
+                final PageFrame resolvedFrame = new SyntheticCustomFrame(state, 0, rows, 0, baseBuf, (long) rows * Long.BYTES, 2) {
+                    @Override
+                    public long getResolvedRowCount() {
+                        return 6;
+                    }
+                };
+                final PageFrame wholeUnresolvedFrame = new SyntheticCustomFrame(state, 0, rows, 0, baseBuf, (long) rows * Long.BYTES, 2);
+                final PageFrame subWindowUnresolvedFrame = new SyntheticCustomFrame(state, 0, 8, 0, baseBuf, (long) rows * Long.BYTES, 2);
+
+                try (PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                     PageFrameMemoryPool pool = new PageFrameMemoryPool(customConfig)) {
+                    final SyntheticCustomFrameCursor cursor = new SyntheticCustomFrameCursor(2, wholeUnresolvedFrame);
+                    addressCache.of(metadata, cursor);
+                    pool.of(addressCache);
+
+                    // 1. maxRows <= 0 returns 0 without decoding.
+                    Assert.assertEquals(0, pool.countRowsTrailing(wholeUnresolvedFrame, 0));
+                    Assert.assertEquals(0, pool.countRowsTrailing(wholeUnresolvedFrame, -1));
+                    Assert.assertEquals(0, pool.countRowsTrailing(wholeUnresolvedFrame, Integer.MIN_VALUE));
+                    Assert.assertEquals(0, decoder.decodeSubframeCalls + decoder.decodeTrailingCalls);
+
+                    // 2. Exact frame returns min(frameSize, maxRows) without decoding.
+                    Assert.assertEquals(4, pool.countRowsTrailing(exactFrame, 4));
+                    Assert.assertEquals(10, pool.countRowsTrailing(exactFrame, 20));
+                    Assert.assertEquals(0, decoder.decodeSubframeCalls + decoder.decodeTrailingCalls);
+
+                    // 3. Resolved inexact frame returns min(resolved, maxRows) without decoding.
+                    Assert.assertEquals(4, pool.countRowsTrailing(resolvedFrame, 4));
+                    Assert.assertEquals(6, pool.countRowsTrailing(resolvedFrame, 9));
+                    Assert.assertEquals(0, decoder.decodeSubframeCalls + decoder.decodeTrailingCalls);
+
+                    // 4. Bounded whole-window unresolved frame: uses prepareWindowTrailing + decodeTrailingSubframe,
+                    //    leaves addressCache and byFrameIndex untouched.
+                    Assert.assertEquals(4, pool.countRowsTrailing(wholeUnresolvedFrame, 4));
+                    Assert.assertEquals(1, decoder.decodeTrailingCalls);
+                    Assert.assertEquals(0, decoder.decodeSubframeCalls);
+                    Assert.assertEquals(0, decoder.lastProjectionPairCount);
+                    Assert.assertEquals(0, addressCache.getFrameCount());
+                    Assert.assertEquals(0, pool.getCachedFrameCount());
+
+                    // 5. Unbounded (maxRows >= requestedRows): falls back to prepareWindow + 3-arg decodeSubframe.
+                    Assert.assertEquals(6, pool.countRowsTrailing(wholeUnresolvedFrame, rows));
+                    Assert.assertEquals(1, decoder.decodeSubframeCalls);
+                    Assert.assertEquals(0, decoder.lastProjectionPairCount);
+
+                    // 6. Sub-window (rowGroupHi < logicalRowCount): falls back to prepareWindow + decodeTrailingSubframe.
+                    Assert.assertEquals(3, pool.countRowsTrailing(subWindowUnresolvedFrame, 3));
+                    Assert.assertEquals(2, decoder.decodeTrailingCalls);
+                    Assert.assertEquals(0, decoder.lastProjectionPairCount);
+
+                    // 7. Fault cleanup in catch (Throwable): prepareWindow and decodeTrailingSubframe failures
+                    //    release the partition frame window, leak zero resources, and leave the pool reusable.
+                    pool.releasePartitionFrameWindow();
+                    decoder.throwOnPrepareWindow = true;
+                    final int relBeforePrep = decoder.releaseWindowCalls;
+                    try {
+                        pool.countRowsTrailing(wholeUnresolvedFrame, 4);
+                        Assert.fail("expected prepareWindow failure");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "synthetic prepareWindow failure");
+                    } finally {
+                        decoder.throwOnPrepareWindow = false;
+                    }
+                    Assert.assertTrue(decoder.releaseWindowCalls > relBeforePrep);
+                    Assert.assertFalse(pool.isPartitionFrameWindowPrepared());
+
+                    decoder.throwOnTrailing = true;
+                    final int relBeforeTrail = decoder.releaseWindowCalls;
+                    try {
+                        pool.countRowsTrailing(wholeUnresolvedFrame, 4);
+                        Assert.fail("expected trailing decode failure");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "synthetic trailing decode failure");
+                    } finally {
+                        decoder.throwOnTrailing = false;
+                    }
+                    Assert.assertTrue(decoder.releaseWindowCalls > relBeforeTrail);
+                    Assert.assertFalse(pool.isPartitionFrameWindowPrepared());
+                    Assert.assertEquals(decoder.allocatedResources, decoder.releasedResources);
+
+                    // Pool remains usable after fault cleanup.
+                    Assert.assertEquals(4, pool.countRowsTrailing(wholeUnresolvedFrame, 4));
+                    Assert.assertEquals(0, addressCache.getFrameCount());
                     Assert.assertEquals(0, pool.getCachedFrameCount());
                 }
                 Assert.assertEquals(decoder.allocatedResources, decoder.releasedResources);
@@ -1105,6 +1225,114 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateMaterializationPreservesAlteredFilterAndRemainingColumnCasts() throws Exception {
+        // Exercises remapRemainingColumns() across all three sourceColumnTypes states:
+        // 1) altered filter column + altered remaining column (preserves filter cast, adds remaining cast),
+        // 2) unaltered filter column + altered remaining column (allocates sourceColumnTypes on demand),
+        // 3) reused DecodedFrameBuffers slot whose sourceColumnTypes was cleared (size() < n).
+        assertMemoryLeak(() -> {
+            for (String table : new String[]{"pt_lm", "tw_lm"}) {
+                execute("CREATE TABLE " + table + " (id INT, a VARCHAR, b LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+                execute("INSERT INTO " + table + " SELECT x::INT, (x * 10)::VARCHAR, x * 100L, "
+                        + "timestamp_sequence('2024-01-01', 3_600_000_000L) FROM long_sequence(24)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE pt_lm CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+            drainWalQueue();
+            // Alter column a first so partition 2 stores a natively as INT while b is still LONG;
+            // reusing frame 0's DecodedFrameBuffers shell for frame 1 catches missing -1 fill on size() < n.
+            for (String table : new String[]{"pt_lm", "tw_lm"}) {
+                execute("ALTER TABLE " + table + " ALTER COLUMN a TYPE INT");
+            }
+            drainWalQueue();
+            for (String table : new String[]{"pt_lm", "tw_lm"}) {
+                execute("INSERT INTO " + table + " SELECT (x + 24)::INT, ((x + 24) * 10)::INT, (x + 24) * 100L, "
+                        + "timestamp_sequence('2024-01-02', 3_600_000_000L) FROM long_sequence(24)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE pt_lm CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-02'");
+            drainWalQueue();
+            for (String table : new String[]{"pt_lm", "tw_lm"}) {
+                execute("ALTER TABLE " + table + " ALTER COLUMN b TYPE VARCHAR");
+            }
+            drainWalQueue();
+            // Partition 3 already stores both target types natively.
+            for (String table : new String[]{"pt_lm", "tw_lm"}) {
+                execute("INSERT INTO " + table + " SELECT (x + 48)::INT, ((x + 48) * 10)::INT, ((x + 48) * 100L)::VARCHAR, "
+                        + "timestamp_sequence('2024-01-03', 3_600_000_000L) FROM long_sequence(24)");
+            }
+            drainWalQueue();
+            execute("ALTER TABLE pt_lm CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-03'");
+            drainWalQueue();
+
+            // 1) SQL query filtering on altered column a and projecting altered column b (plus a).
+            final String alteredFilterSql = "SELECT id, a, b FROM %s WHERE a > 150 ORDER BY id";
+            assertSqlCursors(alteredFilterSql.replace("%s", "tw_lm"), alteredFilterSql.replace("%s", "pt_lm"));
+
+            // 2) SQL query filtering on unaltered column id and projecting altered columns a and b.
+            final String unalteredFilterSql = "SELECT id, a, b FROM %s WHERE id > 10 ORDER BY id";
+            assertSqlCursors(unalteredFilterSql.replace("%s", "tw_lm"), unalteredFilterSql.replace("%s", "pt_lm"));
+
+            // 3) Direct pool check covering all three remapRemainingColumns() branches including
+            //    reused DecodedFrameBuffers with cleared sourceColumnTypes (size == 0 < n).
+            final IntHashSet filterOnA = columns(1);
+            final IntHashSet filterOnId = columns(0);
+            try (RecordCursorFactory factory = select("pt_lm");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, 0L);
+                 PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                 DirectLongList rows = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT)) {
+                loadFrames(factory, frameCursor, addressCache);
+                rows.add(0);
+                rows.add(5);
+                pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                record.of(frameCursor);
+
+                // Pass A: altered filter column (col 1 = a) + altered remaining column (col 2 = b) on frame 0.
+                PageFrameMemory fm = pool.navigateTo(0, filterOnA);
+                Assert.assertTrue(fm.populateRemainingColumns(filterOnA, rows, false));
+                pool.navigateTo(0, record);
+                record.setRowIndex(0);
+                Assert.assertEquals(10, record.getInt(1));
+                TestUtils.assertEquals("100", record.getVarcharA(2));
+                record.setRowIndex(5);
+                Assert.assertEquals(60, record.getInt(1));
+                record.setRowIndex(1);
+                TestUtils.assertEquals("600", record.getVarcharA(2));
+
+                // Evict frame 0 so its DecodedFrameBuffers slot (with cleared sourceColumnTypes, size == 0)
+                // is reused for frame 1 under an unaltered filter column (col 0 = id), hitting size() < n.
+                pool.evictFrame(0);
+                fm = pool.navigateTo(1, filterOnId);
+                Assert.assertTrue(fm.populateRemainingColumns(filterOnId, rows, false));
+                pool.navigateTo(1, record);
+                record.setRowIndex(0);
+                Assert.assertEquals(25, record.getInt(0));
+                Assert.assertEquals(250, record.getInt(1));
+                TestUtils.assertEquals("2500", record.getVarcharA(2));
+                record.setRowIndex(1);
+                Assert.assertEquals(300, record.getInt(1));
+                TestUtils.assertEquals("3000", record.getVarcharA(2));
+
+                // Fresh pool where filterOnId leaves sourceColumnTypes == null before populateRemainingColumns.
+                try (PageFrameMemoryPool freshPool = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
+                     PageFrameMemoryRecord freshRecord = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)) {
+                    freshPool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    freshRecord.of(frameCursor);
+                    fm = freshPool.navigateTo(0, filterOnId);
+                    Assert.assertTrue(fm.populateRemainingColumns(filterOnId, rows, false));
+                    freshPool.navigateTo(0, freshRecord);
+                    freshRecord.setRowIndex(0);
+                    Assert.assertEquals(1, freshRecord.getInt(0));
+                    Assert.assertEquals(10, freshRecord.getInt(1));
+                    TestUtils.assertEquals("100", freshRecord.getVarcharA(2));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testNullProjectionDecodesEveryColumn() throws Exception {
         assertMemoryLeak(() -> {
             createTable();
@@ -1120,6 +1348,90 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
                 record.of(frameCursor);
                 assertFrames(pool, record, addressCache, frameCount, null);
                 Assert.assertEquals(fullBytes, pool.getCachedBytes());
+            }
+        });
+    }
+
+    @Test
+    public void testPageFrameMemoryRecordSwitchesFixedToVarSourceTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_int (u INT, s INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_int VALUES (42, -12_345, '2025-01-01T00:00:00Z')");
+            drainWalQueue();
+            execute("ALTER TABLE t_int CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            drainWalQueue();
+            execute("ALTER TABLE t_int ALTER COLUMN u TYPE VARCHAR");
+            execute("ALTER TABLE t_int ALTER COLUMN s TYPE STRING");
+            drainWalQueue();
+
+            execute("CREATE TABLE t_long (u LONG, s LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO t_long VALUES (4_000_000_000L, -9_000_000_000L, '2025-01-01T00:00:00Z')");
+            drainWalQueue();
+            execute("ALTER TABLE t_long CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            drainWalQueue();
+            execute("ALTER TABLE t_long ALTER COLUMN u TYPE VARCHAR");
+            execute("ALTER TABLE t_long ALTER COLUMN s TYPE STRING");
+            drainWalQueue();
+
+            try (RecordCursorFactory fInt = select("t_int");
+                 PageFrameCursor fcInt = fInt.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache acInt = new PageFrameAddressCache();
+                 PageFrameMemoryPool poolInt = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
+                 RecordCursorFactory fLong = select("t_long");
+                 PageFrameCursor fcLong = fLong.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache acLong = new PageFrameAddressCache();
+                 PageFrameMemoryPool poolLong = new PageFrameMemoryPool(configuration, Long.MAX_VALUE);
+                 PageFrameMemoryRecord record = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                 PageFrameMemoryRecord fresh = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_B_LETTER)) {
+                Assert.assertEquals(1, loadFrames(fInt, fcInt, acInt));
+                Assert.assertEquals(1, loadFrames(fLong, fcLong, acLong));
+                Assert.assertEquals(PartitionFormat.PARQUET, acInt.getFrameFormat(0));
+                Assert.assertEquals(PartitionFormat.PARQUET, acLong.getFrameFormat(0));
+                poolInt.of(acInt, ParquetDecodeHint.SCATTERED);
+                poolLong.of(acLong, ParquetDecodeHint.SCATTERED);
+
+                // Navigate via navigateTo() between INT->VARCHAR/STRING and LONG->VARCHAR/STRING
+                // without calling clear(): per-column typeCastSourceTypes must refresh converters
+                // and strides for both VARCHAR and STRING accessors.
+                poolInt.navigateTo(0, record);
+                record.setRowIndex(0);
+                TestUtils.assertEquals("42", record.getVarcharA(0));
+                TestUtils.assertEquals("-12345", record.getStrA(1));
+
+                poolLong.navigateTo(0, record);
+                record.setRowIndex(0);
+                TestUtils.assertEquals("4000000000", record.getVarcharA(0));
+                TestUtils.assertEquals("-9000000000", record.getStrA(1));
+
+                poolInt.navigateTo(0, record);
+                record.setRowIndex(0);
+                TestUtils.assertEquals("42", record.getVarcharB(0));
+                TestUtils.assertEquals("-12345", record.getStrB(1));
+
+                // Same switch via init(PageFrameMemory) and copy constructor.
+                record.init(poolLong.navigateTo(0));
+                record.setRowIndex(0);
+                TestUtils.assertEquals("4000000000", record.getVarcharA(0));
+                TestUtils.assertEquals("-9000000000", record.getStrA(1));
+
+                try (PageFrameMemoryRecord copied = new PageFrameMemoryRecord(record, PageFrameMemoryRecord.RECORD_B_LETTER)) {
+                    TestUtils.assertEquals("4000000000", copied.getVarcharA(0));
+                    TestUtils.assertEquals("-9000000000", copied.getStrA(1));
+                }
+
+                record.init(poolInt.navigateTo(0));
+                record.setRowIndex(0);
+                TestUtils.assertEquals("42", record.getVarcharA(0));
+                TestUtils.assertEquals("-12345", record.getStrA(1));
+
+                // clear() on a pool-bound record must detach without mutating the pool's sourceColumnTypes.
+                poolInt.navigateTo(0, fresh);
+                fresh.clear();
+                record.clear();
+                poolInt.navigateTo(0, record);
+                record.setRowIndex(0);
+                TestUtils.assertEquals("42", record.getVarcharA(0));
+                TestUtils.assertEquals("-12345", record.getStrA(1));
             }
         });
     }
@@ -1536,6 +1848,412 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testUnbindAllEvictFrameAndRetainedBytesOnClampedFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            execute("""
+                    INSERT INTO t
+                    SELECT (x + 3_000)::INT, (x + 3_000) * 0.5, rpad((x + 3_000)::VARCHAR, 300, ' compressible log line'),
+                           timestamp_sequence('2020-01-04', 86_400_000L)
+                    FROM long_sequence(1_000)
+                    """);
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-04'");
+            try (RecordCursorFactory factory = select("t");
+                 PageFrameCursor frameCursor = factory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache addressCache = new PageFrameAddressCache();
+                 PageFrameMemoryPool pool = new PageFrameMemoryPool(configuration, 64L * 1024L * 1024L);
+                 PageFrameMemoryRecord recordA = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                 PageFrameMemoryRecord recordB = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_B_LETTER)) {
+                loadFrames(factory, frameCursor, addressCache);
+                pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                recordA.of(frameCursor);
+                recordB.of(frameCursor);
+
+                // Without opt-in enableKnownDecodedBytesRecording(), a SCATTERED pool does not
+                // allocate or populate lastDecodedFrameBytes.
+                Assert.assertFalse(pool.isRecordingKnownDecodedBytes());
+                pool.navigateTo(0);
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                pool.recordKnownFrameDecodedBytes(0, 123L);
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                pool.evictFrame(0);
+                Assert.assertEquals(0, pool.getCachedFrameCount());
+
+                pool.enableKnownDecodedBytesRecording();
+                Assert.assertTrue(pool.isRecordingKnownDecodedBytes());
+
+                // Uncached frame reports -1L for retained and known decoded bytes; evictFrame on a
+                // non-resident frame is a safe no-op.
+                Assert.assertEquals(-1L, pool.getFrameRetainedBytes(0));
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                pool.evictFrame(0);
+                Assert.assertEquals(0, pool.getCachedFrameCount());
+
+                // Trailing-clamped decode ([0, 10) of 1_000-row row group) must report -1L for
+                // retained, known decoded, and full-window decoded bytes (partial windows must not
+                // poison cold-frame sizing).
+                final PageFrameMemory trailingClampedFm = pool.navigateTo(0, 10);
+                Assert.assertEquals(1, pool.getCachedFrameCount());
+                Assert.assertEquals(-1L, trailingClampedFm.getFullWindowDecodedBytes());
+                Assert.assertEquals(-1L, pool.getFrameRetainedBytes(0));
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                pool.evictFrame(0);
+                Assert.assertEquals(0, pool.getCachedFrameCount());
+
+                // Leading-clamped decode ([5, 1_000) of 1_000-row row group) must report -1L for
+                // retained, known decoded, and full-window decoded bytes.
+                final PageFrameMemory leadingClampedFm = pool.navigateTo(0, 5, ROWS_PER_DAY);
+                Assert.assertEquals(1, pool.getCachedFrameCount());
+                Assert.assertEquals(-1L, leadingClampedFm.getFullWindowDecodedBytes());
+                Assert.assertEquals(-1L, pool.getFrameRetainedBytes(0));
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                pool.evictFrame(0);
+
+                // Row-filtered sparse decode (isRowFiltered == true) covers [rowGroupLo, rowGroupHi)
+                // permanently for recordAt() hits, so getFrameRetainedBytes() and
+                // getKnownFrameDecodedBytes() report its actual size; setRecordAtRows() clears the
+                // recorded sizes when the filter slice changes.
+                pool.setRecordAtRows((out, cache) -> {
+                    out.add(Rows.toRowID(0, 0));
+                    out.add(Rows.toRowID(0, 5));
+                });
+                pool.navigateTo(0, recordA);
+                final long rowFilteredBytes = pool.getFrameRetainedBytes(0);
+                Assert.assertTrue("row-filtered frame must report positive retainedBytes, got " + rowFilteredBytes,
+                        rowFilteredBytes > 0L);
+                Assert.assertEquals(pool.getCachedBytes(), rowFilteredBytes);
+                Assert.assertEquals(rowFilteredBytes, pool.getKnownFrameDecodedBytes(0));
+                pool.evictFrame(0);
+                Assert.assertEquals("known decoded bytes must persist across eviction",
+                        rowFilteredBytes, pool.getKnownFrameDecodedBytes(0));
+                pool.setRecordAtRows(null);
+                Assert.assertEquals("setRecordAtRows() must clear known decoded bytes",
+                        -1L, pool.getKnownFrameDecodedBytes(0));
+                // Decoding a higher frame after setRecordAtRows() must not resurrect frame 0.
+                pool.navigateTo(1, recordA);
+                Assert.assertEquals("higher frame decode after setRecordAtRows() must not resurrect frame 0",
+                        -1L, pool.getKnownFrameDecodedBytes(0));
+                Assert.assertTrue(pool.getKnownFrameDecodedBytes(1) > 0L);
+                pool.releaseDecodedFrameBuffers();
+
+                // Subset-projection decode must not record known decoded bytes or report full-window
+                // bytes; late-materializing remaining columns for a partial row subset keeps -1L,
+                // while populating remaining columns for 100% of frame rows promotes to full projection.
+                final IntHashSet subsetCols = new IntHashSet();
+                subsetCols.add(A);
+                final PageFrameMemory subsetFm = pool.navigateTo(2, subsetCols);
+                Assert.assertEquals(-1L, subsetFm.getFullWindowDecodedBytes());
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(2));
+                try (DirectLongList partialRows = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT)) {
+                    partialRows.add(0L);
+                    partialRows.add(1L);
+                    Assert.assertTrue(subsetFm.populateRemainingColumns(subsetCols, partialRows, true));
+                    Assert.assertEquals(-1L, subsetFm.getFullWindowDecodedBytes());
+                    Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(2));
+                }
+                pool.releaseDecodedFrameBuffers();
+                // Skipping an undecoded column (MSG) in populateRemainingColumns() must NOT mark
+                // the frame as full-projection even at 100% row match.
+                final IntHashSet skipUndecodedCols = columns(A, MSG);
+                final PageFrameMemory skippedColFm = pool.navigateTo(2, subsetCols);
+                try (DirectLongList allRows = new DirectLongList(ROWS_PER_DAY, MemoryTag.NATIVE_DEFAULT)) {
+                    for (int r = 0; r < ROWS_PER_DAY; r++) {
+                        allRows.add(r);
+                    }
+                    Assert.assertTrue(skippedColFm.populateRemainingColumns(skipUndecodedCols, allRows, true));
+                    Assert.assertEquals(-1L, skippedColFm.getFullWindowDecodedBytes());
+                    Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(2));
+                }
+                pool.releaseDecodedFrameBuffers();
+                // Non-null pool projection must also keep getFullWindowDecodedBytes() == -1L at 100% match.
+                pool.of(addressCache, ParquetDecodeHint.SCATTERED, columns(A, B));
+                pool.enableKnownDecodedBytesRecording();
+                final PageFrameMemory projectedLateMatFm = pool.navigateTo(2, subsetCols);
+                try (DirectLongList allRows = new DirectLongList(ROWS_PER_DAY, MemoryTag.NATIVE_DEFAULT)) {
+                    for (int r = 0; r < ROWS_PER_DAY; r++) {
+                        allRows.add(r);
+                    }
+                    Assert.assertTrue(projectedLateMatFm.populateRemainingColumns(subsetCols, allRows, true));
+                    Assert.assertEquals(-1L, projectedLateMatFm.getFullWindowDecodedBytes());
+                    Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(2));
+                }
+                pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                pool.enableKnownDecodedBytesRecording();
+                final PageFrameMemory fullLateMatFm = pool.navigateTo(2, subsetCols);
+                try (DirectLongList allRows = new DirectLongList(ROWS_PER_DAY, MemoryTag.NATIVE_DEFAULT)) {
+                    for (int r = 0; r < ROWS_PER_DAY; r++) {
+                        allRows.add(r);
+                    }
+                    Assert.assertTrue(fullLateMatFm.populateRemainingColumns(subsetCols, allRows, true));
+                    final long lateMatFullBytes = fullLateMatFm.getFullWindowDecodedBytes();
+                    Assert.assertTrue("100%-match populateRemainingColumns must report full-window bytes, got "
+                            + lateMatFullBytes, lateMatFullBytes > 0L);
+                    Assert.assertEquals(lateMatFullBytes, pool.getKnownFrameDecodedBytes(2));
+                }
+                pool.releaseDecodedFrameBuffers();
+
+                // Full decode with all 3 pin masks active (FRAME_MEMORY, RECORD_A, RECORD_B):
+                // getFrameRetainedBytes() returns positive retained size; evictFrame() clears
+                // frameMemory, releases all pins, and removes the frame from cache while retaining
+                // getKnownFrameDecodedBytes() until releaseDecodedFrameBuffers().
+                PageFrameMemory fm = pool.navigateTo(0);
+                pool.navigateTo(0, recordA);
+                pool.navigateTo(0, recordB);
+                final long fullFrameBytes = pool.getFrameRetainedBytes(0);
+                Assert.assertTrue(fullFrameBytes > 0L);
+                Assert.assertEquals(fullFrameBytes, fm.getFullWindowDecodedBytes());
+                Assert.assertEquals(fullFrameBytes, pool.getKnownFrameDecodedBytes(0));
+                Assert.assertEquals(0, fm.getFrameIndex());
+                Assert.assertNotEquals(0L, fm.getPageAddress(A));
+                pool.evictFrame(0);
+                Assert.assertEquals(-1, fm.getFrameIndex());
+                Assert.assertEquals(-1L, fm.getFullWindowDecodedBytes());
+                Assert.assertEquals(-1L, pool.getFrameRetainedBytes(0));
+                Assert.assertEquals(fullFrameBytes, pool.getKnownFrameDecodedBytes(0));
+                Assert.assertEquals(0, pool.getCachedFrameCount());
+                pool.releaseDecodedFrameBuffers();
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                // Decoding frame 1 after releaseDecodedFrameBuffers() must not resurrect frame 0.
+                pool.navigateTo(1);
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                Assert.assertTrue(pool.getKnownFrameDecodedBytes(1) > 0L);
+
+                // Switching to MONOTONIC drops known decoded byte tracking and clears existing entries.
+                pool.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC);
+                Assert.assertFalse(pool.isRecordingKnownDecodedBytes());
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(1));
+                pool.recordKnownFrameDecodedBytes(0, fullFrameBytes);
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                pool.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
+                Assert.assertFalse(pool.isRecordingKnownDecodedBytes());
+                pool.enableKnownDecodedBytesRecording();
+                Assert.assertTrue(pool.isRecordingKnownDecodedBytes());
+                // Frame 1 recorded before switching to MONOTONIC must not resurrect after switching back.
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(1));
+                pool.recordKnownFrameDecodedBytes(-1, 100L);
+                pool.recordKnownFrameDecodedBytes(0, -1L);
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                pool.recordKnownFrameDecodedBytes(0, fullFrameBytes);
+                Assert.assertEquals(fullFrameBytes, pool.getKnownFrameDecodedBytes(0));
+                // Calling of() directly (without releaseQueryResources()) must reset recording and map.
+                pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                Assert.assertFalse(pool.isKnownDecodedBytesRecordingRequested());
+                Assert.assertFalse(pool.isRecordingKnownDecodedBytes());
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                // Calling clear() and releaseQueryResources() must also reset both.
+                pool.enableKnownDecodedBytesRecording();
+                pool.recordKnownFrameDecodedBytes(0, fullFrameBytes);
+                Assert.assertEquals(fullFrameBytes, pool.getKnownFrameDecodedBytes(0));
+                pool.clear();
+                Assert.assertFalse(pool.isKnownDecodedBytesRecordingRequested());
+                Assert.assertFalse(pool.isRecordingKnownDecodedBytes());
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                pool.enableKnownDecodedBytesRecording();
+                pool.navigateTo(0);
+                Assert.assertEquals(fullFrameBytes, pool.getKnownFrameDecodedBytes(0));
+                // setRecordAtRows() with dense rows (not eligible for row-filtered decode) preserves
+                // known decoded bytes; sparse rows activate row-filtered decode and clear stale entries.
+                pool.setRecordAtRows((target, cache) -> {
+                    for (int r = 0; r < ROWS_PER_DAY; r++) {
+                        target.add(Rows.toRowID(0, r));
+                    }
+                });
+                Assert.assertEquals(fullFrameBytes, pool.getKnownFrameDecodedBytes(0));
+                pool.setRecordAtRows((target, cache) -> target.add(Rows.toRowID(0, 0)));
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                // Decode frame 0 under row-filtered mode, then reset via setRecordAtRows(null) so
+                // evictRowFilteredBuffers() evicts the live row-filtered buffer and clears known bytes.
+                pool.releaseDecodedFrameBuffers();
+                pool.navigateTo(0, recordA);
+                Assert.assertTrue(pool.getKnownFrameDecodedBytes(0) > 0L);
+                pool.unbindAll();
+                pool.setRecordAtRows(null);
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                pool.recordKnownFrameDecodedBytes(0, fullFrameBytes);
+                pool.releaseQueryResources();
+                Assert.assertFalse(pool.isKnownDecodedBytesRecordingRequested());
+                Assert.assertFalse(pool.isRecordingKnownDecodedBytes());
+                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                pool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                Assert.assertFalse(pool.isRecordingKnownDecodedBytes());
+
+                // Verify evictFrame() unbinds each of FRAME_MEMORY_MASK, RECORD_A_MASK, and RECORD_B_MASK:
+                // if any unbind() is omitted, recycling the evicted shell for frame 1 causes tryHit(1, mask)
+                // to skip setting usageFlags, allowing frame 2 to evict frame 1 while still pinned.
+                try (PageFrameMemoryPool evictPool = new PageFrameMemoryPool(configuration, 1L);
+                     PageFrameMemoryRecord evictA = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                     PageFrameMemoryRecord evictB = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_B_LETTER)) {
+                    evictPool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    evictA.of(frameCursor);
+                    evictB.of(frameCursor);
+
+                    // 1) FRAME_MEMORY_MASK
+                    evictPool.navigateTo(0);
+                    evictPool.evictFrame(0);
+                    evictPool.navigateTo(1, evictA);
+                    evictPool.navigateTo(1);
+                    evictPool.navigateTo(2, evictA);
+                    Assert.assertTrue("frame 1 must remain pinned by FRAME_MEMORY after shell reuse",
+                            evictPool.getFrameRetainedBytes(1) > 0L);
+                    Assert.assertEquals(2, evictPool.getCachedFrameCount());
+                    evictPool.unbindAll();
+                    evictPool.evictFrame(1);
+                    evictPool.evictFrame(2);
+
+                    // 2) RECORD_A_MASK
+                    evictPool.navigateTo(0, evictA);
+                    evictPool.evictFrame(0);
+                    evictPool.navigateTo(1, evictB);
+                    evictPool.navigateTo(1, evictA);
+                    evictPool.navigateTo(2, evictB);
+                    Assert.assertTrue("frame 1 must remain pinned by RECORD_A after shell reuse",
+                            evictPool.getFrameRetainedBytes(1) > 0L);
+                    Assert.assertEquals(2, evictPool.getCachedFrameCount());
+                    evictPool.unbindAll();
+                    evictPool.evictFrame(1);
+                    evictPool.evictFrame(2);
+
+                    // 3) RECORD_B_MASK
+                    evictPool.navigateTo(0, evictB);
+                    evictPool.evictFrame(0);
+                    evictPool.navigateTo(1, evictA);
+                    evictPool.navigateTo(1, evictB);
+                    evictPool.navigateTo(2, evictA);
+                    Assert.assertTrue("frame 1 must remain pinned by RECORD_B after shell reuse",
+                            evictPool.getFrameRetainedBytes(1) > 0L);
+                    Assert.assertEquals(2, evictPool.getCachedFrameCount());
+                }
+
+                // Tight 0B-budget pool (1 cached slot): unbindAll() clears frameMemory, increments
+                // bindGeneration for each pin type (including RECORD_B alone), and makes previously
+                // pinned frames evictable by any other handle.
+                try (PageFrameMemoryPool singleSlotPool = new PageFrameMemoryPool(configuration, 0L);
+                     PageFrameMemoryRecord singleA = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER);
+                     PageFrameMemoryRecord singleB = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_B_LETTER)) {
+                    singleSlotPool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    singleSlotPool.enableKnownDecodedBytesRecording();
+                    Assert.assertTrue(singleSlotPool.isKnownDecodedBytesRecordingRequested());
+                    Assert.assertFalse(singleSlotPool.isRecordingKnownDecodedBytes());
+                    singleA.of(frameCursor);
+                    singleB.of(frameCursor);
+                    fm = singleSlotPool.navigateTo(0);
+                    Assert.assertEquals(-1L, singleSlotPool.getKnownFrameDecodedBytes(0));
+                    Assert.assertEquals(fullFrameBytes, fm.getFullWindowDecodedBytes());
+                    singleSlotPool.navigateTo(0, singleA);
+                    singleSlotPool.navigateTo(0, singleB);
+                    final long genBeforeUnbind = singleSlotPool.getBindGeneration();
+                    Assert.assertEquals(0, fm.getFrameIndex());
+                    singleSlotPool.unbindAll();
+                    Assert.assertEquals(-1, fm.getFrameIndex());
+                    Assert.assertTrue("unbindAll() must advance bindGeneration",
+                            singleSlotPool.getBindGeneration() > genBeforeUnbind);
+                    Assert.assertEquals(1, singleSlotPool.getCachedFrameCount());
+
+                    // Pin ONLY RECORD_B on frame 0, call unbindAll(), then navigate RECORD_A (not RECORD_B)
+                    // to frame 1 so frame 0 can only be evicted if unbindAll() cleared RECORD_B_MASK.
+                    singleSlotPool.navigateTo(0, singleB);
+                    singleB.setRowIndex(0);
+                    Assert.assertEquals(1, singleB.getInt(A));
+                    final long genBeforeRecordBUnbind = singleSlotPool.getBindGeneration();
+                    singleSlotPool.unbindAll();
+                    Assert.assertTrue("unbindAll() with RECORD_B pin alone must advance bindGeneration",
+                            singleSlotPool.getBindGeneration() > genBeforeRecordBUnbind);
+                    singleSlotPool.navigateTo(1, singleA);
+                    singleA.setRowIndex(0);
+                    Assert.assertEquals(ROWS_PER_DAY + 1, singleA.getInt(A));
+                    Assert.assertEquals(1, singleSlotPool.getCachedFrameCount());
+                    Assert.assertEquals(-1L, singleSlotPool.getFrameRetainedBytes(0));
+
+                    // Pin ONLY RECORD_A on frame 1 (frame 1 is currently bound to singleA alone), call
+                    // unbindAll(), verify bindGeneration advances, then navigate RECORD_B to frame 2
+                    // so frame 1 can only be evicted if unbindAll() cleared RECORD_A_MASK.
+                    final long genBeforeRecordAUnbind = singleSlotPool.getBindGeneration();
+                    singleSlotPool.unbindAll();
+                    Assert.assertTrue("unbindAll() with RECORD_A pin alone must advance bindGeneration",
+                            singleSlotPool.getBindGeneration() > genBeforeRecordAUnbind);
+                    singleSlotPool.navigateTo(2, singleB);
+                    singleB.setRowIndex(0);
+                    Assert.assertEquals(2 * ROWS_PER_DAY + 1, singleB.getInt(A));
+                    Assert.assertEquals(1, singleSlotPool.getCachedFrameCount());
+                    Assert.assertEquals(-1L, singleSlotPool.getFrameRetainedBytes(1));
+                }
+
+                // touchCachedFrame() promotes an older SCATTERED frame to MRU tail so a subsequent
+                // cold decode evicts the untouched newer frame instead.
+                try (PageFrameMemoryPool twoSlotPool = new PageFrameMemoryPool(configuration, fullFrameBytes * 2L);
+                     PageFrameMemoryRecord rec = new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_A_LETTER)) {
+                    twoSlotPool.of(addressCache, ParquetDecodeHint.SCATTERED);
+                    rec.of(frameCursor);
+                    twoSlotPool.navigateTo(0, rec);
+                    twoSlotPool.navigateTo(1, rec);
+                    twoSlotPool.unbindAll();
+                    twoSlotPool.touchCachedFrame(0);
+                    twoSlotPool.navigateTo(2, rec);
+                    Assert.assertTrue("touched frame 0 must survive LRU eviction",
+                            twoSlotPool.getFrameRetainedBytes(0) > 0L);
+                    Assert.assertEquals("untouched frame 1 must be evicted as LRU head",
+                            -1L, twoSlotPool.getFrameRetainedBytes(1));
+                    Assert.assertTrue("newly decoded frame 2 must be resident",
+                            twoSlotPool.getFrameRetainedBytes(2) > 0L);
+                    twoSlotPool.enableKnownDecodedBytesRecording();
+                    twoSlotPool.recordKnownFrameDecodedBytes(2, fullFrameBytes);
+                    twoSlotPool.close();
+                    Assert.assertFalse(twoSlotPool.isKnownDecodedBytesRecordingRequested());
+                    Assert.assertFalse(twoSlotPool.isRecordingKnownDecodedBytes());
+                    Assert.assertEquals(-1L, twoSlotPool.getKnownFrameDecodedBytes(2));
+                }
+            }
+
+            // Wide-schema (> 64 columns) check: populateRemainingColumns() uses the overflow BitSet
+            // for columns >= 64, rejecting skipped undecoded high columns and accepting full decodes.
+            final StringBuilder ddl = new StringBuilder("CREATE TABLE t_wide (");
+            final StringBuilder ins = new StringBuilder("INSERT INTO t_wide SELECT ");
+            for (int c = 0; c < 68; c++) {
+                ddl.append('c').append(c).append(" INT, ");
+                ins.append("x::INT, ");
+            }
+            ddl.append("ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            ins.append("timestamp_sequence('2020-01-01', 43_200_000_000L) FROM long_sequence(20)");
+            execute(ddl.toString());
+            execute(ins.toString());
+            execute("ALTER TABLE t_wide CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-02'");
+            try (RecordCursorFactory wideFactory = select("t_wide");
+                 PageFrameCursor wideCursor = wideFactory.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC);
+                 PageFrameAddressCache wideCache = new PageFrameAddressCache();
+                 PageFrameMemoryPool widePool = new PageFrameMemoryPool(configuration, 1024L * 1024L);
+                 DirectLongList wideRows = new DirectLongList(10, MemoryTag.NATIVE_DEFAULT)) {
+                Assert.assertTrue(loadFrames(wideFactory, wideCursor, wideCache) >= 2);
+                final int wideFrameRows = (int) wideCache.getFrameSize(0);
+                Assert.assertTrue(wideFrameRows > 0);
+                for (int r = 0; r < wideFrameRows; r++) {
+                    wideRows.add(r);
+                }
+                widePool.of(wideCache, ParquetDecodeHint.SCATTERED);
+                widePool.enableKnownDecodedBytesRecording();
+                final IntHashSet filterCol = columns(0);
+                final PageFrameMemory skippedHighFm = widePool.navigateTo(0, filterCol);
+                Assert.assertTrue(skippedHighFm.populateRemainingColumns(columns(0, 66), wideRows, true));
+                Assert.assertEquals(-1L, skippedHighFm.getFullWindowDecodedBytes());
+                Assert.assertEquals(-1L, widePool.getKnownFrameDecodedBytes(0));
+                widePool.releaseDecodedFrameBuffers();
+                // Decode high column 65 (allocating decodedColumnsExtra), then skip undecoded 66 -> still -1.
+                final PageFrameMemory partialHighFm = widePool.navigateTo(0, columns(0, 65));
+                Assert.assertTrue(partialHighFm.populateRemainingColumns(columns(0, 65, 66), wideRows, true));
+                Assert.assertEquals(-1L, partialHighFm.getFullWindowDecodedBytes());
+                Assert.assertEquals(-1L, widePool.getKnownFrameDecodedBytes(0));
+                widePool.releaseDecodedFrameBuffers();
+                // Decode high column 66 and skip it in populateRemainingColumns(): requires decodedColumnsExtra.get().
+                final IntHashSet highFilterCols = columns(0, 66);
+                final PageFrameMemory fullHighFm = widePool.navigateTo(0, highFilterCols);
+                Assert.assertTrue(fullHighFm.populateRemainingColumns(highFilterCols, wideRows, true));
+                Assert.assertTrue(fullHighFm.getFullWindowDecodedBytes() > 0L);
+                Assert.assertEquals(fullHighFm.getFullWindowDecodedBytes(), widePool.getKnownFrameDecodedBytes(0));
+            }
+        });
+    }
+
     // Reads every row of every frame through the record path, which binds the record to each frame,
     // and checks every column: a column outside the projection reads as NULL on a Parquet frame.
     private static void assertFrames(
@@ -1674,6 +2392,7 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
         boolean throwOnLeading;
         boolean throwOnPrepareWindow;
         boolean throwOnSubframe;
+        boolean throwOnTrailing;
         boolean useDefaultLeading;
         private long chargedWindowTrackerAddr;
         private long dataAddr;
@@ -1761,6 +2480,9 @@ public class PageFrameMemoryPoolTest extends AbstractCairoTest {
 
         @Override
         public long decodeTrailingSubframe(RowGroupBuffers buffers, long rowLo, long rowHi, int maxRows, boolean retainRuns) {
+            if (throwOnTrailing) {
+                throw CairoException.nonCritical().put("synthetic trailing decode failure");
+            }
             decodeTrailingCalls++;
             final int requested = Math.toIntExact(rowHi - rowLo);
             final int survivors = survivorsPerFrame != null ? survivorsPerFrame[activeFrame] : totalRows;

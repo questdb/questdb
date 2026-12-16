@@ -42,7 +42,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
 import org.junit.AfterClass;
 import org.junit.Assert;
@@ -814,17 +813,15 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
         // 5. DROP COLUMN extra + ADD COLUMN extra DOUBLE -> new sparse slot, buildSurvivorColumnFilter
         //    returns true, replacePartition copies without error, commitWithFence rejects and rolls back.
         final String[][] cases = {
-                {"drop_only", "deferred expired-rows compaction; table schema changed concurrently",
-                        "ALTER MATERIALIZED VIEW mv DROP COLUMN extra"},
-                {"add_only", "deferred expired-rows compaction; table schema changed concurrently",
-                        "ALTER MATERIALIZED VIEW mv ADD COLUMN added DOUBLE"},
-                {"drop_and_add_different_name", "deferred expired-rows compaction; table schema changed concurrently",
+                {"drop_only", "ALTER MATERIALIZED VIEW mv DROP COLUMN extra"},
+                {"add_only", "ALTER MATERIALIZED VIEW mv ADD COLUMN added DOUBLE"},
+                {"drop_and_add_different_name",
                         "ALTER MATERIALIZED VIEW mv DROP COLUMN extra",
                         "ALTER MATERIALIZED VIEW mv ADD COLUMN extra2 DOUBLE"},
-                {"drop_and_add_different_type", "deferred expired-rows compaction; table schema changed concurrently",
+                {"drop_and_add_different_type",
                         "ALTER MATERIALIZED VIEW mv DROP COLUMN extra",
                         "ALTER MATERIALIZED VIEW mv ADD COLUMN extra LONG"},
-                {"drop_and_add_same_type", "deferred expired-rows compaction; table changed concurrently",
+                {"drop_and_add_same_type",
                         "ALTER MATERIALIZED VIEW mv DROP COLUMN extra",
                         "ALTER MATERIALIZED VIEW mv ADD COLUMN extra DOUBLE"},
         };
@@ -859,7 +856,7 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                             if (tableToken.getTableName().equals(targetView[0]) && shouldInjectAlter.compareAndSet(true, false)) {
                                 final String[] alters = pendingAlters[0];
                                 try (SqlExecutionContext alterCtx = TestUtils.createSqlExecutionCtx(this)) {
-                                    for (int i = 2; i < alters.length; i++) {
+                                    for (int i = 1; i < alters.length; i++) {
                                         this.execute(alters[i].replace(" mv ", " " + targetView[0] + " "), alterCtx);
                                     }
                                 } catch (SqlException e) {
@@ -878,29 +875,22 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                 for (int c = 0; c < cases.length; c++) {
                     final String[] testCase = cases[c];
                     final String caseName = testCase[0];
-                    final String expectedDeferralLog = testCase[1];
-                    final String unexpectedDeferralLog = "drop_and_add_same_type".equals(caseName)
-                            ? "deferred expired-rows compaction; table schema changed concurrently"
-                            : "deferred expired-rows compaction; table changed concurrently";
-                    final int alterCount = testCase.length - 2;
+                    final boolean isFenceDeferral = "drop_and_add_same_type".equals(caseName);
+                    final int alterCount = testCase.length - 1;
                     final String viewName = "mv_" + c;
 
                     final TableToken viewToken = hookEngine.verifyTableName(viewName);
                     final String predicate = getExpiryPredicate(hookEngine, viewToken);
                     final long seqTxnBefore = hookEngine.getTableSequencerAPI().lastTxn(viewToken);
                     final long scansBefore = job.getScalarPartitionScanCount();
+                    final long failuresBefore = job.getCleanupFailureCount();
+                    final long fenceDeferralsBefore = job.getFenceDeferralCount();
+                    final long schemaChangeDeferralsBefore = job.getSchemaChangeDeferralCount();
 
                     targetView[0] = viewName;
                     pendingAlters[0] = testCase;
                     shouldInjectAlter.set(true);
-                    final LogCapture logCapture = new LogCapture();
-                    logCapture.start();
-                    try {
-                        Assert.assertFalse("sweep must defer on " + caseName, job.cleanupTable(viewToken, predicate));
-                        logCapture.drain();
-                    } finally {
-                        logCapture.stop();
-                    }
+                    Assert.assertFalse("sweep must defer on " + caseName, job.cleanupTable(viewToken, predicate));
                     Assert.assertFalse("getWalWriter hook must have fired for " + caseName, shouldInjectAlter.get());
                     Assert.assertEquals(
                             "deferred sweep must stop on the first non-active partition for " + caseName,
@@ -912,13 +902,16 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                             seqTxnBefore + alterCount,
                             hookEngine.getTableSequencerAPI().lastTxn(viewToken)
                     );
-                    logCapture.assertNotLogged("row-expiry partition cleanup failed");
-                    logCapture.assertNotLogged("row-expiry cleanup failed");
-                    logCapture.assertNotLogged(unexpectedDeferralLog);
+                    Assert.assertEquals("cleanup must not fail for " + caseName, failuresBefore, job.getCleanupFailureCount());
                     Assert.assertEquals(
-                            "deferral log must appear exactly once for " + caseName,
-                            1,
-                            logCapture.countOccurrences(expectedDeferralLog)
+                            "only a commit fence rejection may defer " + caseName,
+                            fenceDeferralsBefore + (isFenceDeferral ? 1 : 0),
+                            job.getFenceDeferralCount()
+                    );
+                    Assert.assertEquals(
+                            "only a schema mismatch may defer " + caseName,
+                            schemaChangeDeferralsBefore + (isFenceDeferral ? 0 : 1),
+                            job.getSchemaChangeDeferralCount()
                     );
 
                     // Drain the injected ALTERs, then verify a follow-up sweep compacts both non-active partitions cleanly.
@@ -989,7 +982,6 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
 
             final AtomicInteger getWalWriterCalls = new AtomicInteger();
             final AtomicBoolean isDropInjected = new AtomicBoolean();
-            final LogCapture logCapture = new LogCapture();
             try (
                     CairoEngine hookEngine = new CairoEngine(configuration) {
                         @Override
@@ -1017,23 +1009,17 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                 // d1 count scan = 3 calls, d1 survivor select = expired row (#4), survivor #1 appended (#5),
                 // survivor #2 throws (#6) mid-replacePartition after selectFactory is assigned.
                 TestFaultFunctionFactory.armToFailAfter(5);
-                logCapture.start();
                 try {
                     Assert.assertFalse(job.cleanupTable(viewToken, predicate));
-                    logCapture.drain();
                 } finally {
                     TestFaultFunctionFactory.disarm();
-                    logCapture.stop();
                 }
 
                 Assert.assertEquals("injected fault must fire once on partition 0", 1, TestFaultFunctionFactory.faultsTriggered());
                 Assert.assertTrue("DROP COLUMN must be injected before partition 1 acquires WalWriter", isDropInjected.get());
-                Assert.assertEquals(
-                        "only partition 0 may log a cleanup failure; partition 1 must defer cleanly",
-                        1,
-                        logCapture.countOccurrences("row-expiry partition cleanup failed")
-                );
-                logCapture.assertLogged("deferred expired-rows compaction; table schema changed concurrently");
+                Assert.assertEquals("only partition 0 may fail; partition 1 must defer cleanly", 1, job.getCleanupFailureCount());
+                Assert.assertEquals("partition 1 must defer on the schema mismatch", 1, job.getSchemaChangeDeferralCount());
+                Assert.assertEquals(0, job.getFenceDeferralCount());
 
                 // Drain the injected DROP COLUMN, then compact both non-active partitions cleanly.
                 drainWalAndMatViewQueues(hookEngine);
@@ -1058,8 +1044,6 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                                 7.0\t50\t2024-01-02T01:00:00.000000Z
                                 9.0\t60\t2024-01-03T00:00:00.000000Z
                                 """);
-            } finally {
-                logCapture.stop();
             }
         });
     }
@@ -1111,24 +1095,16 @@ public class MatViewDropColumnExpiryPolicyTest extends AbstractCairoTest {
                     final TableToken viewToken = hookEngine.verifyTableName("mv");
                     final long seqTxnBefore = hookEngine.getTableSequencerAPI().lastTxn(viewToken);
 
-                    final LogCapture logCapture = new LogCapture();
-                    logCapture.start();
-                    try {
-                        Assert.assertFalse("first runNow() must defer on concurrent DROP COLUMN", job.runNow());
-                        logCapture.drain();
-                    } finally {
-                        logCapture.stop();
-                    }
+                    Assert.assertFalse("first runNow() must defer on concurrent DROP COLUMN", job.runNow());
                     Assert.assertFalse("getWalWriter hook must have fired", shouldInjectDrop.get());
                     Assert.assertEquals(
                             "only the injected DROP COLUMN txn may land in the sequencer",
                             seqTxnBefore + 1,
                             hookEngine.getTableSequencerAPI().lastTxn(viewToken)
                     );
-                    logCapture.assertNotLogged("row-expiry partition cleanup failed");
-                    logCapture.assertNotLogged("row-expiry cleanup failed");
-                    logCapture.assertNotLogged("deferred expired-rows compaction; table changed concurrently");
-                    logCapture.assertLogged("deferred expired-rows compaction; table schema changed concurrently");
+                    Assert.assertEquals(0, job.getCleanupFailureCount());
+                    Assert.assertEquals(0, job.getFenceDeferralCount());
+                    Assert.assertEquals(1, job.getSchemaChangeDeferralCount());
 
                     drainWalAndMatViewQueues(hookEngine);
                     assertQuery("SELECT name, numRows FROM table_partitions('mv') ORDER BY name")

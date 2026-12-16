@@ -144,6 +144,25 @@ public class TableWriterSegmentCopyInfo implements QuietCloseable {
         return txns.getAddress();
     }
 
+    /**
+     * Returns the seqTxn of the transaction at {@code txnIndex}, in the order the block's sort enumerates its
+     * rows, as its offset from the block's first.
+     */
+    public int getTxnRelativeSeqTxn(int txnIndex) {
+        return (int) txns.get(txnIndex * 4L + 1);
+    }
+
+    public long getTxnRowCount(int txnIndex) {
+        return txns.get(txnIndex * 4L + 2);
+    }
+
+    /**
+     * Returns the segment row of the first row of the transaction at {@code txnIndex}.
+     */
+    public long getTxnSegmentRowOffset(int txnIndex) {
+        return txns.get(txnIndex * 4L);
+    }
+
     public int getWalId(int segmentIndex) {
         return (int) segments.get(segmentIndex * 4L);
     }

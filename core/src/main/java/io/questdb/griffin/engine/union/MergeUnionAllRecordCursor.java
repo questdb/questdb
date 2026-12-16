@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.union;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
@@ -86,9 +87,10 @@ class MergeUnionAllRecordCursor extends AbstractSetRecordCursor implements NoRan
 
     @Override
     public void close() {
-        Misc.freeObjList(sourceCursors);
+        final Throwable failure = Misc.freeObjListBestEffort(null, sourceCursors);
         circuitBreaker = null;
         clearState();
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override

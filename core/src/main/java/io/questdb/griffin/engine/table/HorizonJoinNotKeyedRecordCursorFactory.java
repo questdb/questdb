@@ -75,6 +75,7 @@ import static io.questdb.griffin.engine.join.AbstractAsOfJoinFastRecordCursor.sc
 public class HorizonJoinNotKeyedRecordCursorFactory extends AbstractRecordCursorFactory {
     private HorizonJoinNotKeyedRecordCursor cursor;
     private ObjList<GroupByFunction> groupByFunctions;
+    private final boolean hasSharedKeyCheck;
     private JoinRecordMetadata horizonJoinMetadata;
     private RecordCursorFactory masterFactory;
     private final long[] offsets;
@@ -100,10 +101,12 @@ public class HorizonJoinNotKeyedRecordCursorFactory extends AbstractRecordCursor
             int masterColumnCount,
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices,
+            @Nullable HorizonJoinSharedKeyCheckTemplate sharedKeyCheckTemplate,
             int @NotNull [] columnSources,
             int @NotNull [] columnIndexes
     ) {
         super(metadata);
+        this.hasSharedKeyCheck = sharedKeyCheckTemplate != null;
         try {
             this.horizonJoinMetadata = horizonJoinMetadata;
             this.masterFactory = masterFactory;
@@ -135,6 +138,7 @@ public class HorizonJoinNotKeyedRecordCursorFactory extends AbstractRecordCursor
                     masterColumnCount,
                     masterSymbolKeyColumnIndices,
                     slaveSymbolKeyColumnIndices,
+                    sharedKeyCheckTemplate,
                     columnSources,
                     columnIndexes,
                     masterTsScale,
@@ -185,6 +189,9 @@ public class HorizonJoinNotKeyedRecordCursorFactory extends AbstractRecordCursor
         sink.child(masterFactory);
         if (slaveFilter != null) {
             sink.attr("slave filter").val(slaveFilter, slaveFactory);
+        }
+        if (hasSharedKeyCheck) {
+            sink.attr("sharedKeyCheck").val(true);
         }
         sink.child(slaveFactory);
     }
@@ -255,6 +262,7 @@ public class HorizonJoinNotKeyedRecordCursorFactory extends AbstractRecordCursor
                 int masterColumnCount,
                 int @Nullable [] masterSymbolKeyColumnIndices,
                 int @Nullable [] slaveSymbolKeyColumnIndices,
+                @Nullable HorizonJoinSharedKeyCheckTemplate sharedKeyCheckTemplate,
                 int[] columnSources,
                 int[] columnIndexes,
                 long masterTsScale,
@@ -299,7 +307,8 @@ public class HorizonJoinNotKeyedRecordCursorFactory extends AbstractRecordCursor
                     configuration.getSqlHorizonJoinBwdScanMinGap(),
                     configuration.getSqlHorizonJoinBwdScanSwitchFactor(),
                     slaveFilter,
-                    asOfJoinKeyTypes
+                    asOfJoinKeyTypes,
+                    sharedKeyCheckTemplate
             );
             this.isOpen = false;
         }
@@ -316,21 +325,18 @@ public class HorizonJoinNotKeyedRecordCursorFactory extends AbstractRecordCursor
         public void close() {
             if (isOpen) {
                 isOpen = false;
-                Throwable cleanupFailure = null;
-                try {
-                    masterCursor = Misc.free(masterCursor);
-                    slaveCursor = Misc.free(slaveCursor);
-                    Misc.clearObjList(groupByFunctions);
-                    Misc.free(groupByAllocator);
-                    if (asOfJoinMap != null) {
-                        asOfJoinMap.close();
-                    }
-                    Misc.free(slaveTimeFrameHelper);
-                    Misc.free(symbolTranslatingRecord);
-                    Misc.free(horizonIterator);
-                } catch (Throwable th) {
-                    cleanupFailure = th;
-                }
+                final RecordCursor master = masterCursor;
+                masterCursor = null;
+                final TimeFrameCursor slave = slaveCursor;
+                slaveCursor = null;
+                Throwable cleanupFailure = Misc.freeBestEffort(null, master);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, slave);
+                cleanupFailure = Misc.clearObjListBestEffort(cleanupFailure, groupByFunctions);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, groupByAllocator);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, asOfJoinMap);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, slaveTimeFrameHelper);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, symbolTranslatingRecord);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, horizonIterator);
                 if (isSlaveFilterInitialized) {
                     isSlaveFilterInitialized = false;
                     cleanupFailure = HorizonJoinSlaveState.cursorClosed(cleanupFailure, slaveFilter);

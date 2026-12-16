@@ -53,6 +53,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.TestOnly;
 
 /**
  * Executes GROUP BY with GROUPING SETS using a single-pass, N-map approach.
@@ -179,6 +180,21 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
         }
     }
 
+    /**
+     * Returns how many grouping sets roll every key up, as the {@code ()} of ROLLUP does. Each of
+     * them yields a row even when the input holds none.
+     */
+    @TestOnly
+    public int getGrandTotalSetCount() {
+        int count = 0;
+        for (int s = 0; s < cursor.setCount; s++) {
+            if (cursor.isGrandTotalSet(s)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     @Override
     public boolean isNonDeterministic() {
         for (int i = 0, n = keyFunctions.size(); i < n; i++) {
@@ -192,6 +208,14 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
             }
         }
         return base.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.areFunctionsStableWithinExecution(keyFunctions)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(groupByFunctions)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(recordFunctions)
+                && base.isStableAcrossRewinds();
     }
 
     @Override
@@ -480,7 +504,7 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
             }
             for (int s = 0; s < setCount; s++) {
                 final Map dataMap = dataMaps.getQuick(s);
-                if (dataMap.size() == 0 && nulledColumnsPerSet.getQuick(s).size() == keyColumnCount) {
+                if (dataMap.size() == 0 && isGrandTotalSet(s)) {
                     final MapKey key = dataMap.withKey();
                     mapSink.copy(nullingRecords.getQuick(s), key);
                     final MapValue value = key.createValue();
@@ -503,6 +527,10 @@ public class GroupingSetsRecordCursorFactory extends AbstractRecordCursorFactory
             if (!isDataMapBuilt) {
                 buildDataMaps();
             }
+        }
+
+        private boolean isGrandTotalSet(int setIndex) {
+            return nulledColumnsPerSet.getQuick(setIndex).size() == keyColumnCount;
         }
 
         private void updateGroupingFunctions(int setIndex) {
