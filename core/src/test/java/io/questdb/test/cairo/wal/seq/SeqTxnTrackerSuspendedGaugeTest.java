@@ -274,6 +274,44 @@ public class SeqTxnTrackerSuspendedGaugeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStickySuspensionKeepsGaugeExact() throws Exception {
+        assertMemoryLeak(() -> {
+            final SeqTxnTracker tracker = new SeqTxnTracker(configuration);
+            final long before = suspendedTables();
+
+            // Initial sticky suspension counts once; repeated update and apply progress do not move it.
+            Assert.assertTrue(tracker.trySetSuspendedSticky(false, ErrorTag.NONE, "first sticky"));
+            Assert.assertEquals(1, suspendedTables() - before);
+            Assert.assertTrue(tracker.trySetSuspendedSticky(false, ErrorTag.NONE, "updated sticky"));
+            Assert.assertEquals(1, suspendedTables() - before);
+            tracker.updateWriterTxns(1, 1);
+            Assert.assertEquals(1, suspendedTables() - before);
+
+            // Transition sticky -> non-sticky setSuspended keeps count at 1.
+            tracker.setSuspended(ErrorTag.DISK_FULL, "apply failure");
+            Assert.assertEquals(1, suspendedTables() - before);
+
+            // Auto-recovery via updateWriterTxns uncounts to 0; sticky re-suspend counts back to 1.
+            tracker.updateWriterTxns(2, 2);
+            Assert.assertEquals(0, suspendedTables() - before);
+            Assert.assertTrue(tracker.trySetSuspendedSticky(false, ErrorTag.NONE, "after auto-recovery"));
+            Assert.assertEquals(1, suspendedTables() - before);
+
+            // setUnsuspended uncounts to 0.
+            tracker.setUnsuspended();
+            Assert.assertEquals(0, suspendedTables() - before);
+
+            // Sticky suspension -> notifyOnDrop uncounts to 0, and post-drop sticky suspend is ignored.
+            Assert.assertTrue(tracker.trySetSuspendedSticky(false, ErrorTag.NONE, "before drop"));
+            Assert.assertEquals(1, suspendedTables() - before);
+            tracker.notifyOnDrop();
+            Assert.assertEquals(0, suspendedTables() - before);
+            Assert.assertFalse(tracker.trySetSuspendedSticky(false, ErrorTag.NONE, "after drop"));
+            Assert.assertEquals(0, suspendedTables() - before);
+        });
+    }
+
+    @Test
     public void testSuspendWalTwiceCountsOnce() throws Exception {
         assertMemoryLeak(() -> {
             createTable();

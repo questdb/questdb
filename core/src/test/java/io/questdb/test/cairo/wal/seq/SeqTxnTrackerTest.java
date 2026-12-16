@@ -383,6 +383,119 @@ public class SeqTxnTrackerTest {
     }
 
     @Test
+    public void testStickySuspensionSurvivesApplyProgressAndPreservesNonStickySuspensions() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // 1. Fresh tracker: sticky suspension fires waiters and survives initTxns, no-op apply,
+            //    writerTxn progress, dirtyWriterTxn progress, and republisher reset to UNINITIALIZED_TXN.
+            final SeqTxnTracker tracker = createSeqTracker();
+            final FiberTarget target = new FiberTarget();
+            final FiberWaitCoordinator coordinator = new FiberWaitCoordinator(target);
+            final long waitToken = coordinator.beginBuild(1);
+            final FiberWalWaitRegistration registration = coordinator.acquireWal(waitToken, 100);
+            assertSame(SourceRegistrationResult.ACCEPTED, tracker.registerWaiter(registration));
+            assertTrue(coordinator.seal(waitToken));
+            assertFalse(coordinator.isFired(waitToken));
+
+            assertTrue(tracker.trySetSuspendedSticky(false, ErrorTag.NONE, "external guard"));
+            assertTrue(coordinator.isFired(waitToken));
+            assertEquals(FiberWaitCoordinator.REASON_WAL, target.reason);
+            assertTrue(tracker.isSuspended());
+            assertTrue(tracker.isStickySuspended());
+            assertFalse(tracker.isHardSuspended());
+            assertEquals("external guard", tracker.getErrorMessage());
+
+            // initTxns + no-op apply (dirtyWriterTxn 0 -> 1)
+            tracker.initTxns(1, 5, false);
+            assertTrue(tracker.isSuspended());
+            assertTrue(tracker.updateWriterTxns(1, 1));
+            assertTrue(tracker.isSuspended());
+            assertTrue(tracker.isStickySuspended());
+
+            // Real progress (writerTxn 1 -> 3, dirtyWriterTxn 1 -> 4)
+            assertTrue(tracker.updateWriterTxns(3, 4));
+            assertTrue(tracker.isSuspended());
+            assertEquals(3, tracker.getWriterTxn());
+            assertEquals("external guard", tracker.getErrorMessage());
+
+            // Republisher reset (-1, -1) followed by re-init and progress
+            assertTrue(tracker.updateWriterTxns(SeqTxnTracker.UNINITIALIZED_TXN, SeqTxnTracker.UNINITIALIZED_TXN));
+            assertTrue(tracker.isSuspended());
+            assertFalse(tracker.updateWriterTxns(5, 5));
+            assertTrue(tracker.isSuspended());
+            assertEquals(5, tracker.getWriterTxn());
+
+            // Updating an existing sticky suspension succeeds without bouncing suspended state
+            assertTrue(tracker.trySetSuspendedSticky(false, ErrorTag.NONE, "external guard updated"));
+            assertTrue(tracker.isSuspended());
+            assertTrue(tracker.isStickySuspended());
+            assertEquals("external guard updated", tracker.getErrorMessage());
+
+            // setUnsuspended clears both suspendedState and stickySuspended
+            tracker.setUnsuspended();
+            assertFalse(tracker.isSuspended());
+            assertFalse(tracker.isStickySuspended());
+            assertEquals("", tracker.getErrorMessage());
+
+            // 2. Auto-recovered non-hard apply failure (ErrorTag != NONE cleared by updateWriterTxns)
+            //    must not block a subsequent sticky suspension on the now-running table.
+            tracker.setSuspended(ErrorTag.DISK_FULL, "transient disk full");
+            assertTrue(tracker.isSuspended());
+            assertFalse(tracker.isStickySuspended());
+            assertFalse(tracker.trySetSuspendedSticky(false, ErrorTag.NONE, "must preserve active error"));
+            assertEquals(ErrorTag.DISK_FULL, tracker.getErrorTag());
+            assertEquals("transient disk full", tracker.getErrorMessage());
+
+            assertFalse(tracker.updateWriterTxns(6, 6));
+            assertFalse(tracker.isSuspended());
+            assertEquals(ErrorTag.NONE, tracker.getErrorTag());
+            assertEquals("", tracker.getErrorMessage());
+
+            assertTrue(tracker.trySetSuspendedSticky(false, ErrorTag.NONE, "sticky after auto-recovery"));
+            assertTrue(tracker.isSuspended());
+            assertTrue(tracker.isStickySuspended());
+            assertEquals("sticky after auto-recovery", tracker.getErrorMessage());
+
+            // 3. Non-sticky setSuspended overrides stickySuspended (e.g. SUSPEND WAL or apply failure)
+            tracker.setSuspended(ErrorTag.DISK_FULL, "disk full");
+            assertTrue(tracker.isSuspended());
+            assertFalse(tracker.isStickySuspended());
+            assertEquals(ErrorTag.DISK_FULL, tracker.getErrorTag());
+            assertEquals("disk full", tracker.getErrorMessage());
+
+            // Sticky suspension preserves existing error-tagged suspension
+            assertFalse(tracker.trySetSuspendedSticky(false, ErrorTag.NONE, "should not overwrite"));
+            assertEquals(ErrorTag.DISK_FULL, tracker.getErrorTag());
+            assertEquals("disk full", tracker.getErrorMessage());
+
+            // 4. Sticky suspension preserves non-sticky ErrorTag.NONE suspension
+            final SeqTxnTracker nonSticky = createSeqTracker();
+            nonSticky.setSuspended(ErrorTag.NONE, "apply failure");
+            assertFalse(nonSticky.trySetSuspendedSticky(false, ErrorTag.NONE, "should not overwrite"));
+            assertEquals("apply failure", nonSticky.getErrorMessage());
+            assertFalse(nonSticky.isStickySuspended());
+
+            // 5. Sticky suspension preserves hardSuspended and externallyHardSuspended
+            final SeqTxnTracker hard = createSeqTracker();
+            hard.setHardSuspended(true);
+            assertFalse(hard.trySetSuspendedSticky(false, ErrorTag.NONE, "should not overwrite"));
+            assertFalse(hard.isSuspended());
+            assertFalse(hard.isStickySuspended());
+
+            final SeqTxnTracker externalHard = createSeqTracker();
+            assertFalse(externalHard.trySetSuspendedSticky(true, ErrorTag.NONE, "should not overwrite"));
+            assertFalse(externalHard.isSuspended());
+            assertFalse(externalHard.isStickySuspended());
+
+            // 6. Sticky suspension does nothing on a dropped tracker
+            final SeqTxnTracker dropped = createSeqTracker();
+            dropped.notifyOnDrop();
+            assertFalse(dropped.trySetSuspendedSticky(false, ErrorTag.NONE, "dropped"));
+            assertFalse(dropped.isSuspended());
+            assertFalse(dropped.isStickySuspended());
+        });
+    }
+
+    @Test
     public void testWaiterFiberFiresImmediatelyIfAlreadyMet() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             SeqTxnTracker tracker = createSeqTracker();

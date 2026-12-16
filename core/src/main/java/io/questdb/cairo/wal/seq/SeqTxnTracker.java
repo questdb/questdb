@@ -184,6 +184,12 @@ public class SeqTxnTracker {
     private volatile long partitionAttachTruncateVersion = Numbers.LONG_NULL;
     @SuppressWarnings("FieldMayBeFinal")
     private volatile long seqTxn = UNINITIALIZED_TXN;
+    // Sticky-suspend flag: set by an external suspension (such as a remote-table guard) that must
+    // not be cleared by updateWriterTxns() when already-committed local WAL transactions finish
+    // applying or a no-op apply initializes writerTxn/dirtyWriterTxn. Unlike hardSuspended, WAL
+    // apply is not blocked from draining committed local transactions, and REBASE WAL does not
+    // treat it as an operator SUSPEND WAL. Cleared by setUnsuspended() or setSuspended().
+    private volatile boolean stickySuspended;
     // Published by TableSequencerImpl under its lock, after the txn log entry and
     // before its own notifyOnCommit(); CheckWalTransactionsJob can advance seqTxn
     // ahead of it. See getStructureVersion().
@@ -427,6 +433,10 @@ public class SeqTxnTracker {
         return writerTxn != UNINITIALIZED_TXN;
     }
 
+    public boolean isStickySuspended() {
+        return stickySuspended;
+    }
+
     public boolean isSuspended() {
         return suspendedState < 0;
     }
@@ -561,7 +571,7 @@ public class SeqTxnTracker {
         deltaCatalogInitTxn = txn;
     }
 
-    public void setHardSuspended(boolean hardSuspended) {
+    public synchronized void setHardSuspended(boolean hardSuspended) {
         this.hardSuspended = hardSuspended;
     }
 
@@ -570,12 +580,13 @@ public class SeqTxnTracker {
     }
 
     public void setSuspended(ErrorTag errorTag, String errorMessage) {
-        this.errorTag = errorTag;
-        this.errorMessage = errorMessage;
-
-        // should be the last one to be set
-        // to make sure error details are available for read when the table is suspended
         synchronized (this) {
+            this.errorTag = errorTag;
+            this.errorMessage = errorMessage;
+            this.stickySuspended = false;
+
+            // should be the last one to be set
+            // to make sure error details are available for read when the table is suspended
             setSuspendedState(-1);
         }
         fireWaiters();
@@ -942,10 +953,40 @@ public class SeqTxnTracker {
         // no error details should be read when table is not suspended
         synchronized (this) {
             setSuspendedState(1);
+            this.stickySuspended = false;
+            this.errorTag = ErrorTag.NONE;
+            this.errorMessage = "";
         }
+    }
 
-        this.errorTag = ErrorTag.NONE;
-        this.errorMessage = "";
+    /**
+     * Suspends the table with a sticky flag so that {@link #updateWriterTxns(long, long)} does
+     * not lift the suspension when already-committed local WAL transactions finish applying or a
+     * no-op apply updates {@code writerTxn}/{@code dirtyWriterTxn}. Only {@link #setUnsuspended()}
+     * (via {@code RESUME WAL} / {@code RESUME REMOTE}) or a subsequent {@link #setSuspended}
+     * clears the sticky flag.
+     * <p>
+     * Preserves any dropped state, hard suspension, error-tagged suspension, or non-sticky
+     * suspension (returning {@code false}) so operator {@code SUSPEND WAL} and apply-failure
+     * diagnostics are never overwritten.
+     */
+    public boolean trySetSuspendedSticky(boolean externallyHardSuspended, ErrorTag errorTag, String errorMessage) {
+        synchronized (this) {
+            if (dropped
+                    || hardSuspended
+                    || externallyHardSuspended
+                    || (suspendedState < 0 && (!stickySuspended || this.errorTag != ErrorTag.NONE))) {
+                return false;
+            }
+            this.errorTag = errorTag;
+            this.errorMessage = errorMessage;
+            this.stickySuspended = true;
+            // should be the last one to be set
+            // to make sure error details are available for read when the table is suspended
+            setSuspendedState(-1);
+        }
+        fireWaiters();
+        return true;
     }
 
     /**
@@ -974,16 +1015,27 @@ public class SeqTxnTracker {
             if (gaugeDelta != 0) {
                 metrics.walMetrics().addWriterTxn(gaugeDelta);
             }
-            // Progress made means table is not suspended, unless an operator suspended it. SUSPEND WAL can
-            // land while an apply that already passed the hard-suspension check runs, and only RESUME WAL
-            // lifts it: TableSequencerAPI.resumeTable clears the hard flag before setUnsuspended().
+            // Progress made means table is not suspended, unless an operator suspended it or a sticky
+            // external suspension is active. SUSPEND WAL or a sticky suspension can land while an apply
+            // is in flight or queued, and only an explicit resume lifts it: TableSequencerAPI.resumeTable
+            // clears the hard flag before setUnsuspended().
             if (writerTxn > prevWriterTxn) {
-                if (!hardSuspended) {
+                if (!hardSuspended && !stickySuspended) {
+                    final boolean wasSuspended = suspendedState < 0;
                     setSuspendedState(1);
+                    if (wasSuspended) {
+                        this.errorTag = ErrorTag.NONE;
+                        this.errorMessage = "";
+                    }
                 }
                 progressMade = true;
-            } else if (dirtyWriterTxn > prevDirtyWriterTxn && !hardSuspended) {
+            } else if (dirtyWriterTxn > prevDirtyWriterTxn && !hardSuspended && !stickySuspended) {
+                final boolean wasSuspended = suspendedState < 0;
                 setSuspendedState(1);
+                if (wasSuspended) {
+                    this.errorTag = ErrorTag.NONE;
+                    this.errorMessage = "";
+                }
             }
         }
         if (progressMade) {
