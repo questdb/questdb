@@ -48,8 +48,8 @@ import org.jetbrains.annotations.Nullable;
 /**
  * The filter a parallel operator applies to its page frames: the filter function and its per-worker clones, see
  * {@link ClonedFunction}, the JIT-compiled filter with the memory and the functions of its bind variables, the
- * columns the filter reads, and the selectivity statistics that decide late materialization, one per worker slot.
- * Owns all of them.
+ * residual filter of a partial compiled filter and its clones, the columns the filter reads, and the selectivity
+ * statistics that decide late materialization, one per worker slot. Owns all of them.
  * <p>
  * Without worker slots, the owner thread, every reducing worker and every work-stealing thread share one statistics
  * instance: a filter that hands out no slots has no per-thread identity to key them on, and {@link SelectivityStats}
@@ -63,6 +63,7 @@ public class AsyncFilter implements QuietCloseable {
     private final @Nullable IntHashSet filterUsedColumnIndexes;
     private final SelectivityStats ownerSelectivityStats = new SelectivityStats();
     private final @Nullable ObjList<SelectivityStats> perWorkerSelectivityStats;
+    private final ClonedFunction residualFilter = new ClonedFunction();
     private boolean isFiltersInitialized;
 
     /**
@@ -77,13 +78,16 @@ public class AsyncFilter implements QuietCloseable {
                 resources.takeFilter(),
                 resources.getFilterUsedColumnIndexes(),
                 resources.takePerWorkerFilters(),
+                resources.takeResidualFilter(),
+                resources.takePerWorkerResidualFilters(),
                 slotCount
         );
     }
 
     /**
      * Takes the given resources, which {@link #close()} frees, and keeps statistics of their own for
-     * {@code slotCount} worker slots. Frees the resources when it throws, and its caller frees none of them: it then
+     * {@code slotCount} worker slots. The residual filter, with its clones, is the filter of the conjuncts a partial
+     * compiled filter leaves out, see {@link CompiledFilter#isPartial}, and is null for any other filter. Frees the resources when it throws, and its caller frees none of them: it then
      * calls {@link #close(Throwable)}, which also frees what a subclass assigned before calling this constructor. The
      * constructor of each subclass follows the same contract.
      */
@@ -94,6 +98,8 @@ public class AsyncFilter implements QuietCloseable {
             @Nullable Function filter,
             @Nullable IntHashSet filterUsedColumnIndexes,
             @Nullable ObjList<Function> perWorkerFilters,
+            @Nullable Function residualFilter,
+            @Nullable ObjList<Function> perWorkerResidualFilters,
             int slotCount
     ) {
         this.compiledFilter = compiledFilter;
@@ -101,6 +107,8 @@ public class AsyncFilter implements QuietCloseable {
         this.bindVarFunctions = bindVarFunctions;
         this.filter.setFunction(filter);
         this.filter.setPerWorkerFunctions(perWorkerFilters);
+        this.residualFilter.setFunction(residualFilter);
+        this.residualFilter.setPerWorkerFunctions(perWorkerResidualFilters);
         this.filterUsedColumnIndexes = filterUsedColumnIndexes;
         ObjList<SelectivityStats> stats = null;
         if (slotCount > 0) {
@@ -124,25 +132,28 @@ public class AsyncFilter implements QuietCloseable {
     }
 
     /**
-     * Frees the compiled filter, the bind variables, the filter and its clones, folding each failure into
-     * {@code cleanupFailure}, which it returns.
+     * Frees the compiled filter, the bind variables, the filter, the residual filter and their clones, folding each
+     * failure into {@code cleanupFailure}, which it returns.
      */
     public Throwable close(@Nullable Throwable cleanupFailure) {
         isFiltersInitialized = false;
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, compiledFilter);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, bindVarMemory);
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, bindVarFunctions);
+        cleanupFailure = residualFilter.close(cleanupFailure);
         return filter.close(cleanupFailure);
     }
 
     /**
-     * Notifies the filter, its clones and the bind variable functions that the cursor has closed and resets the
+     * Notifies the filter, the residual filter, their clones and the bind variable functions that the cursor has
+     * closed and resets the
      * statistics for the next query, folding each failure into {@code cleanupFailure}, which it returns.
      */
     public Throwable cursorClosed(@Nullable Throwable cleanupFailure) {
         if (isFiltersInitialized) {
             isFiltersInitialized = false;
             cleanupFailure = filter.cursorClosed(cleanupFailure);
+            cleanupFailure = residualFilter.cursorClosed(cleanupFailure);
             cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, bindVarFunctions);
         }
         ownerSelectivityStats.clear();
@@ -193,6 +204,14 @@ public class AsyncFilter implements QuietCloseable {
         return filterUsedColumnIndexes;
     }
 
+    /**
+     * The residual filter the worker in {@code slotId} evaluates on the rows a partial compiled filter keeps, see
+     * {@link CompiledFilter#isPartial} and {@link ClonedFunction#get}.
+     */
+    public Function getResidualFilter(int slotId) {
+        return residualFilter.get(slotId);
+    }
+
     public SelectivityStats getSelectivityStats(int slotId) {
         if (slotId == -1 || perWorkerSelectivityStats == null) {
             return ownerSelectivityStats;
@@ -201,13 +220,14 @@ public class AsyncFilter implements QuietCloseable {
     }
 
     /**
-     * Initializes the filter and its clones, see {@link ClonedFunction#init}, and the bind variable functions, whose
-     * values it then copies to the bind variable memory. Releases what the functions built when it throws.
+     * Initializes the filter, the residual filter and their clones, see {@link ClonedFunction#init}, and the bind
+     * variable functions, whose values it then copies to the bind variable memory. Releases what the functions built when it throws.
      */
     public void initFilters(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         isFiltersInitialized = true;
         try {
             filter.init(symbolTableSource, executionContext);
+            residualFilter.init(symbolTableSource, executionContext);
             if (bindVarFunctions != null) {
                 Function.init(bindVarFunctions, symbolTableSource, executionContext, null);
                 AsyncFilterUtils.prepareBindVarMemory(executionContext, symbolTableSource, bindVarFunctions, bindVarMemory);
@@ -235,20 +255,21 @@ public class AsyncFilter implements QuietCloseable {
     }
 
     /**
-     * Rewinds the filter and its clones. A cursor that dispatches its page frames again after its own {@code toTop()}
+     * Rewinds the filter, the residual filter and their clones. A cursor that dispatches its page frames again after its own {@code toTop()}
      * calls this; one that re-reads what its first pass built does not.
      */
     public void toTop() {
         filter.toTop();
+        residualFilter.toTop();
     }
 
     /**
      * Leaves in {@code filteredRows} the rows of the frame in {@code frameMemory} that pass the filter, and returns
      * their number: the compiled filter, which reads the column addresses of the frame from {@code dataAddresses} and
      * {@code auxAddresses}, filters a frame it applies to, see {@link #isCompiledFilterApplicable}, and the filter
-     * function of {@code slotId} reads every other frame through {@code record}, and the rows a partial compiled filter
-     * keeps, see {@link CompiledFilter#isPartial}. Updates the selectivity statistics
-     * of {@code slotId} for a Parquet frame. The address lists are read only for a frame the compiled filter filters.
+     * function of {@code slotId} reads every other frame through {@code record}, as its residual filter reads the rows
+     * a partial compiled filter keeps, see {@link CompiledFilter#isPartial}. Updates the selectivity statistics of
+     * {@code slotId} for a Parquet frame. The address lists are read only for a frame the compiled filter filters.
      */
     protected long filterFrame(
             int slotId,
@@ -274,7 +295,7 @@ public class AsyncFilter implements QuietCloseable {
                     frameRowCount
             );
             if (compiledFilter.isPartial()) {
-                AsyncFilterUtils.applyResidualFilter(filter.get(slotId), filteredRows, record);
+                AsyncFilterUtils.applyResidualFilter(residualFilter.get(slotId), filteredRows, record);
             }
         } else {
             AsyncFilterUtils.applyFilter(filter.get(slotId), filteredRows, record, frameRowCount);

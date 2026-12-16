@@ -137,6 +137,8 @@ public class AsyncFilterAtomTest extends AbstractCairoTest {
                 filter,
                 filterColumns,
                 perWorkerFilters,
+                null,
+                null,
                 columnTypes,
                 false
         );

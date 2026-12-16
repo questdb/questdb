@@ -46,7 +46,8 @@ import java.io.Closeable;
  * filter node, a parallel operator or a HORIZON JOIN over its slave: the filter function over the factory under the
  * node, with the pattern and residual a symbol pattern filter builds its per-worker clones from, and, once
  * {@link FilterFactoryGenerator#prepareParallel} ran, the column set it reads, its per-worker clones and its compiled
- * JIT filter with the bind variables it reads; a parallel HORIZON JOIN sets only the clones. It owns every resource
+ * JIT filter with the bind variables it reads, and, for a partial JIT filter, the residual filter of the conjuncts the
+ * JIT left out and its clones; a parallel HORIZON JOIN sets only the clones. It owns every resource
  * it holds until the consumer's constructor adopts them as one value, see {@link #adopt()}; {@link #close()} frees
  * what it still holds.
  */
@@ -62,11 +63,16 @@ final class PreparedFilter implements Closeable {
     private FunctionExpression pattern;
     private BoundExpression patternResidual;
     private BoundExpression predicate;
+    private Function residual;
+    private BoundExpression residualPredicate;
+    private ObjList<Function> residualWorkers;
     private ObjList<Function> workers;
 
     @Override
     public void close() {
         Throwable failure = Misc.freeObjListBestEffort(null, workers);
+        failure = Misc.freeObjListBestEffort(failure, residualWorkers);
+        failure = Misc.freeBestEffort(failure, residual);
         failure = Misc.freeBestEffort(failure, compiledFilter);
         failure = Misc.freeBestEffort(failure, compiledCountOnlyFilter);
         failure = Misc.freeBestEffort(failure, bindVarMemory);
@@ -82,21 +88,27 @@ final class PreparedFilter implements Closeable {
      */
     AsyncFilterResources adopt() {
         final AsyncFilterResources resources = new AsyncFilterResources(compiledFilter, compiledCountOnlyFilter, bindVarMemory,
-                bindVarFunctions, filter, columns, workers);
+                bindVarFunctions, filter, columns, workers, residual, residualWorkers);
         forget();
         return resources;
     }
 
     /**
-     * Frees the JIT filters and the bind variables they read, best effort, and returns the failure to free them.
+     * Frees the JIT filters, the bind variables they read and the residual filter of a partial one, best effort, and
+     * returns the failure to free them.
      */
     Throwable freeJit() {
-        Throwable failure = Misc.freeBestEffort(null, compiledFilter);
+        Throwable failure = Misc.freeObjListBestEffort(null, residualWorkers);
+        failure = Misc.freeBestEffort(failure, residual);
+        failure = Misc.freeBestEffort(failure, compiledFilter);
         failure = Misc.freeBestEffort(failure, compiledCountOnlyFilter);
         failure = Misc.freeObjListBestEffort(failure, bindVarFunctions);
         compiledFilter = null;
         compiledCountOnlyFilter = null;
         bindVarFunctions = null;
+        residual = null;
+        residualPredicate = null;
+        residualWorkers = null;
         return failure;
     }
 
@@ -130,6 +142,14 @@ final class PreparedFilter implements Closeable {
 
     BoundExpression getPredicate() {
         return predicate;
+    }
+
+    Function getResidual() {
+        return residual;
+    }
+
+    BoundExpression getResidualPredicate() {
+        return residualPredicate;
     }
 
     boolean isJitAllowed() {
@@ -176,6 +196,19 @@ final class PreparedFilter implements Closeable {
         this.bindVarFunctions = bindVarFunctions;
     }
 
+    /**
+     * Takes the residual filter of a partial JIT filter, see {@link CompiledFilter#isPartial}: the filter of the
+     * conjuncts of {@code residualPredicate}, which the holder owns from here on.
+     */
+    void setResidual(BoundExpression residualPredicate, Function residual) {
+        this.residualPredicate = residualPredicate;
+        this.residual = residual;
+    }
+
+    void setResidualWorkers(ObjList<Function> residualWorkers) {
+        this.residualWorkers = residualWorkers;
+    }
+
     void setWorkers(ObjList<Function> workers) {
         this.workers = workers;
     }
@@ -192,6 +225,9 @@ final class PreparedFilter implements Closeable {
         pattern = null;
         patternResidual = null;
         predicate = null;
+        residual = null;
+        residualPredicate = null;
+        residualWorkers = null;
         workers = null;
     }
 }

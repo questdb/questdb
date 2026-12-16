@@ -71,6 +71,7 @@ import io.questdb.jit.CompiledFilter;
 import io.questdb.jit.CompiledFilterIRSerializer;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.BoolList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -84,11 +85,15 @@ import org.jetbrains.annotations.Nullable;
 final class FilterFactoryGenerator implements Mutable {
     private static final Log LOG = LogFactory.getLog(FilterFactoryGenerator.class);
     private final CairoConfiguration configuration;
+    // Retains the conjuncts isJitConjunct() declined, in the order it tried them, see tryCompilePartialJit().
+    private final BoundExpressionRewriter.ConjunctTest declinedJitConjuncts = this::isDeclinedJitConjunct;
     private final BoundExpressionRewriter expressionRewriter;
     private final FunctionInstantiator functionInstantiator;
     private final boolean isJitDebugEnabled;
     // The bind variables the JIT serializes for a conjunct isJitConjunct() tries, which it frees.
     private final ObjList<Function> jitConjunctBindVars = new ObjList<>();
+    // Whether the JIT accepted each conjunct isJitConjunct() tried, in the order it tried them.
+    private final BoolList jitConjunctVerdicts = new BoolList();
     private final BoundExpressionRewriter.ConjunctTest jitConjuncts = this::isJitConjunct;
     private final MemoryCARW jitIRMem;
     private final CompiledFilterIRSerializer jitIRSerializer;
@@ -97,6 +102,8 @@ final class FilterFactoryGenerator implements Mutable {
     private boolean isJitNullChecksEnabled = true;
     // The context, input and metadata of the filter whose conjuncts isJitConjunct() tries, see tryCompilePartialJit().
     private SqlExecutionContext jitConjunctContext;
+    // The verdict of jitConjunctVerdicts that isDeclinedJitConjunct() reads next.
+    private int jitConjunctCursor;
     private OutputSchema jitConjunctInput;
     private RecordMetadata jitConjunctMetadata;
 
@@ -184,6 +191,19 @@ final class FilterFactoryGenerator implements Mutable {
      * interval bound of the scan, fails only when the cursor opens, and a filter compiled under one bind value holds
      * under another. Throws the JIT's decline, leaving what it compiled in the prepared filter.
      */
+    /**
+     * Gives the prepared filter the per-worker clones of the residual filter of its partial JIT filter, when it has
+     * one, see {@link PreparedFilter#setResidual}.
+     */
+    private void cloneResidual(PreparedFilter target, OutputSchema input, RecordMetadata metadata, SqlExecutionContext executionContext)
+            throws SqlException {
+        final Function residual = target.getResidual();
+        if (residual != null) {
+            target.setResidualWorkers(ParallelWorkers.cloneFunction(functionInstantiator, target.getResidualPredicate(), input,
+                    metadata, residual, ParallelWorkers.count(executionContext), executionContext));
+        }
+    }
+
     private void compileJit(GenerationFrame frame, PreparedFilter target, boolean isCountOnlyCompiled, BoundExpression predicate,
                             OutputSchema input, RecordMetadata metadata, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<Function> bindVarFunctions = frame.functions;
@@ -328,16 +348,26 @@ final class FilterFactoryGenerator implements Mutable {
     }
 
     /**
-     * Whether the JIT serializes the conjunct over the input of the filter {@link #tryCompilePartialJit} splits.
-     * Frees the bind variables the serialization took.
+     * Whether {@link #isJitConjunct} declined the conjunct, which is the next one it tried: the conjuncts come in the
+     * order {@link BoundExpressionRewriter#retainConjuncts} tests them, the same for the same predicate.
+     */
+    private boolean isDeclinedJitConjunct(BoundExpression conjunct) {
+        return !jitConjunctVerdicts.get(jitConjunctCursor++);
+    }
+
+    /**
+     * Whether the JIT serializes the conjunct over the input of the filter {@link #tryCompilePartialJit} splits, which
+     * it records in {@link #jitConjunctVerdicts}. Frees the bind variables the serialization took.
      */
     private boolean isJitConjunct(BoundExpression conjunct) {
         Throwable failure = null;
         try {
             jitIRSerializer.of(jitIRMem, jitConjunctContext, jitConjunctMetadata, jitConjunctInput, jitConjunctBindVars);
             jitIRSerializer.serialize(conjunct, false, false, isJitNullChecksEnabled);
+            jitConjunctVerdicts.add(true);
             return true;
         } catch (SqlException | LimitOverflowException decline) {
+            jitConjunctVerdicts.add(false);
             return false;
         } catch (Throwable th) {
             failure = th;
@@ -387,9 +417,9 @@ final class FilterFactoryGenerator implements Mutable {
      * Compiles the predicate, which operator planning records as eligible for the JIT, into the prepared filter's JIT
      * filters, see {@link #compileJit}, and returns whether the JIT accepted it. When the JIT declines the predicate,
      * and {@code isPartialAllowed}, compiles the conjuncts of the predicate the JIT accepts each on its own instead,
-     * see {@link CompiledFilter#isPartial}, with no count-only filter: the consumer then evaluates the Java filter of
-     * the whole predicate on the rows the compiled filter keeps, so that one conjunct the JIT cannot compile does not
-     * cost the JIT of the rest of the filter, which a planner that pushed fewer conjuncts into the scan would keep.
+     * see {@link CompiledFilter#isPartial}, with no count-only filter: the consumer then evaluates the residual filter
+     * of the other conjuncts on the rows the compiled filter keeps, so that one conjunct the JIT cannot compile does
+     * not cost the JIT of the rest of the filter, which a planner that pushed fewer conjuncts into the scan would keep.
      * On a final decline frees what it compiled and logs the decline at debug level, after which the caller falls back
      * to the Java filter, which EXPLAIN shows; a failure to free it fails with the decline.
      */
@@ -414,24 +444,29 @@ final class FilterFactoryGenerator implements Mutable {
 
     /**
      * Compiles the conjuncts of the predicate, an AND, that the JIT accepts each on its own, when there are some and
-     * not all, and marks the compiled filter partial, see {@link CompiledFilter#markPartial}. Returns whether it
+     * not all, marks the compiled filter partial, see {@link CompiledFilter#markPartial}, and gives the prepared
+     * filter the residual filter of the other conjuncts, see {@link PreparedFilter#setResidual}. Returns whether it
      * compiled them; frees what it compiled when the JIT declines them together.
      */
     private boolean tryCompilePartialJit(GenerationFrame frame, PreparedFilter target, BoundExpression predicate, OutputSchema input,
                                          RecordMetadata metadata, SqlExecutionContext executionContext) throws SqlException {
         final BoundExpression jitPredicate;
+        final BoundExpression residualPredicate;
         jitConjunctContext = executionContext;
         jitConjunctInput = input;
         jitConjunctMetadata = metadata;
         try {
             jitPredicate = expressionRewriter.retainConjuncts(predicate, jitConjuncts);
+            if (jitPredicate == null || jitPredicate == predicate) {
+                return false;
+            }
+            jitConjunctCursor = 0;
+            residualPredicate = expressionRewriter.retainConjuncts(predicate, declinedJitConjuncts);
         } finally {
             jitConjunctContext = null;
             jitConjunctInput = null;
             jitConjunctMetadata = null;
-        }
-        if (jitPredicate == null || jitPredicate == predicate) {
-            return false;
+            jitConjunctVerdicts.clear();
         }
         try {
             compileJit(frame, target, false, jitPredicate, input, metadata, executionContext);
@@ -440,6 +475,7 @@ final class FilterFactoryGenerator implements Mutable {
             return false;
         }
         target.getCompiledFilter().markPartial();
+        target.setResidual(residualPredicate, functionInstantiator.instantiate(residualPredicate, input, metadata, executionContext));
         return true;
     }
 
@@ -791,6 +827,7 @@ final class FilterFactoryGenerator implements Mutable {
                 ParallelWorkers.count(executionContext), executionContext)
                 : instantiatePatternWorkers(frame, pattern, target.getPatternResidual(), input, leaf.getMetadata(),
                 target.getFilter(), executionContext));
+        cloneResidual(target, input, leaf.getMetadata(), executionContext);
     }
 
     void setEnableJitNullChecks(boolean value) {
@@ -837,6 +874,7 @@ final class FilterFactoryGenerator implements Mutable {
             }
             jit.setWorkers(ParallelWorkers.cloneFunction(functionInstantiator, predicate, input, base.getMetadata(), filter,
                     ParallelWorkers.count(executionContext), executionContext));
+            cloneResidual(jit, input, base.getMetadata(), executionContext);
             resources = jit.adopt();
         } catch (Throwable th) {
             primary = th;

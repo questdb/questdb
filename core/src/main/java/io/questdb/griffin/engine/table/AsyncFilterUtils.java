@@ -95,7 +95,7 @@ public class AsyncFilterUtils {
 
     /**
      * Keeps in {@code rows}, in their order, the rows of the frame {@code record} reads that {@code filter} passes as
-     * well: the rows a partial compiled filter kept, see {@link CompiledFilter#isPartial}.
+     * well: the residual filter, over the rows a partial compiled filter kept, see {@link CompiledFilter#isPartial}.
      */
     public static void applyResidualFilter(
             @NotNull Function filter,

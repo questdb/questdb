@@ -47,6 +47,8 @@ public class AsyncFilterResources implements QuietCloseable {
     private @Nullable CompiledFilter compiledFilter;
     private @Nullable Function filter;
     private @Nullable ObjList<Function> perWorkerFilters;
+    private @Nullable ObjList<Function> perWorkerResidualFilters;
+    private @Nullable Function residualFilter;
 
     /**
      * No filter.
@@ -64,6 +66,25 @@ public class AsyncFilterResources implements QuietCloseable {
             @Nullable IntHashSet filterUsedColumnIndexes,
             @Nullable ObjList<Function> perWorkerFilters
     ) {
+        this(compiledFilter, compiledCountOnlyFilter, bindVarMemory, bindVarFunctions, filter, filterUsedColumnIndexes,
+                perWorkerFilters, null, null);
+    }
+
+    /**
+     * Takes the given resources, the residual filter of a partial compiled filter and its per-worker clones included,
+     * see {@link CompiledFilter#isPartial}.
+     */
+    public AsyncFilterResources(
+            @Nullable CompiledFilter compiledFilter,
+            @Nullable CompiledCountOnlyFilter compiledCountOnlyFilter,
+            @Nullable MemoryCARW bindVarMemory,
+            @Nullable ObjList<Function> bindVarFunctions,
+            @Nullable Function filter,
+            @Nullable IntHashSet filterUsedColumnIndexes,
+            @Nullable ObjList<Function> perWorkerFilters,
+            @Nullable Function residualFilter,
+            @Nullable ObjList<Function> perWorkerResidualFilters
+    ) {
         this.compiledFilter = compiledFilter;
         this.compiledCountOnlyFilter = compiledCountOnlyFilter;
         this.bindVarMemory = bindVarMemory;
@@ -71,6 +92,8 @@ public class AsyncFilterResources implements QuietCloseable {
         this.filter = filter;
         this.filterUsedColumnIndexes = filterUsedColumnIndexes;
         this.perWorkerFilters = perWorkerFilters;
+        this.residualFilter = residualFilter;
+        this.perWorkerResidualFilters = perWorkerResidualFilters;
     }
 
     /**
@@ -84,7 +107,9 @@ public class AsyncFilterResources implements QuietCloseable {
                 source.takeBindVarFunctions(),
                 source.takeFilter(),
                 source.getFilterUsedColumnIndexes(),
-                source.takePerWorkerFilters()
+                source.takePerWorkerFilters(),
+                source.takeResidualFilter(),
+                source.takePerWorkerResidualFilters()
         );
     }
 
@@ -141,6 +166,18 @@ public class AsyncFilterResources implements QuietCloseable {
         return value;
     }
 
+    public @Nullable ObjList<Function> takePerWorkerResidualFilters() {
+        final ObjList<Function> value = perWorkerResidualFilters;
+        perWorkerResidualFilters = null;
+        return value;
+    }
+
+    public @Nullable Function takeResidualFilter() {
+        final Function value = residualFilter;
+        residualFilter = null;
+        return value;
+    }
+
     /**
      * Frees what nothing took, best effort, folding each failure into {@code failure}, which it returns.
      */
@@ -157,6 +194,10 @@ public class AsyncFilterResources implements QuietCloseable {
         filter = null;
         failure = Misc.freeObjListBestEffort(failure, perWorkerFilters);
         perWorkerFilters = null;
+        failure = Misc.freeBestEffort(failure, residualFilter);
+        residualFilter = null;
+        failure = Misc.freeObjListBestEffort(failure, perWorkerResidualFilters);
+        perWorkerResidualFilters = null;
         return failure;
     }
 }
