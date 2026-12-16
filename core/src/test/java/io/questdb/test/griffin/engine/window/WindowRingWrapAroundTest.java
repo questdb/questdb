@@ -151,6 +151,81 @@ public class WindowRingWrapAroundTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMinimumInitialRangeBufferSize() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, 1);
+            Assert.assertEquals(1, configuration.getSqlWindowInitialRangeBufferSize());
+            final ObjList<Row> rows = createTestTable();
+
+            for (String spec : FRAME_SPECS) {
+                if (!spec.contains("PARTITION BY k") || !spec.contains("RANGE")) {
+                    continue;
+                }
+                final String sql = "SELECT " +
+                        "avg(d) OVER (" + spec + "), " +
+                        "max(d) OVER (" + spec + "), " +
+                        "min(d) OVER (" + spec + "), " +
+                        "first_value(d) OVER (" + spec + "), " +
+                        "first_value(d) IGNORE NULLS OVER (" + spec + "), " +
+                        "last_value(d) OVER (" + spec + "), " +
+                        "last_value(d) IGNORE NULLS OVER (" + spec + "), " +
+                        "nth_value(d, 2) OVER (" + spec + "), " +
+                        "count(d) OVER (" + spec + "), " +
+                        "stddev_samp(d) OVER (" + spec + "), " +
+                        "covar_samp(d, d2) OVER (" + spec + "), " +
+                        "max(l) OVER (" + spec + "), " +
+                        "min(l) OVER (" + spec + "), " +
+                        "first_value(l) OVER (" + spec + "), " +
+                        "first_value(l) IGNORE NULLS OVER (" + spec + "), " +
+                        "last_value(l) OVER (" + spec + "), " +
+                        "last_value(l) IGNORE NULLS OVER (" + spec + "), " +
+                        "nth_value(l, 2) OVER (" + spec + "), " +
+                        "max(dt) OVER (" + spec + "), " +
+                        "min(dt) OVER (" + spec + "), " +
+                        "first_value(dt) OVER (" + spec + "), " +
+                        "first_value(dt) IGNORE NULLS OVER (" + spec + "), " +
+                        "last_value(dt) OVER (" + spec + "), " +
+                        "last_value(dt) IGNORE NULLS OVER (" + spec + "), " +
+                        "nth_value(dt, 2) OVER (" + spec + ") " +
+                        "FROM tab";
+                verifyNumericQuery(sql, rows, spec);
+                verifyKSumQuery("SELECT ksum(d) OVER (" + spec + ") FROM tab", rows, spec);
+
+                final String decSql = "SELECT " +
+                        "sum(dec64) OVER (" + spec + "), " +
+                        "avg(dec64) OVER (" + spec + "), " +
+                        "avg(dec64, 3) OVER (" + spec + "), " +
+                        "max(dec64) OVER (" + spec + "), " +
+                        "min(dec64) OVER (" + spec + "), " +
+                        "first_value(dec64) OVER (" + spec + "), " +
+                        "first_value(dec64) IGNORE NULLS OVER (" + spec + "), " +
+                        "last_value(dec64) OVER (" + spec + "), " +
+                        "last_value(dec64) IGNORE NULLS OVER (" + spec + "), " +
+                        "nth_value(dec64, 2) OVER (" + spec + ") " +
+                        "FROM tab";
+                verifyDecimalQuery(decSql, rows, spec, 2);
+            }
+
+            // CumeDistOverPartitionFunction also sizes per-partition slices from initialRangeBufferSize;
+            // two tied rows followed by a higher key force capacity=1 to expand and then flush non-1.0 values.
+            assertQuery(
+                    "SELECT k, ts, cume_dist() OVER (PARTITION BY k ORDER BY d), " +
+                            "cume_dist() OVER (PARTITION BY k ORDER BY grp) AS peer_cd " +
+                            "FROM (SELECT k, ts, d, CASE WHEN ts <= 4_000_000 THEN 1 ELSE 2 END AS grp FROM tab WHERE ts <= 6_000_000) " +
+                            "ORDER BY k, ts"
+            ).expectSize().noLeakCheck().returns("""
+                    k\tts\tcume_dist\tpeer_cd
+                    0\t1970-01-01T00:00:01.000000Z\t1.0\t0.6666666666666666
+                    0\t1970-01-01T00:00:03.000000Z\t0.6666666666666666\t0.6666666666666666
+                    0\t1970-01-01T00:00:05.000000Z\t0.3333333333333333\t1.0
+                    1\t1970-01-01T00:00:02.000000Z\t1.0\t0.6666666666666666
+                    1\t1970-01-01T00:00:04.000000Z\t0.6666666666666666\t0.6666666666666666
+                    1\t1970-01-01T00:00:06.000000Z\t0.3333333333333333\t1.0
+                    """);
+        });
+    }
+
+    @Test
     public void testNumericWindowRingWrapAround() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, 3);

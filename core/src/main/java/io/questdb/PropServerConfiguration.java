@@ -2292,6 +2292,14 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.cairoSqlLegacyOperatorPrecedence = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LEGACY_OPERATOR_PRECEDENCE, false);
             this.cairoSqlLegacyUnionColumnPropagation = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION, false);
             this.sqlWindowInitialRangeBufferSize = getInt(properties, env, PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, 32);
+            // Partitioned range-frame rings and cume_dist slices require capacity >= 1;
+            // a capacity below 1 breaks ring indexing and lets partitions alias offset 0.
+            if (this.sqlWindowInitialRangeBufferSize < 1) {
+                throw ServerConfigurationException.forInvalidKey(
+                        PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE.getPropertyPath(),
+                        this.sqlWindowInitialRangeBufferSize + ", expected 1 or more"
+                );
+            }
             this.sqlTxnScoreboardEntryCount = Numbers.ceilPow2(getInt(properties, env, PropertyKey.CAIRO_O3_TXN_SCOREBOARD_ENTRY_COUNT, 16384));
             this.sqlTimerShardCount = Math.max(1, getInt(properties, env, PropertyKey.CAIRO_TIMER_SHARDS,
                     Math.min(4, Math.max(1, cpuAvailable / 4))));
