@@ -92,10 +92,20 @@ final class FilterPushdown implements OptimiserPass {
     private final AggregateInputOrder aggregateInputOrder;
     private final BranchPrecisionRewrite branchPrecision;
     private final IntIntHashMap columnMap;
+    // the root of each equivalence class of key columns to the index of its fact in equivalentFacts
+    private final IntIntHashMap classFacts = new IntIntHashMap();
     private final ConjunctSplit conjunctSplit = new ConjunctSplit();
     private final OptimiserContext context;
+    // the key columns that hold a fact or take a derived filter, see planEquivalentFilters()
+    private final IntIntHashMap equivalentColumns = new IntIntHashMap();
+    private final ObjList<BoundExpression> equivalentFacts = new ObjList<>();
+    private final ObjList<BoundExpression> equivalentTargetFacts = new ObjList<>();
+    private final IntList equivalentTargetIds = new IntList();
+    private final ObjList<JoinInput> equivalentTargets = new ObjList<>();
     private final ObjectPool<FilterPlan> filters;
     private final IntList joinConjunctTargets;
+    // the union-find parents of the key columns of a join, see keyClassRoot()
+    private final IntIntHashMap keyClasses = new IntIntHashMap();
     private final ConjunctTest keyConjuncts;
     private final NullRowEvaluator nullRowEvaluator;
     private final ObjList<BoundExpression> tmpExpressions;
@@ -123,6 +133,9 @@ final class FilterPushdown implements OptimiserPass {
     private final PlanRewriter inputFilterPushdown = this::pushDownFilters0;
     private final PlanRewriter joinFilters = this::pushJoinFilters;
     private int singleColumnId;
+    private JoinPlan substitutedJoin;
+    private int substitutedPosition;
+    private final ConjunctTest unsubstitutedJoinConjuncts = conjunct -> !pushKeySubstitutedConjunct(conjunct);
     private final ExpressionVisitor singleColumnReads = expression -> {
         if (expression instanceof ColumnExpression column) {
             if (singleColumnId >= 0 && singleColumnId != column.getColumnId()) {
@@ -258,6 +271,14 @@ final class FilterPushdown implements OptimiserPass {
         latestKeyLimit = null;
         latestKeySort = null;
         pushedSetOperation = null;
+        substitutedJoin = null;
+        classFacts.clear();
+        equivalentColumns.clear();
+        equivalentFacts.clear();
+        equivalentTargetFacts.clear();
+        equivalentTargetIds.clear();
+        equivalentTargets.clear();
+        keyClasses.clear();
         transitiveJoinStepCount = 0;
         unqualifiedStep = null;
         walkedJoin = null;
@@ -785,36 +806,212 @@ final class FilterPushdown implements OptimiserPass {
         if (PlanToFactoryRules.isMasterNullKeyChecked(slave) && !isNullRejectingFact(predicate, factIndex)) {
             return;
         }
-        final int index = target.getOutput().getColumnIndexById(slaveId);
-        if (index < 0) {
-            return;
-        }
-        final int slaveType = target.getOutput().getColumnType(index);
-        if (!isTransitiveFilterTypeSafe((FunctionExpression) predicate, column, column.getDataType(), slaveType)) {
-            return;
-        }
-        columnMap.clear();
-        columnMap.put(masterId, slaveId);
-        FunctionExpression derived = (FunctionExpression) context.getRewriter().copyRemappedColumns(predicate, columnMap);
-        if (((FunctionExpression) predicate).argumentAt(1) == column) {
-            derived = context.getRewriter().commuteEquality(derived);
-        }
-        final BoundExpression slaveFilter = slaveType == column.getDataType() ? derived : context.bindCall(derived.getName(),
-                derived.getPosition(), context.column(slaveId, slaveType, column.getPosition()), derived.argumentAt(1),
-                target.getOutput());
-        if (pushSourceJoinFilter(slave, slaveFilter) && slave.isSubquery()) {
+        final BoundExpression slaveFilter = transitiveFilter((FunctionExpression) predicate, column, slaveId, target);
+        if (slaveFilter != null && pushSourceJoinFilter(slave, slaveFilter) && slave.isSubquery()) {
             slave.getKeys().getQuick(keyIndex).unqualifySlaveName();
         }
+    }
+
+    /**
+     * Filters the inputs that {@link #planEquivalentFilters} chose by the facts it chose for them, from position
+     * {@code base} of its lists, which it truncates back to {@code base}: a push may plan the derivations of a join
+     * under the input past the end of the lists.
+     */
+    private void deriveEquivalentFilters(int base) throws SqlException {
+        for (int i = base; i < equivalentTargets.size(); i++) {
+            final JoinInput target = equivalentTargets.getQuick(i);
+            final FunctionExpression fact = (FunctionExpression) equivalentTargetFacts.getQuick(i);
+            final BoundExpression filter = transitiveFilter(fact, transitiveFilterColumn(fact), equivalentTargetIds.getQuick(i), target.getInput());
+            if (filter != null && pushSourceJoinFilter(target, filter) && target.isSubquery()) {
+                unqualifyFilteredKeys(target, filter);
+            }
+        }
+        equivalentTargets.setPos(base);
+        equivalentTargetFacts.setPos(base);
+        equivalentTargetIds.setPos(base);
+    }
+
+    /**
+     * Derives the filters of the facts on the pushed predicate, a filter over a join of INNER and CROSS steps alone,
+     * over the columns of their equivalence classes, see {@link #planEquivalentFilters}.
+     */
+    private void deriveEquivalentPushedFilters(JoinPlan join, BoundExpression predicate) throws SqlException {
+        if (LogicalPlans.hasBarrierInput(join)) {
+            return;
+        }
+        final int factBase = equivalentFacts.size();
+        collectPushedFacts(join, predicate);
+        final int targetBase = equivalentTargets.size();
+        planEquivalentFilters(join, factBase);
+        equivalentFacts.setPos(factBase);
+        deriveEquivalentFilters(targetBase);
+    }
+
+    private void collectPushedFacts(JoinPlan join, BoundExpression predicate) {
+        if (predicate instanceof FunctionExpression call && call.getArgumentCount() == 2) {
+            if (call.isAnd()) {
+                collectPushedFacts(join, call.argumentAt(0));
+                collectPushedFacts(join, call.argumentAt(1));
+            } else if (isTransitiveFact(call) && joinSourceOrdinal(call, join) >= 0) {
+                equivalentFacts.add(call);
+            }
+        }
+    }
+
+    /**
+     * The root of the equivalence class of the key column, see {@link #planEquivalentFilters}.
+     */
+    private int keyClassRoot(int columnId) {
+        while (true) {
+            final int parent = keyClasses.get(columnId);
+            if (parent == columnId) {
+                return columnId;
+            }
+            final int grandParent = keyClasses.get(parent);
+            keyClasses.put(columnId, grandParent);
+            columnId = grandParent;
+        }
+    }
+
+    private void joinKeyClasses(int columnIdA, int columnIdB) {
+        if (keyClasses.keyIndex(columnIdA) > -1) {
+            keyClasses.put(columnIdA, columnIdA);
+        }
+        if (keyClasses.keyIndex(columnIdB) > -1) {
+            keyClasses.put(columnIdB, columnIdB);
+        }
+        final int rootA = keyClassRoot(columnIdA);
+        final int rootB = keyClassRoot(columnIdB);
+        if (rootA != rootB) {
+            keyClasses.put(rootA, rootB);
+        }
+    }
+
+    /**
+     * Plans the filters that the facts from position {@code factBase} of {@link #equivalentFacts} derive over a join of
+     * INNER and CROSS steps alone, where every row holds every fact and the equality of every key: the keys whose
+     * columns match as {@code =} pairs them, see {@link LogicalPlans#isKeyEqualityType}, join their columns into
+     * equivalence classes, and each key column of a class with a fact that holds no fact of its own, and takes none
+     * from the master column of its key, see {@link #deriveTransitiveFilters}, takes the first fact of its class, on
+     * either side of a key and through any chain of keys. Reads each step twice.
+     */
+    private void planEquivalentFilters(JoinPlan join, int factBase) {
+        final int factCount = equivalentFacts.size();
+        if (factCount == factBase) {
+            return;
+        }
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final OutputSchema output = join.getOutput();
+        keyClasses.clear();
+        equivalentColumns.clear();
+        classFacts.clear();
+        for (int f = factBase; f < factCount; f++) {
+            equivalentColumns.put(factColumnId(equivalentFacts.getQuick(f)), f);
+        }
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            transitiveJoinStepCount++;
+            final ObjList<JoinKey> keys = ordered.getQuick(i).getKeys();
+            for (int k = 0, count = keys.size(); k < count; k++) {
+                final JoinKey key = keys.getQuick(k);
+                final int masterId = key.getMasterColumnId();
+                final int slaveId = key.getSlaveColumnId();
+                // the slave column takes the fact on its master column directly
+                if (equivalentColumns.get(masterId) >= factBase && equivalentColumns.keyIndex(slaveId) > -1) {
+                    equivalentColumns.put(slaveId, Integer.MIN_VALUE);
+                }
+                if (LogicalPlans.isKeyEqualityType(output.getColumnType(output.getColumnIndexById(masterId)),
+                        output.getColumnType(output.getColumnIndexById(slaveId)))) {
+                    joinKeyClasses(masterId, slaveId);
+                }
+            }
+        }
+        for (int f = factBase; f < factCount; f++) {
+            final int columnId = factColumnId(equivalentFacts.getQuick(f));
+            if (keyClasses.keyIndex(columnId) < 0) {
+                final int root = keyClassRoot(columnId);
+                if (classFacts.keyIndex(root) > -1) {
+                    classFacts.put(root, f);
+                }
+            }
+        }
+        if (classFacts.size() == 0) {
+            return;
+        }
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            transitiveJoinStepCount++;
+            final JoinInput step = ordered.getQuick(i);
+            final ObjList<JoinKey> keys = step.getKeys();
+            for (int k = 0, count = keys.size(); k < count; k++) {
+                final JoinKey key = keys.getQuick(k);
+                planEquivalentFilter(join, key.getMasterColumnId(), null);
+                planEquivalentFilter(join, key.getSlaveColumnId(), step);
+            }
+        }
+    }
+
+    /**
+     * Plans the filter of the column, which {@code step} joins, or an input before the step when null, see
+     * {@link #planEquivalentFilters}.
+     */
+    private void planEquivalentFilter(JoinPlan join, int columnId, @Nullable JoinInput step) {
+        if (equivalentColumns.keyIndex(columnId) < 0 || keyClasses.keyIndex(columnId) > -1) {
+            return;
+        }
+        final int fact = classFacts.get(keyClassRoot(columnId));
+        equivalentColumns.put(columnId, Integer.MIN_VALUE);
+        if (fact < 0) {
+            return;
+        }
+        equivalentTargets.add(step != null ? step : join.getInputs().getQuick(LogicalPlans.joinColumnSource(join, columnId)));
+        equivalentTargetFacts.add(equivalentFacts.getQuick(fact));
+        equivalentTargetIds.add(columnId);
+    }
+
+    /**
+     * The copy of {@code predicate}, a transitive fact on {@code column}, over the column {@code targetId} of
+     * {@code target}, which the join keys equal to it; null when {@code target} has no such column or the copy would
+     * not hold, see {@link #isTransitiveFilterTypeSafe}.
+     */
+    private BoundExpression transitiveFilter(FunctionExpression predicate, ColumnExpression column, int targetId, LogicalPlan target) throws SqlException {
+        if (target == null) {
+            return null;
+        }
+        final int index = target.getOutput().getColumnIndexById(targetId);
+        if (index < 0) {
+            return null;
+        }
+        final int targetType = target.getOutput().getColumnType(index);
+        if (!isTransitiveFilterTypeSafe(predicate, column, column.getDataType(), targetType)) {
+            return null;
+        }
+        columnMap.clear();
+        columnMap.put(column.getColumnId(), targetId);
+        FunctionExpression derived = (FunctionExpression) context.getRewriter().copyRemappedColumns(predicate, columnMap);
+        if (predicate.argumentAt(1) == column) {
+            derived = context.getRewriter().commuteEquality(derived);
+        }
+        return targetType == column.getDataType() ? derived : context.bindCall(derived.getName(),
+                derived.getPosition(), context.column(targetId, targetType, column.getPosition()), derived.argumentAt(1),
+                target.getOutput());
     }
 
     private void deriveTransitiveFilters(JoinPlan join, BoundExpression pushedPredicate) throws SqlException {
         final boolean isInnerRegion = !LogicalPlans.hasBarrierInput(join);
         final boolean isMasterNulled = !isInnerRegion && pushedPredicate == null && LogicalPlans.lastMasterNullingStep(join) >= 0;
+        final int targetBase = equivalentTargets.size();
         if (pushedPredicate == null) {
             collectTransitiveFacts(join, isInnerRegion);
+            if (isInnerRegion) {
+                final int factBase = equivalentFacts.size();
+                for (int f = 0, n = transitiveFacts.size(); f < n; f++) {
+                    equivalentFacts.add(transitiveFacts.getQuick(f));
+                }
+                planEquivalentFilters(join, factBase);
+                equivalentFacts.setPos(factBase);
+            }
         }
         final ObjList<JoinInput> ordered = join.getOrderedInputs();
-        // Only original facts are consulted; a derived slave filter cannot pin another key.
+        // Only original facts are consulted here; planEquivalentFilters() carries them across key classes.
         for (int i = firstDerivedFilterStep(ordered), n = ordered.size(); i < n; i++) {
             final JoinInput slave = ordered.getQuick(i);
             transitiveJoinStepCount++;
@@ -843,6 +1040,7 @@ final class FilterPushdown implements OptimiserPass {
                 }
             }
         }
+        deriveEquivalentFilters(targetBase);
     }
 
     private void deriveTransitiveFiltersFromPushedPredicate(JoinPlan join, BoundExpression predicate, boolean isMasterNulled) throws SqlException {
@@ -1487,8 +1685,10 @@ final class FilterPushdown implements OptimiserPass {
             pushStepFilters(join);
         }
         final int lastInput = join.getOrderedInputs().size() - 1;
-        final BoundExpression residual = keySteps(join, pushSingleSourceJoinFilter(join, filter.getPredicate(), lastInput, hasUnstableStepFilter(join)), lastInput);
+        final BoundExpression residual = pushKeySubstitutedConjuncts(join, keySteps(join,
+                pushSingleSourceJoinFilter(join, filter.getPredicate(), lastInput, hasUnstableStepFilter(join)), lastInput), lastInput);
         deriveTransitiveFiltersFromPushedPredicate(join, filter.getPredicate(), LogicalPlans.lastMasterNullingStep(join) >= 0);
+        deriveEquivalentPushedFilters(join, filter.getPredicate());
         return spliceResidual(result, parent, filter, join, hoistEarlierJoinConjuncts(join, residual, lastInput + 1));
     }
 
@@ -1716,6 +1916,112 @@ final class FilterPushdown implements OptimiserPass {
                 keyStepsOnKeys(join, i);
             }
         }
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            final JoinInput step = ordered.getQuick(i);
+            step.setPostJoinFilter(pushKeySubstitutedConjuncts(join, step.getPostJoinFilter(), i));
+            if (!step.getJoinType().isBarrier()) {
+                step.setOnResidual(pushKeySubstitutedConjuncts(join, step.getOnResidual(), i));
+            }
+        }
+    }
+
+    /**
+     * Moves the conjunct, which the step at {@link #substitutedPosition} of {@link #substitutedJoin} filters with, into
+     * the input of the INNER step at the last position it reads, when it reads only that input once each master column
+     * of a key of the step reads as the key's slave column: every row the step joins holds the same value in both, as
+     * their keys match the values {@code =} pairs, see {@link LogicalPlans#isKeyMatchType}, and the columns share one
+     * type. The conjunct must be stable, independent of row order and unable to fail on a column value, as the input
+     * evaluates it on rows the join drops, and no step up to its position may NULL-extend the input, see
+     * {@link LogicalPlans#canPushJoinFilter}. Returns whether the conjunct moved.
+     */
+    private boolean pushKeySubstitutedConjunct(BoundExpression conjunct) throws SqlException {
+        if (isUnstable(conjunct) || !LogicalPlans.isOrderIndependent(conjunct) || NullRowEvaluator.mayFailOnColumnValue(conjunct)) {
+            return false;
+        }
+        final JoinPlan join = substitutedJoin;
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        final int position = latestJoinPosition(conjunct, join);
+        if (position < 1 || position > substitutedPosition) {
+            return false;
+        }
+        final JoinInput step = ordered.getQuick(position);
+        final ObjList<JoinKey> keys = step.getKeys();
+        if (step.getJoinType() != JoinKind.INNER || keys.size() == 0
+                || !LogicalPlans.canPushJoinFilter(ordered, position, substitutedPosition)) {
+            return false;
+        }
+        final OutputSchema output = join.getOutput();
+        columnMap.clear();
+        for (int k = 0, n = keys.size(); k < n; k++) {
+            final JoinKey key = keys.getQuick(k);
+            final int masterType = output.getColumnType(output.getColumnIndexById(key.getMasterColumnId()));
+            if (masterType == output.getColumnType(output.getColumnIndexById(key.getSlaveColumnId()))
+                    && LogicalPlans.isKeyMatchType(masterType, masterType)) {
+                columnMap.put(key.getMasterColumnId(), key.getSlaveColumnId());
+            }
+        }
+        if (columnMap.size() == 0 || isKeyComparison(conjunct) || !readsOnlyKeyedInput(conjunct, step.getSourceOutput())) {
+            return false;
+        }
+        final BoundExpression substituted = context.getRewriter().copyRemappedColumns(conjunct, columnMap);
+        if (pushSourceJoinFilter(step, substituted) && step.isSubquery()) {
+            unqualifyFilteredKeys(step, substituted);
+        }
+        return true;
+    }
+
+    /**
+     * Moves each conjunct of the predicate, which the step at {@code position} filters with, that reads one input once
+     * master key columns read as slave key columns, see {@link #pushKeySubstitutedConjunct}, and returns those that stay.
+     */
+    private BoundExpression pushKeySubstitutedConjuncts(JoinPlan join, BoundExpression predicate, int position) throws SqlException {
+        if (predicate == null) {
+            return null;
+        }
+        substitutedJoin = join;
+        substitutedPosition = position;
+        try {
+            return context.getRewriter().retainConjuncts(predicate, unsubstitutedJoinConjuncts);
+        } finally {
+            substitutedJoin = null;
+        }
+    }
+
+    /**
+     * Whether the conjunct compares two columns that {@link #columnMap} pairs, a key's own equality.
+     */
+    private boolean isKeyComparison(BoundExpression conjunct) {
+        if (conjunct instanceof FunctionExpression call && call.getArgumentCount() == 2
+                && call.argumentAt(0) instanceof ColumnExpression left && call.argumentAt(1) instanceof ColumnExpression right) {
+            return columnMap.get(left.getColumnId()) == right.getColumnId() || columnMap.get(right.getColumnId()) == left.getColumnId();
+        }
+        return false;
+    }
+
+    /**
+     * Whether every column the expression reads is a column of {@code input} or a master key column that
+     * {@link #columnMap} maps to one, and it reads no sub-query; maps each column of {@code input} it reads to itself.
+     */
+    private boolean readsOnlyKeyedInput(BoundExpression expression, OutputSchema input) {
+        if (expression instanceof ColumnExpression column) {
+            final int columnId = column.getColumnId();
+            if (columnMap.keyIndex(columnId) < 0) {
+                return true;
+            }
+            if (input.getColumnIndexById(columnId) < 0) {
+                return false;
+            }
+            columnMap.put(columnId, columnId);
+            return true;
+        }
+        if (expression instanceof FunctionExpression call) {
+            for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+                if (!readsOnlyKeyedInput(call.argumentAt(i), input)) {
+                    return false;
+                }
+            }
+        }
+        return !(expression instanceof CursorExpression);
     }
 
     /**
