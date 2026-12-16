@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
+import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -42,9 +43,11 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.eq.EqSymTimestampFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.FilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.union.UnionSymbolCastRecordCursorFactory;
+import io.questdb.jit.JitUtil;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -639,14 +642,27 @@ public class EqSymTimestampFunctionFactoryTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             sqlExecutionContext.setParallelFilterEnabled(isParallel);
             execute("CREATE TABLE x (id INT, stamp VARCHAR)");
-            for (boolean isNano : new boolean[]{false, true}) {
-                execute("TRUNCATE TABLE x");
-                execute("INSERT INTO x VALUES (1, '1'), (2, '2'), (3, null), (4, '1')");
-                final String timestamp = isNano ? "TIMESTAMP_NS" : "TIMESTAMP";
-                assertQuery("SELECT * FROM x WHERE stamp::SYMBOL = 1::" + timestamp + " AND id < 4")
-                        .withBaseFactoryClass(isParallel ? AsyncFilteredRecordCursorFactory.class : FilteredRecordCursorFactory.class)
-                        .mutateWith("UPDATE x SET stamp = CASE WHEN id = 1 THEN '2'::VARCHAR WHEN id = 2 THEN '1'::VARCHAR ELSE stamp END")
-                        .returns("id\tstamp\n1\t1\n", "id\tstamp\n2\t1\n");
+            final int oldMode = sqlExecutionContext.getJitMode();
+            try {
+                for (boolean isNano : new boolean[]{false, true}) {
+                    // In parallel, the JIT compiles id < 4 and leaves the cast to the residual filter of each worker,
+                    // which must reopen its symbol cache as the full Java filter does.
+                    for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                        sqlExecutionContext.setJitMode(mode);
+                        execute("TRUNCATE TABLE x");
+                        execute("INSERT INTO x VALUES (1, '1'), (2, '2'), (3, null), (4, '1')");
+                        final String timestamp = isNano ? "TIMESTAMP_NS" : "TIMESTAMP";
+                        final Class<?> factoryClass = !isParallel ? FilteredRecordCursorFactory.class
+                                : mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported() ? AsyncJitFilteredRecordCursorFactory.class
+                                : AsyncFilteredRecordCursorFactory.class;
+                        assertQuery("SELECT * FROM x WHERE stamp::SYMBOL = 1::" + timestamp + " AND id < 4")
+                                .withBaseFactoryClass(factoryClass)
+                                .mutateWith("UPDATE x SET stamp = CASE WHEN id = 1 THEN '2'::VARCHAR WHEN id = 2 THEN '1'::VARCHAR ELSE stamp END")
+                                .returns("id\tstamp\n1\t1\n", "id\tstamp\n2\t1\n");
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(oldMode);
             }
         });
     }

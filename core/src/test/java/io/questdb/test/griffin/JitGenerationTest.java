@@ -139,23 +139,25 @@ public class JitGenerationTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testThreadUnsafeJavaFallbackKeepsNativeChildrenAndLimitSemantics() throws Exception {
+    public void testThreadUnsafeConjunctKeepsLimitSemanticsInJavaAndPartialJit() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE jf_rows(id INT,label STRING)");
             execute("INSERT INTO jf_rows VALUES(1,'A'),(2,'B'),(3,'A'),(4,'A'),(5,null)");
             final int oldMode = sqlExecutionContext.getJitMode();
             final boolean wasParallel = sqlExecutionContext.isParallelFilterEnabled();
-            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             sqlExecutionContext.setParallelFilterEnabled(true);
             try {
-                for (int path = 0; path < 2; path++) {
+                // The JIT compiles id IN (1,3,4) and leaves the thread-unsafe lower(label)=$1 to the per-worker
+                // residual filter; with the JIT off, the per-worker Java filter evaluates both conjuncts.
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
                     RecordCursorFactory retained = null;
                     try {
                         bindVariableService.setStr(0, "a");
                         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                             retained = compiler.compile("SELECT id FROM jf_rows WHERE lower(label)=$1 AND id IN (1,3,4) LIMIT -2",
                                     sqlExecutionContext).getRecordCursorFactory();
-                            Assert.assertFalse(retained.usesCompiledFilter());
+                            Assert.assertEquals(mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported(), retained.usesCompiledFilter());
                         }
                         assertRowsOnly(retained, "id\n3\n4\n");
                         bindVariableService.setStr(0, "b");

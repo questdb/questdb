@@ -186,12 +186,6 @@ final class FilterFactoryGenerator implements Mutable {
     }
 
     /**
-     * Compiles a filter of the rows of the factory of {@code metadata}, and its count-only variant when
-     * {@code isCountOnlyCompiled}. Reads no bind variable value and opens no cursor, so a runtime constant, such as an
-     * interval bound of the scan, fails only when the cursor opens, and a filter compiled under one bind value holds
-     * under another. Throws the JIT's decline, leaving what it compiled in the prepared filter.
-     */
-    /**
      * Gives the prepared filter the per-worker clones of the residual filter of its partial JIT filter, when it has
      * one, see {@link PreparedFilter#setResidual}.
      */
@@ -204,6 +198,12 @@ final class FilterFactoryGenerator implements Mutable {
         }
     }
 
+    /**
+     * Compiles a filter of the rows of the factory of {@code metadata}, and its count-only variant when
+     * {@code isCountOnlyCompiled}. Reads no bind variable value and opens no cursor, so a runtime constant, such as an
+     * interval bound of the scan, fails only when the cursor opens, and a filter compiled under one bind value holds
+     * under another. Throws the JIT's decline, leaving what it compiled in the prepared filter.
+     */
     private void compileJit(GenerationFrame frame, PreparedFilter target, boolean isCountOnlyCompiled, BoundExpression predicate,
                             OutputSchema input, RecordMetadata metadata, SqlExecutionContext executionContext) throws SqlException {
         final ObjList<Function> bindVarFunctions = frame.functions;
