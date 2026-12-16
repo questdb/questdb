@@ -92,6 +92,12 @@ public interface SqlCompiler extends QuietCloseable, Mutable {
      * principal on what it reads, so this checks that the principal may read the columns it reads from the tables
      * the SELECT reads itself. Call it as {@link #collectOtherReadDependencies} is called, on a compiler of its own,
      * with what the compile that optimised the SELECT recorded.
+     * <p>
+     * This also generates the plan with the predicates, and throws what generating it throws. The fold drops from
+     * the plan of the view's own SELECT the predicates an {@code x IN ALL} decides, such as the other side of
+     * {@code p OR client IN @clients}, which nothing compiles there, and a read that sets a list for the variable
+     * compiles them. So the view is refused where the same view with a list default is refused, rather than
+     * created with a filter that fails every such read.
      *
      * @param viewSql          the SELECT of the view
      * @param executionContext the context to compile the SELECT in, whose principal records the view

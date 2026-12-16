@@ -79,10 +79,10 @@ public class ExpressionNode implements Mutable, Sinkable {
      * {@code IN} turn that {@code IN} off.
      * <p>
      * Like {@link #VALUE_LIST}, this is a parse-time marker, not a value.
-     * {@link io.questdb.griffin.SqlParser#spliceValueLists} rewrites an {@code IN} that holds it
-     * among its list members into {@code x IN ALL}, which holds for every {@code x}, NULL
-     * included, see {@link io.questdb.griffin.SqlKeywords#IN_ALL_FUNC_NAME}, and reports the
-     * marker anywhere else. It has no children.
+     * {@link io.questdb.griffin.SqlParser#spliceValueLists} rewrites an {@code IN} whose whole list
+     * it is into {@code x IN ALL}, which holds for every {@code x}, NULL included, see
+     * {@link io.questdb.griffin.SqlKeywords#IN_ALL_FUNC_NAME}, and reports the marker anywhere
+     * else, beside other members of a list included. It has no children.
      */
     public static final int ALL_VALUES = VALUE_LIST + 1;
     public static final ExpressionNodeFactory FACTORY = new ExpressionNodeFactory();

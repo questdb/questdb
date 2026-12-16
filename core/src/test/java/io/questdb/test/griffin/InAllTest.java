@@ -34,6 +34,7 @@ import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
 import org.junit.Test;
 
 import static io.questdb.test.griffin.QueryVariablesSqlTest.withVariables;
@@ -41,8 +42,9 @@ import static io.questdb.test.griffin.QueryVariablesSqlTest.withVariables;
 /**
  * {@code x IN ALL}, the IN over the list of every value: it holds for every {@code x}, NULL
  * included. The optimiser folds it out of WHERE clauses and JOIN conditions, and everywhere else
- * it evaluates to TRUE. A variable can hold the list too, {@code DECLARE @x := ALL}, which is what
- * lets a view take ALL for a parameter it otherwise reads a list from.
+ * it evaluates to TRUE. ALL is the whole list, {@code x IN ALL} or {@code x IN (ALL)}, never a
+ * member of one. A variable can hold the list too, {@code DECLARE @x := ALL}, which is what lets a
+ * view take ALL for a parameter it otherwise reads a list from.
  * <p>
  * The expectation of a folded filter is the query written without the predicate: it has to plan
  * and return rows exactly as that query does, which both checks the result and that the optimiser
@@ -100,9 +102,6 @@ public class InAllTest extends AbstractCairoTest {
             assertQuery("DECLARE @x := ALL SELECT * FROM t WHERE s IN @x").noLeakCheck().expectSize().timestamp("ts").returns(all);
             assertQuery("DECLARE @x := all SELECT * FROM t WHERE s IN (@x)").noLeakCheck().expectSize().timestamp("ts").returns(all);
             assertQuery("DECLARE @x := /* every value */ All SELECT * FROM t WHERE x IN @x").noLeakCheck().expectSize().timestamp("ts").returns(all);
-            // ALL among other members is still every value.
-            assertQuery("DECLARE @x := ALL SELECT * FROM t WHERE x IN (@x, 7)").noLeakCheck().expectSize().timestamp("ts").returns(all);
-            assertQuery("DECLARE @x := ALL SELECT * FROM t WHERE x IN (7, @x, 8)").noLeakCheck().expectSize().timestamp("ts").returns(all);
             // One variable may stand for another.
             assertQuery("DECLARE @x := ALL, @y := @x SELECT * FROM t WHERE s IN @y").noLeakCheck().expectSize().timestamp("ts").returns(all);
             assertQuery("DECLARE @x := ALL SELECT * FROM t WHERE s NOT IN @x").noLeakCheck().expectSize().timestamp("ts").returns("s\tx\tts\n");
@@ -127,7 +126,7 @@ public class InAllTest extends AbstractCairoTest {
                             """);
             // The filter goes, so the plan is that of the query without it.
             assertFoldsTo("SELECT * FROM t", "DECLARE @x := ALL SELECT * FROM t WHERE s IN @x");
-            assertFoldsTo("SELECT * FROM t WHERE x > 1", "DECLARE @x := ALL SELECT * FROM t WHERE x > 1 AND s IN (@x, 'a')");
+            assertFoldsTo("SELECT * FROM t WHERE x > 1", "DECLARE @x := ALL SELECT * FROM t WHERE x > 1 AND s IN (@x)");
             assertFoldsTo("SELECT * FROM t WHERE false", "DECLARE @x := ALL SELECT * FROM t WHERE s NOT IN @x");
             // A DECLARE of a sub-query reads its own ALL.
             assertFoldsTo(
@@ -183,6 +182,22 @@ public class InAllTest extends AbstractCairoTest {
             assertQuery("DECLARE @x := ALL, @y := (@x, 'a') SELECT * FROM t WHERE s IN @y")
                     .noLeakCheck()
                     .fails(14, "ALL can only be used on the right-hand side of IN");
+            // ALL is the whole list of an IN, never one member of a list, as it is written out
+            final String notWholeList = "ALL must be the whole list of IN, as in x IN ALL or x IN (ALL)";
+            assertQuery("DECLARE @x := ALL SELECT * FROM t WHERE x IN (@x, 7)").noLeakCheck().fails(14, notWholeList);
+            assertQuery("DECLARE @x := ALL SELECT * FROM t WHERE x IN (7, @x, 8)").noLeakCheck().fails(14, notWholeList);
+            assertQuery("DECLARE @x := ALL SELECT * FROM t WHERE x NOT IN (7, @x)").noLeakCheck().fails(14, notWholeList);
+            assertQuery("DECLARE @x := ALL SELECT * FROM t WHERE s IN (@x, @x)").noLeakCheck().fails(14, notWholeList);
+            assertQuery("DECLARE @l := ('a', 'b'), @x := ALL SELECT * FROM t WHERE s IN (@l, @x)").noLeakCheck().fails(32, notWholeList);
+            assertQuery("DECLARE @x := ALL, @f := (x IN (@x, 7)) SELECT * FROM t WHERE @f").noLeakCheck().fails(14, notWholeList);
+            assertQuery("SELECT * FROM t WHERE s IN ('a', ALL)").noLeakCheck().fails(33, notWholeList);
+            assertQuery("CREATE VIEW v AS (DECLARE OVERRIDABLE @x := ALL SELECT * FROM t WHERE x IN (@x, 7))")
+                    .noLeakCheck()
+                    .fails(44, notWholeList);
+            // and a reader's ALL in place of a view's list, reported in the reader's DECLARE
+            execute("CREATE VIEW v_mixed AS (DECLARE OVERRIDABLE @x := (1, 2) SELECT * FROM t WHERE x IN (@x, 7))");
+            drainWalAndViewQueues();
+            assertQuery("DECLARE @x := ALL SELECT * FROM v_mixed").noLeakCheck().fails(14, notWholeList);
             // ALL is a declaration's whole value or no part of it
             assertQuery("DECLARE @x := (ALL) SELECT * FROM t WHERE s IN @x").noLeakCheck().fails(15, "missing operator");
             assertQuery("DECLARE @x := (ALL, 'a') SELECT * FROM t WHERE s IN @x").noLeakCheck().fails(15, "missing operator");
@@ -204,6 +219,9 @@ public class InAllTest extends AbstractCairoTest {
             // IN ALL is TRUE and NOT IN ALL is FALSE: an AND keeps its other side, an OR around
             // TRUE is TRUE, and NOT turns one constant into the other.
             assertFoldsTo("SELECT * FROM t", "SELECT * FROM t WHERE s IN ALL");
+            // ALL alone in brackets is the same list
+            assertFoldsTo("SELECT * FROM t", "SELECT * FROM t WHERE s IN (ALL)");
+            assertFoldsTo("SELECT * FROM t WHERE false", "SELECT * FROM t WHERE x > 1 AND s NOT IN (ALL)");
             assertFoldsTo("SELECT * FROM t", "SELECT * FROM t WHERE x IN ALL AND s IN ALL");
             assertFoldsTo("SELECT * FROM t WHERE x > 1", "SELECT * FROM t WHERE x > 1 AND s IN ALL");
             assertFoldsTo("SELECT * FROM t WHERE x > 1", "SELECT * FROM t WHERE s IN ALL AND x > 1");
@@ -788,6 +806,44 @@ public class InAllTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testViewAllDefaultIsCheckedAsAListDefault() throws Exception {
+        assertMemoryLeak(() -> {
+            createT();
+            // ALL makes `p OR x IN @x` TRUE, and the plan of the view's own SELECT folds p out, but a read that
+            // sets a list for @x compiles p. So the view statements compile p, and refuse a view whose p does not
+            // compile, as they refuse the view with a list default.
+            assertQuery("CREATE VIEW v AS (DECLARE OVERRIDABLE @x := ALL SELECT * FROM t WHERE s IN ('a', s) OR x IN @x)")
+                    .noLeakCheck()
+                    .fails(81, "constant expected");
+            assertQuery("CREATE VIEW v AS (DECLARE OVERRIDABLE @x := (1, 2) SELECT * FROM t WHERE s IN ('a', s) OR x IN @x)")
+                    .noLeakCheck()
+                    .fails(84, "constant expected");
+            // NOT IN ALL makes an AND FALSE
+            assertQuery("CREATE VIEW v AS (DECLARE OVERRIDABLE @x := ALL SELECT * FROM t WHERE s IN ('a', s) AND x NOT IN @x)")
+                    .noLeakCheck()
+                    .fails(81, "constant expected");
+            // and the tested value is compiled as well
+            assertQuery("CREATE VIEW v AS (DECLARE OVERRIDABLE @x := ALL SELECT * FROM t WHERE nosuch_fn(x) IN @x)")
+                    .noLeakCheck()
+                    .fails(70, "unknown function name: nosuch_fn(INT)");
+            Assert.assertNull(engine.getTableTokenIfExists("v"));
+
+            // ALTER VIEW and CREATE OR REPLACE VIEW refuse it as well, and the view keeps the definition it has
+            execute("CREATE VIEW v AS (DECLARE OVERRIDABLE @x := ALL SELECT * FROM t WHERE x > 1 OR s IN @x)");
+            drainWalAndViewQueues();
+            assertQuery("ALTER VIEW v AS DECLARE OVERRIDABLE @x := ALL SELECT * FROM t WHERE s IN ('a', s) OR x IN @x")
+                    .noLeakCheck()
+                    .fails(79, "constant expected");
+            assertQuery("CREATE OR REPLACE VIEW v AS DECLARE OVERRIDABLE @x := ALL SELECT * FROM t WHERE s IN ('a', s) OR x IN @x")
+                    .noLeakCheck()
+                    .fails(91, "constant expected");
+            drainWalAndViewQueues();
+            assertSqlCursors("SELECT * FROM t", "SELECT * FROM v");
+            assertSqlCursors("SELECT * FROM t WHERE x > 1 OR s IN ('b')", "DECLARE @x := ('b',) SELECT * FROM v");
+        });
+    }
+
+    @Test
     public void testViewParameterDefaultsToAll() throws Exception {
         assertMemoryLeak(() -> {
             execute(ORDERS_DDL);
@@ -954,7 +1010,11 @@ public class InAllTest extends AbstractCairoTest {
                 reference.put(predicate);
             }
             case 1 -> {
-                actual.put(rnd.nextBoolean() ? "s IN ALL" : "x + 1 IN ALL");
+                actual.put(switch (rnd.nextInt(3)) {
+                    case 0 -> "s IN ALL";
+                    case 1 -> "s IN (ALL)";
+                    default -> "x + 1 IN ALL";
+                });
                 reference.put("true");
             }
             case 2 -> {
@@ -962,7 +1022,7 @@ public class InAllTest extends AbstractCairoTest {
                 reference.put("false");
             }
             case 3 -> {
-                actual.put(rnd.nextBoolean() ? "s IN @all" : "x IN (@all, 7)");
+                actual.put(rnd.nextBoolean() ? "s IN @all" : "x IN (@all)");
                 reference.put("true");
             }
             case 4 -> {

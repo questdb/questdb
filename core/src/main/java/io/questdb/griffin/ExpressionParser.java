@@ -1623,6 +1623,30 @@ public class ExpressionParser {
                             }
                         } else if (SqlKeywords.isAllKeyword(tok)) {
                             ExpressionNode operator = opStack.peek();
+                            if (operator != null && operator.type == ExpressionNode.CONTROL && Chars.equals(operator.token, '(')
+                                    && opStack.size() > 1 && opStack.peek(1).type == ExpressionNode.SET_OPERATION
+                                    && SqlKeywords.isInKeyword(opStack.peek(1).token)) {
+                                // `x IN (ALL)` is `x IN ALL`. ALL is the whole list, so it stands alone in
+                                // the brackets: it is no member of a list, as in `x IN ('a', ALL)`, and no
+                                // operand, as in `x IN (ALL + 1)`.
+                                if (prevBranch != BRANCH_LEFT_PARENTHESIS) {
+                                    throw SqlException.$(lastPos, "ALL must be the whole list of IN, as in x IN ALL or x IN (ALL)");
+                                }
+                                final CharSequence nextTok = SqlUtil.fetchNext(lexer);
+                                if (nextTok == null) {
+                                    throw SqlException.$(operator.position, "unbalanced (");
+                                }
+                                if (!Chars.equals(nextTok, ')')) {
+                                    throw SqlException.$(lastPos, "ALL must be the whole list of IN, as in x IN ALL or x IN (ALL)");
+                                }
+                                // The brackets hold no operand. They close as at a ')' that ends one,
+                                // and leave the IN on top of the stack, with ALL for its list.
+                                opStack.pop();
+                                scopeStack.pop();
+                                argStackDepth = argStackDepthStack.pop();
+                                paramCount = paramCountStack.pop();
+                                operator = opStack.peek();
+                            }
                             if (operator != null && operator.type == ExpressionNode.SET_OPERATION && SqlKeywords.isInKeyword(operator.token)) {
                                 // `x IN ALL` holds for every x. ALL is the whole right operand of
                                 // the IN on top of the stack, whose left operand is already out, so
@@ -1641,12 +1665,6 @@ public class ExpressionParser {
                                 // a complete operand, as a function call is at its ')'
                                 thisBranch = BRANCH_RIGHT_PARENTHESIS;
                                 continue;
-                            }
-                            if (operator != null && operator.type == ExpressionNode.CONTROL && Chars.equals(operator.token, '(')
-                                    && opStack.size() > 1 && opStack.peek(1).type == ExpressionNode.SET_OPERATION
-                                    && SqlKeywords.isInKeyword(opStack.peek(1).token)) {
-                                // `x IN (ALL)` or `x IN ('a', ALL)`: ALL is the whole list, not a member of one
-                                throw SqlException.$(lastPos, "ALL is only allowed directly after IN, as in x IN ALL");
                             }
                             if (operator == null || operator.type != ExpressionNode.OPERATION) {
                                 throw SqlException.$(lastPos, "missing operator");

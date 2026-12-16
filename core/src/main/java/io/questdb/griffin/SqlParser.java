@@ -10705,11 +10705,12 @@ public class SqlParser {
      * argument is the value being tested rather than a list member, so it is carried across
      * untouched.
      * <p>
-     * A member that is {@link ExpressionNode#ALL_VALUES} makes the list every value, whatever the
-     * other members are, so the node becomes {@code x IN ALL}, the call the expression parser
-     * writes for that SQL, and drops the other members.
+     * An {@link ExpressionNode#ALL_VALUES} has to be the whole list, as in {@code x IN @all} or
+     * {@code x IN (@all)}: the node becomes {@code x IN ALL}, the call the expression parser writes
+     * for that SQL. Beside other members, it fails, as ALL beside other values in a list the SQL
+     * writes out does.
      */
-    private void spliceIn(ExpressionNode node) {
+    private void spliceIn(ExpressionNode node) throws SqlException {
         final int n = node.paramCount;
         if (n < 2) {
             return;
@@ -10717,13 +10718,20 @@ public class SqlParser {
         boolean hasValueList = false;
         for (int i = 0; i < n - 1; i++) {
             final ExpressionNode arg = n == 2 ? (i == 0 ? node.rhs : node.lhs) : node.args.getQuick(i);
-            assert arg != null : "the expression parser gives IN no null argument";
+            if (arg == null) {
+                // A window function nested in the list of an IN in a window clause leaves the IN an
+                // argument short, see ExpressionParser.parseWindowExpr(). The check that refuses a
+                // window function there reports the statement.
+                continue;
+            }
             if (arg.type == ExpressionNode.ALL_VALUES) {
-                final ExpressionNode tested = n == 2 ? node.lhs : node.args.getQuick(n - 1);
+                if (n > 2) {
+                    throw SqlException.$(arg.position, "ALL must be the whole list of IN, as in x IN ALL or x IN (ALL)");
+                }
                 node.type = ExpressionNode.FUNCTION;
                 node.token = SqlKeywords.IN_ALL_FUNC_NAME;
                 node.paramCount = 1;
-                node.rhs = tested;
+                node.rhs = node.lhs;
                 node.lhs = null;
                 node.args.clear();
                 return;

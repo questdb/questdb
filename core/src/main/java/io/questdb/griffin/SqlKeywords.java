@@ -1184,7 +1184,7 @@ public class SqlKeywords {
     }
 
     public static boolean isInAllFunction(@Nullable CharSequence tok) {
-        return tok == IN_ALL_FUNC_NAME || Chars.equalsNc(IN_ALL_FUNC_NAME, tok);
+        return Chars.equalsNc(IN_ALL_FUNC_NAME, tok);
     }
 
     public static boolean isInKeyword(CharSequence tok) {

@@ -1556,13 +1556,25 @@ public class ExpressionParserTest extends AbstractCairoTest {
         // a token that cannot continue the expression ends it, as after any complete operand,
         // which leaves it to the caller, as the alias of a column, say
         x("a in:all", "a in all 'b'");
+        // ALL alone in brackets is the same list, and the IN goes out at the ')'
+        x("a in:all", "a in (all)");
+        x("a in:all", "a IN ( /* every value */ ALL )");
+        x("a in:all not", "a not in (all)");
+        x("a in:all b 1 = and", "a in (all) and b = 1");
+        x("a in:all 1 -", "a in (all) - 1");
+        x("a b in:all f", "f(a, b in (all))");
     }
 
     @Test
     public void testInAllInsideList() {
-        assertFail("a in (all)", 6, "ALL is only allowed directly after IN, as in x IN ALL");
-        assertFail("a not in (all)", 10, "ALL is only allowed directly after IN, as in x IN ALL");
-        assertFail("a in ('b', all)", 11, "ALL is only allowed directly after IN, as in x IN ALL");
+        // ALL is the whole list, so in the brackets of an IN it stands alone: it is no member of a
+        // list and no operand
+        assertFail("a in ('b', all)", 11, "ALL must be the whole list of IN, as in x IN ALL or x IN (ALL)");
+        assertFail("a not in ('b', all)", 15, "ALL must be the whole list of IN, as in x IN ALL or x IN (ALL)");
+        assertFail("a in (all, 'b')", 6, "ALL must be the whole list of IN, as in x IN ALL or x IN (ALL)");
+        assertFail("a in (all + 1)", 6, "ALL must be the whole list of IN, as in x IN ALL or x IN (ALL)");
+        assertFail("a in (all", 5, "unbalanced (");
+        assertFail("a in ((all))", 7, "missing operator");
         // in brackets that are not the list of an IN, ALL is the operand it always was not
         assertFail("(all)", 1, "missing operator");
         assertFail("f(all)", 2, "missing operator");

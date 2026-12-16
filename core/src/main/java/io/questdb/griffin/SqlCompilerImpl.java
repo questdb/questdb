@@ -653,7 +653,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
 
     // Compiles the SELECT of a view again, as optimiseViewQuery() compiles it to plan it, but with its x IN ALL
     // predicates left in the filters, see SqlOptimiser.setInAllKept(), and adds the columns its plan scans to the
-    // dependencies of the view, as optimiseViewQuery() adds the columns of its own plan.
+    // dependencies of the view, as optimiseViewQuery() adds the columns of its own plan. It then generates that
+    // plan, which compiles the predicates the fold drops from the plan of the view.
     @Override
     public void collectInAllFilterDependencies(
             CharSequence viewSql,
@@ -683,14 +684,19 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 optimiser.setInAllKept(false);
                 optimiser.setPivotInValueSource(null);
             }
-            // Nothing generates the model, so nothing takes over the table functions optimise() opened. The walk
-            // below reads the expressions of the model, not its functions.
+            // The walk below reads the expressions of the model, not its functions, so the table functions
+            // optimise() opened close here. The generation that follows the walk opens what its plan reads again.
             CairoException.rethrowCleanupFailure(optimiser.freeUnclaimedTableFactories(null));
             // a table the caller's plan scans has to be the one this compile scans
             SqlUtil.collectTableColumnReads(engine, queryModel, dependencies, viewWildcardSources, compileRecord, false);
             // Nothing opens the plan of this compile, which would check that the principal may read the columns it
             // scans in the tables the SELECT reads itself, and the view lends them to its readers.
             viewWildcardSources.authorizeOwnReads(executionContext.getSecurityContext());
+            // The fold drops from the plan of the view the predicates an x IN ALL decides, such as the other side
+            // of `p OR x IN @clients`, and nothing compiles them there. A read that sets a list for the variable
+            // compiles them, so the plan of this compile, which keeps them, has to compile, as the plan of the view
+            // with a list default does: a view that read would fail on fails here instead.
+            Misc.free(generateSelectOneShot(queryModel, executionContext, false));
         } finally {
             viewWildcardSources.clear();
         }
@@ -8086,7 +8092,8 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     // The plan folds the x IN ALL predicates out of its filters, and a read that sets a list for the
                     // variable a predicate takes ALL from filters on the columns the predicate names, which the view
-                    // lends unmarked. An unmarked column covers its marked name, whichever compile adds which.
+                    // lends unmarked, and compiles the predicates the fold drops, which the view has to compile too.
+                    // An unmarked column covers its marked name, whichever compile adds which.
                     if (isInAllFolded) {
                         compiler.collectInAllFilterDependencies(viewSql, executionContext, dependencies, viewCompileRecord);
                     }

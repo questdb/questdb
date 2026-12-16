@@ -888,19 +888,21 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
                 assertReads("DECLARE OVERRIDABLE @d := (6, 8) " + join[0], join[1], reads);
                 assertReads(false, "DECLARE OVERRIDABLE @d := ALL " + join[0], join[1], reads);
             }
-            // An ASOF join takes no condition but its keys, so a read that sets a list fails, as a view that declares
-            // one does. The view still lends the column, as it does the column of a filter that is false by default.
-            final String asOfSql = "DECLARE OVERRIDABLE @d := ALL SELECT x.ts, x.a, y.c FROM x ASOF JOIN y ON x.k = y.k AND y.d IN @d";
+            // An ASOF join takes no condition but its keys, so a read that sets a list fails. The view statements
+            // refuse a view whose ALL default stands in such a condition, as they refuse one that declares a list.
             assertDependencies("SELECT x.ts, x.a, y.c FROM x ASOF JOIN y ON x.k = y.k", "{x=[a, k, ts], y=[c, k, ts]}");
-            assertReads(false, asOfSql, "{x=[a, k, ts], y=[c, d, k, ts]}", "SELECT * FROM v", "DECLARE @d := ALL SELECT * FROM v");
             assertExceptionNoLeakCheck(
                     "CREATE VIEW v AS (DECLARE OVERRIDABLE @d := (6, 8) SELECT x.ts, x.a, y.c FROM x ASOF JOIN y ON x.k = y.k AND y.d IN @d)",
                     113,
                     "unsupported ASOF join expression"
             );
-            execute("CREATE VIEW v AS (" + asOfSql + ")");
-            // the position is that of the IN in the SQL of the view
-            assertExceptionNoLeakCheck("DECLARE @d := (6,) SELECT * FROM v", 92, "unsupported ASOF join expression");
+            // the position is that of the IN
+            assertExceptionNoLeakCheck(
+                    "CREATE VIEW v AS (DECLARE OVERRIDABLE @d := ALL SELECT x.ts, x.a, y.c FROM x ASOF JOIN y ON x.k = y.k AND y.d IN @d)",
+                    110,
+                    "unsupported ASOF join expression"
+            );
+            Assert.assertNull(engine.getTableTokenIfExists("v"));
         });
     }
 
