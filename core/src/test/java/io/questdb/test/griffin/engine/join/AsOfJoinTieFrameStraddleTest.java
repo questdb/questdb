@@ -236,42 +236,58 @@ public class AsOfJoinTieFrameStraddleTest extends AbstractCairoTest {
                     INSERT INTO trades_next VALUES
                     ('2024-01-01T00:00:10.000000Z', 'A', 'A', 1), ('2024-01-01T00:15:00.000000Z', 'K', 'K', 2),
                     ('2024-01-01T00:15:00.000000Z', 'A', 'A', 3), ('2024-01-01T00:15:50.000000Z', 'B', 'B', 4),
-                    ('2024-01-01T00:41:40.000000Z', 'A', 'A', 5), ('2024-01-01T00:41:40.000000Z', 'K', 'K', 6)
+                    ('2024-01-01T00:16:41.000000Z', 'B', 'B', 5),
+                    ('2024-01-01T00:41:40.000000Z', 'A', 'A', 6), ('2024-01-01T00:41:40.000000Z', 'K', 'K', 7)
                     """);
             execute("CREATE TABLE trades_next_lt (ts TIMESTAMP, sym SYMBOL, s VARCHAR, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("""
                     INSERT INTO trades_next_lt VALUES
                     ('2024-01-01T00:00:10.000001Z', 'A', 'A', 1), ('2024-01-01T00:15:00.000001Z', 'K', 'K', 2),
                     ('2024-01-01T00:15:00.000001Z', 'A', 'A', 3), ('2024-01-01T00:15:50.000001Z', 'B', 'B', 4),
-                    ('2024-01-01T00:41:40.000001Z', 'A', 'A', 5), ('2024-01-01T00:41:40.000001Z', 'K', 'K', 6)
+                    ('2024-01-01T00:16:41.000001Z', 'B', 'B', 5),
+                    ('2024-01-01T00:41:40.000001Z', 'A', 'A', 6), ('2024-01-01T00:41:40.000001Z', 'K', 'K', 7)
                     """);
+            // The master row at 1001 s. When the tie ends at row 1000, the last row of the first
+            // frame, 1001 s is the first timestamp of the next frame: the lookup must move on to
+            // quote 1001 instead of serving the tie's last row again. A longer tie holds quote
+            // 1001, so the row gets what the row at 950 s gets.
+            final boolean isTieWithinFirstFrame = tieHi <= 1000;
+            final String firstNextFrameKeyed = isTieWithinFirstFrame
+                    ? "2024-01-01T00:16:41.000000Z\tB\t1001.0"
+                    : "2024-01-01T00:15:00.000000Z\tB\t%d.0".formatted(tieHi - 1);
+            final String firstNextFrameNoKey = isTieWithinFirstFrame
+                    ? "2024-01-01T00:16:41.000000Z\tB\t1001.0"
+                    : "2024-01-01T00:15:00.000000Z\tK\t%d.0".formatted(tieHi);
             final String expectedNextKeyed = """
                     ts\tsym\tqts\tqsym\tbid
                     2024-01-01T00:00:10.000000Z\tA\t2024-01-01T00:00:10.000000Z\tA\t10.0
                     2024-01-01T00:15:00.000000Z\tK\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
                     2024-01-01T00:15:00.000000Z\tA\t2024-01-01T00:15:00.000000Z\tA\t%2$d.0
                     2024-01-01T00:15:50.000000Z\tB\t2024-01-01T00:15:00.000000Z\tB\t%3$d.0
+                    2024-01-01T00:16:41.000000Z\tB\t%4$s
                     2024-01-01T00:41:40.000000Z\tA\t2024-01-01T00:41:40.000000Z\tA\t2500.0
                     2024-01-01T00:41:40.000000Z\tK\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
-                    """.formatted(tieHi, tieHi - 2, tieHi - 1);
+                    """.formatted(tieHi, tieHi - 2, tieHi - 1, firstNextFrameKeyed);
             final String expectedNextNoKey = """
                     ts\tsym\tqts\tqsym\tbid
                     2024-01-01T00:00:10.000000Z\tA\t2024-01-01T00:00:10.000000Z\tA\t10.0
                     2024-01-01T00:15:00.000000Z\tK\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
                     2024-01-01T00:15:00.000000Z\tA\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
                     2024-01-01T00:15:50.000000Z\tB\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
+                    2024-01-01T00:16:41.000000Z\tB\t%2$s
                     2024-01-01T00:41:40.000000Z\tA\t2024-01-01T00:41:40.000000Z\tA\t2500.0
                     2024-01-01T00:41:40.000000Z\tK\t2024-01-01T00:41:40.000000Z\tA\t2500.0
-                    """.formatted(tieHi);
+                    """.formatted(tieHi, firstNextFrameNoKey);
             final String expectedNextLtNoKey = """
                     ts\tsym\tqts\tqsym\tbid
                     2024-01-01T00:00:10.000001Z\tA\t2024-01-01T00:00:10.000000Z\tA\t10.0
                     2024-01-01T00:15:00.000001Z\tK\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
                     2024-01-01T00:15:00.000001Z\tA\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
                     2024-01-01T00:15:50.000001Z\tB\t2024-01-01T00:15:00.000000Z\tK\t%1$d.0
+                    2024-01-01T00:16:41.000001Z\tB\t%2$s
                     2024-01-01T00:41:40.000001Z\tA\t2024-01-01T00:41:40.000000Z\tA\t2500.0
                     2024-01-01T00:41:40.000001Z\tK\t2024-01-01T00:41:40.000000Z\tA\t2500.0
-                    """.formatted(tieHi);
+                    """.formatted(tieHi, firstNextFrameNoKey);
             final String keyedNext = "trades_next t ASOF JOIN quotes q ON (sym)";
             assertJoin("", keyedNext, "AsOf Join Fast", true, expectedNextKeyed);
             assertJoin("asof_memoized(t q)", keyedNext, "AsOf Join Memoized Scan", true, expectedNextKeyed);
