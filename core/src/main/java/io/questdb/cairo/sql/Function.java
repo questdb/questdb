@@ -379,6 +379,11 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * <p>
      * Note: A false result does not guarantee that the functions are different - it just means
      * equivalence could not be determined through this best-effort comparison.
+     * <p>
+     * A function is equivalent only to itself unless it overrides this method. An override must
+     * compare everything the function's value depends on: its class, its arguments, and state of
+     * its own, such as a constant it holds in a field or the keys of a CASE. Arguments alone do not
+     * tell {@code abs(x)} from {@code -x}.
      *
      * @param obj the function to compare with
      * @return true if the functions are definitely equivalent, false if they may or may not be equivalent.
