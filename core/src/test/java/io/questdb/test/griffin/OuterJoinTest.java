@@ -3394,6 +3394,10 @@ public class OuterJoinTest extends AbstractCairoTest {
             execute("INSERT INTO b VALUES (1)");
             execute("INSERT INTO b2 VALUES (1), (2)");
             execute("INSERT INTO o VALUES (1), (2), (3)");
+            execute("CREATE TABLE b3 (k INT)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO b3 VALUES (1), (2), (NULL)");
+            execute("INSERT INTO c VALUES (1), (2), (NULL)");
             for (String join : new String[]{"RIGHT", "FULL"}) {
                 assertQuery("SELECT a.k, a.x, b.k FROM a " + join + " JOIN b ON a.k = b.k WHERE ln(coalesce(a.x, 0)) < 0")
                         .noLeakCheck()
@@ -3423,6 +3427,24 @@ public class OuterJoinTest extends AbstractCairoTest {
                         .returns("""
                                 k\tx\tk1
                                 null\tnull\t2
+                                """);
+                assertQuery("SELECT a.k, a.x, b2.k FROM a " + join + " JOIN b2 ON a.k = b2.k WHERE 0 > ln(coalesce(a.x, 0))")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                k\tx\tk1
+                                null\tnull\t2
+                                """);
+                // the later INNER JOIN implies the key a.k = b3.k, and its NULL key keeps the row with no a
+                assertQuery("""
+                        SELECT a.k, a.x, b3.k FROM a %s JOIN b3 ON a.k >= b3.k JOIN c ON a.k = c.k AND b3.k = c.k
+                        WHERE ln(coalesce(a.x, 0)) < 0""".formatted(join))
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanContaining("impliedKey: true")
+                        .returns("""
+                                k\tx\tk1
+                                null\tnull\tnull
                                 """);
             }
             for (int i = 0; i < 2; i++) {
