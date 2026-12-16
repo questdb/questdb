@@ -945,7 +945,8 @@ public class CompiledFilterIRSerializer implements Mutable {
         if (EqDoubleKeyFunctionFactory.NAME.equals(name)) {
             // The backends compare the bits of two FLOAT or two DOUBLE columns as integers of their width, and
             // no IR reads the bits of any other operand.
-            return count == 2 && hasJitShape(call.argumentAt(0)) && hasJitShape(call.argumentAt(1))
+            assert count == 2 : "the signature of " + name + " takes two arguments";
+            return hasJitShape(call.argumentAt(0)) && hasJitShape(call.argumentAt(1))
                     && isBitComparableColumnPair(call.argumentAt(0), call.argumentAt(1));
         }
         if (count >= 2 && !hasJitCompatibleTimestampConstants(call)) {

@@ -1028,6 +1028,8 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
                 "__double_key_eq(along, adouble)",
                 "__double_key_eq(adouble + 1, adouble)",
                 "__double_key_eq(-adouble, adouble)",
+                "__double_key_eq(abs(adouble), adouble)",
+                "__double_key_eq(adouble, abs(adouble))",
         };
         for (String filter : filters) {
             try {
@@ -1044,6 +1046,13 @@ public class CompiledFilterIRSerializerTest extends BaseFunctionFactoryTest {
         } catch (SqlException e) {
             // the position of the call in "SELECT * FROM x WHERE <filter>"
             Assert.assertEquals(22, e.getPosition());
+            TestUtils.assertContains(e.getFlyweightMessage(), "key equality outside of a predicate: __double_key_eq");
+        }
+        try {
+            serialize("not (__double_key_eq(adouble, adouble) = aboolean)");
+            Assert.fail("expected JIT compilation to be declined for a comparison of the bit equality under NOT");
+        } catch (SqlException e) {
+            Assert.assertEquals(27, e.getPosition());
             TestUtils.assertContains(e.getFlyweightMessage(), "key equality outside of a predicate: __double_key_eq");
         }
     }
