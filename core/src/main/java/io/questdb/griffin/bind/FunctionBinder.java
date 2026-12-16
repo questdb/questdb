@@ -2276,7 +2276,9 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
     Subquery bindSubquery(ExpressionNode node, SqlExecutionContext executionContext) throws SqlException {
         final QueryModel model = node.queryModel;
         if (reusableSubqueryLo < reusableSubqueryHi) {
-            assert boundSubqueryModels.getQuick(reusableSubqueryLo) == model : "a join binds the sub-queries of its conditions again in another order";
+            if (boundSubqueryModels.getQuick(reusableSubqueryLo) != model) {
+                throw new IllegalStateException("join binds the sub-queries of its conditions again in another order");
+            }
             return boundSubqueries.getQuick(reusableSubqueryLo++);
         }
         final int mark = boundSubqueries.size();
@@ -2492,11 +2494,14 @@ public final class FunctionBinder implements BindCallContext, CallBinder, Functi
      * rather than bind their models again, until {@link #endSubqueryReuse}. A join binds its conditions again for
      * reduced join types, see {@code JoinBinder#bindJoinConditions}: their sub-queries come from WHERE alone, as the
      * parser rejects one in ON, and read no column of the join, and binding the conditions again binds the WHERE
-     * conjuncts in the same order. Binding the sub-queries again would bind and optimise a sub-query twice for each
-     * enclosing join that binds its conditions again: 2^k times under k such joins.
+     * conjuncts in the same order, which {@link #bindSubquery} checks against the models. Binding the sub-queries again
+     * would bind and optimise a sub-query twice for each enclosing join that binds its conditions again: 2^k times
+     * under k such joins.
      */
     void reuseSubqueries(int mark) {
-        assert reusableSubqueryLo == reusableSubqueryHi : "a join binds its conditions again while another one does";
+        if (reusableSubqueryLo < reusableSubqueryHi) {
+            throw new IllegalStateException("join binds its conditions again while another one does");
+        }
         reusableSubqueryLo = mark;
         reusableSubqueryHi = boundSubqueries.size();
     }
