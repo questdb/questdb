@@ -233,8 +233,9 @@ public class HashJoinGroupByColumnTypesTest extends AbstractCairoTest {
                         assertAgainstOrdinaryPlan(swapped + "b.vc ~ 'a' AND p.str ~ 's'", context,
                                 "inputSwapped: true", "buildFilter: ", "probeFilter: ", payload);
                         assertAgainstOrdinaryPlan(swapped + "b.vc IS NOT NULL", context, "inputSwapped: true", nullCheck, payload);
+                        // the JIT compiles the NULL check and leaves array_sum() to the Java filter
                         assertAgainstOrdinaryPlan(swapped + "b.bin IS NULL AND array_sum(b.arr) > 0.5", context,
-                                "inputSwapped: true", "buildFilter: ", payload);
+                                "inputSwapped: true", nullCheck, payload);
                     }
                 }
             }

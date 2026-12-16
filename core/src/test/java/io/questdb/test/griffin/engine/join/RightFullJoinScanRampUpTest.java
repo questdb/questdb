@@ -838,8 +838,15 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                     + " FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("CREATE TABLE w (k INT)");
             execute("INSERT INTO w VALUES (1), (2)");
+            // the cast of t.s may fail, so it stays after a RIGHT join, which drops the row of 'bad', as k = 3 matches no
+            // key of w; an INNER join filters the scan of t with it
+            assertQuery("SELECT count(*) FROM t RIGHT JOIN w ON t.k = w.k WHERE t.s > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n40\n");
             try (RecordCursorFactory factory = select(
-                    "SELECT t.id, w.k FROM t RIGHT JOIN w ON t.k = w.k WHERE t.s > 0 LIMIT 3"
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.s > 0 LIMIT 3"
             )) {
                 Assert.assertTrue(findScanFilter(factory) instanceof AsyncFilteredRecordCursorFactory);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {

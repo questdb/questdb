@@ -609,7 +609,9 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
         });
     }
 
-    // A cheap and an expensive conjunct both reject NULL, so each runs once, over the rows of t1.
+    // A cheap and an expensive conjunct both reject NULL, so each runs once, over the rows of t1. A conjunct that may
+    // fail, as geo_distance_meters() does on coordinates out of range, stays after the join, which drops the rows of
+    // t1 that match no row of t2.
     @Test
     public void testBuildMixedCheapAndExpensivePostJoinFilter() throws Exception {
         assertMemoryLeak(() -> {
@@ -624,7 +626,7 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                     (5, 'c', 50, 0.3, 0.3, '2024-01-03T00:00')
                     """);
             try (SqlExecutionContextImpl context = fusedContext()) {
-                assertQuery("SELECT count(*) FROM t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE t1.v > 15 AND geo_distance_meters(t1.lat, t1.lon, 0.0, 0.0) < 500000")
+                assertQuery("SELECT count(*) FROM t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE t1.v > 15 AND t1.lat * t1.lon < 1.0")
                         .withContext(context)
                         .noLeakCheck()
                         .noRandomAccess()
@@ -639,7 +641,34 @@ public class HashJoinGroupByScanFilterCopyTest extends AbstractCairoTest {
                                   aggregation: scalar
                                   countStrategy: per key
                                   values: [count(*)]
-                                  buildJitFilter: (15<v and geo_distance_meters(lat,lon,0.0,0.0)<500000)
+                                  buildJitFilter: (15<v and lat*lon<1.0)
+                                    Probe
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t2
+                                    Build
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t1
+                                """)
+                        .returns("count\n1\n");
+                assertQuery("SELECT count(*) FROM t1 RIGHT JOIN t2 ON t2.k = t1.k WHERE t1.v > 15 AND geo_distance_meters(t1.lat, t1.lon, 0.0, 0.0) < 500000")
+                        .withContext(context)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlan("""
+                                Async Hash Join Group By workers: 4
+                                  logicalJoinType: inner
+                                  physicalJoinType: inner
+                                  inputSwapped: true
+                                  condition: t2.k=t1.k
+                                  buildStrategy: shared
+                                  buildPayload: copied when the probe is large enough
+                                  aggregation: scalar
+                                  values: [count(*)]
+                                  postJoinFilter: geo_distance_meters(t1.lat,t1.lon,0.0,0.0)<500000
+                                  buildJitFilter: 15<v
                                     Probe
                                         PageFrame
                                             Row forward scan
