@@ -7717,6 +7717,38 @@ public class LateralCorrelationTest extends AbstractCairoTest {
      * otherwise repeat. Each interval holds exactly one event.
      */
     @Test
+    public void testUnstablePrefixJoinNotKeyedAsCrossedDomain() throws Exception {
+        // the LATERAL step l2 nests the unstable prefix a LEFT JOIN b into a join that crosses no domain; c keys c.k on
+        // a.k and b.id, which must not key b on a.k: the a row with a NULL k matches b and stays out, NULL-extended it
+        // would match the c row with a NULL k
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o1 (x INT)");
+            execute("INSERT INTO o1 VALUES (2)");
+            execute("CREATE TABLE a (id INT, k INT)");
+            execute("INSERT INTO a VALUES (1, NULL), (2, 2), (3, 5)");
+            execute("CREATE TABLE b (id INT)");
+            execute("INSERT INTO b VALUES (1), (2), (3)");
+            execute("CREATE TABLE c (k INT, v INT)");
+            execute("INSERT INTO c VALUES (NULL, 10), (2, 20), (3, 30)");
+            execute("CREATE TABLE d (k INT, w INT)");
+            execute("INSERT INTO d VALUES (1, 100), (2, 200), (3, 300)");
+            assertQuery("""
+                    SELECT l.aid, l.bid, l.v, l.w FROM o1 JOIN LATERAL (
+                        SELECT a.id aid, b.id bid, c.v, l2.w FROM a LEFT JOIN b ON a.id = b.id AND (rnd_boolean() OR o1.x > 1)
+                        LEFT JOIN LATERAL (SELECT d.w FROM d WHERE d.k >= b.id AND d.k <= b.id LIMIT 1) l2 ON true
+                        JOIN c ON c.k = a.k AND c.k = b.id
+                    ) l ORDER BY aid
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            aid\tbid\tv\tw
+                            2\t2\t20\t200
+                            """);
+        });
+    }
+
+    @Test
     public void testUnstablePrefixReadsSameNamedOuterColumns() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE starts (id INT, ts TIMESTAMP)");

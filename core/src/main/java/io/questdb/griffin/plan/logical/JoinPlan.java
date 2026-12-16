@@ -40,6 +40,8 @@ public final class JoinPlan extends LogicalPlan {
     private final ObjList<JoinInput> orderedInputs = new ObjList<>();
     private JoinGraph graph;
     private boolean hasExplicitTimestamp;
+    // the join crosses a source with the domain of the outer values a correlated filter of the source reads
+    private boolean isDomainCrossed;
     private boolean isLeadingCrossJoinFixed;
     // how many of the first occurrences inputOccurrenceAt() has seen to read a plan, which addresses them directly
     private int planOccurrenceCount;
@@ -92,6 +94,7 @@ public final class JoinPlan extends LogicalPlan {
         orderedInputs.clear();
         graph = null;
         hasExplicitTimestamp = false;
+        isDomainCrossed = false;
         isLeadingCrossJoinFixed = false;
         planOccurrenceCount = 0;
     }
@@ -168,6 +171,14 @@ public final class JoinPlan extends LogicalPlan {
         return count;
     }
 
+    /**
+     * True when the join crosses its first input with the domain of the outer values that a correlated filter of the
+     * input reads, its second input.
+     */
+    public boolean isDomainCrossed() {
+        return isDomainCrossed;
+    }
+
     public boolean isLeadingCrossJoinFixed() {
         return isLeadingCrossJoinFixed;
     }
@@ -217,6 +228,10 @@ public final class JoinPlan extends LogicalPlan {
         inputOccurrenceAt(index).setInput(input);
     }
 
+    public void setDomainCrossed(boolean isDomainCrossed) {
+        this.isDomainCrossed = isDomainCrossed;
+    }
+
     public void setExplicitTimestamp(boolean hasExplicitTimestamp) {
         this.hasExplicitTimestamp = hasExplicitTimestamp;
     }
@@ -243,6 +258,7 @@ public final class JoinPlan extends LogicalPlan {
         }
         visitor.reference("graph", graph);
         visitor.fact("hasExplicitTimestamp", hasExplicitTimestamp);
+        visitor.fact("isDomainCrossed", isDomainCrossed);
         visitor.fact("isLeadingCrossJoinFixed", isLeadingCrossJoinFixed);
     }
 

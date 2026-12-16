@@ -60,8 +60,6 @@ import io.questdb.std.ObjList;
 final class DecorrelationDomains implements Mutable {
     private static final int MAX_RETAINED_PRODUCERS = 64;
     private final OptimiserContext context;
-    // the joins crossDomain() crosses sources with domains in, see keyCrossedDomain()
-    private final ObjList<JoinPlan> crossedJoins = new ObjList<>();
     private final DecorrelationContext ctx;
     private final ObjList<JoinInput> decorrelatedSteps;
     private final IntList domainOuterIds = new IntList();
@@ -97,7 +95,6 @@ final class DecorrelationDomains implements Mutable {
 
     @Override
     public void clear() {
-        crossedJoins.clear();
         domainOuterIds.clear();
         operationOuterIds.clear();
         readInputs.clear();
@@ -408,7 +405,7 @@ final class DecorrelationDomains implements Mutable {
         join.getOutput().copyFrom(source.getOutput());
         join.getOutput().addMissingColumnsFrom(domain.getOutput());
         join.getOutput().setTimestampColumnId(LogicalPlans.joinTimestampColumnId(join, 2));
-        crossedJoins.add(join);
+        join.setDomainCrossed(true);
         return join;
     }
 
@@ -518,10 +515,9 @@ final class DecorrelationDomains implements Mutable {
         while (plan instanceof FilterPlan) {
             plan = plan.inputAt(0);
         }
-        if (crossedJoins.indexOf(plan) < 0) {
+        if (!(plan instanceof JoinPlan crossed) || !crossed.isDomainCrossed()) {
             return;
         }
-        final JoinPlan crossed = (JoinPlan) plan;
         final JoinInput crossedStep = crossed.getInputs().getQuick(1);
         final OutputSchema domainOutput = crossedStep.getSourceOutput();
         final OutputSchema sourceOutput = crossed.getInputs().getQuick(0).getSourceOutput();
