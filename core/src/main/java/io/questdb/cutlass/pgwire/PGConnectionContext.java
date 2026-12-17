@@ -832,19 +832,19 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             }
         }
 
-        // Parameter format count. These formats are BigEndian "short" values of 0 or 1,
-        // 0 = text, 1 = binary. Meaning that parameter values in the bind message are
-        // provided either as text or binary.
+        // Parameter format count. These formats are BigEndian unsigned 16-bit values,
+        // each format code is 0 (text) or 1 (binary). Meaning that parameter values in the
+        // bind message are provided either as text or binary.
         lo = hi + 1;
-        final short parameterFormatCodeCount = pipelineCurrentEntry.getShort(
+        final int parameterFormatCodeCount = pipelineCurrentEntry.getUnsignedShort(
                 lo,
                 msgLimit,
                 "could not read parameter format code count"
         );
         lo += Short.BYTES;
 
-        final short parameterValueCount = pipelineCurrentEntry.getShort(
-                lo + parameterFormatCodeCount * Short.BYTES,
+        final int parameterValueCount = pipelineCurrentEntry.getUnsignedShort(
+                lo + (long) parameterFormatCodeCount * Short.BYTES,
                 msgLimit,
                 "could not read parameter value count"
         );
@@ -856,16 +856,20 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 parameterValueCount
         );
 
-        lo += parameterFormatCodeCount * Short.BYTES;
+        lo += (long) parameterFormatCodeCount * Short.BYTES;
         lo += Short.BYTES;
 
         // Copy parameter values to the pipeline's arena. The value area size of the
         // bind message is variable, and is dependent on storage method of parameter values.
         // Before we copy value, we have to compute size of the area.
         lo = pipelineCurrentEntry.msgBindCopyParameterValuesArea(lo, msgLimit);
-        short columnFormatCodeCount = pipelineCurrentEntry.getShort(lo, msgLimit, "could not read result set column format codes");
+        final int columnFormatCodeCount = pipelineCurrentEntry.getUnsignedShort(
+                lo,
+                msgLimit,
+                "could not read result set column format codes"
+        );
         lo += Short.BYTES;
-        pipelineCurrentEntry.msgBindCopySelectFormatCodes(lo, columnFormatCodeCount);
+        pipelineCurrentEntry.msgBindCopySelectFormatCodes(lo, msgLimit, columnFormatCodeCount);
     }
 
     private void msgClose(long lo, long msgLimit) throws PGMessageProcessingException {
@@ -1075,7 +1079,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         // It is possible that the number of parameter types provided here is
         // different from the number of bind variables in the SQL. At this point
         // we will copy into the pipeline entry whatever was provided
-        short parameterTypeCount = pipelineCurrentEntry.getShort(lo, msgLimit, "could not read parameter type count");
+        final int parameterTypeCount = pipelineCurrentEntry.getUnsignedShort(lo, msgLimit, "could not read parameter type count");
 
         // process parameter types
         if (parameterTypeCount > 0) {
@@ -1091,10 +1095,6 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             // the entry will also maintain count of these argument types to aid
             // validation of the "bind" message.
             pipelineCurrentEntry.msgParseCopyParameterTypesFromMsg(lo + Short.BYTES, parameterTypeCount);
-        } else if (parameterTypeCount < 0) {
-            throw msgKaput()
-                    .put("invalid parameter count [parameterCount=").put(parameterTypeCount)
-                    .put(", offset=").put(lo - address);
         }
 
         // At this point parameters may or may not be defined.
@@ -1733,7 +1733,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 return true;
             }
 
-            if (!pipelineCurrentEntry.msgParseReconcileParameterTypes((short) 0, tas)) {
+            if (!pipelineCurrentEntry.msgParseReconcileParameterTypes(0, tas)) {
                 // this should not be possible - SIMPLE query do not have parameters.
                 // so if there was a cache hit, the cached plan should not have no parameter either
                 // -> msgParseReconcileParameterTypes() should always pass
