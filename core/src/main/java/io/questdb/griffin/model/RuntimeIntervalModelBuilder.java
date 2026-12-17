@@ -700,11 +700,9 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
 
-        if (!model.isStatic()) {
-            return;
-        }
-        final LongList modelIntervals = model.getStaticIntervals();
-        if (modelIntervals == null || modelIntervals.size() == 0) {
+        final LongList modelIntervals = model.getStaticUpperBoundIntervals();
+        final int modelLimit = model.getStaticUpperBoundLimit();
+        if (modelIntervals == null || modelLimit == 0) {
             return;
         }
 
@@ -714,7 +712,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
         try {
             parsedIntervals.clear();
-            for (int i = 0, n = modelIntervals.size(); i < n; i += 2) {
+            for (int i = 0; i < modelLimit; i += 2) {
                 final long lo = offsetIntervalLo(modelIntervals.getQuick(i), loOffset, modelTimestampDriver);
                 final long hi = offsetIntervalHi(modelIntervals.getQuick(i + 1), hiOffset, modelTimestampDriver);
                 if (lo == Numbers.LONG_NULL && hi == Long.MAX_VALUE) {

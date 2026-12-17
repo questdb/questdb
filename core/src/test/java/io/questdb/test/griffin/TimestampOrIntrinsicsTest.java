@@ -219,15 +219,29 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                 bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp("2024-01-01T23:59:59.999999Z"));
                 bindVariableService.setTimestamp(2, MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z"));
                 bindVariableService.setTimestamp(3, MicrosFormatUtils.parseTimestamp("2024-01-04T23:59:59.999999Z"));
-                assertCursorCount(factory, 4);
+                assertCursorRows(factory, """
+                        v\tts
+                        5\t2024-01-03T00:00:00.000000Z
+                        6\t2024-01-03T12:00:00.000000Z
+                        7\t2024-01-04T00:00:00.000000Z
+                        8\t2024-01-04T12:00:00.000000Z
+                        """);
             }
 
             // Cached plan reuse with changing now() across executions
             setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z"));
             try (RecordCursorFactory factory = select("SELECT v, ts FROM t WHERE ts = now() OR ts IN '$today'")) {
-                assertCursorCount(factory, 2);
+                assertCursorRows(factory, """
+                        v\tts
+                        3\t2024-01-02T00:00:00.000000Z
+                        4\t2024-01-02T12:00:00.000000Z
+                        """);
                 setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z"));
-                assertCursorCount(factory, 2);
+                assertCursorRows(factory, """
+                        v\tts
+                        9\t2024-01-05T00:00:00.000000Z
+                        10\t2024-01-05T12:00:00.000000Z
+                        """);
             }
 
             // Cached plan reuse after multi-row scalar subquery error
@@ -1734,6 +1748,399 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testConjunctBeforeDynamicOrMatchesOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z"));
+
+            final long t1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final long t2 = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
+            final long t3 = MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z");
+            final long t4 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+            final long t5 = MicrosFormatUtils.parseTimestamp("2024-01-04T12:00:00.000000Z");
+
+            // ts BETWEEN $3 AND $4 AND (ts = $1 OR ts = $2)
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts BETWEEN $3 AND $4 AND (ts = $1 OR ts = $2)",
+                    "SELECT v, ts FROM t WHERE nts BETWEEN $3 AND $4 AND (nts = $1 OR nts = $2)",
+                    new long[][]{
+                            {t1, t2, t4, t5},
+                            {t1, t3, t1, t3},
+                            {t1, t2, Numbers.LONG_NULL, t5},
+                            {Numbers.LONG_NULL, t2, t4, t5}
+                    }
+            );
+
+            // ts != $3 AND (ts = $1 OR ts = $2)
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts != $3 AND (ts = $1 OR ts = $2)",
+                    "SELECT v, ts FROM t WHERE nts != $3 AND (nts = $1 OR nts = $2)",
+                    new long[][]{
+                            {t1, t2, t2},
+                            {t1, t2, t3},
+                            {t1, t2, Numbers.LONG_NULL},
+                            {Numbers.LONG_NULL, t2, t2}
+                    }
+            );
+
+            // ts NOT IN '$today' AND (ts = $1 OR ts >= $2)
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts NOT IN '$today' AND (ts = $1 OR ts >= $2)",
+                    "SELECT v, ts FROM t WHERE nts NOT IN '$today' AND (nts = $1 OR nts >= $2)",
+                    new long[][]{
+                            {t1, t2},
+                            {t2, t5},
+                            {Numbers.LONG_NULL, t2}
+                    }
+            );
+        });
+    }
+
+    @Test
+    public void testFlatEarlyEmptyScalarSubQueryHolderInit() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+            execute("CREATE TABLE b (ts TIMESTAMP)");
+            execute("INSERT INTO b VALUES ('2024-01-02T00:00:00.000000Z'), ('2024-01-04T00:00:00.000000Z')");
+
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+            final String actualSql = "SELECT v, ts FROM t WHERE (ts >= $1 AND ts >= (SELECT max(ts) FROM b) AND sym = 'A') OR (ts > '2024-01-05' AND ts < '2024-01-04')";
+            final String oracleSql = "SELECT v, ts FROM t WHERE (nts >= $1 AND nts >= (SELECT max(ts) FROM b) AND sym = 'A') OR (nts > '2024-01-05' AND nts < '2024-01-04')";
+
+            assertFactoryMatchesNonDesignatedOracle(
+                    actualSql,
+                    oracleSql,
+                    new long[][]{
+                            {Numbers.LONG_NULL},
+                            {MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z")},
+                            {MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z")}
+                    }
+            );
+        });
+    }
+
+    @Test
+    public void testMaterializedViewFullAndIncrementalRefreshWithOr() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (sym SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                        ('A', 10, '2024-01-01T00:10:00.000000Z'),
+                        ('A', 20, '2024-01-01T00:20:00.000000Z'),
+                        ('B', 30, '2024-01-02T00:10:00.000000Z'),
+                        ('A', 40, '2024-01-03T00:10:00.000000Z')
+                    """);
+            drainWalQueue();
+
+            execute("""
+                    CREATE MATERIALIZED VIEW mv_or REFRESH MANUAL AS (
+                        SELECT ts, sum(v) AS total
+                        FROM base
+                        WHERE ts IN '2024-01-01' OR ts IN '2024-01-03'
+                        SAMPLE BY 1h
+                    ) PARTITION BY DAY
+                    """);
+            execute("REFRESH MATERIALIZED VIEW mv_or FULL");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT ts, total FROM mv_or ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\ttotal
+                            2024-01-01T00:00:00.000000Z\t30
+                            2024-01-03T00:00:00.000000Z\t40
+                            """);
+
+            // Insert new rows into both matching and non-matching days, then run INCREMENTAL refresh
+            execute("""
+                    INSERT INTO base VALUES
+                        ('B', 50, '2024-01-02T01:00:00.000000Z'),
+                        ('A', 60, '2024-01-03T01:05:00.000000Z'),
+                        ('A', 70, '2024-01-04T00:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW mv_or INCREMENTAL");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT ts, total FROM mv_or ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\ttotal
+                            2024-01-01T00:00:00.000000Z\t30
+                            2024-01-03T00:00:00.000000Z\t40
+                            2024-01-03T01:00:00.000000Z\t60
+                            """);
+        });
+    }
+
+    @Test
+    public void testMonotonicInListNumericAndInvalidDateLiterals() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        (1, 120_249, 120_249),
+                        (2, 2_000_000, 2_000_000),
+                        (3, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                        (4, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z')
+                    """);
+
+            // Bug 3a: 6-digit epoch literal 120249 must NOT be stripped to "2024" (2024-01-01)
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (120249, 2000000)",
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (120249, 2000000)"
+            );
+            assertQuery("SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (120249, 2000000)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            1\t1970-01-01T00:00:00.120249Z
+                            2\t1970-01-01T00:00:02.000000Z
+                            """);
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (120249, 2000000) OR ts = '2024-01-02'",
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (120249, 2000000) OR nts = '2024-01-02'"
+            );
+
+            // Bug 3b: non-ISO date formats rejected by runtime InTimestampTimestampFunctionFactory
+            // must also be rejected when the designated timestamp is inside a monotonic wrapper
+            final String[] invalidInLists = {
+                    "('2024-01-02T00:00:00EST', '2024-01-01')",
+                    "('2024-01-02 00:00:00.000EST', '2024-01-01')",
+                    "('24-01-02 00:00:00.000Z', '2024-01-01')"
+            };
+            for (String inList : invalidInLists) {
+                assertSameCompileFailure(
+                        "SELECT v FROM t WHERE dateadd('s', 0, ts) IN " + inList,
+                        "SELECT v FROM t WHERE dateadd('s', 0, nts) IN " + inList
+                );
+                assertSameCompileFailure(
+                        "SELECT v FROM t WHERE dateadd('s', 0, ts) IN " + inList + " OR ts = '2024-01-01'",
+                        "SELECT v FROM t WHERE dateadd('s', 0, nts) IN " + inList + " OR nts = '2024-01-01'"
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testOrWithNonTimestampFunctionBoundsMatchesOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t (
+                        v INT,
+                        d DOUBLE,
+                        f FLOAT,
+                        s SHORT,
+                        b BYTE,
+                        flag BOOLEAN,
+                        dec DECIMAL(10, 2),
+                        ts TIMESTAMP,
+                        nts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    INSERT INTO t VALUES
+                        (1, 0.0, 0.0f, 0, 0, true, 0.00m, 0, 0),
+                        (2, 500.0, 50.0f, 10, 5, false, 100.00m, 1000, 1000),
+                        (3, 1000.0, 100.0f, 20, 10, true, 200.00m, '2020-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000Z'),
+                        (4, 2000.0, 200.0f, 30, 15, false, 300.00m, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z')
+                    """);
+
+            final String[] validPredicates = {
+                    "ts = d * 2 OR ts = '2020-01-01'",
+                    "ts > d * 1000 OR ts < '2000-01-01'",
+                    "(ts > d * 1000 AND v > 0) OR ts < '2000-01-01'",
+                    "ts != d * 2 OR ts = '2020-01-01'",
+                    "ts = 2.0 * 1000.0 OR ts = '2020-01-01'",
+                    "ts = 1.5 OR ts = '2020-01-01'",
+                    "ts > 1.5 OR ts < '2000-01-01'",
+                    "ts > f * 100.0f OR ts = '2020-01-01'",
+                    "ts = cast(s as short) OR ts = '2020-01-01'",
+                    "ts > cast(b as byte) OR ts = '2020-01-01'",
+                    "ts BETWEEN 0 AND v + 1000 OR ts = '2020-01-01'",
+                    "dateadd('s', 1, ts) > d * 1000 OR ts = '2020-01-01'"
+            };
+            for (String pred : validPredicates) {
+                final String oraclePred = pred.replace("ts", "nts");
+                assertMatchesOracle(
+                        "SELECT v, ts FROM t WHERE " + pred,
+                        "SELECT v, ts FROM t WHERE " + oraclePred
+                );
+            }
+
+            // Types/operators rejected by FunctionParser (BOOLEAN, DECIMAL, BETWEEN with DOUBLE/SHORT/BYTE)
+            // and invalid quoted timestamp literals must produce the exact same compile error as nts.
+            final String[] invalidPredicates = {
+                    "ts = (v > 0) OR ts = '2020-01-01'",
+                    "ts = true OR ts = '2020-01-01'",
+                    "ts = cast(dec as decimal(10, 2)) OR ts = '2020-01-01'",
+                    "ts = 1.5m OR ts = '2020-01-01'",
+                    "ts BETWEEN 0 AND cast(s as short) OR ts = '2020-01-01'",
+                    "ts BETWEEN 0 AND cast(b as byte) OR ts = '2020-01-01'",
+                    "ts BETWEEN 0 AND d + 1000 OR ts = '2020-01-01'",
+                    "ts BETWEEN 0 AND 1.5 OR ts = '2020-01-01'",
+                    "ts = 'not-a-date'::varchar OR ts = '2020-01-01'"
+            };
+            for (String pred : invalidPredicates) {
+                final String oraclePred = pred.replace("ts", "nts");
+                assertSameCompileFailure(
+                        "SELECT v, ts FROM t WHERE " + pred,
+                        "SELECT v, ts FROM t WHERE " + oraclePred
+                );
+            }
+
+            // Invalid quoted literal still throws at compile time (same message as top-level ts = 'not-a-date')
+            assertException(
+                    "SELECT v, ts FROM t WHERE ts = 'not-a-date' OR ts = '2020-01-01'",
+                    31,
+                    "invalid timestamp"
+            );
+        });
+    }
+
+    @Test
+    public void testStaticConjunctionWithDynamicOrKeepsWindowJoinPruningAndSinglePartitionOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            // Finding 4: WINDOW JOIN slave retains Interval forward scan when master has static AND + dynamic OR
+            execute("CREATE TABLE trades (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE prices (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                        ('A', '2024-01-14T10:00:00.000000Z'),
+                        ('A', '2024-01-15T10:00:00.000000Z'),
+                        ('A', '2024-01-15T14:00:00.000000Z'),
+                        ('A', '2024-01-16T10:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO prices VALUES
+                        ('A', 10.0, '2024-01-14T10:00:00.000000Z'),
+                        ('A', 20.0, '2024-01-15T09:59:00.000000Z'),
+                        ('A', 30.0, '2024-01-15T10:01:00.000000Z'),
+                        ('A', 40.0, '2024-01-15T14:00:00.000000Z'),
+                        ('A', 50.0, '2024-01-16T10:00:00.000000Z')
+                    """);
+
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-15T12:00:00.000000Z"));
+            final String windowJoinSql = """
+                    SELECT t.sym, t.ts, avg(p.price)
+                    FROM trades t
+                    WINDOW JOIN prices p ON (t.sym = p.sym)
+                    RANGE BETWEEN 2 minute PRECEDING AND 2 minute FOLLOWING EXCLUDE PREVAILING
+                    WHERE t.ts IN '2024-01-15' AND (t.ts < now() OR t.ts > dateadd('y', 10, now()))
+                    """;
+            assertQuery(windowJoinSql)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: prices")
+                    .returns("""
+                            sym\tts\tavg
+                            A\t2024-01-15T10:00:00.000000Z\t25.0
+                            """);
+
+            // Pure OR (static OR dynamic) must NOT prune prices using only the static branch
+            final String windowJoinOrSql = """
+                    SELECT t.sym, t.ts, avg(p.price)
+                    FROM trades t
+                    WINDOW JOIN prices p ON (t.sym = p.sym)
+                    RANGE BETWEEN 2 minute PRECEDING AND 2 minute FOLLOWING EXCLUDE PREVAILING
+                    WHERE t.ts IN '2024-01-15' OR t.ts < now()
+                    """;
+            assertMatchesOracle(
+                    windowJoinOrSql,
+                    """
+                    SELECT t.sym, t.ts, avg(p.price)
+                    FROM trades t
+                    WINDOW JOIN prices p ON (t.sym = p.sym)
+                    RANGE BETWEEN 2 minute PRECEDING AND 2 minute FOLLOWING EXCLUDE PREVAILING
+                    WHERE (t.ts IN '2024-01-15' OR t.ts < now()) OR false
+                    """
+            );
+
+            // Finding 5: indexed SYMBOL single-partition ORDER BY sym avoids Encode sort light
+            execute("CREATE TABLE t_idx (sym SYMBOL INDEX, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_idx VALUES
+                        ('A', 1, '2024-01-14T10:00:00.000000Z'),
+                        ('A', 2, '2024-01-15T10:00:00.000000Z'),
+                        ('B', 3, '2024-01-15T10:30:00.000000Z'),
+                        ('A', 4, '2024-01-15T14:00:00.000000Z'),
+                        ('A', 5, '2024-01-16T10:00:00.000000Z')
+                    """);
+
+            final String orderBySymSql = """
+                    SELECT sym, v, ts
+                    FROM t_idx
+                    WHERE sym = 'A' AND ts IN '2024-01-15' AND (ts < now() OR ts > dateadd('y', 10, now()))
+                    ORDER BY sym
+                    """;
+            try (RecordCursorFactory factory = select("EXPLAIN " + orderBySymSql)) {
+                final StringSink planSink = new StringSink();
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    while (cursor.hasNext()) {
+                        planSink.put(cursor.getRecord().getStrA(0)).put('\n');
+                    }
+                }
+                TestUtils.assertContains(planSink, "Interval forward scan on: t_idx");
+                Assert.assertFalse("single-partition static upper bound must avoid sort, plan was:\n" + planSink,
+                        planSink.toString().contains("Sort") || planSink.toString().contains("Encode sort"));
+            }
+            assertQuery(orderBySymSql)
+                    .noLeakCheck()
+                    .returns("""
+                            sym\tv\tts
+                            A\t2\t2024-01-15T10:00:00.000000Z
+                            """);
+
+            // Pure OR across partitions still returns sorted results matching oracle
+            assertMatchesOracle(
+                    "SELECT sym, v, ts FROM t_idx WHERE sym = 'A' AND (ts IN '2024-01-15' OR ts < now()) ORDER BY sym, ts",
+                    "SELECT sym, v, ts FROM t_idx WHERE sym = 'A' AND ((ts IN '2024-01-15' OR ts < now()) OR false) ORDER BY sym, ts"
+            );
+        });
+    }
+
+    @Test
+    public void testWalUpdateWhereOr() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_wal (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO t_wal VALUES
+                        ('A', 1, '2024-01-01T00:00:00.000000Z'),
+                        ('B', 2, '2024-01-02T00:00:00.000000Z'),
+                        ('A', 3, '2024-01-03T00:00:00.000000Z'),
+                        ('B', 4, '2024-01-04T00:00:00.000000Z')
+                    """);
+            drainWalQueue();
+
+            execute("UPDATE t_wal SET v = v + 100 WHERE ts IN '2024-01-01' OR ts IN '2024-01-03'");
+            drainWalQueue();
+
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-04T00:00:00.000000Z"));
+            execute("UPDATE t_wal SET v = v + 1_000 WHERE ts = '2024-01-01T00:00:00.000000Z' OR ts = now()");
+            drainWalQueue();
+
+            assertQuery("SELECT sym, v, ts FROM t_wal ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            sym\tv\tts
+                            A\t1101\t2024-01-01T00:00:00.000000Z
+                            B\t2\t2024-01-02T00:00:00.000000Z
+                            A\t103\t2024-01-03T00:00:00.000000Z
+                            B\t1004\t2024-01-04T00:00:00.000000Z
+                            """);
+        });
+    }
+
     private static String generateRandomExpr(Rnd rnd, String[] dates, String[] days, int depth) {
         if (depth >= 3 || (depth > 0 && rnd.nextInt(10) < 4)) {
             return generateRandomLeaf(rnd, dates, days);
@@ -1793,6 +2200,30 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             }
         }
         Assert.assertEquals(expectedRows, count);
+    }
+
+    private void assertCursorRows(RecordCursorFactory factory, CharSequence expected) throws SqlException {
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            assertCursor(expected, cursor, factory.getMetadata(), true);
+        }
+    }
+
+    private void assertSameCompileFailure(String actualSql, String oracleSql) {
+        String oracleMsg = null;
+        try {
+            try (RecordCursorFactory ignored = select(oracleSql)) {
+                Assert.fail("expected oracle SQL to fail: " + oracleSql);
+            }
+        } catch (SqlException e) {
+            oracleMsg = e.getFlyweightMessage().toString();
+        }
+        try {
+            try (RecordCursorFactory ignored = select(actualSql)) {
+                Assert.fail("expected actual SQL to fail identically to oracle (" + oracleMsg + "): " + actualSql);
+            }
+        } catch (SqlException e) {
+            Assert.assertEquals("error mismatch for: " + actualSql, oracleMsg, e.getFlyweightMessage().toString());
+        }
     }
 
     private void assertFactoryMatchesNonDesignatedOracle(

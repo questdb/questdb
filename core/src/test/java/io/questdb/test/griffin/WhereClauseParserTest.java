@@ -3856,6 +3856,10 @@ public class WhereClauseParserTest extends AbstractCairoTest {
         IntrinsicModel mDate = modelOf("timestamp = '2018-01-01' or (-339289)::DATE = timestamp");
         Assert.assertTrue(mDate.hasIntervalFilters());
         assertFilter(mDate, null);
+        String expectedDate = ColumnType.isTimestampNano(timestampType.getTimestampType())
+                ? "[{lo=1969-12-31T23:54:20.711000000Z, hi=1969-12-31T23:54:20.711000000Z},{lo=2018-01-01T00:00:00.000000000Z, hi=2018-01-01T00:00:00.000000000Z}]"
+                : "[{lo=1969-12-31T23:54:20.711000Z, hi=1969-12-31T23:54:20.711000Z},{lo=2018-01-01T00:00:00.000000Z, hi=2018-01-01T00:00:00.000000Z}]";
+        TestUtils.assertEquals(expectedDate, intervalToString(mDate));
 
         // Partial OR rollback: lhs is extractable, rhs references timestamp (passing the pre-check)
         // but compares against a non-constant column expression so extraction declines mid-OR.
@@ -3868,6 +3872,75 @@ public class WhereClauseParserTest extends AbstractCairoTest {
         Assert.assertNotNull("OR.rhs must survive rollback", m.filter.rhs);
         Assert.assertEquals(IntrinsicModel.UNDEFINED, m.filter.lhs.intrinsicValue);
         Assert.assertEquals(IntrinsicModel.UNDEFINED, m.filter.rhs.intrinsicValue);
+    }
+
+    @Test
+    public void testNestedScanFilterCopyAndUnderOrPreservesEnclosingIntervals() throws Exception {
+        final RecordMetadata m = ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? metadata : metadataNanos;
+        final TableReader r = ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? reader : readerNanos;
+
+        // Case 1: unconstrained nested scan-filter-copy AND inside an AND under an OR
+        // must NOT clear the enclosing AND's extracted interval.
+        queryModel.clear();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            ExpressionNode expr = compiler.testParseExpression(
+                    "(timestamp in '2024-01-15' and (sym = 'A' and bidSize > 0)) or timestamp in '2024-01-16'",
+                    queryModel
+            );
+            // expr is OR(AND(ts in '2024-01-15', AND(sym = 'A', bidSize > 0)), ts in '2024-01-16')
+            expr.lhs.rhs.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_DIRECT;
+            IntrinsicModel model = e.extract(
+                    column -> column,
+                    expr,
+                    m,
+                    null,
+                    m.getTimestampIndex(),
+                    functionParser,
+                    m,
+                    sqlExecutionContext,
+                    false,
+                    r,
+                    false,
+                    expressionNodePool
+            );
+            Assert.assertTrue("enclosing AND interval must survive unconstrained nested scanFilterCopy AND", model.hasIntervalFilters());
+            Assert.assertNotNull("residual filter must stay because nested AND has non-timestamp predicates", model.filter);
+            TestUtils.assertEquals(
+                    replaceTimestampSuffix("[{lo=2024-01-15T00:00:00.000000Z, hi=2024-01-15T23:59:59.999999Z},{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z}]"),
+                    intervalToString(model)
+            );
+        }
+
+        // Case 2: tautology nested scan-filter-copy AND inside an AND under an OR
+        // must NOT clear the enclosing AND's interval or turn the whole OR into a tautology.
+        queryModel.clear();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            ExpressionNode expr = compiler.testParseExpression(
+                    "(timestamp in '2024-01-15' and (timestamp = timestamp and timestamp = timestamp)) or timestamp in '2024-01-16'",
+                    queryModel
+            );
+            expr.lhs.rhs.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_DIRECT;
+            IntrinsicModel model = e.extract(
+                    column -> column,
+                    expr,
+                    m,
+                    null,
+                    m.getTimestampIndex(),
+                    functionParser,
+                    m,
+                    sqlExecutionContext,
+                    false,
+                    r,
+                    false,
+                    expressionNodePool
+            );
+            Assert.assertTrue("enclosing AND interval must not collapse to tautology", model.hasIntervalFilters());
+            assertFilter(model, null);
+            TestUtils.assertEquals(
+                    replaceTimestampSuffix("[{lo=2024-01-15T00:00:00.000000Z, hi=2024-01-15T23:59:59.999999Z},{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z}]"),
+                    intervalToString(model)
+            );
+        }
     }
 
     @Test

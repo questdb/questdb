@@ -1195,6 +1195,76 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowJoinMergeUsesStaticUpperBoundFromAndExprAndFlatIntersect() throws Exception {
+        // Tree-mode AndExpr (static [100, 200] AND (dynamic OR dynamic)) narrows slave to [90, 220]
+        final RuntimeIntervalModelBuilder andMaster = newBuilder();
+        andMaster.intersect(100, 200);
+        final RuntimeIntervalModelBuilder orLeft = newBuilder();
+        final CloseCountingFunction dyn1 = new CloseCountingFunction();
+        orLeft.intersect(Long.MIN_VALUE, dyn1, (short) 0, 0);
+        final RuntimeIntervalModelBuilder orRight = newBuilder();
+        final CloseCountingFunction dyn2 = new CloseCountingFunction();
+        orRight.intersect(dyn2, Long.MAX_VALUE, (short) 0, 0);
+        orLeft.unionBuilder(orRight, 0);
+        andMaster.intersectBuilder(orLeft);
+        try (RuntimeIntrinsicIntervalModel masterModel = andMaster.build()) {
+            andMaster.clear();
+            final RuntimeIntervalModelBuilder slaveBuilder = newBuilder();
+            slaveBuilder.merge((RuntimeIntervalModel) masterModel, 10, 20);
+            try (RuntimeIntrinsicIntervalModel slaveModel = slaveBuilder.build()) {
+                final LongList intervals = ((RuntimeIntervalModel) slaveModel).getStaticIntervals();
+                Assert.assertEquals(2, intervals.size());
+                Assert.assertEquals(90, intervals.getQuick(0));
+                Assert.assertEquals(220, intervals.getQuick(1));
+            }
+            slaveBuilder.clear();
+        }
+        Assert.assertEquals(1, dyn1.closeCount);
+        Assert.assertEquals(1, dyn2.closeCount);
+
+        // Tree-mode OrExpr (static [100, 200] OR dynamic) must NOT narrow slave
+        final RuntimeIntervalModelBuilder orMaster = newBuilder();
+        orMaster.intersect(100, 200);
+        final RuntimeIntervalModelBuilder orDyn = newBuilder();
+        final CloseCountingFunction dyn3 = new CloseCountingFunction();
+        orDyn.intersect(Long.MIN_VALUE, dyn3, (short) 0, 0);
+        orMaster.unionBuilder(orDyn, 0);
+        try (RuntimeIntrinsicIntervalModel masterModel = orMaster.build()) {
+            orMaster.clear();
+            final RuntimeIntervalModelBuilder slaveBuilder = newBuilder();
+            slaveBuilder.intersect(0, 500);
+            slaveBuilder.merge((RuntimeIntervalModel) masterModel, 10, 20);
+            try (RuntimeIntrinsicIntervalModel slaveModel = slaveBuilder.build()) {
+                final LongList intervals = ((RuntimeIntervalModel) slaveModel).getStaticIntervals();
+                Assert.assertEquals(2, intervals.size());
+                Assert.assertEquals(0, intervals.getQuick(0));
+                Assert.assertEquals(500, intervals.getQuick(1));
+            }
+            slaveBuilder.clear();
+        }
+        Assert.assertEquals(1, dyn3.closeCount);
+
+        // Flat dynamic model (static [100, 200] AND dynamic) narrows slave to [90, 220]
+        final RuntimeIntervalModelBuilder flatMaster = newBuilder();
+        flatMaster.intersect(100, 200);
+        final CloseCountingFunction dyn4 = new CloseCountingFunction();
+        flatMaster.intersect(Long.MIN_VALUE, dyn4, (short) 0, 0);
+        try (RuntimeIntrinsicIntervalModel masterModel = flatMaster.build()) {
+            flatMaster.clear();
+            final RuntimeIntervalModelBuilder slaveBuilder = newBuilder();
+            slaveBuilder.merge((RuntimeIntervalModel) masterModel, 10, 20);
+            try (RuntimeIntrinsicIntervalModel slaveModel = slaveBuilder.build()) {
+                final LongList intervals = ((RuntimeIntervalModel) slaveModel).getStaticIntervals();
+                Assert.assertEquals(2, intervals.size());
+                Assert.assertEquals(90, intervals.getQuick(0));
+                Assert.assertEquals(220, intervals.getQuick(1));
+            }
+            slaveBuilder.clear();
+        }
+        Assert.assertEquals(1, dyn4.closeCount);
+    }
+
+    @Test
     public void testComposableBuilderStaticFoldingAndOwnershipCleanup() throws Exception {
         // Static-with-static stays pure static
         final RuntimeIntervalModelBuilder a = newBuilder();

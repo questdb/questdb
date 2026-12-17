@@ -49,6 +49,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -783,6 +784,118 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
                 Assert.assertEquals(10L, out.getQuick(0));
                 Assert.assertEquals((staticCount + 5) * 10L, out.getLast());
             }
+        });
+    }
+
+    @Test
+    public void testStaticUpperBoundSinglePartition() throws Exception {
+        assertMemoryLeak(() -> {
+            final long day1Start = MicrosFormatUtils.parseTimestamp("2024-01-15T00:00:00.000000Z");
+            final long day1End = MicrosFormatUtils.parseTimestamp("2024-01-15T23:59:59.999999Z");
+            final long day2End = MicrosFormatUtils.parseTimestamp("2024-01-16T23:59:59.999999Z");
+
+            // Tree-mode AndExpr with single-day static upper bound hits one partition
+            final RuntimeIntervalModelBuilder singleDayAnd = new RuntimeIntervalModelBuilder();
+            singleDayAnd.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            singleDayAnd.intersect(day1Start, day1End);
+            final RuntimeIntervalModelBuilder dynOr1 = new RuntimeIntervalModelBuilder();
+            dynOr1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            dynOr1.intersect(Long.MIN_VALUE, new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), (short) 0, 0);
+            final RuntimeIntervalModelBuilder dynOr2 = new RuntimeIntervalModelBuilder();
+            dynOr2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            dynOr2.intersect(new IndexedParameterLinkFunction(1, ColumnType.TIMESTAMP, 0), Long.MAX_VALUE, (short) 0, 0);
+            dynOr1.unionBuilder(dynOr2, 0);
+            singleDayAnd.intersectBuilder(dynOr1);
+            try (RuntimeIntrinsicIntervalModel model = singleDayAnd.build()) {
+                singleDayAnd.clear();
+                Assert.assertFalse(model.isStatic());
+                Assert.assertTrue(model.allIntervalsHitOnePartition());
+            }
+
+            // Tree-mode AndExpr with multi-day static upper bound spans multiple partitions
+            final RuntimeIntervalModelBuilder multiDayAnd = new RuntimeIntervalModelBuilder();
+            multiDayAnd.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            multiDayAnd.intersect(day1Start, day2End);
+            final RuntimeIntervalModelBuilder dynOr3 = new RuntimeIntervalModelBuilder();
+            dynOr3.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            dynOr3.intersect(Long.MIN_VALUE, new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), (short) 0, 0);
+            final RuntimeIntervalModelBuilder dynOr4 = new RuntimeIntervalModelBuilder();
+            dynOr4.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            dynOr4.intersect(new IndexedParameterLinkFunction(1, ColumnType.TIMESTAMP, 0), Long.MAX_VALUE, (short) 0, 0);
+            dynOr3.unionBuilder(dynOr4, 0);
+            multiDayAnd.intersectBuilder(dynOr3);
+            try (RuntimeIntrinsicIntervalModel model = multiDayAnd.build()) {
+                multiDayAnd.clear();
+                Assert.assertFalse(model.allIntervalsHitOnePartition());
+            }
+
+            // Tree-mode OrExpr with single-day static branch is NOT bounded by staticIntervals
+            final RuntimeIntervalModelBuilder orBuilder = new RuntimeIntervalModelBuilder();
+            orBuilder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            orBuilder.intersect(day1Start, day1End);
+            final RuntimeIntervalModelBuilder dynBranch = new RuntimeIntervalModelBuilder();
+            dynBranch.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            dynBranch.intersect(Long.MIN_VALUE, new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), (short) 0, 0);
+            orBuilder.unionBuilder(dynBranch, 0);
+            try (RuntimeIntrinsicIntervalModel model = orBuilder.build()) {
+                orBuilder.clear();
+                Assert.assertFalse(model.allIntervalsHitOnePartition());
+            }
+
+            // Flat dynamic model with single-day static prefix + INTERSECT hits one partition
+            final RuntimeIntervalModelBuilder flatIntersect = new RuntimeIntervalModelBuilder();
+            flatIntersect.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            flatIntersect.intersect(day1Start, day1End);
+            flatIntersect.intersect(Long.MIN_VALUE, new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), (short) 0, 0);
+            try (RuntimeIntrinsicIntervalModel model = flatIntersect.build()) {
+                flatIntersect.clear();
+                Assert.assertFalse(model.isStatic());
+                Assert.assertTrue(model.allIntervalsHitOnePartition());
+            }
+
+            // Flat dynamic model with single-day static prefix + UNION is NOT bounded by prefix
+            final RuntimeIntervalModelBuilder flatUnion = new RuntimeIntervalModelBuilder();
+            flatUnion.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            flatUnion.intersect(day1Start, day1End);
+            flatUnion.unionRuntimeTimestamp(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), 0);
+            try (RuntimeIntrinsicIntervalModel model = flatUnion.build()) {
+                flatUnion.clear();
+                Assert.assertFalse(model.allIntervalsHitOnePartition());
+            }
+        });
+    }
+
+    @Test
+    public void testTreeModeCloseIsIdempotent() throws Exception {
+        assertMemoryLeak(() -> {
+            final CloseCountingFunction fn1 = new CloseCountingFunction(null);
+            final CloseCountingFunction fn2 = new CloseCountingFunction(null);
+            final CloseCountingFunction fn3 = new CloseCountingFunction(null);
+
+            final RuntimeIntervalModelBuilder outer = new RuntimeIntervalModelBuilder();
+            outer.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            outer.intersect(fn1, Long.MAX_VALUE, (short) 0, 0);
+
+            final RuntimeIntervalModelBuilder orLeft = new RuntimeIntervalModelBuilder();
+            orLeft.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            orLeft.intersect(Long.MIN_VALUE, fn2, (short) 0, 0);
+
+            final RuntimeIntervalModelBuilder orRight = new RuntimeIntervalModelBuilder();
+            orRight.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            orRight.intersect(fn3, Long.MAX_VALUE, (short) 0, 0);
+
+            orLeft.unionBuilder(orRight, 0);
+            outer.intersectBuilder(orLeft);
+
+            final RuntimeIntrinsicIntervalModel model = outer.build();
+            outer.clear();
+
+            model.close();
+            model.close();
+
+            Assert.assertEquals(1, fn1.closeCount);
+            Assert.assertEquals(1, fn2.closeCount);
+            Assert.assertEquals(1, fn3.closeCount);
         });
     }
 

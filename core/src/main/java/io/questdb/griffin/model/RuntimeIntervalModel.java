@@ -65,6 +65,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     private final TimestampDriver timestampDriver;
     private SqlExecutionContext intervalPlanContext;
     private long intervalPlanGeneration;
+    private boolean isClosed;
     // This used to assemble the result
     private LongList outIntervals;
     private IntList scopeOffsets;
@@ -180,6 +181,10 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
 
     @Override
     public void close() {
+        if (isClosed) {
+            return;
+        }
+        isClosed = true;
         Throwable failure = Misc.freeObjListBestEffort(null, dynamicRangeList);
         if (intervalExpr != null) {
             failure = intervalExpr.closeBestEffort(failure);
@@ -514,14 +519,16 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     }
 
     private boolean allIntervalsHitOnePartition(TimestampDriver.TimestampFloorMethod floorMethod) {
-        if (!isStatic()) {
+        final LongList upperBound = getStaticUpperBoundIntervals();
+        if (upperBound == null) {
             return false;
         }
-        if (intervals.size() == 0) {
+        final int limit = getStaticUpperBoundLimit();
+        if (limit == 0) {
             return true;
         }
 
-        return floorMethod.floor(intervals.getQuick(0)) == floorMethod.floor(intervals.getLast());
+        return floorMethod.floor(upperBound.getQuick(0)) == floorMethod.floor(upperBound.getQuick(limit - 1));
     }
 
     void applyInterval(LongList outIntervals, Interval interval) {
@@ -537,6 +544,55 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
             return executionContext.getCairoEngine().getConfiguration();
         }
         return null;
+    }
+
+    /**
+     * Returns a sorted, non-overlapping static interval list that is a sound upper bound (superset)
+     * of every interval {@link #calculateIntervals} can produce at runtime, or {@code null} when
+     * no static upper bound exists. Callers must read only the prefix {@code [0, getStaticUpperBoundLimit())}.
+     */
+    @Nullable LongList getStaticUpperBoundIntervals() {
+        if (isStatic()) {
+            return intervals;
+        }
+        if (intervalExpr != null) {
+            if (intervalExpr instanceof IntervalExpr.AndExpr andExpr) {
+                return andExpr.staticIntervals;
+            }
+            if (intervalExpr instanceof IntervalExpr.StaticIntervalsExpr staticExpr) {
+                return staticExpr.intervals;
+            }
+            return null;
+        }
+        if (intervals == null) {
+            return null;
+        }
+        final int dynamicStart = intervals.size() - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+        if (dynamicStart <= 0) {
+            return null;
+        }
+        for (int i = dynamicStart, n = intervals.size(); i < n; i += STATIC_LONGS_PER_DYNAMIC_INTERVAL) {
+            if (IntervalUtils.getEncodedOperation(intervals, i) == IntervalOperation.UNION) {
+                return null;
+            }
+        }
+        return intervals;
+    }
+
+    int getStaticUpperBoundLimit() {
+        if (isStatic()) {
+            return intervals != null ? intervals.size() : 0;
+        }
+        if (intervalExpr != null) {
+            if (intervalExpr instanceof IntervalExpr.AndExpr andExpr && andExpr.staticIntervals != null) {
+                return andExpr.staticIntervals.size();
+            }
+            if (intervalExpr instanceof IntervalExpr.StaticIntervalsExpr staticExpr) {
+                return staticExpr.intervals.size();
+            }
+            return 0;
+        }
+        return intervals != null ? intervals.size() - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL : 0;
     }
 
     private int getCursorFunctionPosition(int cursorFunctionIndex) {
