@@ -345,6 +345,41 @@ public class KeyTableOuterJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testKeyTableSharedByTwoOuterJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            for (String table : new String[]{"a", "b", "d", "c", "e"}) {
+                execute("CREATE TABLE " + table + " (id INT, k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            }
+            execute("INSERT INTO a SELECT x::INT, CASE WHEN x % 7 = 0 THEN NULL ELSE (x % 5)::INT END, (x % 11)::INT, (x * 1_000)::TIMESTAMP FROM long_sequence(30)");
+            execute("INSERT INTO b SELECT (100 + x)::INT, CASE WHEN x % 6 = 0 THEN NULL ELSE (x % 4)::INT END, (x % 13)::INT, (x * 1_100)::TIMESTAMP FROM long_sequence(25)");
+            execute("INSERT INTO d SELECT (200 + x)::INT, CASE WHEN x % 5 = 0 THEN NULL ELSE (x % 3)::INT END, (x % 9)::INT, (x * 900)::TIMESTAMP FROM long_sequence(20)");
+            execute("INSERT INTO c VALUES (1, 1, 5, 0::TIMESTAMP), (2, 1, 20, 1::TIMESTAMP), (3, 2, 3, 2::TIMESTAMP), (4, NULL, 10, 3::TIMESTAMP), (5, 0, -5, 4::TIMESTAMP)");
+            execute("INSERT INTO e SELECT (300 + x)::INT, (x % 3)::INT, (x % 7)::INT, (x * 1_300)::TIMESTAMP FROM long_sequence(20)");
+            // c keys on b.k alone, which both LEFT joins hold as a key column, and its ON clause reads the ASOF input e,
+            // which joins after the LEFT join of d, so c joins after both and the two LEFT joins read its one table
+            final String query = "SELECT a.id, b.id, d.id, e.id, c.id FROM a LEFT JOIN b ON a.v < b.v LEFT JOIN d ON b.v < d.v "
+                    + "ASOF JOIN e ON e.k = d.k JOIN c ON b.k = c.k AND c.v > coalesce(e.v, -1) WHERE a.k = b.k AND d.k = b.k "
+                    + "ORDER BY 1, 2, 3, 4, 5";
+            printSql("""
+                    SELECT aid id, bid id1, did id2, eid id3, c.id id4
+                    FROM (
+                        SELECT a.id aid, a.k ak, b.id bid, b.k bk, d.id did, d.k dk, e.id eid, e.v ev
+                        FROM a LEFT JOIN b ON a.v < b.v LEFT JOIN d ON b.v < d.v ASOF JOIN e ON e.k = d.k
+                        LIMIT 1_000_000
+                    ) x
+                    JOIN c ON x.bk = c.k AND c.v > coalesce(x.ev, -1)
+                    WHERE x.ak = x.bk AND x.dk = x.bk
+                    ORDER BY 1, 2, 3, 4, 5
+                    """);
+            final String expected = sink.toString();
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                assertRows(query, isFullFat, "keyTable: c.k=b.k", null, expected);
+                Assert.assertEquals(2, keyTableCount(query, isFullFat));
+            }
+        });
+    }
+
+    @Test
     public void testKeyTableSkipsAbsentChains() throws Exception {
         assertMemoryLeak(() -> {
             // c holds key 1 alone: the chains of key 2, three rows, are absent and skipped; that of key 3, one row,
