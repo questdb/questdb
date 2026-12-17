@@ -955,3 +955,23 @@ fn array_rejects_overflowing_shape() {
     });
     assert_eq!(tas.rss_mem_used(), 0);
 }
+
+#[test]
+fn array_rejects_packed_1d_continuation_at_page_start() {
+    let tas = TestAllocatorState::new();
+    // Repetition levels [1, 1, 0, 0, 0, 0, 0, 0]: page starts mid-row with
+    // enough following levels to satisfy the 1D packed-row length check.
+    let values = [0u8; 64];
+    for mode in [
+        DecodeModeContext::unfiltered(0, 1),
+        filtered(0..6, 0, 0..6, &[1]),
+    ] {
+        with_page(1, 8, &[3, 0x03], &[16, 3], &values, |page, slicer| {
+            let mut buffers = ColumnChunkBuffers::new(tas.allocator());
+            let err = decode_array_page::<_, false>(page, mode, slicer, &mut buffers).unwrap_err();
+            assert!(matches!(err.reason(), ParquetErrorReason::Layout));
+            assert_eq!(err.to_string(), "expected array row start");
+        });
+    }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
