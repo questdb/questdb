@@ -308,12 +308,13 @@ public class WalTxnDetails implements QuietCloseable {
             long inOrderMinTimestamp,
             boolean isCommitDedupMode
     ) {
-        return calculateInsertTransactionBlock(seqTxn, pressureControl, maxBlockRecordCount, inOrderMinTimestamp, isCommitDedupMode, null);
+        return calculateInsertTransactionBlock(seqTxn, pressureControl, maxBlockRecordCount, inOrderMinTimestamp, isCommitDedupMode, null, Long.MAX_VALUE);
     }
 
     /**
      * Same as {@link #calculateInsertTransactionBlock(long, TableWriterPressureControl, long, long, boolean)}, and also
-     * ends the block before the first transaction that {@code budget} rejects.
+     * ends the block before the first transaction that {@code budget} rejects, or before a transaction exceeding
+     * {@code maxSortedTxnRows} would enter the sort path.
      */
     public int calculateInsertTransactionBlock(
             long seqTxn,
@@ -321,7 +322,8 @@ public class WalTxnDetails implements QuietCloseable {
             long maxBlockRecordCount,
             long inOrderMinTimestamp,
             boolean isCommitDedupMode,
-            @Nullable WalBlockBudget budget
+            @Nullable WalBlockBudget budget,
+            long maxSortedTxnRows
     ) {
         int blockSize = 1;
         isLastBlockCutByRowLimit = false;
@@ -346,9 +348,10 @@ public class WalTxnDetails implements QuietCloseable {
         // non-dedup, single WAL segment, every txn in order and not overlapping the
         // txns before it. Once false, it stays false for the rest of the block.
         boolean isSortFree = !isCommitDedupMode && getTxnInOrder(seqTxn);
+        boolean hasLargeTxn = totalRowCount > maxSortedTxnRows;
         final long firstWalSegment = getWalSegment(seqTxn);
 
-        if (getCommitToTimestamp(seqTxn) != FORCE_FULL_COMMIT && getDedupMode(seqTxn) != WAL_DEDUP_MODE_REPLACE_RANGE) {
+        if ((!hasLargeTxn || isSortFree) && getCommitToTimestamp(seqTxn) != FORCE_FULL_COMMIT && getDedupMode(seqTxn) != WAL_DEDUP_MODE_REPLACE_RANGE) {
             for (long nextTxn = seqTxn + 1; nextTxn <= lastSeqTxn; nextTxn++) {
                 long nextBlockMinTs = Math.min(blockMinTs, getMinTimestamp(nextTxn));
                 long nextBlockMaxTs = Math.max(blockMaxTs, getMaxTimestamp(nextTxn));
@@ -356,6 +359,12 @@ public class WalTxnDetails implements QuietCloseable {
                         && getWalSegment(nextTxn) == firstWalSegment
                         && getTxnInOrder(nextTxn)
                         && getMinTimestamp(nextTxn) >= blockMaxTs;
+                long nextTxnRows = getSegmentRowHi(nextTxn) - getSegmentRowLo(nextTxn);
+                if (!isSortFree && (hasLargeTxn || nextTxnRows > maxSortedTxnRows)) {
+                    // Adding this transaction would force a sort over a transaction larger than
+                    // maxSortedTxnRows: end at the sort-free prefix or before this large transaction.
+                    break;
+                }
                 // TableWriter applies a non-dedup block of in-order, non-overlapping txns from
                 // one WAL segment without the sort, see prepareCopySegments(). Only a sorted
                 // block must fit the sort key. The check covers the whole block, including the
@@ -367,6 +376,7 @@ public class WalTxnDetails implements QuietCloseable {
                 }
                 blockMinTs = nextBlockMinTs;
                 blockMaxTs = nextBlockMaxTs;
+                hasLargeTxn |= nextTxnRows > maxSortedTxnRows;
 
                 long currentWalSegment = getWalSegment(nextTxn);
                 if (allInOrder) {
@@ -383,7 +393,7 @@ public class WalTxnDetails implements QuietCloseable {
                         maxTs = Math.max(maxTs, getMaxTimestamp(nextTxn));
                     }
                 }
-                totalRowCount += getSegmentRowHi(nextTxn) - getSegmentRowLo(nextTxn);
+                totalRowCount += nextTxnRows;
                 lastWalSegment = currentWalSegment;
 
                 if (totalRowCount > maxBlockRecordCount) {
@@ -391,7 +401,7 @@ public class WalTxnDetails implements QuietCloseable {
                     isLastBlockCutByRowLimit = totalRowCount > rowLimit;
                     break;
                 }
-                if (budget != null && !budget.tryAdd(getMinTimestamp(nextTxn), getMaxTimestamp(nextTxn), getSegmentRowHi(nextTxn) - getSegmentRowLo(nextTxn))) {
+                if (budget != null && !budget.tryAdd(getMinTimestamp(nextTxn), getMaxTimestamp(nextTxn), nextTxnRows)) {
                     // The block with this transaction would not fit its memory budget
                     break;
                 }
@@ -435,6 +445,10 @@ public class WalTxnDetails implements QuietCloseable {
         }
         pressureControl.updateInflightTxnBlockLength(blockSize, totalRowCount);
         return blockSize;
+    }
+
+    public void clearLastBlockCutByRowLimit() {
+        isLastBlockCutByRowLimit = false;
     }
 
     @Override
