@@ -33,6 +33,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
+import io.questdb.griffin.engine.table.HashJoinStageSpec;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.WorkerPoolMode;
@@ -89,6 +90,16 @@ public class AsyncHashJoinSwapWorkersTest extends AbstractCairoTest {
     @Test
     public void testRightRowFilterOnThreadWorkers() throws Exception {
         assertRightRowFilter(WorkerPoolMode.LEGACY);
+    }
+
+    @Test
+    public void testRightRowFilterWorkerCopiesOnFiberWorkers() throws Exception {
+        assertRightRowFilterWorkerCopies(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testRightRowFilterWorkerCopiesOnThreadWorkers() throws Exception {
+        assertRightRowFilterWorkerCopies(WorkerPoolMode.LEGACY);
     }
 
     @Test
@@ -205,6 +216,94 @@ public class AsyncHashJoinSwapWorkersTest extends AbstractCairoTest {
         Assert.assertArrayEquals(sql, expected, actual);
         Assert.assertEquals(sql, isSwapped, join.getAtom().isSwapped());
         Assert.assertEquals(sql, 0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+    }
+
+    // Executes the factory as assertRightRowFilterExecution() does, with the owner held off until a
+    // worker took a slot of the join, so that workers join frames with their own copies of the form
+    // of the right row filter that the execution runs.
+    private static void assertRightRowFilterExecutionOnWorkers(
+            RecordCursorFactory factory,
+            String sql,
+            SqlExecutionContext context,
+            boolean isSwapped,
+            long evaluations
+    ) throws SqlException {
+        final AsyncHashJoinRecordCursorFactory join = find(factory);
+        Assert.assertNotNull(sql, join);
+        final CountDownLatch workerSlot = new CountDownLatch(1);
+        join.getAtom().getPerWorkerLocks().setTestAcquireLatch(workerSlot);
+        try {
+            assertRightRowFilterExecution(factory, sql, context, isSwapped, evaluations);
+        } finally {
+            join.getAtom().getPerWorkerLocks().setTestAcquireLatch(null);
+        }
+        Assert.assertEquals(sql, 0, workerSlot.getCount());
+    }
+
+    // o and a as in assertRightRowFilter(), a with a VARCHAR column s of the values s0 to s4. Both WHERE
+    // conjuncts read a and o's key, so both move into the first stage, which then hands its chains on
+    // when swapped. The first holds a regex over a bind variable, which is not thread safe, so each
+    // worker compiles a copy of its own of each form, the copy on a's key and the conjuncts as
+    // written, and the regex of each copy takes the pattern when an execution initializes it.
+    // test_latched_counter() leads the first conjunct, and a.v < o.k holds for no pair, so it counts
+    // one call per run of either form: as many as the rows of a with a match when swapped, and ten
+    // times as many, the pairs, otherwise. One cached factory, and one of count(*) over the join, swap,
+    // keep the inputs' roles once o grows past a, and swap again once a grows past o, each time with
+    // another pattern; the rows and counts compare with the ordinary plan's, in order.
+    private static void assertRightRowFilterWorkerCopies(WorkerPoolMode mode) throws Exception {
+        assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, bindVariableService, configuration, LOG, (db, context) -> {
+            context.setParallelHashJoinEnabled(true);
+            // Frames of 1,000 rows, which the workers join at the same time.
+            context.changePageFrameSizes(1_000, 1_000);
+            long matched = 0;
+            for (long x = 1; x <= 100_000; x++) {
+                if (x % 150 < 100) {
+                    matched++;
+                }
+            }
+            db.execute("CREATE TABLE o AS (SELECT ((x - 1) % 100)::INT k, x v FROM long_sequence(1_000))", context);
+            db.execute("CREATE TABLE a AS (SELECT (x % 150)::INT k, x v, ('s' || (x % 5))::VARCHAR s FROM long_sequence(100_000))", context);
+            TestLatchedCounterFunctionFactory.reset(null);
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "s[03]");
+            final String where = "((test_latched_counter() AND a.s ~ $1) OR a.v < o.k) AND a.v % 7 >= o.k % 3";
+            final String sql = "SELECT o.v, a.v FROM o JOIN a ON o.k = a.k WHERE " + where;
+            final String countSql = "SELECT count(*) FROM o JOIN a ON o.k = a.k WHERE " + where;
+            try (
+                    RecordCursorFactory factory = db.select(sql, context);
+                    RecordCursorFactory countFactory = db.select(countSql, context)
+            ) {
+                for (RecordCursorFactory compiled : new RecordCursorFactory[]{factory, countFactory}) {
+                    final String plan = plan(compiled, context);
+                    TestUtils.assertContains(plan, "rightRowFilter: ");
+                    Assert.assertFalse(plan, plan.contains("postJoinFilter"));
+                    // The owner and each worker hold a copy of their own of either form.
+                    final AsyncHashJoinRecordCursorFactory join = find(compiled);
+                    Assert.assertNotNull(plan, join);
+                    final HashJoinStageSpec stage = join.getSpec().getStage(0);
+                    for (boolean isSwapped : new boolean[]{true, false}) {
+                        for (int i = -1; i < WORKER_COUNT; i++) {
+                            Assert.assertNotNull(stage.getRightRowFilter(i, isSwapped));
+                            for (int j = i + 1; j < WORKER_COUNT; j++) {
+                                Assert.assertNotSame(stage.getRightRowFilter(i, isSwapped), stage.getRightRowFilter(j, isSwapped));
+                            }
+                        }
+                    }
+                }
+                assertRightRowFilterExecutionOnWorkers(factory, sql, context, true, matched);
+                assertRightRowFilterExecutionOnWorkers(countFactory, countSql, context, true, matched);
+                // 100,000 more rows of o, whose keys a lacks.
+                db.execute("INSERT INTO o SELECT (1_000 + x)::INT, x FROM long_sequence(100_000)", context);
+                bindVariableService.setStr(0, "s[12]");
+                assertRightRowFilterExecutionOnWorkers(factory, sql, context, false, 10 * matched);
+                assertRightRowFilterExecutionOnWorkers(countFactory, countSql, context, false, 10 * matched);
+                // 10,000 more rows of a, whose keys o lacks.
+                db.execute("INSERT INTO a SELECT (500 + x % 7)::INT, x, 's0' FROM long_sequence(10_000)", context);
+                bindVariableService.setStr(0, "s[04]");
+                assertRightRowFilterExecutionOnWorkers(factory, sql, context, true, matched);
+                assertRightRowFilterExecutionOnWorkers(countFactory, countSql, context, true, matched);
+            }
+        }));
     }
 
     private static void assertSwappedRoundsAndProbes(WorkerPoolMode mode) throws Exception {

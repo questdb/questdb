@@ -697,6 +697,50 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRightRowFilterBindVariablesWithoutSwap() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createRightRowFilterTables();
+            // Three rows of a key that a lacks make o the larger input, so every execution streams o
+            // and runs the conjunct as written over each pair, the form whose bind variable only such
+            // an execution initializes: o rows 1 to 3 meet a10 and a11, and o row 4 meets a12, 7 pairs.
+            execute("INSERT INTO o VALUES (5, 9), (6, 9), (7, 9)");
+            final String where = "test_timestamp_counter(a.ts) > (o.x + $1)::TIMESTAMP";
+            final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE " + where;
+            final String countSql = "SELECT count(*) FROM o JOIN a ON o.x = a.x WHERE " + where;
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            // The new rows of o meet no row of a, so each value keeps the pairs that
+            // testRightRowFilterBindVariables() expects: a.ts > o.x + $1, in microseconds, holds for a10
+            // and a11 at 0, for a11 alone at 9, for a10, a11 and a12 at -20, and for no pair at NULL.
+            final int[] values = {0, 9, -20, Numbers.INT_NULL};
+            final String[] expectedRows = {
+                    "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n",
+                    "id\tid1\n1\t11\n2\t11\n3\t11\n",
+                    "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n4\t12\n",
+                    "id\tid1\n",
+            };
+            final long[] counts = {6, 3, 7, 0};
+            try (
+                    RecordCursorFactory factory = select(sql);
+                    RecordCursorFactory countFactory = select(countSql)
+            ) {
+                TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: a.x+$0::int::timestamp<test_timestamp_counter");
+                for (int i = 0; i < values.length; i++) {
+                    bindVariableService.setInt(0, values[i]);
+                    final String label = sql + ", $1 = " + values[i];
+                    Assert.assertEquals(label, ordinary(sql, sqlExecutionContext), result(factory, sqlExecutionContext));
+                    assertSortedRows(sql, expectedRows[i]);
+                    // One evaluation per pair, whatever the value.
+                    assertEvaluations(factory, label, false, 7);
+                    // The count walks the pairs, so the stage never indexes its chain lengths.
+                    assertCount(countFactory, countSql + ", $1 = " + values[i], counts[i], false, 7, 0);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testRightRowFilterCompileFailures() throws Exception {
         // test_throwing_filter() throws only in dev mode.
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
@@ -799,6 +843,88 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             final String fitting = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE (a.p * 100)::DECIMAL(4,0) > o.x::DECIMAL(4,0)";
             TestUtils.assertContains(assertParallelHashJoin(fitting, sqlExecutionContext), "rightRowFilter: ");
             assertSortedRows(fitting, "id\tid1\n1\t10\n1\t14\n2\t11\n");
+        });
+    }
+
+    @Test
+    public void testRightRowFilterFreedOnCompileFailureAndFallback() throws Exception {
+        // test_throwing_filter() allocates native memory only in dev mode.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createRightRowFilterTables();
+            // test_throwing_filter(), which never throws here, holds 64 native bytes per instance, and the
+            // moved conjuncts hold one in each form and in each worker's copy of each form.
+            final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE (test_throwing_filter() OR a.p < o.x) AND a.p >= o.x";
+            final String expected = ordinary(sql, sqlExecutionContext);
+            final int instances = 2 + 2 * sqlExecutionContext.getSharedQueryWorkerCount();
+            // A native memory limit just above what the process holds fails the compile at each of its
+            // allocations in turn, those after the moved conjuncts compiled in full included, while the
+            // planner, the spec, its stage or the factory owns them. Every failure releases each
+            // instance that the compile constructed, and the first limit that admits the compile plans
+            // the join.
+            int failuresAfterRightRowFilter = 0;
+            try {
+                for (long extra = 0; ; extra += 64) {
+                    TestThrowingFilterFunctionFactory.reset(-1);
+                    RecordCursorFactory factory = null;
+                    try {
+                        Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + extra);
+                        factory = select(sql);
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.getMessage(), e.isOutOfMemory());
+                        Assert.assertEquals(TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get(), TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                        if (TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get() == instances) {
+                            failuresAfterRightRowFilter++;
+                        }
+                        continue;
+                    } catch (SqlException e) {
+                        // The allocation of an instance failed, which FunctionParser reports as an error
+                        // of its factory: the instances constructed before it are released.
+                        TestUtils.assertContains(e.getFlyweightMessage(), "exception in function factory: ");
+                        TestUtils.assertContains(e.getFlyweightMessage(), "global RSS memory limit exceeded");
+                        Assert.assertEquals(TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get() - 1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                        continue;
+                    } finally {
+                        Unsafe.setRssMemLimit(0);
+                    }
+                    try {
+                        Assert.assertEquals(instances, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
+                        TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: ");
+                        Assert.assertEquals(expected, result(factory, sqlExecutionContext));
+                    } finally {
+                        factory.close();
+                    }
+                    Assert.assertEquals(instances, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                    break;
+                }
+                Assert.assertTrue(failuresAfterRightRowFilter > 0);
+                // A moved conjunct that the workers cannot run, a cast to SYMBOL, keeps the ordinary
+                // plan: the join compiled both forms of the moved conjuncts, and no worker copy, and frees
+                // them before it plans the ordinary join. Every pair passes both conjuncts.
+                final String symbol = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x"
+                        + " WHERE (test_throwing_filter() OR a.p < o.x) AND a.p::SYMBOL = (a.p + o.x - o.x)::SYMBOL";
+                assertOrdinaryPlan(symbol, sqlExecutionContext);
+                TestUtils.assertContains(ordinaryPlan(symbol, sqlExecutionContext), "Hash Join Light");
+                assertSortedRows(symbol, "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n4\t12\n");
+                final int ordinaryInstances;
+                final int ordinaryClosed;
+                TestThrowingFilterFunctionFactory.reset(-1);
+                sqlExecutionContext.setParallelHashJoinEnabled(false);
+                try (RecordCursorFactory ignore = select(symbol)) {
+                    ordinaryInstances = TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get();
+                    ordinaryClosed = TestThrowingFilterFunctionFactory.CLOSE_COUNT.get();
+                } finally {
+                    sqlExecutionContext.setParallelHashJoinEnabled(true);
+                }
+                TestThrowingFilterFunctionFactory.reset(-1);
+                try (RecordCursorFactory ignore = select(symbol)) {
+                    Assert.assertEquals(ordinaryInstances + 2, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
+                    Assert.assertEquals(ordinaryClosed + 2, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                }
+                Assert.assertEquals(TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get(), TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+            } finally {
+                TestThrowingFilterFunctionFactory.reset(-1);
+            }
         });
     }
 
