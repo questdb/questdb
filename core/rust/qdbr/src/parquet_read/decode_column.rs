@@ -492,7 +492,7 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
                     }
                     page_row_start = page_end;
                 } else {
-                    if page_row_start >= row_hi {
+                    if page_row_start >= row_hi || (!FILL_NULLS && filter_idx >= filter_count) {
                         break;
                     }
 
@@ -575,6 +575,9 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
                         })?;
                     }
                     page_row_start = page_end;
+                    if !FILL_NULLS && filter_idx >= filter_count {
+                        break;
+                    }
                 }
             }
         };

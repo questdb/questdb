@@ -129,6 +129,16 @@ public class MergeUnionAllRecordCursorFactory extends AbstractSetRecordCursorFac
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        for (int i = 0, n = sourceFactories.size(); i < n; i++) {
+            if (!sourceFactories.getQuick(i).isStableAcrossRewinds()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         for (int i = 0, n = sourceFactories.size(); i < n; i++) {
             if (!sourceFactories.getQuick(i).isStableWithinExecution()) {

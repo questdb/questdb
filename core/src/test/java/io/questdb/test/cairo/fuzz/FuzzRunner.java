@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnPurgeJob;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnTypeDriver;
 import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.DebugUtils;
@@ -78,6 +79,8 @@ import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -892,6 +895,23 @@ public class FuzzRunner {
     public void clearSeeds() {
         s0 = 0;
         s1 = 0;
+    }
+
+    /**
+     * Adds to the sink the timestamps of the rows that the createInitialTable methods copy into a new table whose
+     * designated timestamp has the type. A WAL table holds them once its first transaction applies. Call it after one
+     * of those methods created such a table.
+     */
+    public void collectInitialRowTimestamps(int timestampType, LongList sink) throws SqlException {
+        try (
+                RecordCursorFactory factory = engine.select("select ts from " + getDataTempTableName(timestampType), sqlExecutionContext);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                sink.add(record.getTimestamp(0));
+            }
+        }
     }
 
     public TableToken createInitialTableEmptyNonWal(String tableName) throws SqlException {
@@ -1810,6 +1830,8 @@ public class FuzzRunner {
             assertCounts(tableNameWal, timestampColumnName);
             assertCounts(tableNameNoWal, timestampColumnName);
             assertStringColDensity(tableNameWal);
+            assertNoExcessColumnFileSlack(tableNameWal);
+            assertNoExcessColumnFileSlack(tableNameWal2);
             Assert.assertEquals("expected 0 errors in partition mutation control", 0, engine.getPartitionOverwriteControl().getErrorCount());
         } finally {
             Misc.freeObjListAndClear(transactions);
@@ -3611,10 +3633,32 @@ public class FuzzRunner {
         }
         final LongList rowIds = new LongList();
         final Rnd rnd = new Rnd(reader.getTxn(), reader.getTableToken().getTableId());
+        final int tsIndex = reader.getMetadata().getTimestampIndex();
+        final TestTableReaderRecord record = tsIndex >= 0 ? new TestTableReaderRecord() : null;
+        if (record != null) {
+            record.of(reader);
+        }
         for (int partitionIndex = 0, n = reader.getPartitionCount(); partitionIndex < n; partitionIndex++) {
             final long size = reader.openPartition(partitionIndex);
             if (reader.getPartitionFormat(partitionIndex) == PartitionFormat.PARQUET) {
                 continue;
+            }
+            if (record != null && size > 1) {
+                final long checkLo = Math.max(0, size - 256);
+                long prevTs = Long.MIN_VALUE;
+                for (long row = checkLo; row < size; row++) {
+                    record.jumpTo(partitionIndex, row);
+                    final long ts = record.getTimestamp(tsIndex);
+                    if (ts < prevTs) {
+                        Assert.fail("unsorted timestamp in partition [table=" + reader.getTableToken()
+                                + ", txn=" + reader.getTxn()
+                                + ", partitionIndex=" + partitionIndex
+                                + ", row=" + row
+                                + ", prevTs=" + prevTs
+                                + ", ts=" + ts + ']');
+                    }
+                    prevTs = ts;
+                }
             }
             rowIds.add(Rows.toRowID(partitionIndex, ROW_ID_PARTITION_SIZE));
             final long tailLo = Math.max(0, size - SNAPSHOT_TAIL_ROWS);
@@ -3708,6 +3752,105 @@ public class FuzzRunner {
                 } else {
                     LOG.error().$("table is being recreated, retrying open [error=").$(message).I$();
                     Os.sleep(10);
+                }
+            }
+        }
+    }
+
+    protected void assertNoExcessColumnFileSlack(String tableName) {
+        final FilesFacade configFf = engine.getConfiguration().getFilesFacade();
+        if (Os.isWindows()
+                || !engine.getConfiguration().isO3PartitionMergeAppendEnabled()
+                || engine.getCheckpointStatus().isInProgress()
+                || (configFf instanceof FailureFileFacade failureFf && (failureFf.failureGenerated() > 0 || failureFf.isArmed()))) {
+            return;
+        }
+        final TableToken token = engine.getTableTokenIfExists(tableName);
+        if (token == null || !token.isWal() || engine.getTableSequencerAPI().isSuspended(token)) {
+            return;
+        }
+        engine.releaseAllWriters();
+        final FilesFacade readFf = TestFilesFacadeImpl.INSTANCE;
+        try (TableReader reader = openWithRetries(() -> getReader(tableName), false); Path path = new Path()) {
+            if (!PartitionBy.isPartitioned(reader.getPartitionedBy())) {
+                return;
+            }
+            final TxReader txReader = reader.getTxFile();
+            final TableReaderMetadata metadata = reader.getMetadata();
+            final ColumnVersionReader cvr = reader.getColumnVersionReader();
+            final int partitionCount = reader.getPartitionCount();
+            for (int p = 0; p < partitionCount; p++) {
+                if (txReader.isPartitionParquet(p)
+                        || txReader.isPartitionRemote(p)
+                        || txReader.isPartitionReadOnly(p)
+                        || txReader.isPartitionDeltaActive(p)) {
+                    continue;
+                }
+                final long partitionTs = reader.getPartitionTimestampByIndex(p);
+                final long partitionNameTxn = txReader.getPartitionNameTxn(p);
+                final long physicalRows = reader.getPartitionPhysicalRowCount(p);
+                if (physicalRows <= 0) {
+                    continue;
+                }
+                path.of(engine.getConfiguration().getDbRoot()).concat(token.getDirName());
+                TableUtils.setPathForNativePartition(
+                        path,
+                        metadata.getTimestampType(),
+                        reader.getPartitionedBy(),
+                        partitionTs,
+                        partitionNameTxn
+                );
+                final int plen = path.size();
+                for (int colIdx = 0, colCount = metadata.getColumnCount(); colIdx < colCount; colIdx++) {
+                    final int colType = metadata.getColumnType(colIdx);
+                    if (colType < 0) {
+                        continue;
+                    }
+                    final int writerIdx = metadata.getWriterIndex(colIdx);
+                    final long colTop = cvr.getColumnTop(partitionTs, writerIdx);
+                    if (colTop == -1) {
+                        continue;
+                    }
+                    final long colRows = physicalRows - colTop;
+                    if (colRows <= 0) {
+                        continue;
+                    }
+                    final CharSequence colName = metadata.getColumnName(colIdx);
+                    final long colNameTxn = cvr.getColumnNameTxn(partitionTs, writerIdx);
+                    if (ColumnType.isVarSize(colType)) {
+                        final ColumnTypeDriver driver = ColumnType.getDriver(colType);
+                        final long exactAux = driver.getAuxVectorSize(colRows);
+                        final long maxAux = Files.ceilPageSize(exactAux);
+                        final long auxLen = readFf.length(TableUtils.iFile(path.trimTo(plen), colName, colNameTxn));
+                        Assert.assertTrue(
+                                "excess slack in " + tableName + "/" + colName + ".i (partition " + p
+                                        + ") [actual=" + auxLen + ", exact=" + exactAux + ", max=" + maxAux + ']',
+                                auxLen >= exactAux && auxLen <= maxAux
+                        );
+                        final long auxFd = TableUtils.openRO(readFf, path.$(), LOG);
+                        final long exactData;
+                        try {
+                            exactData = driver.getDataVectorSizeAtFromFd(readFf, auxFd, colRows - 1);
+                        } finally {
+                            readFf.close(auxFd);
+                        }
+                        final long maxData = Files.ceilPageSize(exactData);
+                        final long dataLen = readFf.length(TableUtils.dFile(path.trimTo(plen), colName, colNameTxn));
+                        Assert.assertTrue(
+                                "excess slack in " + tableName + "/" + colName + ".d (partition " + p
+                                        + ") [actual=" + dataLen + ", exact=" + exactData + ", max=" + maxData + ']',
+                                dataLen >= exactData && dataLen <= maxData
+                        );
+                    } else {
+                        final long exact = colRows << ColumnType.pow2SizeOf(colType);
+                        final long max = Files.ceilPageSize(exact);
+                        final long actual = readFf.length(TableUtils.dFile(path.trimTo(plen), colName, colNameTxn));
+                        Assert.assertTrue(
+                                "excess slack in " + tableName + "/" + colName + ".d (partition " + p
+                                        + ") [actual=" + actual + ", exact=" + exact + ", max=" + max + ']',
+                                actual >= exact && actual <= max
+                        );
+                    }
                 }
             }
         }
@@ -3825,6 +3968,8 @@ public class FuzzRunner {
             assertCounts(tableNameWal, timestampColumnName);
             assertCounts(tableNameNoWal, timestampColumnName);
             assertStringColDensity(tableNameWal);
+            assertNoExcessColumnFileSlack(tableNameWal);
+            assertNoExcessColumnFileSlack(tableNameWal2);
             Assert.assertEquals("expected 0 errors in partition mutation control", 0, engine.getPartitionOverwriteControl().getErrorCount());
 
             if (followUp != null) {
@@ -3896,6 +4041,7 @@ public class FuzzRunner {
                     assertRandomIndexes(tableNameNoWal, tableNameWal, rnd);
                     assertMinMaxTimestamp(sqlExecutionContext, tableNameNoWal);
                     assertMinMaxTimestamp(sqlExecutionContext, tableNameWal);
+                    assertNoExcessColumnFileSlack(tableNameWal);
                 }
             }
         } finally {

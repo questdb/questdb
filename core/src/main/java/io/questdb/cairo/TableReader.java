@@ -305,22 +305,7 @@ public class TableReader implements Closeable, SymbolTableSource {
 
     @Override
     public void close() {
-        if (isOpen()) {
-            goPassive();
-            freeSymbolMapReaders();
-            freeIndexCache();
-            Misc.free(metadata);
-            Misc.free(txFile);
-            freeColumns();
-            freeParquetPartitions();
-            parquetMetaReader.clear();
-            freeTempMem();
-            Misc.free(txnScoreboard);
-            Misc.free(path);
-            Misc.free(columnVersionReader);
-            partitionGeometry = Misc.free(partitionGeometry);
-            LOG.debug().$("closed [table=").$(tableToken).I$();
-        }
+        close0(true);
     }
 
     public void closeExcessPartitions() {
@@ -552,6 +537,20 @@ public class TableReader implements Closeable, SymbolTableSource {
             return indexReader;
         }
         return createIndexReaderAt(index, columnBase, columnIndex, columnNameTxn, direction, partitionTxn);
+    }
+
+    /**
+     * Returns the exact logical row count of a Delta partition without Java {@link #openPartition}
+     * or Delta window binding (and without opening base column files for native or remote Parquet
+     * bases), or {@code -1} when the partition has inexact (uncompacted dedup) windows or no Delta
+     * state.
+     */
+    public long getExactDeltaPartitionRowCount(int partitionIndex) {
+        final long state = getOrOpenPartitionState(partitionIndex);
+        if (state == 0 || partitionFrameStateFactory.hasInexactRowCount(state)) {
+            return -1;
+        }
+        return partitionFrameStateFactory.getLogicalRowCount(state);
     }
 
     public long getLogicalPartitionRowCount(int partitionIndex, long baseRows) {
@@ -1337,6 +1336,47 @@ public class TableReader implements Closeable, SymbolTableSource {
                         .$(", txn=").$(txn)
                         .$(']').$();
             }
+        }
+    }
+
+    private void close0(boolean callGoPassive) {
+        if (isOpen()) {
+            Throwable failure = null;
+            if (callGoPassive) {
+                try {
+                    goPassive();
+                } catch (Throwable th) {
+                    failure = th;
+                }
+            }
+            if (isActive()) {
+                try {
+                    if (partitionOverwriteControl != null) {
+                        partitionOverwriteControl.releasePartitions(this);
+                    }
+                    releaseTxn();
+                } catch (Throwable releaseFailure) {
+                    failure = Misc.foldCleanupFailure(failure, releaseFailure);
+                }
+            }
+            try {
+                freeSymbolMapReaders();
+                freeIndexCache();
+                Misc.free(metadata);
+                Misc.free(txFile);
+                freeColumns();
+                freeParquetPartitions();
+                parquetMetaReader.clear();
+                freeTempMem();
+                Misc.free(txnScoreboard);
+                Misc.free(path);
+                Misc.free(columnVersionReader);
+                partitionGeometry = Misc.free(partitionGeometry);
+                LOG.debug().$("closed [table=").$(tableToken).I$();
+            } catch (Throwable closeFailure) {
+                failure = Misc.foldCleanupFailure(failure, closeFailure);
+            }
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 
@@ -3039,6 +3079,10 @@ public class TableReader implements Closeable, SymbolTableSource {
         if (partitionFrameStates != null) {
             partitionFrameStates.setQuick(partitionIndex * PARTITION_STATES_SLOT_SIZE + PARTITION_STATES_SLOT_OFFSET_BASE_ID, baseId);
         }
+    }
+
+    protected final void closeWithoutGoPassive() {
+        close0(false);
     }
 
     public record HistoricalColumn(int partitionIndex, int columnId, MemoryCMR data, MemoryCMR aux,

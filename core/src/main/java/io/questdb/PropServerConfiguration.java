@@ -429,6 +429,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int matViewRefreshBusyRetryLimit;
     private final long matViewRefreshBusyRetryTimeout;
     private final long matViewRefreshIntervalsUpdatePeriod;
+    private final boolean isMatViewRefreshLimitWallClockEnabled;
     private final int matViewRefreshMaxClusters;
     private final long matViewRefreshMemoryLimitBytes;
     private final boolean matViewRefreshMissingWalFilesFatal;
@@ -655,6 +656,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final boolean sqlOrderBySortEnabled;
     private final int sqlPageFrameMaxRows;
     private final int sqlPageFrameMinRows;
+    private final int sqlPageFrameRampStartRows;
     private final int sqlParallelFilterDispatchLimit;
     private final boolean sqlParallelFilterEnabled;
     private final double sqlParallelFilterPreTouchThreshold;
@@ -832,6 +834,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private int httpNetConnectionSndBuf;
     private long httpNetConnectionTimeout;
     private int httpRecvBufferSize;
+    private long httpRecvTimeSliceMillis;
     private short integerDefaultColumnType;
     private int jsonQueryConnectionCheckFrequency;
     private int lineDefaultTimestampColumnType;
@@ -1605,6 +1608,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.httpNetConnectionRcvBuf = getIntSize(properties, env, PropertyKey.HTTP_NET_CONNECTION_RCVBUF, httpNetConnectionRcvBuf);
             this.httpRecvBufferSize = getIntSize(properties, env, PropertyKey.HTTP_RECEIVE_BUFFER_SIZE, 2 * Numbers.SIZE_1MB);
             this.httpRecvBufferSize = getIntSize(properties, env, PropertyKey.HTTP_RECV_BUFFER_SIZE, httpRecvBufferSize);
+            this.httpRecvTimeSliceMillis = getMillis(properties, env, PropertyKey.HTTP_RECV_TIME_SLICE, HttpServerConfiguration.DEFAULT_RECV_TIME_SLICE_MILLIS);
             this.httpRecvMaxBufferSize = getLongSize(properties, env, PropertyKey.LINE_HTTP_MAX_RECV_BUFFER_SIZE, Numbers.SIZE_1GB);
 
             this.dateAdapterPoolCapacity = getInt(properties, env, PropertyKey.HTTP_TEXT_DATE_ADAPTER_POOL_CAPACITY, 16);
@@ -2084,6 +2088,11 @@ public class PropServerConfiguration implements ServerConfiguration {
             validatePageFrameRows(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, this.sqlPageFrameMaxRows);
             validatePageFrameRows(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MIN_ROWS, this.sqlSmallPageFrameMinRows);
             validatePageFrameRows(PropertyKey.CAIRO_SMALL_SQL_PAGE_FRAME_MAX_ROWS, this.sqlSmallPageFrameMaxRows);
+            // 0 gives every page frame its regular size, and a count above that size changes no frame.
+            this.sqlPageFrameRampStartRows = getInt(properties, env, PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 1_000);
+            if (sqlPageFrameRampStartRows < 0) {
+                throw new ServerConfigurationException(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS.getPropertyPath() + " must not be negative");
+            }
 
             this.sqlJitMode = getSqlJitMode(properties, env);
             this.sqlJitIRMemoryPageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_JIT_IR_MEMORY_PAGE_SIZE, 8 * 1024);
@@ -2756,6 +2765,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.walParallelExecutionEnabled = getBoolean(properties, env, PropertyKey.CAIRO_WAL_APPLY_PARALLEL_SQL_ENABLED, true);
             this.matViewParallelExecutionEnabled = getBoolean(properties, env, PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, cpuAvailable >= 4);
             this.matViewCoveringIndexEnabled = getBoolean(properties, env, PropertyKey.CAIRO_MAT_VIEW_COVERING_INDEX_ENABLED, false);
+            this.isMatViewRefreshLimitWallClockEnabled = getBoolean(properties, env, PropertyKey.CAIRO_MAT_VIEW_REFRESH_LIMIT_WALL_CLOCK_ENABLED, false);
             this.sqlParallelWorkStealingThreshold = getInt(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_THRESHOLD, 16);
             this.sqlParallelWorkStealingSpinTimeout = getNanos(properties, env, PropertyKey.CAIRO_SQL_PARALLEL_WORK_STEALING_SPIN_TIMEOUT, 50_000);
             this.sqlParquetCacheMemorySize = Math.max(getLongSize(properties, env, PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256L * Numbers.SIZE_1MB), 0L);
@@ -6108,6 +6118,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public int getSqlPageFrameRampStartRows() {
+            return sqlPageFrameRampStartRows;
+        }
+
+        @Override
         public int getSqlParallelFilterDispatchLimit() {
             return sqlParallelFilterDispatchLimit;
         }
@@ -6696,6 +6711,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isMatViewParallelSqlEnabled() {
             return matViewParallelExecutionEnabled;
+        }
+
+        @Override
+        public boolean isMatViewRefreshLimitWallClockEnabled() {
+            return isMatViewRefreshLimitWallClockEnabled;
         }
 
         @Override
@@ -7394,6 +7414,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getRecvBufferSize() {
             return httpRecvBufferSize;
+        }
+
+        @Override
+        public long getRecvTimeSliceMillis() {
+            return httpRecvTimeSliceMillis;
         }
 
         @Override

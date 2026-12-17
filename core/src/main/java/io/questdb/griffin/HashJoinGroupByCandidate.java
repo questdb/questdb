@@ -145,6 +145,10 @@ public final class HashJoinGroupByCandidate {
         return isInputSwapped;
     }
 
+    public boolean isMasterNullRejected() {
+        return logicalJoinType == IQueryModel.JOIN_RIGHT_OUTER && getProbeModel().isMasterNullRejected();
+    }
+
     /**
      * True when the build table has no more rows than the probe table, so that an execution that
      * knows its build's row count may size the key table by it. A build table with more rows is
@@ -323,6 +327,11 @@ public final class HashJoinGroupByCandidate {
         int joinType = slave.getJoinType();
         if (joinType != IQueryModel.JOIN_INNER && joinType != IQueryModel.JOIN_LEFT_OUTER
                 && joinType != IQueryModel.JOIN_RIGHT_OUTER) {
+            return null;
+        }
+        // An implied-key outer join absorbed a WHERE equality into JoinContext and must drop
+        // unmatched non-null-key rows; the fused plan applies ordinary outer-join NULL extension.
+        if (slave.isImpliedKeyOuterJoin()) {
             return null;
         }
         // A residual may be extracted only when it depends on the physical build alone.
@@ -857,6 +866,10 @@ public final class HashJoinGroupByCandidate {
                 return false;
             }
             if (isPostJoin) {
+                expression.scanFilterOriginId = node.scanFilterOriginId;
+                expression.scanFilterOriginExecPos = node.scanFilterOriginExecPos;
+                expression.scanFilterCopyId = node.scanFilterCopyId;
+                expression.isNullExtensionFilter = node.isNullExtensionFilter;
                 resolvedPostJoinFilters.add(expression);
             }
             // Both plans compile the inputs in join order, each input's own WHERE clause with
@@ -1073,6 +1086,7 @@ public final class HashJoinGroupByCandidate {
             }
             ExpressionNode copy = ExpressionNode.FACTORY.newInstance().of(node.type, node.token, node.precedence, node.position);
             copy.paramCount = node.paramCount;
+            copy.isJoinKeyEquality = node.isJoinKeyEquality;
             if (node.lhs != null && (copy.lhs = resolve(node.lhs, model, source, depth + 1)) == null) {
                 return null;
             }

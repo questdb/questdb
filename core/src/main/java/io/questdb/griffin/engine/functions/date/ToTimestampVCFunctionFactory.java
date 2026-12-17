@@ -111,6 +111,11 @@ public class ToTimestampVCFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public long getTimestamp(Record rec) {
             CharSequence value = arg.getStrA(rec);
             try {

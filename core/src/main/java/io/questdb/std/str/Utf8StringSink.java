@@ -28,7 +28,6 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.bytes.Bytes;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 /**
  * UTF-8 sink backed by on-heap memory.
@@ -102,7 +101,6 @@ public class Utf8StringSink implements MutableUtf8Sink {
         return MutableUtf8Sink.super.escapeJsonStr(cs, i, hi);
     }
 
-    @TestOnly
     public long getCapacity() {
         return buffer.length;
     }

@@ -1221,6 +1221,14 @@ public interface CairoConfiguration {
 
     int getSqlPageFrameMinRows();
 
+    /**
+     * Returns the rows of the first page frame of a parallel filter that a LIMIT above may stop
+     * early, such as the filter ahead of a RIGHT or FULL join. Its frames ramp up to the regular
+     * size, see {@link io.questdb.cairo.sql.PageFrameCursor#rampUpFrameSizes(int)}; 0 gives every
+     * frame the regular size.
+     */
+    int getSqlPageFrameRampStartRows();
+
     int getSqlParallelFilterDispatchLimit();
 
     double getSqlParallelFilterPreTouchThreshold();
@@ -1719,6 +1727,25 @@ public interface CairoConfiguration {
     boolean isMatViewEnabled();
 
     boolean isMatViewParallelSqlEnabled();
+
+    /**
+     * When false (the default), the mat-view REFRESH LIMIT boundary uses
+     * {@code min(maxBaseTimestamp, wallClock) - LIMIT}, so a stale-ingestion
+     * gap on the base table does not move the boundary forward and accidentally
+     * push managed-zone rows into the frozen zone.
+     * <p>
+     * When true, the boundary reverts to the pre-frozen-zone formula
+     * {@code wallClock - LIMIT}. The frozen-zone feature (FULL preserving
+     * older rows, backfill via direct INSERT, ILP, QWP and HTTP /imp) then reverts to
+     * pre-feature behaviour as well; the flag is a "revert to pre-feature
+     * behaviour" escape hatch, not a "use a different formula" switch.
+     *
+     * @return true if the boundary should use wall-clock only (pre-feature
+     * behaviour), false otherwise (default)
+     */
+    default boolean isMatViewRefreshLimitWallClockEnabled() {
+        return false;
+    }
 
     /**
      * Returns true if the materialized view with the given name is in the configured refresh block

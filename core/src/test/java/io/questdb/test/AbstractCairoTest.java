@@ -69,6 +69,8 @@ import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.catalogue.DumpThreadStacksFunctionFactory;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
@@ -514,6 +516,8 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     @After
     public void tearDown() throws Exception {
+        // a test that failed half-way must not leave the next test's CREATE MATERIALIZED VIEW without the rules
+        SqlParser.setMatViewExplicitNamesCheckSkipped(false);
         try {
             tearDown(true);
             super.tearDown();
@@ -1006,6 +1010,20 @@ public abstract class AbstractCairoTest extends AbstractTest {
     }
 
     /**
+     * Runs a statement, typically CREATE MATERIALIZED VIEW, without the explicit column name rules that CREATE
+     * MATERIALIZED VIEW applies, the way versions before the rules ran it: the view's SQL may rely on generated
+     * column names and call zero-argument functions without parentheses.
+     */
+    protected static void executeWithoutExplicitNamesCheck(CharSequence sqlText) throws SqlException {
+        SqlParser.setMatViewExplicitNamesCheckSkipped(true);
+        try {
+            execute(sqlText);
+        } finally {
+            SqlParser.setMatViewExplicitNamesCheckSkipped(false);
+        }
+    }
+
+    /**
      * Runs {@code runnable} on its own ad-hoc {@link CairoEngine} bound to {@code pool}, same as a
      * plain {@link TestUtils#execute} call, except the shared engine's table-registry lock is
      * released first so the ad-hoc engine can create WAL tables of its own (the registry lock is
@@ -1056,6 +1074,24 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     protected static TableWriter getWriter(TableToken tt) {
         return engine.getWriter(tt, "testing");
+    }
+
+    /**
+     * A session that checked the name before another session took it: its statements see no table, view or
+     * materialized view of the name, and run into what holds the name when they create it.
+     */
+    protected static SqlExecutionContextImpl newContextMissing(CharSequence tableName) {
+        return new SqlExecutionContextImpl(engine, 1) {
+            @Override
+            public int getTableStatus(Path path, CharSequence name) {
+                return Chars.equalsIgnoreCase(name, tableName) ? TableUtils.TABLE_DOES_NOT_EXIST : super.getTableStatus(path, name);
+            }
+
+            @Override
+            public TableToken getTableTokenIfExists(CharSequence name) {
+                return Chars.equalsIgnoreCase(name, tableName) ? null : super.getTableTokenIfExists(name);
+            }
+        }.with(sqlExecutionContext.getSecurityContext(), bindVariableService);
     }
 
     protected static QuestDBTestNode newNode(int nodeId) {

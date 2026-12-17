@@ -57,7 +57,28 @@ public abstract class AbstractHashOuterJoinLightRecordCursor extends AbstractJoi
             LongChain slaveChain,
             @Nullable SymbolTranslatingRecord translatingRecord
     ) {
-        super(columnSplit);
+        this(columnSplit, joinKeyMap, slaveChain, translatingRecord, null);
+    }
+
+    public AbstractHashOuterJoinLightRecordCursor(
+            int columnSplit,
+            Map joinKeyMap,
+            LongChain slaveChain,
+            @Nullable SymbolTranslatingRecord translatingRecord,
+            @Nullable CoalescedTagSpec tagSpec
+    ) {
+        this(columnSplit, joinKeyMap, slaveChain, translatingRecord, tagSpec, false);
+    }
+
+    public AbstractHashOuterJoinLightRecordCursor(
+            int columnSplit,
+            Map joinKeyMap,
+            LongChain slaveChain,
+            @Nullable SymbolTranslatingRecord translatingRecord,
+            @Nullable CoalescedTagSpec tagSpec,
+            boolean isFullOuterJoin
+    ) {
+        super(columnSplit, tagSpec, isFullOuterJoin);
         isOpen = false;
         this.joinKeyMap = joinKeyMap;
         this.slaveChain = slaveChain;
@@ -119,6 +140,30 @@ public abstract class AbstractHashOuterJoinLightRecordCursor extends AbstractJoi
         }
     }
 
+    protected static void populateRowIDHashMapWithFilterState(
+            SqlExecutionCircuitBreaker circuitBreaker,
+            RecordCursor cursor,
+            Map keyMap,
+            RecordSink recordSink,
+            LongChain rowIDChain,
+            Record keyRecord
+    ) {
+        final Record record = cursor.getRecord();
+        while (cursor.hasNext()) {
+            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+
+            MapKey key = keyMap.withKey();
+            key.put(keyRecord, recordSink);
+            MapValue value = key.createValue();
+            if (value.isNew()) {
+                value.putInt(0, rowIDChain.put(record.getRowId(), LongChain.CHAIN_END));
+                value.putInt(1, HashOuterJoinFilteredLightRecordCursorFactory.BUCKET_UNFILTERED);
+            } else {
+                value.putInt(0, rowIDChain.put(record.getRowId(), value.getInt(0)));
+            }
+        }
+    }
+
     protected static void populateRowIDHashMapWithMatchedFlag(
             SqlExecutionCircuitBreaker circuitBreaker,
             RecordCursor cursor,
@@ -159,6 +204,7 @@ public abstract class AbstractHashOuterJoinLightRecordCursor extends AbstractJoi
             joinKeyMap.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
             joinKeyMap.reopen();
         }
+        initDynamicSymbolDicts(sqlExecutionContext);
         if (translatingRecord != null) {
             translatingRecord.setMemoryTracker(sqlExecutionContext.getMemoryTracker());
         }

@@ -89,6 +89,11 @@ public class NotMatchStrFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_REGEX;
+        }
+
+        @Override
         public boolean getBool(Record rec) {
             CharSequence cs = getArg().getStrA(rec);
             return cs == null || !matcher.reset(cs).find();

@@ -68,6 +68,11 @@ public class ToLowercaseFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_GEO;
+        }
+
+        @Override
         public String getName() {
             return "to_lowercase";
         }

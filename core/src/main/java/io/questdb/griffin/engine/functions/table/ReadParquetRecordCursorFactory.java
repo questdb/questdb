@@ -67,6 +67,13 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
         }
     }
 
+    // An already-open ReadParquetRecordCursor keeps its mmap/fd across toTop() without
+    // reopening the external file, so rewinding it always replays the same snapshot.
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return true;
+    }
+
     @Override
     public boolean mayHaveParquetPartitions(SqlExecutionContext executionContext) {
         return true;
@@ -86,6 +93,7 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
 
     @Override
     public void setPushdownFilterCondition(ObjList<PushdownFilterExtractor.PushdownFilterCondition> pushdownFilterConditions) {
+        assert cursor == null && this.pushdownFilterConditions == null;
         this.pushdownFilterConditions = pushdownFilterConditions;
     }
 
