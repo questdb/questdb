@@ -715,11 +715,13 @@ for required in (
     "publish-github:",
     "publish-maven-central:",
     "publish-ami:",
+    "publish-marketplace:",
     "publish-website:",
     "github.event_name == 'push'",
     "startsWith(github.ref, 'refs/tags/')",
     "publish-github-release-assets.sh",
     "publish-ami-release.sh",
+    "publish-marketplace-release.sh",
 ):
     if required not in workflow:
         raise SystemExit(f"release workflow is missing {required}")
@@ -734,7 +736,7 @@ if "  release:\n" in workflow:
     raise SystemExit("workflow retains the combined release job")
 
 TAG_PUSH_GUARD = "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}"
-for job_name in ("publish-github", "publish-website", "publish-maven-central", "publish-ami"):
+for job_name in ("publish-github", "publish-website", "publish-maven-central", "publish-ami", "publish-marketplace"):
     job = jobs.get(job_name)
     if not isinstance(job, dict):
         raise SystemExit(f"release workflow has no {job_name} job")
@@ -1278,9 +1280,88 @@ if not re.search(r"^\s*PACKER_VERSION=\d+\.\d+\.\d+\s*$", packer_install, re.MUL
     raise SystemExit("Install Packer does not pin the apt package to PACKER_VERSION")
 if '/usr/bin/packer version | grep -F "Packer v${PACKER_VERSION}"' not in packer_install or 'PACKER_BIN=/usr/bin/packer' not in packer_install:
     raise SystemExit("Install Packer does not assert the pinned binary and export PACKER_BIN")
-for job_name in ("publish-github", "publish-website", "publish-maven-central", "publish-ami"):
+for job_name in ("publish-github", "publish-website", "publish-maven-central", "publish-ami", "publish-marketplace"):
     if " && " not in str(jobs[job_name].get("if")):
         raise SystemExit(f"{job_name} guard must require every condition, not any of them")
+
+marketplace_job = jobs["publish-marketplace"]
+if any(isinstance(job, dict) and "publish-marketplace" in (job.get("needs") or []) for job in jobs.values()):
+    raise SystemExit("no job may depend on publish-marketplace")
+marketplace_env = marketplace_job.get("env")
+marketplace_concurrency = marketplace_job.get("concurrency")
+marketplace_step_names = [step.get("name") for step in marketplace_job.get("steps", []) if isinstance(step, dict)]
+marketplace_oidc_step = optional_step_named(marketplace_job, "Configure AWS credentials for Marketplace publication")
+marketplace_oidc_with = marketplace_oidc_step.get("with", {}) if marketplace_oidc_step is not None else {}
+marketplace_checkout_step = next(
+    (
+        step
+        for step in marketplace_job.get("steps", [])
+        if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/checkout@")
+    ),
+    None,
+)
+marketplace_step_order = (
+    "Verify AWS Marketplace release secret",
+    "Configure AWS credentials for Marketplace publication",
+    "Preflight AWS Marketplace submission",
+    "Submit release AMI to AWS Marketplace",
+)
+marketplace_checkout_index = next(
+    (
+        index
+        for index, step in enumerate(marketplace_job.get("steps", []))
+        if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/checkout@")
+    ),
+    None,
+)
+marketplace_oidc_index = next(
+    (
+        index
+        for index, step in enumerate(marketplace_job.get("steps", []))
+        if isinstance(step, dict) and step.get("name") == "Configure AWS credentials for Marketplace publication"
+    ),
+    None,
+)
+marketplace_preflight_step = optional_step_named(marketplace_job, "Preflight AWS Marketplace submission")
+marketplace_submit_step = optional_step_named(marketplace_job, "Submit release AMI to AWS Marketplace")
+marketplace_ok = (
+    marketplace_job.get("needs") == ["publish-ami"]
+    and marketplace_job.get("timeout-minutes") == "15"
+    and isinstance(marketplace_concurrency, dict)
+    and marketplace_concurrency.get("group") == "aws-marketplace-release"
+    and marketplace_concurrency.get("cancel-in-progress") == "false"
+    and isinstance(marketplace_env, dict)
+    and marketplace_env.get("AWS_DEFAULT_REGION") == "us-east-1"
+    and bool(str(marketplace_env.get("MARKETPLACE_PRODUCT_ID", "")).strip())
+    and marketplace_job.get("permissions") == {"contents": "read", "id-token": "write"}
+    and marketplace_checkout_step is not None
+    and (marketplace_checkout_step.get("with") or {}).get("submodules") == "false"
+    and (marketplace_checkout_step.get("with") or {}).get("persist-credentials") == "false"
+    and marketplace_checkout_index is not None
+    and marketplace_oidc_index is not None
+    and marketplace_checkout_index < marketplace_oidc_index
+    and marketplace_oidc_step is not None
+    and marketplace_oidc_step.get("uses") == central_step("Configure AWS credentials").get("uses")
+    and marketplace_oidc_with.get("role-to-assume") == "${{ secrets.MARKETPLACE_RELEASE_AWS_ROLE_ARN }}"
+    and marketplace_oidc_with.get("aws-region") == "us-east-1"
+    and marketplace_preflight_step is not None
+    and "publish-marketplace-release.sh preflight" in str(marketplace_preflight_step.get("run", ""))
+    and "GITHUB_OUTPUT" in str(marketplace_preflight_step.get("run", ""))
+    and "continue-on-error" not in marketplace_preflight_step
+    and "if" not in marketplace_preflight_step
+    and marketplace_submit_step is not None
+    and "publish-marketplace-release.sh publish" in str(marketplace_submit_step.get("run", ""))
+    and "steps.preflight.outputs.ami_id" in str(marketplace_submit_step.get("run", ""))
+    and "continue-on-error" not in marketplace_submit_step
+    and "if" not in marketplace_submit_step
+    and all(name in marketplace_step_names for name in marketplace_step_order)
+    and [name for name in marketplace_step_names if name in marketplace_step_order] == list(marketplace_step_order)
+)
+require_release_invariant(
+    "MARKETPLACE-CREDENTIAL-SCOPE",
+    marketplace_ok,
+    "requires publish-marketplace to serialize via concurrency, depend on publish-ami, assume MARKETPLACE_RELEASE_AWS_ROLE_ARN via pinned OIDC after checkout, and preflight via GITHUB_OUTPUT before submitting",
+)
 
 package_linux = jobs["package-linux"]
 for step_name, required_lines in (
@@ -1768,8 +1849,228 @@ SH
     central_requests 80 observe-deadline
 }
 
+verify_marketplace_publication_recovery() {
+    [[ -x "${script_dir}/publish-marketplace-release.sh" ]] || fail "publish-marketplace-release.sh is missing or not executable"
+
+    local fixture_root="${temp_dir}/marketplace-publication-fixture"
+    local fake_bin="${fixture_root}/bin"
+    local call_log="${fixture_root}/calls.log"
+    local submitted_json="${fixture_root}/submitted.json"
+    local summary_file="${fixture_root}/step-summary.md"
+    local publish_out
+    local ami_id
+
+    mkdir -p "${fake_bin}"
+    cat > "${fake_bin}/aws" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'aws %s\n' "$*" >> "${MKT_FIXTURE_CALL_LOG:?}"
+service="$1"
+action="$2"
+shift 2
+
+if [[ "${service}" == "sts" && "${action}" == "get-caller-identity" ]]; then
+    printf '123456789012\n'
+    exit 0
+fi
+
+if [[ "${service}" == "ec2" && "${action}" == "describe-images" ]]; then
+    region=""
+    owners=""
+    output=""
+    while [[ "$#" -gt 0 ]]; do
+        case "$1" in
+            --region) region="$2"; shift 2 ;;
+            --owners) owners="$2"; shift 2 ;;
+            --output) output="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    [[ "${region}" == "us-east-1" ]] || { echo "fake aws: describe-images wrong region ${region}" >&2; exit 1; }
+    [[ "${owners}" == "self" ]] || { echo "fake aws: describe-images without --owners self" >&2; exit 1; }
+    [[ "${output}" == "json" ]] || { echo "fake aws: describe-images must use --output json" >&2; exit 1; }
+    case "${MKT_FIXTURE_AMI_MODE:-present}" in
+        present)
+            printf '{"Images":[{"ImageId":"ami-0123456789abcdef0","Name":"questdb-9.9.9-al2023-x86_64-ebs","State":"available","Architecture":"x86_64"}]}\n'
+            ;;
+        missing)
+            printf '{"Images":[]}\n'
+            ;;
+        multiple)
+            printf '{"Images":[{"ImageId":"ami-0123456789abcdef0","Name":"questdb-9.9.9-al2023-x86_64-ebs","State":"available","Architecture":"x86_64"},{"ImageId":"ami-0fedcba9876543210","Name":"questdb-9.9.9-al2023-x86_64-ebs","State":"available","Architecture":"x86_64"}]}\n'
+            ;;
+        wrong-arch)
+            printf '{"Images":[{"ImageId":"ami-0123456789abcdef0","Name":"questdb-9.9.9-al2023-x86_64-ebs","State":"available","Architecture":"arm64"}]}\n'
+            ;;
+    esac
+    exit 0
+fi
+
+if [[ "${service}" == "marketplace-catalog" && "${action}" == "list-change-sets" ]]; then
+    region=""
+    catalog=""
+    filter_list=""
+    while [[ "$#" -gt 0 ]]; do
+        case "$1" in
+            --region) region="$2"; shift 2 ;;
+            --catalog) catalog="$2"; shift 2 ;;
+            --filter-list) filter_list="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    [[ "${region}" == "us-east-1" && "${catalog}" == "AWSMarketplace" ]] || { echo "fake aws: bad list-change-sets flags" >&2; exit 1; }
+    python3 -c 'import json, sys; fl = json.loads(sys.argv[1]); assert len(fl) == 2' "${filter_list}"
+    if [[ "${MKT_FIXTURE_INFLIGHT:-none}" == "active" ]]; then
+        printf '{"ChangeSetSummaryList":[{"ChangeSetId":"cs-active","Status":"APPLYING","ChangeSetName":"In flight"}]}\n'
+    else
+        printf '{"ChangeSetSummaryList":[]}\n'
+    fi
+    exit 0
+fi
+
+if [[ "${service}" == "marketplace-catalog" && "${action}" == "describe-entity" ]]; then
+    region=""
+    catalog=""
+    entity_id=""
+    while [[ "$#" -gt 0 ]]; do
+        case "$1" in
+            --region) region="$2"; shift 2 ;;
+            --catalog) catalog="$2"; shift 2 ;;
+            --entity-id) entity_id="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    [[ "${region}" == "us-east-1" && "${catalog}" == "AWSMarketplace" && -n "${entity_id}" ]] || { echo "fake aws: bad describe-entity flags" >&2; exit 1; }
+    python3 - "${MKT_FIXTURE_ENTITY_MODE:-normal}" "${MKT_FIXTURE_EXISTING_VERSION:-10.2.0}" <<'PY'
+import json, sys
+mode, existing_ver = sys.argv[1:3]
+versions = [
+    {
+        "VersionTitle": "10.1.0",
+        "CreationDate": "2026-10-22T14:01:23Z",
+        "Sources": [{"Id": "src-old", "Type": "AmazonMachineImage", "Architecture": "x86_64", "Image": "ami-00000000000000001", "OperatingSystem": {"Name": "AMAZONLINUX", "Version": "2023", "Username": "ec2-user", "ScanningPort": 22}}],
+        "DeliveryOptions": [{"Id": "opt-old", "Type": "AmazonMachineImage", "SourceId": "src-old", "Visibility": "Public", "Instructions": {"Usage": "Old instructions"}, "Recommendations": {"InstanceType": "m6i.xlarge", "SecurityGroups": [{"Protocol": "tcp", "FromPort": 9000, "ToPort": 9000, "CidrIps": ["0.0.0.0/0"]}]}}],
+    },
+    # Newer fractional-second timestamp than 10.1.0 (tests datetime parsing, not ASCII '.' < 'Z')
+    {
+        "VersionTitle": existing_ver,
+        "CreationDate": "2026-10-22T14:01:23.959Z",
+        "Sources": [{"Id": "src-1", "Type": "AmazonMachineImage", "Architecture": "x86_64", "Image": "ami-0fa5ff04939ae245f", "OperatingSystem": {"Name": "AMAZONLINUX", "Version": "Linux/Unix, Amazon Linux 2.0.20210318.0", "Username": "ec2-user", "ScanningPort": 22}}],
+        "DeliveryOptions": [{"Id": "opt-1", "Type": "AmazonMachineImage", "SourceId": "src-1", "Visibility": "Public", "Instructions": {"Usage": "Connect via ec2-user"}, "Recommendations": {"InstanceType": "m8a.xlarge", "SecurityGroups": [{"Protocol": "TCP", "FromPort": 9000, "ToPort": 9000, "CidrIps": ["0.0.0.0/0"]}]}}],
+    },
+    # Even newer Restricted version must be ignored as template
+    {
+        "VersionTitle": "10.2.1-restricted",
+        "CreationDate": "2026-12-05T00:00:00Z",
+        "Sources": [{"Id": "src-res", "Type": "AmazonMachineImage", "Architecture": "x86_64", "Image": "ami-00000000000000002", "OperatingSystem": {"Name": "AMAZONLINUX", "Version": "2023", "Username": "ec2-user", "ScanningPort": 22}}],
+        "DeliveryOptions": [{"Id": "opt-res", "Type": "AmazonMachineImage", "SourceId": "src-res", "Visibility": "Restricted", "Instructions": {"Usage": "Restricted"}, "Recommendations": {"InstanceType": "c5.large", "SecurityGroups": [{"Protocol": "tcp", "FromPort": 9000, "ToPort": 9000, "CidrIps": ["0.0.0.0/0"]}]}}],
+    },
+]
+if mode == "tie":
+    versions.append({
+        "VersionTitle": "10.2.0-tie",
+        "CreationDate": "2026-10-22T14:01:23.959Z",
+        "Sources": [{"Id": "src-tie", "Type": "AmazonMachineImage", "Architecture": "x86_64", "Image": "ami-00000000000000003", "OperatingSystem": {"Name": "AMAZONLINUX", "Version": "2023", "Username": "ec2-user", "ScanningPort": 22}}],
+        "DeliveryOptions": [{"Id": "opt-tie", "Type": "AmazonMachineImage", "SourceId": "src-tie", "Visibility": "Public", "Instructions": {"Usage": "Tie"}, "Recommendations": {"InstanceType": "m8a.xlarge", "SecurityGroups": [{"Protocol": "tcp", "FromPort": 9000, "ToPort": 9000, "CidrIps": ["0.0.0.0/0"]}]}}],
+    })
+print(json.dumps({"EntityIdentifier": "4f5319bd-6c55-47f6-86d8-c1786f470cc6@184", "Details": json.dumps({"Versions": versions})}))
+PY
+    exit 0
+fi
+
+if [[ "${service}" == "marketplace-catalog" && "${action}" == "start-change-set" ]]; then
+    region=""
+    catalog=""
+    cs_name=""
+    while [[ "$#" -gt 0 ]]; do
+        case "$1" in
+            --region) region="$2"; shift 2 ;;
+            --catalog) catalog="$2"; shift 2 ;;
+            --change-set-name) cs_name="$2"; shift 2 ;;
+            --change-set)
+                src="${2#file://}"
+                cp "${src}" "${MKT_FIXTURE_SUBMITTED_JSON:?}"
+                shift 2
+                ;;
+            *) shift ;;
+        esac
+    done
+    [[ "${region}" == "us-east-1" && "${catalog}" == "AWSMarketplace" ]] || { echo "fake aws: bad start-change-set flags" >&2; exit 1; }
+    [[ "${cs_name}" == "QuestDB Open Source - Add version 9.9.9" ]] || { echo "fake aws: unexpected change-set-name ${cs_name}" >&2; exit 1; }
+    printf '{"ChangeSetId":"cs-submitted-999","ChangeSetArn":"arn:aws:aws-marketplace:us-east-1:123456789012:AWSMarketplace/ChangeSet/cs-submitted-999"}\n'
+    exit 0
+fi
+
+echo "unexpected aws invocation: ${service} ${action} $*" >&2
+exit 1
+EOF
+    chmod +x "${fake_bin}/aws"
+
+    : > "${call_log}"
+    assert_failure mkt-missing-ami bash -c "PATH='${fake_bin}:/usr/bin:/bin' MKT_FIXTURE_CALL_LOG='${call_log}' MKT_FIXTURE_AMI_MODE=missing '${script_dir}/publish-marketplace-release.sh' preflight 9.9.9"
+    grep -F 'expected exactly 1 available AMI' "${temp_dir}/mkt-missing-ami.out" > /dev/null || fail "mkt-missing-ami failed for wrong reason"
+
+    assert_failure mkt-multiple-amis bash -c "PATH='${fake_bin}:/usr/bin:/bin' MKT_FIXTURE_CALL_LOG='${call_log}' MKT_FIXTURE_AMI_MODE=multiple '${script_dir}/publish-marketplace-release.sh' preflight 9.9.9"
+    grep -F 'expected exactly 1 available AMI' "${temp_dir}/mkt-multiple-amis.out" > /dev/null || fail "mkt-multiple-amis failed for wrong reason"
+
+    assert_failure mkt-wrong-arch bash -c "PATH='${fake_bin}:/usr/bin:/bin' MKT_FIXTURE_CALL_LOG='${call_log}' MKT_FIXTURE_AMI_MODE=wrong-arch '${script_dir}/publish-marketplace-release.sh' preflight 9.9.9"
+    grep -F 'unexpected architecture' "${temp_dir}/mkt-wrong-arch.out" > /dev/null || fail "mkt-wrong-arch failed for wrong reason"
+
+    assert_failure mkt-duplicate-version bash -c "PATH='${fake_bin}:/usr/bin:/bin' MKT_FIXTURE_CALL_LOG='${call_log}' MKT_FIXTURE_EXISTING_VERSION=9.9.9 '${script_dir}/publish-marketplace-release.sh' preflight 9.9.9"
+    grep -F 'Marketplace version already exists' "${temp_dir}/mkt-duplicate-version.out" > /dev/null || fail "mkt-duplicate-version failed for wrong reason"
+
+    assert_failure mkt-inflight-changeset bash -c "PATH='${fake_bin}:/usr/bin:/bin' MKT_FIXTURE_CALL_LOG='${call_log}' MKT_FIXTURE_INFLIGHT=active '${script_dir}/publish-marketplace-release.sh' preflight 9.9.9"
+    grep -F 'in-flight Marketplace change set already active' "${temp_dir}/mkt-inflight-changeset.out" > /dev/null || fail "mkt-inflight-changeset failed for wrong reason"
+
+    assert_failure mkt-template-tie bash -c "PATH='${fake_bin}:/usr/bin:/bin' MKT_FIXTURE_CALL_LOG='${call_log}' MKT_FIXTURE_ENTITY_MODE=tie '${script_dir}/publish-marketplace-release.sh' preflight 9.9.9"
+    grep -F 'Ambiguous template selection' "${temp_dir}/mkt-template-tie.out" > /dev/null || fail "mkt-template-tie failed for wrong reason"
+
+    # Negative publish tests must never call start-change-set
+    : > "${call_log}"
+    assert_failure mkt-publish-mismatched-ami bash -c "PATH='${fake_bin}:/usr/bin:/bin' MKT_FIXTURE_CALL_LOG='${call_log}' '${script_dir}/publish-marketplace-release.sh' publish 9.9.9 ami-0aaaaaaaaaaaaaaaa"
+    grep -F 'does not match' "${temp_dir}/mkt-publish-mismatched-ami.out" > /dev/null || fail "mkt-publish-mismatched-ami failed for wrong reason"
+    assert_failure mkt-publish-inflight bash -c "PATH='${fake_bin}:/usr/bin:/bin' MKT_FIXTURE_CALL_LOG='${call_log}' MKT_FIXTURE_INFLIGHT=active '${script_dir}/publish-marketplace-release.sh' publish 9.9.9 ami-0123456789abcdef0"
+    grep -F 'in-flight Marketplace change set already active' "${temp_dir}/mkt-publish-inflight.out" > /dev/null || fail "mkt-publish-inflight failed for wrong reason"
+    ! grep -F 'start-change-set' "${call_log}" > /dev/null || fail "negative publish calls unexpectedly invoked start-change-set"
+
+    # Happy path
+    : > "${call_log}"
+    rm -f "${submitted_json}" "${summary_file}"
+    ami_id="$(PATH="${fake_bin}:/usr/bin:/bin" MKT_FIXTURE_CALL_LOG="${call_log}" "${script_dir}/publish-marketplace-release.sh" preflight 9.9.9)"
+    [[ "${ami_id}" == "ami-0123456789abcdef0" ]] || fail "Marketplace preflight returned unexpected AMI ID: ${ami_id}"
+
+    publish_out="$(PATH="${fake_bin}:/usr/bin:/bin" MKT_FIXTURE_CALL_LOG="${call_log}" MKT_FIXTURE_SUBMITTED_JSON="${submitted_json}" GITHUB_STEP_SUMMARY="${summary_file}" \
+        "${script_dir}/publish-marketplace-release.sh" publish 9.9.9 "${ami_id}")"
+    grep -F 'ChangeSetId: cs-submitted-999' <<< "${publish_out}" > /dev/null || fail "Marketplace publish did not print ChangeSetId"
+    grep -F 'cs-submitted-999' "${summary_file}" > /dev/null || fail "Marketplace publish did not append ChangeSetId to GITHUB_STEP_SUMMARY"
+    grep -F 'start-change-set' "${call_log}" > /dev/null || fail "Marketplace publish did not call start-change-set"
+
+    python3 - "${submitted_json}" <<'PY'
+import json, sys
+cs = json.load(open(sys.argv[1]))
+assert len(cs) == 1 and cs[0]["ChangeType"] == "AddDeliveryOptions", cs
+assert cs[0]["Entity"] == {"Type": "AmiProduct@1.0", "Identifier": "4f5319bd-6c55-47f6-86d8-c1786f470cc6@184"}, cs
+doc = cs[0]["DetailsDocument"]
+assert doc["Version"]["VersionTitle"] == "9.9.9", doc
+assert "https://github.com/questdb/questdb/releases/tag/9.9.9" in doc["Version"]["ReleaseNotes"], doc
+opt = doc["DeliveryOptions"][0]["Details"]["AmiDeliveryOptionDetails"]
+assert opt["RecommendedInstanceType"] == "m8a.xlarge", opt
+assert opt["UsageInstructions"] == "Connect via ec2-user", opt
+assert opt["SecurityGroups"] == [{"IpProtocol": "tcp", "IpRanges": ["0.0.0.0/0"], "FromPort": 9000, "ToPort": 9000}], opt
+assert opt["AmiSource"] == {
+    "AmiId": "ami-0123456789abcdef0",
+    "AccessRoleArn": "arn:aws:iam::123456789012:role/aws-marketplace-ami-ingestion",
+    "UserName": "ec2-user",
+    "OperatingSystemName": "AMAZONLINUX",
+    "OperatingSystemVersion": "Linux/Unix, Amazon Linux 2.0.20210318.0",
+    "ScanningPort": 22,
+}, opt
+PY
+}
+
 verify_github_publication_recovery
 verify_ami_publication_recovery
+verify_marketplace_publication_recovery
 verify_central_publication_steps
 
 run_release_lifecycle_probes() {
