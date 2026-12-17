@@ -399,6 +399,35 @@ public class OrderByNullsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testWindowOrderAgainstPlacement() throws Exception {
+        // A placement that repeats the default of the timestamp is the plain direction. A window that orders the
+        // other way must not be taken for the order of the scan.
+        assertMemoryLeak(() -> {
+            createTables();
+            assertRows(
+                    "SELECT id, sum(v) OVER (ORDER BY ts) s FROM t ORDER BY ts DESC NULLS LAST",
+                    "id\ts\n5\t60.0\n4\t60.0\n3\t30.0\n2\t20.0\n1\t20.0\n"
+            );
+            assertRows(
+                    "SELECT id, sum(v) OVER (ORDER BY ts DESC) s FROM t ORDER BY ts DESC NULLS LAST",
+                    "id\ts\n5\tnull\n4\t30.0\n3\t40.0\n2\t40.0\n1\t60.0\n"
+            );
+        });
+    }
+
+    @Test
+    public void testSampleByNeedsAscendingSubquery() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            assertException(
+                    "SELECT ts, sum(v) sv FROM (SELECT * FROM t ORDER BY ts DESC NULLS LAST) SAMPLE BY 1d",
+                    0,
+                    "base query does not provide ASC order over designated TIMESTAMP column"
+            );
+        });
+    }
+
+    @Test
     public void testRangeWindow() throws Exception {
         // A RANGE window needs the rows in the order of its own ORDER BY, which a DESC NULLS LAST on the designated
         // timestamp gives and a DESC NULLS FIRST does not.

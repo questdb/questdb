@@ -187,6 +187,27 @@ public class ParallelTopKFuzzTest extends AbstractCairoTest {
                             }
                         }
 
+                        // A written placement takes the encoded sort even with the switch off, so the plain
+                        // comparison proves nothing for it. The reference spells the placement as a leading
+                        // IS NULL key over the plain sort. Tied rows share the projected value, so the cut is
+                        // tie-safe.
+                        for (String[] columns : new String[][]{FIXED8_COLUMNS, WIDE_COLUMNS, VAR_COLUMNS}) {
+                            for (String col : columns) {
+                                for (int form = 0; form < 4; form++) {
+                                    final String desc = (form & 1) == 1 ? " DESC" : "";
+                                    final boolean isNullsLast = form < 2;
+                                    final String limit = " LIMIT " + (1 + rnd.nextInt(200));
+                                    assertTopKMatch(
+                                            engine, ctx,
+                                            "SELECT " + col + " FROM tab ORDER BY " + col + desc
+                                                    + (isNullsLast ? " NULLS LAST" : " NULLS FIRST") + limit,
+                                            "SELECT " + col + " FROM tab ORDER BY " + col + (isNullsLast ? " IS NULL, " : " IS NOT NULL, ")
+                                                    + col + desc + limit
+                                    );
+                                }
+                            }
+                        }
+
                         // A fixed multi-column key wider than 32 bytes spills onto the key-heap
                         // (variable) path; the unique col_id makes the cut total and deterministic.
                         assertTopKMatch(engine, ctx, "SELECT col_long256, col_id FROM tab ORDER BY col_long256, col_id LIMIT " + (1 + rnd.nextInt(200)));
@@ -414,6 +435,10 @@ public class ParallelTopKFuzzTest extends AbstractCairoTest {
     }
 
     private void assertTopKMatch(CairoEngine engine, SqlExecutionContextImpl ctx, String query) throws Exception {
+        assertTopKMatch(engine, ctx, query, query);
+    }
+
+    private void assertTopKMatch(CairoEngine engine, SqlExecutionContextImpl ctx, String query, String reference) throws Exception {
         ctx.setParallelTopKEnabled(true);
         final StringSink plan = new StringSink();
         TestUtils.printSql(engine, ctx, "EXPLAIN " + query, plan);
@@ -427,7 +452,7 @@ public class ParallelTopKFuzzTest extends AbstractCairoTest {
         node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, false);
         try {
             final StringSink expected = new StringSink();
-            TestUtils.printSql(engine, ctx, query, expected);
+            TestUtils.printSql(engine, ctx, reference, expected);
             TestUtils.assertEquals(query, expected, actual);
         } finally {
             node1.setProperty(PropertyKey.CAIRO_SQL_ORDER_BY_SORT_ENABLED, true);
