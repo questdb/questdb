@@ -143,10 +143,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                                 rs
                         );
                     }
-                    capture.drain();
-                    capture.assertLogged("cache=false");
-                    capture.assertNotLogged("cache=true");
-                    capture.assertNotLogged("could not use cached select");
+                    assertCacheHit(capture, false);
 
                     capture.start();
                     try (ResultSet rs = stmt.executeQuery("SELECT 42 AS v")) {
@@ -159,9 +156,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                                 rs
                         );
                     }
-                    capture.drain();
-                    capture.assertLogged("cache=true");
-                    capture.assertNotLogged("cache=false");
+                    assertCacheHit(capture, true);
                 }
 
                 // Populate tasCache with an extended query carrying 1 parameter OID for the same SQL,
@@ -179,10 +174,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                     capture.start();
                     client.sendSimpleQuery("SELECT 43 AS v");
                     assertIntRows(client.readRowsToReadyForQuery(), 43);
-                    capture.drain();
-                    capture.assertLogged("cache=false");
-                    capture.assertNotLogged("cache=true");
-                    capture.assertNotLogged("could not use cached select");
+                    assertCacheHit(capture, false);
                 }
             } finally {
                 capture.stop();
@@ -255,28 +247,19 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 client.sendBindStrings("", "s_arena", null, "");
                 client.execute("");
                 client.sync();
-                ObjList<ObjList<String>> rows = client.readRowsToReadyForQuery();
-                Assert.assertEquals(1, rows.size());
-                Assert.assertNull(rows.getQuick(0).getQuick(0));
-                Assert.assertEquals("", rows.getQuick(0).getQuick(1));
+                assertSingleRow(client.readRowsToReadyForQuery(), null, "");
 
                 final String big = "a".repeat(256);
                 client.sendBindStrings("", "s_arena", big, big);
                 client.execute("");
                 client.sync();
-                rows = client.readRowsToReadyForQuery();
-                Assert.assertEquals(1, rows.size());
-                Assert.assertEquals(big, rows.getQuick(0).getQuick(0));
-                Assert.assertEquals(big, rows.getQuick(0).getQuick(1));
+                assertSingleRow(client.readRowsToReadyForQuery(), big, big);
 
                 // Re-bind with smaller values so arena capacity >= valueAreaSize (no realloc).
                 client.sendBindStrings("", "s_arena", "x", "y");
                 client.execute("");
                 client.sync();
-                rows = client.readRowsToReadyForQuery();
-                Assert.assertEquals(1, rows.size());
-                Assert.assertEquals("x", rows.getQuick(0).getQuick(0));
-                Assert.assertEquals("y", rows.getQuick(0).getQuick(1));
+                assertSingleRow(client.readRowsToReadyForQuery(), "x", "y");
             }
         });
     }
@@ -379,9 +362,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 client.execute("portal_32k_cache");
                 client.sync();
                 assertIntRows(client.readRowsToReadyForQuery(), 1);
-                capture.drain();
-                capture.assertLogged("cache=true");
-                capture.assertNotLogged("cache=false");
+                assertCacheHit(capture, true);
 
                 // 5. Repopulate tasCache with 32_768 OIDs (portal_32k_cache consumed the previous entry
                 //    and portals are not returned to tasCache), then re-parse with 0 OIDs so
@@ -398,9 +379,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 client.execute("");
                 client.sync();
                 assertIntRows(client.readRowsToReadyForQuery(), 1);
-                capture.drain();
-                capture.assertLogged("cache=false");
-                capture.assertNotLogged("cache=true");
+                assertCacheHit(capture, false);
 
                 // 5b. tasCache now holds shortSql with 0 OIDs (from step 5 above). Creating a named
                 //     portal from stmt_32k_cache (32_768 OIDs) hits tasCache, rejects the cached plan
@@ -410,9 +389,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 client.execute("portal_32k_mismatch");
                 client.sync();
                 assertIntRows(client.readRowsToReadyForQuery(), 1);
-                capture.drain();
-                capture.assertLogged("cache=false");
-                capture.assertNotLogged("cache=true");
+                assertCacheHit(capture, false);
 
                 // 6. Full 32_768-parameter query through a named statement and named portal.
                 client.sendParse("stmt_32k", sql, paramCount, paramCount, RawPGClient.PG_OID_INT4);
@@ -484,9 +461,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 client.sendBindStrings("p_bad", "s_portal", "ok");
                 client.execute("p_bad");
                 client.sync();
-                ObjList<ObjList<String>> rows = client.readRowsToReadyForQuery();
-                Assert.assertEquals(1, rows.size());
-                Assert.assertEquals("ok", rows.getQuick(0).getQuick(0));
+                assertSingleRow(client.readRowsToReadyForQuery(), "ok");
 
                 client.sendBindStrings("p_bad", "s_portal", "dup");
                 client.sync();
@@ -508,9 +483,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 client.sendBindStrings("p_from_unnamed", "", "from_unnamed");
                 client.execute("p_from_unnamed");
                 client.sync();
-                rows = client.readRowsToReadyForQuery();
-                Assert.assertEquals(1, rows.size());
-                Assert.assertEquals("from_unnamed", rows.getQuick(0).getQuick(0));
+                assertSingleRow(client.readRowsToReadyForQuery(), "from_unnamed");
 
                 client.closePortal("p_from_unnamed");
                 client.sync();
@@ -532,18 +505,14 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 client.describeStatement("s_unnamed_portal");
                 client.execute("");
                 client.sync();
-                rows = client.readRowsToReadyForQuery();
-                Assert.assertEquals(1, rows.size());
-                Assert.assertNull(rows.getQuick(0).getQuick(0));
+                assertSingleRow(client.readRowsToReadyForQuery(), (String) null);
 
                 // Bind s_unnamed_portal validly, then send a failing 2-parameter Bind and confirm
                 // the previously bound value and parameter count remain intact.
                 client.sendBindStrings("", "s_unnamed_portal", "kept");
                 client.execute("");
                 client.sync();
-                rows = client.readRowsToReadyForQuery();
-                Assert.assertEquals(1, rows.size());
-                Assert.assertEquals("kept", rows.getQuick(0).getQuick(0));
+                assertSingleRow(client.readRowsToReadyForQuery(), "kept");
 
                 byte[] v1 = "v1".getBytes(StandardCharsets.UTF_8);
                 ByteBuffer twoParamsSecondBad = ByteBuffer.allocate(
@@ -564,13 +533,18 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 client.describeStatement("s_unnamed_portal");
                 client.execute("");
                 client.sync();
-                rows = client.readRowsToReadyForQuery();
-                Assert.assertEquals(1, rows.size());
-                Assert.assertEquals("kept", rows.getQuick(0).getQuick(0));
+                assertSingleRow(client.readRowsToReadyForQuery(), "kept");
 
                 client.assertHealthy();
             }
         });
+    }
+
+    private static void assertCacheHit(LogCapture capture, boolean isCacheHit) {
+        capture.drain();
+        capture.assertLogged(isCacheHit ? "cache=true" : "cache=false");
+        capture.assertNotLogged(isCacheHit ? "cache=false" : "cache=true");
+        capture.assertNotLogged("could not use cached select");
     }
 
     private static void assertErrorAndHealthy(RawPGClient client, String expectedError) throws IOException {
@@ -602,6 +576,15 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 "portal does not exist [name=" + portalName + ']'
         );
         client.assertHealthy();
+    }
+
+    private static void assertSingleRow(ObjList<ObjList<String>> rows, String... expectedColumns) {
+        Assert.assertEquals(1, rows.size());
+        ObjList<String> row = rows.getQuick(0);
+        Assert.assertEquals(expectedColumns.length, row.size());
+        for (int i = 0; i < expectedColumns.length; i++) {
+            Assert.assertEquals(expectedColumns[i], row.getQuick(i));
+        }
     }
 
     private static String buildInQuery(String prefix, String placeholder, int count, String suffix) {
