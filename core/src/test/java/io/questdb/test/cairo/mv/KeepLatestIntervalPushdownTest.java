@@ -25,10 +25,14 @@
 package io.questdb.test.cairo.mv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.datetime.millitime.DateFormatUtils;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8String;
@@ -45,6 +49,7 @@ import org.junit.runners.Parameterized;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @RunWith(Parameterized.class)
 public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
@@ -1989,6 +1994,550 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                             GOLD\to1
                             SILVER\to2
                             """);
+        });
+    }
+
+    @Test
+    public void testHorizonJoinEmptyOuterLowerBoundOnLatestOnSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (ts " + timestampType.getTypeName()
+                    + ", sym SYMBOL, px DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE prices (ts " + timestampType.getTypeName()
+                    + ", sym SYMBOL, bid DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW latest_prices AS (SELECT * FROM prices) EXPIRE ROWS KEEP LATEST PARTITION BY sym");
+            execute("INSERT INTO trades VALUES ('2026-01-05T10:00:00.000000Z', 'BTC', 100.0)");
+            execute("INSERT INTO prices VALUES ('2026-01-05T09:00:00.000000Z', 'BTC', 99.0)");
+            drainWalAndMatViewQueues();
+
+            final String expectedErr = "right-hand side of HORIZON JOIN can only be a table with an optional filter";
+
+            // Wrapper subquery over LATEST ON with no inner WHERE and statically empty outer timestamp filters
+            for (String outerPred : new String[]{
+                    "ts >= '2026-01-05' AND ts < '2026-01-02'",
+                    "ts >= NULL::timestamp",
+                    "ts > ts",
+                    "ts IN '2000-01-02' AND ts IN '2000-01-03'"
+            }) {
+                final String subQuerySql = "SELECT t.sym, count() FROM trades t HORIZON JOIN "
+                        + "(SELECT * FROM (SELECT * FROM prices LATEST ON ts PARTITION BY sym) WHERE " + outerPred + ") p "
+                        + "ON (t.sym = p.sym) RANGE FROM -1m TO 1m STEP 1m AS h";
+                assertQuery(subQuerySql).fails(subQuerySql.indexOf("HORIZON JOIN"), expectedErr);
+
+                final String mvSql = "SELECT t.sym, count() FROM trades t HORIZON JOIN "
+                        + "(SELECT * FROM latest_prices WHERE " + outerPred + ") p "
+                        + "ON (t.sym = p.sym) RANGE FROM -1m TO 1m STEP 1m AS h";
+                assertQuery(mvSql).fails(mvSql.indexOf("HORIZON JOIN"), expectedErr);
+            }
+
+            // Empty outer filter pushed via HORIZON JOIN ON clause onto a KEEP LATEST MV
+            final String onClauseSql = "SELECT t.sym, count() FROM trades t HORIZON JOIN latest_prices p "
+                    + "ON (t.sym = p.sym AND p.ts >= '2026-01-05' AND p.ts < '2026-01-02') "
+                    + "RANGE FROM -1m TO 1m STEP 1m AS h";
+            assertQuery(onClauseSql).fails(
+                    onClauseSql.indexOf("latest_prices"),
+                    "right-hand side of HORIZON JOIN cannot be materialized view 'latest_prices' because its EXPIRE ROWS policy uses KEEP or a window function"
+            );
+
+            // Inner WHERE with empty intrinsic on LATEST ON slave also fails with the same clean SqlException
+            final String innerEmptySql = "SELECT t.sym, count() FROM trades t HORIZON JOIN "
+                    + "(SELECT * FROM prices WHERE ts > ts LATEST ON ts PARTITION BY sym) p "
+                    + "ON (t.sym = p.sym) RANGE FROM -1m TO 1m STEP 1m AS h";
+            assertQuery(innerEmptySql).fails(innerEmptySql.indexOf("HORIZON JOIN"), expectedErr);
+        });
+    }
+
+    @Test
+    public void testStringRuntimeBoundPreservesImplicitCastAndErrors() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
+            execute("CREATE TABLE orders ("
+                    + "TransactTime " + timestampType.getTypeName() + ", "
+                    + "BTCSOrderID VARCHAR, "
+                    + "v INT"
+                    + ") TIMESTAMP(TransactTime) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM orders) EXPIRE ROWS KEEP LATEST PARTITION BY BTCSOrderID");
+            execute("""
+                    INSERT INTO orders VALUES
+                    ('2026-01-01T10:00:00.000000Z', 'o1', 1),
+                    ('2026-01-05T14:30:00.000000Z', 'o2', 200)
+                    """);
+            drainWalAndMatViewQueues();
+
+            // Valid ISO STRING bind: stays on Frame backward scan and returns matching rows
+            bindVariableService.clear();
+            bindVariableService.setStr("s", "2026-01-05");
+            assertQuery("SELECT BTCSOrderID, v FROM mv WHERE TransactTime >= :s")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\tv\no2\t200\n");
+
+            // Valid non-ISO numeric epoch nanoseconds string accepted by TimestampDriver.implicitCast()
+            // 2026-01-05T00:00:00Z = 1767571200000000000ns
+            bindVariableService.setStr("s", "1767571200000000000");
+            assertQuery("SELECT BTCSOrderID, v FROM mv WHERE TransactTime >= :s")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\tv\no2\t200\n");
+            assertQuery("SELECT BTCSOrderID, v FROM mv WHERE TransactTime > :s")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\tv\no2\t200\n");
+            assertQuery("SELECT BTCSOrderID, v FROM mv WHERE TransactTime BETWEEN :s AND now()")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\tv\no2\t200\n");
+
+            // Valid PG-date format accepted by TimestampDriver.implicitCast() but rejected by parseFloorLiteral()
+            bindVariableService.setStr("s", "2026-01-05 UTC");
+            assertQuery("SELECT BTCSOrderID, v FROM mv WHERE TransactTime >= :s")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\tv\no2\t200\n");
+            assertQuery("SELECT BTCSOrderID, v FROM mv WHERE TransactTime >= lower(:s)")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\tv\no2\t200\n");
+
+            // NULL STRING bind yields 0 rows without error
+            bindVariableService.setStr("s", null);
+            assertQuery("SELECT BTCSOrderID, v FROM mv WHERE TransactTime >= :s")
+                    .returns("BTCSOrderID\tv\n");
+
+            // Invalid and empty STRING binds throw ImplicitCastException (matching base and VARCHAR)
+            for (String invalid : new String[]{"not-a-date", ""}) {
+                bindVariableService.setStr("s", invalid);
+                for (String sql : new String[]{
+                        "SELECT BTCSOrderID, v FROM mv WHERE TransactTime >= :s",
+                        "SELECT BTCSOrderID, v FROM mv WHERE TransactTime > :s",
+                        "SELECT BTCSOrderID, v FROM mv WHERE TransactTime BETWEEN :s AND now()",
+                        "SELECT BTCSOrderID, v FROM mv WHERE TransactTime >= lower(:s)"
+                }) {
+                    try (RecordCursorFactory factory = select(sql)) {
+                        try {
+                            assertFactory(factory).withContext(sqlExecutionContext).returns("");
+                            Assert.fail("Expected ImplicitCastException for " + sql + " with :s=" + invalid);
+                        } catch (ImplicitCastException expected) {
+                            Assert.assertTrue(expected.getMessage().contains("inconvertible value"));
+                        }
+                    }
+                }
+            }
+
+            // Guarded predicates short-circuit when guard fails and throw when guard passes
+            bindVariableService.setStr("s", "not-a-date");
+            assertQuery("SELECT BTCSOrderID, v FROM mv WHERE v > 500 AND TransactTime >= :s")
+                    .returns("BTCSOrderID\tv\n");
+            try (RecordCursorFactory factory = select("SELECT BTCSOrderID, v FROM mv WHERE v > 100 AND TransactTime >= :s")) {
+                try {
+                    assertFactory(factory).withContext(sqlExecutionContext).returns("");
+                    Assert.fail("Expected ImplicitCastException when guard v > 100 passes");
+                } catch (ImplicitCastException expected) {
+                    Assert.assertTrue(expected.getMessage().contains("inconvertible value"));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testUntypedIndexedBindInferenceAndRollback() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t ("
+                    + "ts " + timestampType.getTypeName() + ", "
+                    + "k SYMBOL, "
+                    + "s STRING"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM t) EXPIRE ROWS KEEP LATEST PARTITION BY k");
+            execute("CREATE TABLE u (k SYMBOL, s STRING)");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-01-01T10:00:00.000000Z', 'k1', '2026-01-01-alpha'),
+                    ('2026-01-05T14:30:00.000000Z', 'k2', '2026-01-05-beta')
+                    """);
+            execute("INSERT INTO u VALUES ('k1', '2026-01-01'), ('k2', '2026-01-05')");
+            drainWalAndMatViewQueues();
+
+            // 1. Common PGWire case: untyped $1 used ONLY in outer timestamp lower bound keeps pushdown
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE ts >= $1")) {
+                Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
+                bindVariableService.setStr(0, "2026-01-05");
+                planSink.of(factory, sqlExecutionContext);
+                Assert.assertTrue(planSink.getSink().toString(), planSink.getSink().toString().contains("Interval backward scan on: mv"));
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\ts\nk2\t2026-01-05-beta\n");
+            }
+
+            // 2. Range query with two independent untyped binds keeps pushdown
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE ts >= $1 AND ts < $2")) {
+                Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
+                Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(1).getType()));
+                bindVariableService.setStr(0, "2026-01-05");
+                bindVariableService.setStr(1, "2026-01-06");
+                planSink.of(factory, sqlExecutionContext);
+                Assert.assertTrue(planSink.getSink().toString(), planSink.getSink().toString().contains("Interval backward scan on: mv"));
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\ts\nk2\t2026-01-05-beta\n");
+            }
+
+            // 3. Shared untyped $1 with starts_with(s, $1) infers STRING for both >= and <
+            for (String op : new String[]{">=", "<"}) {
+                bindVariableService.clear();
+                try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE ts " + op + " $1 AND starts_with(s, $1)")) {
+                    Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                    bindVariableService.setStr(0, "2026-01-05");
+                    String expected = ">=".equals(op) ? "k\ts\nk2\t2026-01-05-beta\n" : "k\ts\n";
+                    assertFactory(factory).withContext(sqlExecutionContext).returns(expected);
+                }
+            }
+
+            // 4. Shared untyped $1 with s = $1 infers STRING and returns 0 rows without ImplicitCastException
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE ts >= $1 AND s = $1")) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "2026-01-05");
+                assertFactory(factory).withContext(sqlExecutionContext).returns("k\ts\n");
+            }
+
+            // 5. Shared untyped $1 in virtual projection ($1 AS tag and starts_with(s, $1)) infers STRING
+            for (String op : new String[]{">=", "<"}) {
+                bindVariableService.clear();
+                try (RecordCursorFactory factory = select(
+                        "SELECT ts, k, tag FROM (SELECT ts, k, $1 AS tag FROM t LATEST ON ts PARTITION BY k) WHERE ts " + op + " $1"
+                )) {
+                    Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                    Assert.assertEquals(ColumnType.STRING, factory.getMetadata().getColumnType(2));
+                    bindVariableService.setStr(0, "2026-01-05");
+                    final String suffix = timestampType == TestTimestampType.NANO ? "000Z" : "Z";
+                    String expected = ">=".equals(op)
+                            ? "ts\tk\ttag\n2026-01-05T14:30:00.000000" + suffix + "\tk2\t2026-01-05\n"
+                            : "ts\tk\ttag\n2026-01-01T10:00:00.000000" + suffix + "\tk1\t2026-01-05\n";
+                    assertFactory(factory).withContext(sqlExecutionContext).returns(expected);
+                }
+
+                bindVariableService.clear();
+                try (RecordCursorFactory factory = select(
+                        "SELECT k, matched FROM (SELECT ts, k, starts_with(s, $1) AS matched FROM t LATEST ON ts PARTITION BY k) WHERE ts " + op + " $1"
+                )) {
+                    Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                    bindVariableService.setStr(0, "2026-01-05");
+                    String expected = ">=".equals(op)
+                            ? "k\tmatched\nk2\ttrue\n"
+                            : "k\tmatched\nk1\tfalse\n";
+                    assertFactory(factory).withContext(sqlExecutionContext).returns(expected);
+                }
+            }
+
+            // 6. Shared untyped $1 in inner WHERE infers STRING
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(
+                    "SELECT k, s FROM (SELECT * FROM t WHERE starts_with(s, $1) LATEST ON ts PARTITION BY k) WHERE ts >= $1"
+            )) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "2026-01-05");
+                assertFactory(factory).withContext(sqlExecutionContext).returns("k\ts\nk2\t2026-01-05-beta\n");
+            }
+
+            // 7. Shared untyped $1 inside a non-timestamp subquery conjunct (including LEFT JOIN post-join WHERE,
+            //    UNION, LIMIT, and 3+ arg function) infers STRING/LONG; a subquery without $1 still pushes $1 down
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(
+                    "SELECT k, s FROM mv WHERE ts >= $1 AND k IN (SELECT u1.k FROM u u1 LEFT JOIN u u2 ON u1.k = u2.k WHERE replace(u2.s, 'zzz', $1) = $1 UNION SELECT k FROM u WHERE s = $1)"
+            )) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "2026-01-05");
+                assertFactory(factory).withContext(sqlExecutionContext).returns("k\ts\nk2\t2026-01-05-beta\n");
+            }
+
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(
+                    "SELECT k, s FROM mv WHERE ts >= $1 AND k IN (SELECT k FROM u LIMIT $1, $2)"
+            )) {
+                Assert.assertEquals(ColumnType.LONG, bindVariableService.getFunction(0).getType());
+                Assert.assertEquals(ColumnType.LONG, bindVariableService.getFunction(1).getType());
+                bindVariableService.setLong(0, 0);
+                bindVariableService.setLong(1, 2);
+                assertFactory(factory).withContext(sqlExecutionContext).returns("""
+                        k\ts
+                        k1\t2026-01-01-alpha
+                        k2\t2026-01-05-beta
+                        """);
+            }
+
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(
+                    "SELECT k, s FROM mv WHERE ts >= $1 AND k IN (SELECT k FROM u WHERE s = '2026-01-05')"
+            )) {
+                Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
+                bindVariableService.setStr(0, "2026-01-05");
+                planSink.of(factory, sqlExecutionContext);
+                Assert.assertTrue(planSink.getSink().toString(), planSink.getSink().toString().contains("Interval backward scan on: mv"));
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\ts\nk2\t2026-01-05-beta\n");
+            }
+
+            // 8. Untyped $1 reused in another timestamp conjunct with INT expectation infers INT
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(
+                    "SELECT k FROM mv WHERE ts >= $1 AND ts < dateadd('d', $1, '2026-01-10'::timestamp)"
+            )) {
+                Assert.assertEquals(ColumnType.INT, bindVariableService.getFunction(0).getType());
+                bindVariableService.setInt(0, 1);
+                assertFactory(factory).withContext(sqlExecutionContext).returns("k\nk1\nk2\n");
+            }
+
+            // 9. Static lower bound still pushes down when another conjunct's untyped $1 is blocked
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(
+                    "SELECT k, s FROM mv WHERE ts >= '2026-01-05' AND ts < $1 AND starts_with(s, $1)"
+            )) {
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(0).getType());
+                bindVariableService.setStr(0, "2026-01-06");
+                planSink.of(factory, sqlExecutionContext);
+                Assert.assertTrue(planSink.getSink().toString(), planSink.getSink().toString().contains("Interval backward scan on: mv"));
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\ts\n");
+            }
+
+            // 10. Malformed bind indices ($0 and int-overflow $999999999999999999) still produce clean SqlException
+            bindVariableService.clear();
+            assertQuery("SELECT k FROM mv WHERE ts >= $0")
+                    .fails("SELECT k FROM mv WHERE ts >= $0".indexOf("$0"), "invalid bind variable index [value=0]");
+            final String overflowBindSql = "SELECT k FROM mv WHERE ts >= $999999999999999999";
+            assertQuery(overflowBindSql)
+                    .fails(overflowBindSql.indexOf("$999999999999999999"), "invalid bind variable index [value=$999999999999999999]");
+
+            // 11. Rollback on discarded advisory extraction (empty bvs, sparse gap before $2, pre-existing null
+            //     slot, explicit UNDEFINED slot, and throwing advisory extraction):
+            //     starts_with(s, 123) fails in generateFilter AFTER generateTableQuery0Inner runs,
+            //     so any leaked advisory definition would remain visible in bindVariableService.
+            bindVariableService.clear();
+            try {
+                select("SELECT k FROM mv WHERE ts < $1 AND starts_with(s, 123)");
+                Assert.fail("Expected SqlException");
+            } catch (SqlException expected) {
+                Assert.assertEquals(0, bindVariableService.getIndexedVariableCount());
+            }
+
+            // Gap slot 0 (null) before $2 is also cleaned up on rollback
+            bindVariableService.clear();
+            try {
+                select("SELECT k FROM mv WHERE ts < $2 AND starts_with(s, 123)");
+                Assert.fail("Expected SqlException");
+            } catch (SqlException expected) {
+                Assert.assertEquals(0, bindVariableService.getIndexedVariableCount());
+            }
+
+            // Throwing advisory extraction (ts >= $1 AND ts < 'not-a-date') rolls back $1 before outer
+            // WHERE fails on RHS 'not-a-date' first
+            bindVariableService.clear();
+            try {
+                select("SELECT k FROM mv WHERE ts >= $1 AND ts < 'not-a-date'");
+                Assert.fail("Expected SqlException");
+            } catch (SqlException expected) {
+                Assert.assertEquals(0, bindVariableService.getIndexedVariableCount());
+            }
+
+            // Pre-existing $2 leaves slot 0 as null; discarded advisory extraction on $1 must restore slot 0 to null
+            bindVariableService.clear();
+            bindVariableService.setStr(1, "2026-01-05-beta");
+            Assert.assertNull(bindVariableService.getFunction(0));
+            try {
+                select("SELECT k FROM mv WHERE ts < $1 AND s = $2 AND starts_with(s, 123)");
+                Assert.fail("Expected SqlException");
+            } catch (SqlException expected) {
+                Assert.assertEquals(2, bindVariableService.getIndexedVariableCount());
+                Assert.assertNull(bindVariableService.getFunction(0));
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(1).getType());
+            }
+
+            // Explicit UNDEFINED slot 0 must be restored to UNDEFINED after discarded advisory extraction
+            bindVariableService.clear();
+            bindVariableService.define(0, ColumnType.UNDEFINED, 0);
+            bindVariableService.setStr(1, "2026-01-05-beta");
+            try {
+                select("SELECT k FROM mv WHERE ts < $1 AND s = $2 AND starts_with(s, 123)");
+                Assert.fail("Expected SqlException");
+            } catch (SqlException expected) {
+                Assert.assertEquals(2, bindVariableService.getIndexedVariableCount());
+                Assert.assertEquals(ColumnType.UNDEFINED, bindVariableService.getFunction(0).getType());
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(1).getType());
+            }
+
+            // Explicit UNDEFINED slot 0 when advisory extraction throws before typing $1 stays UNDEFINED
+            bindVariableService.clear();
+            bindVariableService.define(0, ColumnType.UNDEFINED, 0);
+            bindVariableService.setStr(1, "2026-01-05-beta");
+            try {
+                select("SELECT k FROM mv WHERE ts < 'not-a-date' AND ts >= $1 AND s = $2");
+                Assert.fail("Expected SqlException");
+            } catch (SqlException expected) {
+                Assert.assertEquals(2, bindVariableService.getIndexedVariableCount());
+                Assert.assertEquals(ColumnType.UNDEFINED, bindVariableService.getFunction(0).getType());
+                Assert.assertEquals(ColumnType.STRING, bindVariableService.getFunction(1).getType());
+            }
+
+            // Valid upper-bound-only query rolls back advisory typing, then outer WHERE types $1 cleanly
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select("SELECT k, s FROM mv WHERE ts < $1")) {
+                Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
+                bindVariableService.setStr(0, "2026-01-05");
+                planSink.of(factory, sqlExecutionContext);
+                Assert.assertTrue(planSink.getSink().toString(), planSink.getSink().toString().contains("Frame backward scan on: mv"));
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\ts\nk1\t2026-01-01-alpha\n");
+            }
+
+            // Static empty outer filter combined with untyped $1 produces empty intervals and types $1 as timestamp
+            bindVariableService.clear();
+            try (RecordCursorFactory factory = select(
+                    "SELECT k FROM mv WHERE ts >= '2026-01-05' AND ts < '2026-01-02' AND ts >= $1"
+            )) {
+                Assert.assertTrue(ColumnType.isTimestamp(bindVariableService.getFunction(0).getType()));
+                bindVariableService.setStr(0, "2026-01-03");
+                planSink.of(factory, sqlExecutionContext);
+                Assert.assertTrue(planSink.getSink().toString(), planSink.getSink().toString().contains("intervals: []"));
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\n");
+            }
+
+            // Null BindVariableService in execution context fails cleanly with SqlException
+            try (SqlExecutionContextImpl noBindCtx = new SqlExecutionContextImpl(engine, 1)
+                    .with(AllowAllSecurityContext.INSTANCE, null, null, -1, null)) {
+                try (RecordCursorFactory ignored = engine.select("SELECT k FROM mv WHERE ts >= $1", noBindCtx)) {
+                    Assert.fail("Expected SqlException when BindVariableService is null");
+                } catch (SqlException expected) {
+                    Assert.assertTrue(expected.getMessage(), expected.getMessage().contains("bind variable service is not provided"));
+                }
+            }
+
+            // Scalar subquery bound with its own WHERE exercises WhereClauseParser save/restore of isAdvisoryLowerBound
+            assertQuery("""
+                    SELECT k, s FROM t
+                    WHERE ts >= (SELECT max(ts) FROM t WHERE ts >= '2026-01-01')
+                    """)
+                    .returns("k\ts\nk2\t2026-01-05-beta\n");
+        });
+    }
+
+    @Test
+    public void testWindowJoinParquetSlaveKeepsStaticPruningWithOuterDynamicLowerBound() throws Exception {
+        final String[] forbiddenPartitions = new String[16];
+        for (int day = 1; day <= 16; day++) {
+            forbiddenPartitions[day - 1] = String.format("2026-01-%02d", day);
+        }
+        final AtomicBoolean isPartitionGuardEnabled = new AtomicBoolean(false);
+        final TestFilesFacadeImpl guardedFf = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (isPartitionGuardEnabled.get()) {
+                    for (String p : forbiddenPartitions) {
+                        if (Utf8s.containsAscii(name, p)) {
+                            return -1;
+                        }
+                    }
+                }
+                return TestFilesFacadeImpl.INSTANCE.openRO(name);
+            }
+        };
+        assertMemoryLeak(guardedFf, () -> {
+            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-20T15:00:00.000000Z"));
+            execute("CREATE TABLE master ("
+                    + "ts " + timestampType.getTypeName() + ", "
+                    + "k SYMBOL, "
+                    + "mv_val INT"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE slave ("
+                    + "ts " + timestampType.getTypeName() + ", "
+                    + "k SYMBOL, "
+                    + "sv_val INT"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY");
+
+            for (int day = 1; day <= 20; day++) {
+                String d = String.format("2026-01-%02d", day);
+                execute("INSERT INTO master VALUES ('" + d + "T14:30:00.000000Z', 'k1', " + day + ")");
+                execute("INSERT INTO slave VALUES ('" + d + "T14:30:00.000000Z', 'k1', " + (day * 10) + ")");
+            }
+            execute("ALTER TABLE slave CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            isPartitionGuardEnabled.set(true);
+            try {
+                // 1. Direct WINDOW JOIN with outer dynamic lower bound on LATEST ON master that has a static inner interval:
+                //    slave keeps static Interval forward scan and never opens 2026-01-01..2026-01-16 Parquet partitions.
+                final String directSql = """
+                        SELECT m.k, sum(s.sv_val) total
+                        FROM (
+                            SELECT * FROM master WHERE ts >= '2026-01-18' LATEST ON ts PARTITION BY k
+                        ) m
+                        WINDOW JOIN slave s ON m.k = s.k
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.ts >= dateadd('h', -1, now())
+                        """;
+                assertQuery(directSql)
+                        .noRandomAccess()
+                        .withPlanContaining("Interval backward scan on: master", "Interval forward scan on: slave")
+                        .returns("k\ttotal\nk1\t200\n");
+
+                // 2. Wrapped subquery form
+                final String wrappedSql = """
+                        SELECT m.k, sum(s.sv_val) total
+                        FROM (
+                            SELECT * FROM (
+                                SELECT * FROM master WHERE ts >= '2026-01-18' LATEST ON ts PARTITION BY k
+                            ) WHERE ts >= dateadd('h', -1, now())
+                        ) m
+                        WINDOW JOIN slave s ON m.k = s.k
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        """;
+                assertQuery(wrappedSql)
+                        .noRandomAccess()
+                        .withPlanContaining("Interval backward scan on: master", "Interval forward scan on: slave")
+                        .returns("k\ttotal\nk1\t200\n");
+
+                // 3. CTE form
+                final String cteSql = """
+                        WITH latest_m AS (
+                            SELECT * FROM master WHERE ts >= '2026-01-18' LATEST ON ts PARTITION BY k
+                        )
+                        SELECT m.k, sum(s.sv_val) total
+                        FROM latest_m m
+                        WINDOW JOIN slave s ON m.k = s.k
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.ts >= dateadd('h', -1, now())
+                        """;
+                assertQuery(cteSql)
+                        .noRandomAccess()
+                        .withPlanContaining("Interval backward scan on: master", "Interval forward scan on: slave")
+                        .returns("k\ttotal\nk1\t200\n");
+            } finally {
+                isPartitionGuardEnabled.set(false);
+            }
+            // Dynamic inner interval + dynamic outer lower bound and no inner interval + dynamic outer lower bound
+            // both keep exact results (Frame forward scan on slave, since no static master interval exists).
+            assertQuery("""
+                    SELECT m.k, sum(s.sv_val) total
+                    FROM (
+                        SELECT * FROM master WHERE ts >= dateadd('d', -3, now()) LATEST ON ts PARTITION BY k
+                    ) m
+                    WINDOW JOIN slave s ON m.k = s.k
+                    RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                    WHERE m.ts >= dateadd('h', -1, now())
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Interval backward scan on: master", "Frame forward scan on: slave")
+                    .returns("k\ttotal\nk1\t200\n");
+
+            assertQuery("""
+                    SELECT m.k, sum(s.sv_val) total
+                    FROM (
+                        SELECT * FROM master LATEST ON ts PARTITION BY k
+                    ) m
+                    WINDOW JOIN slave s ON m.k = s.k
+                    RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                    WHERE m.ts >= dateadd('h', -1, now())
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Interval backward scan on: master", "Frame forward scan on: slave")
+                    .returns("k\ttotal\nk1\t200\n");
         });
     }
 

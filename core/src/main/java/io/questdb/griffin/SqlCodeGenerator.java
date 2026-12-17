@@ -57,6 +57,7 @@ import io.questdb.cairo.lv.LiveViewCheckpointKeyProjector;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
 import io.questdb.cairo.map.RecordValueSink;
 import io.questdb.cairo.map.RecordValueSinkFactory;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
@@ -91,6 +92,7 @@ import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.TernaryFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
 import io.questdb.griffin.engine.functions.cast.CastByteToCharFunctionFactory;
@@ -647,6 +649,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final ListColumnFilter listColumnFilterA = new ListColumnFilter();
     private final ListColumnFilter listColumnFilterB = new ListColumnFilter();
     private final MarkoutHorizonContext markoutHorizonContext = new MarkoutHorizonContext();
+    private final IntHashSet outerLatestByBlockedUntypedBinds = new IntHashSet();
+    private final ObjList<ExpressionNode> outerLatestByCandidateConjuncts = new ObjList<>();
+    private final IntHashSet outerLatestByCandidateUntypedBinds = new IntHashSet();
+    private final ObjList<ExpressionNode> outerLatestByNonTsConjuncts = new ObjList<>();
+    private final ObjStack<IQueryModel> outerLatestByQueryModelStack = new ObjStack<>();
+    private final IntList outerLatestBySavedUntypedBinds = new IntList();
     // the compiler's scratch path, which the optimiser uses too, see generateShowQuery()
     private final Path path;
     private final LongList prefixes = new LongList();
@@ -926,6 +934,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         latestByOuterFilter = null;
         latestByOuterFilterModel = null;
         latestByOuterFilterTarget = null;
+        outerLatestByBlockedUntypedBinds.clear();
+        outerLatestByCandidateConjuncts.clear();
+        outerLatestByCandidateUntypedBinds.clear();
+        outerLatestByNonTsConjuncts.clear();
+        outerLatestByQueryModelStack.clear();
+        outerLatestBySavedUntypedBinds.clear();
         for (int i = 0, n = whereClauseParsers.size(); i < n; i++) {
             whereClauseParsers.getQuick(i).clear();
         }
@@ -13305,12 +13319,41 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return src != null && Chars.equalsIgnoreCase(tableTsName, src);
     }
 
+    private static boolean isUntypedIndexedBind(@Nullable BindVariableService bindVariableService, int bindIndex) {
+        if (bindVariableService == null) {
+            return true;
+        }
+        final Function func = bindVariableService.getFunction(bindIndex);
+        return func == null || isUndefined(func.getType());
+    }
+
+    // Returns 0-based indexed bind slot for "$N" (N >= 1), -1 if not an indexed bind,
+    // or -2 if malformed (starts with '$' but is not a valid positive integer).
+    private static int parseIndexedBindIndex(CharSequence token) {
+        assert token != null && token.length() > 0;
+        if (token.charAt(0) != '$') {
+            return -1;
+        }
+        try {
+            final int index = Numbers.parseInt(token, 1, token.length());
+            return index >= 1 ? index - 1 : -2;
+        } catch (NumericException e) {
+            return -2;
+        }
+    }
+
     private @Nullable ExpressionNode buildOuterLatestByTimestampFilter(
             ExpressionNode outerWhere,
             IQueryModel outerModel,
-            CharSequence tableTsName
+            @Nullable ExpressionNode innerWhere,
+            CharSequence tableTsName,
+            @Nullable BindVariableService bindVariableService
     ) {
         sqlNodeStack.clear();
+        outerLatestByCandidateConjuncts.clear();
+        outerLatestByNonTsConjuncts.clear();
+        outerLatestByCandidateUntypedBinds.clear();
+        outerLatestByBlockedUntypedBinds.clear();
         sqlNodeStack.push(outerWhere);
         ExpressionNode combined = null;
         try {
@@ -13326,6 +13369,36 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     continue;
                 }
                 if (!isOuterLatestByTimestampConjunct(node, outerModel, tableTsName)) {
+                    outerLatestByNonTsConjuncts.add(node);
+                    continue;
+                }
+                if (collectCandidateConjunctUntypedBinds(node, bindVariableService)) {
+                    outerLatestByCandidateConjuncts.add(node);
+                } else {
+                    outerLatestByNonTsConjuncts.add(node);
+                }
+            }
+
+            if (outerLatestByCandidateConjuncts.size() == 0) {
+                return null;
+            }
+
+            if (outerLatestByCandidateUntypedBinds.size() > 0) {
+                for (int i = 0, n = outerLatestByNonTsConjuncts.size(); i < n; i++) {
+                    collectBlockedUntypedBindsInExpr(outerLatestByNonTsConjuncts.getQuick(i));
+                }
+                if (outerModel.getSelectModelType() == IQueryModel.SELECT_MODEL_VIRTUAL) {
+                    final ObjList<QueryColumn> outerCols = outerModel.getColumns();
+                    for (int i = 0, n = outerCols.size(); i < n; i++) {
+                        collectBlockedUntypedBindsInExpr(outerCols.getQuick(i).getAst());
+                    }
+                }
+                collectBlockedUntypedBindsInExpr(innerWhere);
+            }
+
+            for (int i = 0, n = outerLatestByCandidateConjuncts.size(); i < n; i++) {
+                final ExpressionNode node = outerLatestByCandidateConjuncts.getQuick(i);
+                if (outerLatestByBlockedUntypedBinds.size() > 0 && containsBlockedUntypedBind(node)) {
                     continue;
                 }
                 final ExpressionNode cloned = ExpressionNode.deepClone(expressionNodePool, node);
@@ -13345,8 +13418,138 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         } finally {
             sqlNodeStack.clear();
             sqlNodeStack2.clear();
+            outerLatestByQueryModelStack.clear();
+            outerLatestByCandidateConjuncts.clear();
+            outerLatestByNonTsConjuncts.clear();
         }
         return combined;
+    }
+
+    private void collectBlockedUntypedBindsInExpr(@Nullable ExpressionNode root) {
+        if (root == null) {
+            return;
+        }
+        sqlNodeStack2.clear();
+        outerLatestByQueryModelStack.clear();
+        sqlNodeStack2.push(root);
+        while (true) {
+            while (!sqlNodeStack2.isEmpty()) {
+                final ExpressionNode n = sqlNodeStack2.pop();
+                if (n.type == BIND_VARIABLE) {
+                    final int bindIdx = parseIndexedBindIndex(n.token);
+                    if (bindIdx >= 0 && outerLatestByCandidateUntypedBinds.contains(bindIdx)) {
+                        outerLatestByBlockedUntypedBinds.add(bindIdx);
+                    }
+                } else if (n.type == QUERY && n.queryModel != null) {
+                    outerLatestByQueryModelStack.push(n.queryModel);
+                }
+                if (n.paramCount < 3) {
+                    if (n.rhs != null) {
+                        sqlNodeStack2.push(n.rhs);
+                    }
+                    if (n.lhs != null) {
+                        sqlNodeStack2.push(n.lhs);
+                    }
+                } else {
+                    for (int i = 0, sz = n.args.size(); i < sz; i++) {
+                        sqlNodeStack2.push(n.args.getQuick(i));
+                    }
+                }
+            }
+            if (outerLatestByQueryModelStack.size() == 0) {
+                break;
+            }
+            final IQueryModel qm = outerLatestByQueryModelStack.pop();
+            if (qm.getWhereClause() != null) {
+                sqlNodeStack2.push(qm.getWhereClause());
+            }
+            if (qm.getPostJoinWhereClause() != null) {
+                sqlNodeStack2.push(qm.getPostJoinWhereClause());
+            }
+            if (qm.getLimitLo() != null) {
+                sqlNodeStack2.push(qm.getLimitLo());
+            }
+            if (qm.getLimitHi() != null) {
+                sqlNodeStack2.push(qm.getLimitHi());
+            }
+            final ObjList<QueryColumn> cols = qm.getColumns();
+            for (int i = 0, n = cols.size(); i < n; i++) {
+                sqlNodeStack2.push(cols.getQuick(i).getAst());
+            }
+            final ObjList<IQueryModel> joins = qm.getJoinModels();
+            for (int i = 1, n = joins.size(); i < n; i++) {
+                outerLatestByQueryModelStack.push(joins.getQuick(i));
+            }
+            if (qm.getNestedModel() != null) {
+                outerLatestByQueryModelStack.push(qm.getNestedModel());
+            }
+            if (qm.getUnionModel() != null) {
+                outerLatestByQueryModelStack.push(qm.getUnionModel());
+            }
+        }
+    }
+
+    private boolean collectCandidateConjunctUntypedBinds(
+            ExpressionNode conjunct,
+            @Nullable BindVariableService bindVariableService
+    ) {
+        sqlNodeStack2.clear();
+        sqlNodeStack2.push(conjunct);
+        boolean isValid = true;
+        while (!sqlNodeStack2.isEmpty()) {
+            final ExpressionNode n = sqlNodeStack2.pop();
+            if (n.type == BIND_VARIABLE) {
+                final int bindIdx = parseIndexedBindIndex(n.token);
+                if (bindIdx == -2) {
+                    isValid = false;
+                } else if (bindIdx >= 0 && isUntypedIndexedBind(bindVariableService, bindIdx)) {
+                    if (!outerLatestByCandidateUntypedBinds.add(bindIdx)) {
+                        outerLatestByBlockedUntypedBinds.add(bindIdx);
+                    }
+                }
+            }
+            if (n.paramCount < 3) {
+                if (n.rhs != null) {
+                    sqlNodeStack2.push(n.rhs);
+                }
+                if (n.lhs != null) {
+                    sqlNodeStack2.push(n.lhs);
+                }
+            } else {
+                for (int i = 0, sz = n.args.size(); i < sz; i++) {
+                    sqlNodeStack2.push(n.args.getQuick(i));
+                }
+            }
+        }
+        return isValid;
+    }
+
+    private boolean containsBlockedUntypedBind(ExpressionNode conjunct) {
+        sqlNodeStack2.clear();
+        sqlNodeStack2.push(conjunct);
+        while (!sqlNodeStack2.isEmpty()) {
+            final ExpressionNode n = sqlNodeStack2.pop();
+            if (n.type == BIND_VARIABLE) {
+                final int bindIdx = parseIndexedBindIndex(n.token);
+                if (bindIdx >= 0 && outerLatestByBlockedUntypedBinds.contains(bindIdx)) {
+                    sqlNodeStack2.clear();
+                    return true;
+                }
+            }
+            if (n.paramCount < 3) {
+                if (n.rhs != null) {
+                    sqlNodeStack2.push(n.rhs);
+                }
+                if (n.lhs != null) {
+                    sqlNodeStack2.push(n.lhs);
+                }
+            } else {
+                for (int i = 0, sz = n.args.size(); i < sz; i++) {
+                    sqlNodeStack2.push(n.args.getQuick(i));
+                }
+            }
+        }
+        return false;
     }
 
     private boolean isOuterLatestByTimestampConjunct(
@@ -13432,10 +13635,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         PartitionFrameCursorFactory partitionFrameCursorFactory;
         RuntimeIntrinsicIntervalModel intervalModel = null;
         try {
+            RuntimeIntrinsicIntervalModel pushedModel = null;
             if (outerLowerBound != null) {
                 final RuntimeIntrinsicIntervalModel baseIntervalModel = intrinsicModel.hasIntervalFilters()
                         ? intrinsicModel.buildIntervalModel()
                         : null;
+                pushedModel = baseIntervalModel;
                 final RuntimeIntrinsicIntervalModel adoptedLowerBound = outerLowerBound;
                 outerLowerBound = null;
                 intervalModel = new LowerBoundRuntimeIntervalModel(
@@ -13445,11 +13650,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 );
             } else if (intrinsicModel.hasIntervalFilters()) {
                 intervalModel = intrinsicModel.buildIntervalModel();
+                pushedModel = intervalModel;
             }
             if (intervalModel != null) {
-                if (hasInterval == 0) {
+                if (hasInterval == 0 && pushedModel != null) {
                     executionContext.popIntervalModel();
-                    executionContext.pushIntervalModel(intervalModel);
+                    executionContext.pushIntervalModel(pushedModel);
                 }
                 final RuntimeIntrinsicIntervalModel adoptedInterval = intervalModel;
                 intervalModel = null;
@@ -18907,62 +19113,93 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 && latestByColumnCount > 0
                 && !tableToken.isLiveView()
                 && metadata.getTimestampIndex() >= 0) {
+            final BindVariableService bvs = executionContext.getBindVariableService();
             final CharSequence tableTsName = metadata.getColumnName(metadata.getTimestampIndex());
-            final ExpressionNode outerTsFilter = buildOuterLatestByTimestampFilter(
-                    outerLatestByFilter,
-                    outerLatestByFilterModel,
-                    tableTsName
-            );
-            if (outerTsFilter != null) {
-                // Advisory extraction: if an outer timestamp conjunct fails to parse or fold
-                // (e.g. an invalid literal or overflowing cast guarded by an earlier AND conjunct),
-                // skip lower-bound pushdown and let the retained outer WHERE filter handle it.
-                IntrinsicModel outerIntrinsic = null;
-                try {
-                    outerIntrinsic = getWhereClauseParser().extract(
-                            model,
-                            outerTsFilter,
-                            metadata,
-                            null,
-                            metadata.getTimestampIndex(),
-                            functionParser,
-                            metadata,
-                            executionContext,
-                            true,
-                            reader,
-                            true,
-                            expressionNodePool,
-                            true
-                    );
-                } catch (SqlException | ImplicitCastException ignored) {
-                }
-                if (outerIntrinsic != null && outerIntrinsic.intrinsicValue == IntrinsicModel.FALSE) {
-                    outerIntrinsic.clearIntervalFilters();
-                    outerLatestByLowerBoundEmpty = true;
-                } else if (outerIntrinsic != null && outerIntrinsic.hasIntervalFilters()) {
-                    RuntimeIntrinsicIntervalModel outerIntervalModel = outerIntrinsic.buildIntervalModel();
-                    try {
-                        if (!outerIntervalModel.isStableWithinExecution()) {
-                            outerIntervalModel = Misc.free(outerIntervalModel);
-                        } else if (outerIntervalModel.isStatic()) {
-                            final LongList intervals = outerIntervalModel.calculateIntervals(executionContext);
-                            if (intervals.size() == 0) {
-                                outerLatestByLowerBoundEmpty = true;
-                            } else {
-                                outerLatestByLowerBoundStaticLo = intervals.getQuick(0);
+            try {
+                final ExpressionNode outerTsFilter = buildOuterLatestByTimestampFilter(
+                        outerLatestByFilter,
+                        outerLatestByFilterModel,
+                        model.getWhereClause(),
+                        tableTsName,
+                        bvs
+                );
+                if (outerTsFilter != null) {
+                    final boolean hasUntypedBindsToTrack = bvs instanceof BindVariableServiceImpl
+                            && outerLatestByCandidateUntypedBinds.size() > outerLatestByBlockedUntypedBinds.size();
+                    final int prevIndexedBindCount = hasUntypedBindsToTrack ? bvs.getIndexedVariableCount() : 0;
+                    outerLatestBySavedUntypedBinds.clear();
+                    if (hasUntypedBindsToTrack) {
+                        for (int i = 0, n = outerLatestByCandidateUntypedBinds.size(); i < n; i++) {
+                            final int bindIdx = outerLatestByCandidateUntypedBinds.get(i);
+                            if (!outerLatestByBlockedUntypedBinds.contains(bindIdx) && bindIdx < prevIndexedBindCount) {
+                                outerLatestBySavedUntypedBinds.add(bindIdx);
+                                outerLatestBySavedUntypedBinds.add(bvs.getFunction(bindIdx) == null ? 1 : 0);
                             }
-                            outerIntervalModel = Misc.free(outerIntervalModel);
-                        } else if (outerIntervalModel instanceof RuntimeIntervalModel rim && !rim.canConstrainLowerBound()) {
-                            outerIntervalModel = Misc.free(outerIntervalModel);
-                        } else {
-                            outerLatestByLowerBoundDynamic = outerIntervalModel;
-                            outerIntervalModel = null;
                         }
-                    } catch (Throwable th) {
-                        Misc.free(outerIntervalModel, th);
-                        throw th;
+                    }
+                    try {
+                        // Advisory extraction: if an outer timestamp conjunct fails to parse or fold
+                        // (e.g. an invalid literal or overflowing cast guarded by an earlier AND conjunct),
+                        // skip lower-bound pushdown and let the retained outer WHERE filter handle it.
+                        IntrinsicModel outerIntrinsic = null;
+                        try {
+                            outerIntrinsic = getWhereClauseParser().extract(
+                                    model,
+                                    outerTsFilter,
+                                    metadata,
+                                    null,
+                                    metadata.getTimestampIndex(),
+                                    functionParser,
+                                    metadata,
+                                    executionContext,
+                                    true,
+                                    reader,
+                                    true,
+                                    expressionNodePool,
+                                    true
+                            );
+                        } catch (SqlException | ImplicitCastException ignored) {
+                        }
+                        if (outerIntrinsic != null && outerIntrinsic.intrinsicValue == IntrinsicModel.FALSE) {
+                            outerIntrinsic.clearIntervalFilters();
+                            outerLatestByLowerBoundEmpty = true;
+                        } else if (outerIntrinsic != null && outerIntrinsic.hasIntervalFilters()) {
+                            RuntimeIntrinsicIntervalModel outerIntervalModel = outerIntrinsic.buildIntervalModel();
+                            try {
+                                if (!outerIntervalModel.isStableWithinExecution()) {
+                                    outerIntervalModel = Misc.free(outerIntervalModel);
+                                } else if (outerIntervalModel.isStatic()) {
+                                    final LongList intervals = outerIntervalModel.calculateIntervals(executionContext);
+                                    if (intervals.size() == 0) {
+                                        outerLatestByLowerBoundEmpty = true;
+                                    } else {
+                                        outerLatestByLowerBoundStaticLo = intervals.getQuick(0);
+                                    }
+                                    outerIntervalModel = Misc.free(outerIntervalModel);
+                                } else if (outerIntervalModel instanceof RuntimeIntervalModel rim && !rim.canConstrainLowerBound()) {
+                                    outerIntervalModel = Misc.free(outerIntervalModel);
+                                } else {
+                                    outerLatestByLowerBoundDynamic = outerIntervalModel;
+                                    outerIntervalModel = null;
+                                }
+                            } catch (Throwable th) {
+                                Misc.free(outerIntervalModel, th);
+                                throw th;
+                            }
+                        }
+                    } finally {
+                        if (hasUntypedBindsToTrack && outerLatestByLowerBoundDynamic == null) {
+                            ((BindVariableServiceImpl) bvs).rollbackIndexedVariables(
+                                    prevIndexedBindCount,
+                                    outerLatestBySavedUntypedBinds
+                            );
+                        }
+                        outerLatestBySavedUntypedBinds.clear();
                     }
                 }
+            } finally {
+                outerLatestByCandidateUntypedBinds.clear();
+                outerLatestByBlockedUntypedBinds.clear();
             }
         }
 
@@ -19081,7 +19318,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 if (model == horizonJoinSlaveModel && intrinsicModel.intrinsicValue == IntrinsicModel.FALSE) {
                     intrinsicModel.clearIntervalFilters();
                     intrinsicModel.intrinsicValue = IntrinsicModel.UNDEFINED;
-                    intrinsicModel.filter = expressionNodePool.next().of(CONSTANT, "false", 0, whereClause.position);
+                    intrinsicModel.filter = expressionNodePool.next().of(
+                            CONSTANT,
+                            "false",
+                            0,
+                            whereClause != null ? whereClause.position : 0
+                    );
                 }
 
                 if (intrinsicModel.intrinsicValue == IntrinsicModel.FALSE) {

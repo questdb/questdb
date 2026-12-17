@@ -178,9 +178,9 @@ public final class WhereClauseParser implements Mutable {
     // runtime-constant or scalar-subquery timestamp bounds that can throw at cursor open stay in
     // the residual filter and obey left-to-right AND short-circuiting.
     private boolean isScanFilterCopy;
-    // True when the caller handles ImplicitCastException from TIMESTAMP_MICRO/DATE widening
-    // onto TIMESTAMP_NS at runtime (e.g. advisory LATEST ON lower-bound pushdown).
-    private boolean isTimestampPrecisionWideningAllowed;
+    // True during advisory LATEST ON lower-bound pushdown where the outer WHERE filter is retained
+    // and LowerBoundRuntimeIntervalModel catches ImplicitCastException on precision widening at runtime.
+    private boolean isAdvisoryLowerBound;
     private boolean noIndex;
     private CharSequence preferredKeyColumn;
     private int reentryDepth;
@@ -261,7 +261,7 @@ public final class WhereClauseParser implements Mutable {
         expressionNodePool = null;
         isInsideAndOffset = false;
         isScanFilterCopy = false;
-        isTimestampPrecisionWideningAllowed = false;
+        isAdvisoryLowerBound = false;
         resolvedBoundFunc = null;
         allKeyValuesAreKnown = true;
         allKeyExcludedValuesAreKnown = true;
@@ -312,7 +312,7 @@ public final class WhereClauseParser implements Mutable {
             @Nullable TableReader reader,
             boolean noIndex,
             @NotNull ObjectPool<ExpressionNode> expressionNodePool,
-            boolean isTimestampPrecisionWideningAllowed
+            boolean isAdvisoryLowerBound
     ) throws SqlException {
         final int depth = reentryDepth++;
         SavedState saved = null;
@@ -327,7 +327,7 @@ public final class WhereClauseParser implements Mutable {
                 saved = candidate;
                 clearTransientState();
             }
-            this.isTimestampPrecisionWideningAllowed = isTimestampPrecisionWideningAllowed;
+            this.isAdvisoryLowerBound = isAdvisoryLowerBound;
             return extract0(
                     translator,
                     node,
@@ -352,7 +352,7 @@ public final class WhereClauseParser implements Mutable {
                 } else if (failure != null) {
                     clearTransientState();
                 } else {
-                    this.isTimestampPrecisionWideningAllowed = false;
+                    this.isAdvisoryLowerBound = false;
                 }
             } catch (RuntimeException | Error restoreFailure) {
                 if (failure != null) {
@@ -609,7 +609,7 @@ public final class WhereClauseParser implements Mutable {
         }
         final int funcType = func.getType();
         if (ColumnType.isTimestamp(funcType)) {
-            return isTimestampPrecisionWideningAllowed
+            return isAdvisoryLowerBound
                     || !ColumnType.isTimestampNano(timestampDriver.getTimestampType())
                     || !ColumnType.isTimestampMicro(funcType);
         }
@@ -628,16 +628,22 @@ public final class WhereClauseParser implements Mutable {
         }
         final int funcType = func.getType();
         if (ColumnType.isString(funcType)) {
-            // RuntimeIntervalModel.getTimestamp() catches NumericException for STRING.
-            return true;
+            // RuntimeIntervalModel.getTimestamp() uses parseFloorLiteral() and maps failures
+            // to LONG_NULL (empty set), which does not throw on scan-filter copies.
+            // On advisory LATEST ON lower-bound pushdown, the retained outer WHERE evaluates
+            // STRING bounds via StrFunction.getTimestamp() (NanosTimestampDriver.implicitCast),
+            // which accepts numeric/PG-date formats and throws ImplicitCastException on invalid
+            // strings; pushing STRING into RuntimeIntervalModel would drop valid rows or swallow
+            // that error.
+            return !isAdvisoryLowerBound;
         }
         if (ColumnType.isTimestamp(funcType)) {
-            return isTimestampPrecisionWideningAllowed
+            return isAdvisoryLowerBound
                     || !ColumnType.isTimestampNano(timestampDriver.getTimestampType())
                     || !ColumnType.isTimestampMicro(funcType);
         }
         if (funcType == ColumnType.DATE) {
-            return isTimestampPrecisionWideningAllowed
+            return isAdvisoryLowerBound
                     || !ColumnType.isTimestampNano(timestampDriver.getTimestampType());
         }
         return ColumnType.isInt(funcType) || funcType == ColumnType.LONG;
@@ -2861,7 +2867,7 @@ public final class WhereClauseParser implements Mutable {
         isConstFunction = state.isConstFunction;
         isInsideAndOffset = state.isInsideAndOffset;
         isScanFilterCopy = state.isScanFilterCopy;
-        isTimestampPrecisionWideningAllowed = state.isTimestampPrecisionWideningAllowed;
+        isAdvisoryLowerBound = state.isAdvisoryLowerBound;
         resolvedBoundConst = state.resolvedBoundConst;
         resolvedBoundFunc = state.resolvedBoundFunc;
         allKeyValuesAreKnown = state.allKeyValuesAreKnown;
@@ -2916,7 +2922,7 @@ public final class WhereClauseParser implements Mutable {
         state.isConstFunction = isConstFunction;
         state.isInsideAndOffset = isInsideAndOffset;
         state.isScanFilterCopy = isScanFilterCopy;
-        state.isTimestampPrecisionWideningAllowed = isTimestampPrecisionWideningAllowed;
+        state.isAdvisoryLowerBound = isAdvisoryLowerBound;
         state.resolvedBoundConst = resolvedBoundConst;
         state.resolvedBoundFunc = resolvedBoundFunc;
         state.allKeyValuesAreKnown = allKeyValuesAreKnown;
@@ -4633,7 +4639,7 @@ public final class WhereClauseParser implements Mutable {
         private boolean isConstFunction;
         private boolean isInsideAndOffset;
         private boolean isScanFilterCopy;
-        private boolean isTimestampPrecisionWideningAllowed;
+        private boolean isAdvisoryLowerBound;
         private boolean noIndex;
         private CharSequence preferredKeyColumn;
         private long resolvedBoundConst;
