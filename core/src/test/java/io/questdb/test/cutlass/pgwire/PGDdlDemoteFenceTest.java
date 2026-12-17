@@ -29,13 +29,19 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.OperationCodes;
+import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cutlass.pgwire.PGPipelineEntry;
+import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.ops.GenericDropOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.mp.SCSequence;
+import io.questdb.std.ObjectStackPool;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.Nullable;
@@ -90,6 +96,7 @@ public class PGDdlDemoteFenceTest extends AbstractCairoTest {
     @Test
     public void testAlterViewMsgExecuteRecompiledToCreateViewRunsBeforeExecuteOutsideFenceAndRetries() throws Exception {
         assertMemoryLeak(() -> {
+            final AtomicInteger compileCount = new AtomicInteger(0);
             final AtomicInteger beforeExecuteCount = new AtomicInteger(0);
             final AtomicBoolean beforeExecuteSawWriteLockFree = new AtomicBoolean(true);
             final AtomicInteger executeCount = new AtomicInteger(0);
@@ -129,7 +136,13 @@ public class PGDdlDemoteFenceTest extends AbstractCairoTest {
                         @Override
                         public CompiledQuery compile(CharSequence query, SqlExecutionContext executionContext) {
                             final io.questdb.griffin.CompiledQueryImpl cq = new io.questdb.griffin.CompiledQueryImpl(getEngine());
-                            cq.ofCreateView(createViewOp);
+                            if (compileCount.incrementAndGet() == 1) {
+                                // Initial parse sees an existing view -> ALTER_VIEW.
+                                cq.ofAlterView();
+                            } else {
+                                // Re-compilation in msgExecute sees view dropped -> CREATE_VIEW.
+                                cq.ofCreateView(createViewOp);
+                            }
                             return cq;
                         }
                     };
@@ -139,24 +152,21 @@ public class PGDdlDemoteFenceTest extends AbstractCairoTest {
                 public boolean isReadOnlyMode() {
                     return false;
                 }
-            }) {
-                PGPipelineEntry entry = new PGPipelineEntry(primaryEngine);
-                setSqlText(entry, "CREATE OR REPLACE VIEW v_probe AS SELECT 1");
-                setSqlType(entry, CompiledQuery.ALTER_VIEW);
-                SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(primaryEngine);
-                entry.msgExecute(
-                        ctx,
-                        0,
-                        null,
-                        null,
-                        null,
-                        new io.questdb.griffin.CharacterStore(16, 16),
-                        null,
-                        null,
-                        new SCSequence(),
-                        null
-                );
+            };
+                 SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(primaryEngine, 1)
+                         .with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(cfg), null);
+                 PGPipelineEntry entry = new PGPipelineEntry(primaryEngine)
+            ) {
+                entry.setNamedStatement(new Utf8String("stmt_alter_view"));
+                entry.compileNewSQL("CREATE OR REPLACE VIEW v_probe AS SELECT 1", primaryEngine, ctx, null, false);
+                // First msgExecute consumes parse-time execution of ALTER_VIEW; second msgExecute
+                // re-executes the prepared statement, recompiles it into CREATE_VIEW, and routes
+                // through executeCreateViewFenced.
+                executePgEntry(entry, ctx);
+                Assert.assertEquals("initial parse-executed ALTER_VIEW must not recompile yet", 1, compileCount.get());
+                executePgEntry(entry, ctx);
                 Assert.assertEquals("msgExecute must succeed without error", 0, entry.getErrorMessageSink().length());
+                Assert.assertEquals("msgExecute must recompile ALTER_VIEW freshly", 2, compileCount.get());
                 Assert.assertTrue("beforeExecute must run outside roleSwitchReadLock", beforeExecuteSawWriteLockFree.get());
                 Assert.assertEquals("RetryBeforeExecuteException must retry beforeExecute once", 2, beforeExecuteCount.get());
                 Assert.assertEquals("RetryBeforeExecuteException must retry execute once", 2, executeCount.get());
@@ -201,6 +211,7 @@ public class PGDdlDemoteFenceTest extends AbstractCairoTest {
             final AtomicInteger beforeExecuteCount = new AtomicInteger(0);
             final AtomicBoolean beforeExecuteSawWriteLockFree = new AtomicBoolean(true);
             final AtomicInteger executeCount = new AtomicInteger(0);
+            final AtomicInteger closeCount = new AtomicInteger(0);
             final String dir = temp.newFolder().getAbsolutePath();
             final CairoConfiguration cfg = new DefaultCairoConfiguration(dir);
             try (CairoEngine primaryEngine = new CairoEngine(cfg, false) {
@@ -229,7 +240,10 @@ public class PGDdlDemoteFenceTest extends AbstractCairoTest {
                                         }
                                         case "getOperationFuture" -> noopFuture();
                                         case "getOperationCode" -> OperationCodes.CREATE_VIEW;
-                                        case "close" -> null;
+                                        case "close" -> {
+                                            closeCount.incrementAndGet();
+                                            yield null;
+                                        }
                                         default -> throw new UnsupportedOperationException(method.getName());
                                     }
                             );
@@ -247,53 +261,73 @@ public class PGDdlDemoteFenceTest extends AbstractCairoTest {
                 public boolean isReadOnlyMode() {
                     return false;
                 }
-            }) {
-                PGPipelineEntry entry = new PGPipelineEntry(primaryEngine);
-                setSqlText(entry, "CREATE VIEW v_probe AS SELECT 1");
-                setSqlType(entry, CompiledQuery.CREATE_VIEW);
-                SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(primaryEngine);
-                callExecuteCreateViewFenced(entry, ctx);
+            };
+                 SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(primaryEngine, 1)
+                         .with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(cfg), null);
+                 PGPipelineEntry entry = new PGPipelineEntry(primaryEngine)
+            ) {
+                entry.compileNewSQL("CREATE VIEW v_probe AS SELECT 1", primaryEngine, ctx, null, false);
+                Assert.assertEquals("compileNewSQL must free the initial CREATE_VIEW operation", 1, closeCount.get());
+                executePgEntry(entry, ctx);
+                Assert.assertEquals("msgExecute must succeed without error", 0, entry.getErrorMessageSink().length());
                 Assert.assertTrue("beforeExecute must run outside roleSwitchReadLock", beforeExecuteSawWriteLockFree.get());
                 Assert.assertEquals("RetryBeforeExecuteException must retry beforeExecute once", 2, beforeExecuteCount.get());
                 Assert.assertEquals("RetryBeforeExecuteException must retry execute once", 2, executeCount.get());
+                Assert.assertEquals("executeCreateViewFenced must close the freshly compiled operation", 2, closeCount.get());
             }
         });
     }
 
     /**
-     * Re-executing a prepared CREATE OR REPLACE VIEW via executeCreateViewFenced must replace the
+     * Re-executing a prepared CREATE OR REPLACE VIEW via PGPipelineEntry must replace the
      * existing view rather than failing with "view already exists", and re-executing a prepared
      * CREATE VIEW after the base table drops its designated timestamp must not corrupt _meta.
      */
     @Test
     public void testCreateViewPreparedReExecutionSupportsReplaceAndSchemaChange() throws Exception {
         assertMemoryLeak(() -> {
-            final SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine);
-            engine.execute("CREATE TABLE base_t (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
+            final ObjectStackPool<PGPipelineEntry> entryPool = new ObjectStackPool<>(() -> new PGPipelineEntry(engine), 4);
+            try (
+                    SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(engine, 1)
+                            .with(AllowAllSecurityContext.INSTANCE, new BindVariableServiceImpl(configuration), null);
+                    PGPipelineEntry replaceEntry = new PGPipelineEntry(engine);
+                    PGPipelineEntry viewEntry = new PGPipelineEntry(engine)
+            ) {
+                engine.execute("CREATE TABLE base_t (a INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", ctx);
 
-            final PGPipelineEntry replaceEntry = new PGPipelineEntry(engine);
-            setSqlText(replaceEntry, "CREATE OR REPLACE VIEW v_rep AS SELECT a FROM base_t");
-            setSqlType(replaceEntry, CompiledQuery.CREATE_VIEW);
-            callExecuteCreateViewFenced(replaceEntry, ctx);
-            // Second execution must replace the view cleanly (compiled to ALTER_VIEW).
-            callExecuteCreateViewFenced(replaceEntry, ctx);
-            Assert.assertNotNull(engine.getTableTokenIfExists("v_rep"));
+                replaceEntry.setNamedStatement(new Utf8String("stmt_rep"));
+                replaceEntry.compileNewSQL("CREATE OR REPLACE VIEW v_rep AS SELECT a FROM base_t", engine, ctx, null, false);
+                executePgEntry(replaceEntry, ctx);
+                Assert.assertEquals(0, replaceEntry.getErrorMessageSink().length());
 
-            final PGPipelineEntry viewEntry = new PGPipelineEntry(engine);
-            setSqlText(viewEntry, "CREATE VIEW v_schema AS SELECT * FROM base_t");
-            setSqlType(viewEntry, CompiledQuery.CREATE_VIEW);
-            callExecuteCreateViewFenced(viewEntry, ctx);
+                // Second execution via portal copy must replace the view cleanly (recompiled as ALTER_VIEW).
+                replaceEntry.setStateExec(true);
+                try (PGPipelineEntry portal = replaceEntry.copyIfExecuted(entryPool)) {
+                    executePgEntry(portal, ctx);
+                    Assert.assertEquals(0, portal.getErrorMessageSink().length());
+                }
+                Assert.assertNotNull(engine.getTableTokenIfExists("v_rep"));
 
-            engine.execute("DROP VIEW v_schema", ctx);
-            engine.execute("DROP TABLE base_t", ctx);
-            engine.execute("CREATE TABLE base_t (a INT)", ctx);
+                viewEntry.setNamedStatement(new Utf8String("stmt_schema"));
+                viewEntry.compileNewSQL("CREATE VIEW v_schema AS SELECT * FROM base_t", engine, ctx, null, false);
+                executePgEntry(viewEntry, ctx);
+                Assert.assertEquals(0, viewEntry.getErrorMessageSink().length());
 
-            // Re-executing must compile a fresh CreateViewOperation with timestampIndex = -1.
-            callExecuteCreateViewFenced(viewEntry, ctx);
-            final io.questdb.cairo.TableToken viewTok = engine.verifyTableName("v_schema");
-            try (io.questdb.cairo.sql.TableMetadata meta = engine.getTableMetadata(viewTok)) {
-                Assert.assertEquals(1, meta.getColumnCount());
-                Assert.assertEquals(-1, meta.getTimestampIndex());
+                engine.execute("DROP VIEW v_schema", ctx);
+                engine.execute("DROP TABLE base_t", ctx);
+                engine.execute("CREATE TABLE base_t (a INT)", ctx);
+
+                // Re-executing via portal copy must compile a fresh CreateViewOperation with timestampIndex = -1.
+                viewEntry.setStateExec(true);
+                try (PGPipelineEntry portal = viewEntry.copyIfExecuted(entryPool)) {
+                    executePgEntry(portal, ctx);
+                    Assert.assertEquals(0, portal.getErrorMessageSink().length());
+                }
+                final io.questdb.cairo.TableToken viewTok = engine.verifyTableName("v_schema");
+                try (io.questdb.cairo.sql.TableMetadata meta = engine.getTableMetadata(viewTok)) {
+                    Assert.assertEquals(1, meta.getColumnCount());
+                    Assert.assertEquals(-1, meta.getTimestampIndex());
+                }
             }
         });
     }
@@ -568,37 +602,25 @@ public class PGDdlDemoteFenceTest extends AbstractCairoTest {
         };
     }
 
+    private static void executePgEntry(PGPipelineEntry entry, SqlExecutionContext ctx) throws Exception {
+        entry.msgExecute(
+                ctx,
+                0,
+                null,
+                null,
+                null,
+                new CharacterStore(16, 16),
+                null,
+                null,
+                new SCSequence(),
+                null
+        );
+    }
+
     private static void setOperation(PGPipelineEntry entry, Operation operation) throws Exception {
         Field f = PGPipelineEntry.class.getDeclaredField("operation");
         f.setAccessible(true);
         f.set(entry, operation);
-    }
-
-    private static void callExecuteCreateViewFenced(PGPipelineEntry entry, SqlExecutionContext ctx) throws Exception {
-        java.lang.reflect.Method m = PGPipelineEntry.class.getDeclaredMethod(
-                "executeCreateViewFenced",
-                SqlExecutionContext.class,
-                SCSequence.class
-        );
-        m.setAccessible(true);
-        try {
-            m.invoke(entry, ctx, new SCSequence());
-        } catch (java.lang.reflect.InvocationTargetException e) {
-            Throwable cause = e.getCause();
-            if (cause instanceof Exception) {
-                throw (Exception) cause;
-            }
-            if (cause instanceof Error) {
-                throw (Error) cause;
-            }
-            throw e;
-        }
-    }
-
-    private static void setSqlText(PGPipelineEntry entry, CharSequence sqlText) throws Exception {
-        Field f = PGPipelineEntry.class.getDeclaredField("sqlText");
-        f.setAccessible(true);
-        f.set(entry, sqlText);
     }
 
     private static void setSqlType(PGPipelineEntry entry, short sqlType) throws Exception {
