@@ -110,10 +110,18 @@ public final class QwpWireTestFixtures {
      * payload length matches the bytes actually present.
      */
     public static void assertQwpMessageKind(byte[] message, byte expectedKind) {
+        assertQwpMessageKind(message, expectedKind, QwpConstants.VERSION);
+    }
+
+    /**
+     * As {@link #assertQwpMessageKind(byte[], byte)}, for a message of a
+     * connection that negotiated {@code expectedVersion}.
+     */
+    public static void assertQwpMessageKind(byte[] message, byte expectedKind, byte expectedVersion) {
         Assert.assertTrue("QWP message is too short", message.length > QwpConstants.HEADER_SIZE);
         ByteBuffer header = ByteBuffer.wrap(message).order(ByteOrder.LITTLE_ENDIAN);
         Assert.assertEquals(QwpConstants.MAGIC_MESSAGE, header.getInt(QwpConstants.HEADER_OFFSET_MAGIC));
-        Assert.assertEquals(QwpConstants.VERSION, message[QwpConstants.HEADER_OFFSET_VERSION]);
+        Assert.assertEquals(expectedVersion, message[QwpConstants.HEADER_OFFSET_VERSION]);
         Assert.assertEquals(
                 message.length - QwpConstants.HEADER_SIZE,
                 header.getInt(QwpConstants.HEADER_OFFSET_PAYLOAD_LENGTH)
@@ -184,6 +192,18 @@ public final class QwpWireTestFixtures {
     }
 
     /**
+     * msg_kind(1) + request_id(8 LE): asks the server to cancel the query of request_id.
+     */
+    public static byte[] buildCancelFrame(long requestId) {
+        byte[] p = new byte[1 + 8];
+        p[0] = QwpEgressMsgKind.CANCEL;
+        for (int s = 0; s < 8; s++) {
+            p[1 + s] = (byte) (requestId >>> (8 * s));
+        }
+        return p;
+    }
+
+    /**
      * msg_kind(1) + request_id(8 LE) + additional_bytes(varint).
      */
     public static byte[] buildCreditFrame(long requestId, long additionalBytes) {
@@ -213,9 +233,11 @@ public final class QwpWireTestFixtures {
      * msg_kind(1) + request_id(8 LE) + sql_len(varint) + sql + initial_credit(varint,
      * 0 = unbounded) + bind_count(varint) and a LONG bind per {@code longBinds}
      * value, then, when {@code queryFlags} is not 0, the {@code query_flags}
-     * varint and the row-window fields its bits call for: {@code skipRows} with
+     * varint and the fields its bits call for: {@code skipRows} with
      * {@link QwpEgressMsgKind#QUERY_FLAG_SKIP_ROWS}, then {@code maxRows} with
-     * {@link QwpEgressMsgKind#QUERY_FLAG_MAX_ROWS}.
+     * {@link QwpEgressMsgKind#QUERY_FLAG_MAX_ROWS}, then an empty service
+     * account with {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}, then
+     * empty variables with {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES}.
      */
     public static byte[] buildQueryRequest(
             long requestId,
@@ -226,8 +248,50 @@ public final class QwpWireTestFixtures {
             long maxRows,
             long... longBinds
     ) {
+        return buildQueryRequest(requestId, sql, initialCredit, queryFlags, skipRows, maxRows, "", longBinds);
+    }
+
+    /**
+     * As {@link #buildQueryRequest(long, String, long, long, long, long, long...)},
+     * with {@code serviceAccount} as the service account that
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} names: its UTF-8 length
+     * as a varint, then its UTF-8 bytes.
+     */
+    public static byte[] buildQueryRequest(
+            long requestId,
+            String sql,
+            long initialCredit,
+            long queryFlags,
+            long skipRows,
+            long maxRows,
+            String serviceAccount,
+            long... longBinds
+    ) {
+        return buildQueryRequest(requestId, sql, initialCredit, queryFlags, skipRows, maxRows, serviceAccount, "", longBinds);
+    }
+
+    /**
+     * As {@link #buildQueryRequest(long, String, long, long, long, long, String, long...)},
+     * with {@code variables} as the variables that
+     * {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES} declares, behind the service
+     * account: their UTF-8 length as a varint, then their UTF-8 bytes.
+     */
+    public static byte[] buildQueryRequest(
+            long requestId,
+            String sql,
+            long initialCredit,
+            long queryFlags,
+            long skipRows,
+            long maxRows,
+            String serviceAccount,
+            String variables,
+            long... longBinds
+    ) {
         final byte[] sqlBytes = sql.getBytes(StandardCharsets.UTF_8);
-        final byte[] p = new byte[1 + 8 + 10 + sqlBytes.length + 10 + 10 + longBinds.length * 10 + 30];
+        final byte[] accountBytes = serviceAccount.getBytes(StandardCharsets.UTF_8);
+        final byte[] variablesBytes = variables.getBytes(StandardCharsets.UTF_8);
+        final byte[] p = new byte[1 + 8 + 10 + sqlBytes.length + 10 + 10 + longBinds.length * 10 + 40
+                + accountBytes.length + variablesBytes.length];
         int i = 0;
         p[i++] = QwpEgressMsgKind.QUERY_REQUEST;
         for (int s = 0; s < 8; s++) {
@@ -253,6 +317,16 @@ public final class QwpWireTestFixtures {
             }
             if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_MAX_ROWS) != 0) {
                 i = QwpVarint.encode(p, i, maxRows);
+            }
+            if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) != 0) {
+                i = QwpVarint.encode(p, i, accountBytes.length);
+                System.arraycopy(accountBytes, 0, p, i, accountBytes.length);
+                i += accountBytes.length;
+            }
+            if ((queryFlags & QwpEgressMsgKind.QUERY_FLAG_VARIABLES) != 0) {
+                i = QwpVarint.encode(p, i, variablesBytes.length);
+                System.arraycopy(variablesBytes, 0, p, i, variablesBytes.length);
+                i += variablesBytes.length;
             }
         }
         return Arrays.copyOf(p, i);
@@ -413,9 +487,11 @@ public final class QwpWireTestFixtures {
      * @param query        leading {@code ?} included, or empty for none
      * @param extraHeaders already-formatted {@code Name: value\r\n} lines, or
      *                     empty for none
+     * @return the response up to and including the {@code \r\n\r\n} header
+     * boundary; pushed WebSocket frames stay unconsumed in the stream
      */
-    public static void performReadHandshake(Socket socket, String query, String extraHeaders) throws Exception {
-        performHandshake(socket, "/read/v1", query, extraHeaders);
+    public static String performReadHandshake(Socket socket, String query, String extraHeaders) throws Exception {
+        return performHandshake(socket, "/read/v1", query, extraHeaders);
     }
 
     /**

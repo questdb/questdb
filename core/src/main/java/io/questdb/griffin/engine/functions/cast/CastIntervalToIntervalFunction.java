@@ -1,0 +1,73 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.engine.functions.cast;
+
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.engine.functions.IntervalFunction;
+import io.questdb.std.Interval;
+import io.questdb.std.datetime.CommonUtils;
+import org.jetbrains.annotations.NotNull;
+
+/**
+ * Converts a microsecond INTERVAL to a nanosecond one, bound by bound, as a cast
+ * converts a TIMESTAMP value: a NULL bound stays NULL, and a bound outside the
+ * nanosecond range fails the query. A set operation over a microsecond and a
+ * nanosecond interval widens its microsecond branch with it, see
+ * {@code SqlCodeGenerator.getUnionCastType()}.
+ */
+public class CastIntervalToIntervalFunction extends IntervalFunction implements CastFunction {
+    private final Function arg;
+    private final Interval interval = new Interval();
+
+    public CastIntervalToIntervalFunction(Function arg) {
+        super(ColumnType.INTERVAL_TIMESTAMP_NANO);
+        assert arg.getType() == ColumnType.INTERVAL_TIMESTAMP_MICRO;
+        this.arg = arg;
+    }
+
+    @Override
+    public Function getArg() {
+        return arg;
+    }
+
+    @Override
+    public @NotNull Interval getInterval(Record rec) {
+        final Interval value = arg.getInterval(rec);
+        return interval.of(CommonUtils.microsToNanos(value.getLo()), CommonUtils.microsToNanos(value.getHi()));
+    }
+
+    @Override
+    public boolean isThreadSafe() {
+        return false;
+    }
+
+    @Override
+    public void toPlan(PlanSink sink) {
+        sink.val(arg).val("::interval");
+    }
+}

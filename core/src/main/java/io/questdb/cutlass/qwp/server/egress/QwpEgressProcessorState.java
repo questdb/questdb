@@ -60,6 +60,7 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Zstd;
 import io.questdb.std.datetime.NanosecondClock;
+import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
@@ -96,6 +97,8 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     private final QwpResultBatchBuffer batchBuffer = new QwpResultBatchBuffer();
     private final BindVariableServiceImpl bindVariableService;
     private final CairoConfiguration cairoConfiguration;
+    // Hears the client cancel a query that holds the connection: see QwpEgressCancelProbe.
+    private final QwpEgressCancelProbe cancelProbe = new QwpEgressCancelProbe();
     private final ObjList<QwpEgressColumnDef> columnDefsPool = new ObjList<>();
     // Connection-scoped SYMBOL dictionary shared across all queries on this connection.
     // Holds the concatenated UTF-8 bytes of every unique symbol value and a parallel
@@ -112,6 +115,13 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     // Measures the QUERY_FLAG_STATS durations. The egress processor passes the
     // HTTP clock, the one /exec times its queries with.
     private final NanosecondClock nanosecondClock;
+    // The service account the connection opened as, which the qdbServiceAccount
+    // cookie of its upgrade assumed; empty when it opened as its principal. Set
+    // by of(), cleared by clear().
+    private final StringSink openingServiceAccount = new StringSink();
+    // The service account the current request runs as, once recordQueryServiceAccount()
+    // has taken it from the security context; see getQueryServiceAccount().
+    private final StringSink queryServiceAccount = new StringSink();
     // Receives the rows calculateSize() counts past the end of a row window.
     private final RecordCursor.Counter rowCounter = new RecordCursor.Counter();
     /**
@@ -158,6 +168,8 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     // Whether the current query's filter is JIT-compiled, for QUERY_FLAG_STATS.
     // Kept and cleared with the per-query details below.
     private boolean isQueryJitCompiled;
+    // Whether the current request has recorded queryServiceAccount.
+    private boolean isQueryServiceAccountRecorded;
     // True while a page-frame stream reads its frames backward; see beginStreamingPageFrame.
     private boolean isStreamingPageFrameBackward;
     // Effective per-batch row cap for this connection: the minimum of the
@@ -222,20 +234,26 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      */
     private int pendingHandshakeBytes;
     // Per-query details: the query_flags of the request being served, the row
-    // window, and what QUERY_FLAG_STATS and QUERY_FLAG_COUNT_ROWS report. Reset
-    // by beginQuery() when a QUERY_REQUEST is accepted, and kept past
-    // endStreaming(), because the terminator frames are written after the
-    // cursor is released. Cleared with the connection.
+    // window, and what QUERY_FLAG_STATS, QUERY_FLAG_COUNT_ROWS and
+    // QUERY_FLAG_DESIGNATED_TIMESTAMP report. Reset by beginQuery() when a
+    // QUERY_REQUEST is accepted, and kept past endStreaming(), because the
+    // terminator frames are written after the cursor is released. Cleared with
+    // the connection.
     private long queryClientWaitNanos;
     // Start of the open client-wait interval, -1 when the query is not parked.
     private long queryClientWaitStartNanos = -1;
     private long queryCompileNanos;
     private long queryCountNanos;
+    // Index of the result's designated timestamp column.
+    private int queryDesignatedTimestamp = QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
     private long queryFlags;
     // Rows in the whole result set, -1 until counted.
     private long queryRowCount = -1;
     private long queryStartNanos;
     private int recvBufferLen;
+    // Offset of the first recv-buffer byte the frame loop has yet to process. The frames before it are
+    // unmasked and handled. Zero outside the frame loop, which compacts the buffer when it returns.
+    private int recvBufferPos;
     // Rows the stream has taken from the cursor, into the batch buffer.
     private long rowWindowAppended;
     // Rows the stream may still take from the cursor before the row window
@@ -607,6 +625,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     public void clear() {
         endStreaming();
         recvBufferLen = 0;
+        recvBufferPos = 0;
         wsHandshakeSent = false;
         handshakeFlushPending = false;
         hasQueryTimeout = false;
@@ -615,6 +634,7 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         pendingHandshakeBytes = 0;
         fd = -1;
         securityContext = null;
+        openingServiceAccount.clear();
         negotiatedVersion = QwpConstants.VERSION;
         maxBatchRows = 0;  // reset to "unset"; will be set per-connection in onHeadersReady
         batchBuffer.reset();
@@ -879,6 +899,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return bindVariableService;
     }
 
+    public QwpEgressCancelProbe getCancelProbe() {
+        return cancelProbe;
+    }
+
     public byte getCompressionCodec() {
         return compressionCodec;
     }
@@ -926,6 +950,17 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return negotiatedVersion;
     }
 
+    /**
+     * The service account the connection opened as: the one the
+     * {@code qdbServiceAccount} cookie of its WebSocket upgrade assumed, empty
+     * when it opened as its principal. A request that names no account under
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} runs as it. Valid
+     * between {@link #of} and {@link #clear()}.
+     */
+    public CharSequence getOpeningServiceAccount() {
+        return openingServiceAccount;
+    }
+
     public byte getPendingCacheResetMask() {
         return pendingCacheResetMask;
     }
@@ -947,6 +982,16 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
 
     /**
+     * Index of the designated timestamp column of the current query's result,
+     * set by {@link #setQueryDesignatedTimestamp};
+     * {@link QwpEgressMsgKind#NO_DESIGNATED_TIMESTAMP} until then, and for a
+     * result without one.
+     */
+    public int getQueryDesignatedTimestamp() {
+        return queryDesignatedTimestamp;
+    }
+
+    /**
      * Time since {@link #beginQuery()} accepted the current request.
      */
     public long getQueryElapsedNanos() {
@@ -961,8 +1006,23 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return queryRowCount;
     }
 
+    /**
+     * The service account the current request runs as, which the trailer of
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} reports; null or empty
+     * for the principal. It is the one {@link #recordQueryServiceAccount} took
+     * last, and until the request records one, the one the connection runs as.
+     * Valid between {@link #of} and {@link #clear()}.
+     */
+    public @Nullable CharSequence getQueryServiceAccount() {
+        return isQueryServiceAccountRecorded ? queryServiceAccount : securityContext.getAssumedServiceAccount();
+    }
+
     public int getRecvBufferLen() {
         return recvBufferLen;
+    }
+
+    public int getRecvBufferPos() {
+        return recvBufferPos;
     }
 
     /**
@@ -1040,6 +1100,20 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
 
     /**
+     * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_OMIT_BINARY_VALUES}.
+     */
+    public boolean isBinaryValueOmissionRequested() {
+        return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_OMIT_BINARY_VALUES) != 0;
+    }
+
+    /**
+     * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_DESIGNATED_TIMESTAMP}.
+     */
+    public boolean isDesignatedTimestampRequested() {
+        return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP) != 0;
+    }
+
+    /**
      * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_ERROR_POSITION}.
      */
     public boolean isErrorPositionRequested() {
@@ -1078,6 +1152,13 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      */
     public boolean isRowCountRequested() {
         return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS) != 0;
+    }
+
+    /**
+     * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}.
+     */
+    public boolean isServiceAccountRequested() {
+        return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT) != 0;
     }
 
     /**
@@ -1140,6 +1221,14 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         return isStreamingPageFrameBackward;
     }
 
+    /**
+     * True when the current request set {@link QwpEgressMsgKind#QUERY_FLAG_VARIABLES}:
+     * its {@code QUERY_ERROR} ends with the {@code error_source} trailer.
+     */
+    public boolean isVariablesRequested() {
+        return (queryFlags & QwpEgressMsgKind.QUERY_FLAG_VARIABLES) != 0;
+    }
+
     public boolean isWsHandshakeSent() {
         return wsHandshakeSent;
     }
@@ -1177,6 +1266,9 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     public void of(long fd, SecurityContext securityContext) {
         this.fd = fd;
         this.securityContext = securityContext;
+        openingServiceAccount.clear();
+        // the upgrade has run its qdbServiceAccount cookie, if any, by now
+        openingServiceAccount.put(securityContext.getAssumedServiceAccount());
     }
 
     public void onDisconnected() {
@@ -1235,6 +1327,23 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
 
     public void publishSqlExecutionOwner(CharSequence query, boolean containsSecret) {
         sqlExecutionOwner.publish(query, containsSecret);
+    }
+
+    /**
+     * Records the service account the security context runs as now as the one
+     * the current request runs as, see {@link #getQueryServiceAccount}. The
+     * processor records it once the request's
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} has run, and again
+     * once its statement, such as {@code ASSUME SERVICE ACCOUNT}, may have
+     * changed it. A security context can drop the account by itself while the
+     * query runs, as QuestDB Enterprise's does when the node switches role: the
+     * trailer still reports the account the query ran as, so the client keeps
+     * naming it, and the next query assumes it again.
+     */
+    public void recordQueryServiceAccount() {
+        queryServiceAccount.clear();
+        queryServiceAccount.put(securityContext.getAssumedServiceAccount());
+        isQueryServiceAccountRecorded = true;
     }
 
     public void resumeSqlExecutionOwner() {
@@ -1319,6 +1428,15 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
 
     /**
+     * Takes the index of the designated timestamp column of the result the
+     * current query streams, as its {@code RecordMetadata.getTimestampIndex()}
+     * reports it.
+     */
+    public void setQueryDesignatedTimestamp(int columnIndex) {
+        this.queryDesignatedTimestamp = columnIndex;
+    }
+
+    /**
      * Takes the {@code query_flags} and the row-window limit of the decoded
      * request. Until this runs, {@link #beginQuery()} leaves the flags at 0, so
      * a request that fails to decode is answered with the baseline frames.
@@ -1334,6 +1452,10 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
 
     public void setRecvBufferLen(int recvBufferLen) {
         this.recvBufferLen = recvBufferLen;
+    }
+
+    public void setRecvBufferPos(int recvBufferPos) {
+        this.recvBufferPos = recvBufferPos;
     }
 
     public void setWsHandshakeSent(boolean wsHandshakeSent) {
@@ -1406,9 +1528,12 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         queryStartNanos = 0;
         queryCompileNanos = 0;
         queryCountNanos = 0;
+        queryDesignatedTimestamp = QwpEgressMsgKind.NO_DESIGNATED_TIMESTAMP;
         queryClientWaitNanos = 0;
         queryClientWaitStartNanos = -1;
         isQueryJitCompiled = false;
+        isQueryServiceAccountRecorded = false;
+        queryServiceAccount.clear();
         queryRowCount = -1;
         rowWindowAppended = 0;
         rowWindowRemaining = Long.MAX_VALUE;

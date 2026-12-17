@@ -86,6 +86,7 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
             st STRING,
             bn BINARY,
             u UUID,
+            l128 LONG128,
             l256 LONG256,
             g1 GEOHASH(3b),
             g2 GEOHASH(2c),
@@ -1154,6 +1155,8 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                 + "CASE WHEN x % 13 = 1 THEN '' ELSE rnd_str(1, 24, 4) END, "
                 + "rnd_bin(1, 24, 4), "
                 + "CASE WHEN x % 10 = 0 THEN NULL ELSE rnd_uuid4() END, "
+                // NULL, both halves NULL, and a value with a NULL low half
+                + "to_long128(CASE WHEN x % 10 IN (2, 3) THEN NULL ELSE rnd_long() END, CASE WHEN x % 10 = 2 THEN NULL ELSE -x END), "
                 + "CASE WHEN x % 10 = 1 THEN NULL ELSE rnd_long256() END, "
                 + "CASE WHEN x % 11 = 0 THEN NULL ELSE rnd_geohash(3) END, "
                 + "CASE WHEN x % 11 = 1 THEN NULL ELSE rnd_geohash(10) END, "
@@ -1293,13 +1296,14 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                         }
                         if (batch.isNull(c, r)) {
                             text.append(batch.getColumnWireType(c) == QwpConstants.TYPE_VARCHAR
+                                    || batch.getColumnWireType(c) == QwpConstants.TYPE_STRING
                                     || batch.getColumnWireType(c) == QwpConstants.TYPE_SYMBOL ? "" : "null");
                             continue;
                         }
                         switch (batch.getColumnWireType(c)) {
                             case QwpConstants.TYPE_LONG -> text.append(batch.getLongValue(c, r));
                             case QwpConstants.TYPE_DOUBLE -> text.append(batch.getDoubleValue(c, r));
-                            case QwpConstants.TYPE_VARCHAR, QwpConstants.TYPE_SYMBOL ->
+                            case QwpConstants.TYPE_VARCHAR, QwpConstants.TYPE_STRING, QwpConstants.TYPE_SYMBOL ->
                                     text.append(batch.getString(c, r));
                             case QwpConstants.TYPE_TIMESTAMP -> {
                                 final StringSink sink = new StringSink();
@@ -1351,11 +1355,13 @@ public class QwpEgressBackwardScanTest extends AbstractReusedServerQwpEgressTest
                     sink.append("f").append(Float.floatToRawIntBits(batch.getFloatValue(col, row)));
             case QwpConstants.TYPE_DOUBLE ->
                     sink.append("d").append(Double.doubleToRawLongBits(batch.getDoubleValue(col, row)));
-            case QwpConstants.TYPE_VARCHAR, QwpConstants.TYPE_SYMBOL ->
+            case QwpConstants.TYPE_VARCHAR, QwpConstants.TYPE_STRING, QwpConstants.TYPE_SYMBOL ->
                     sink.append('\'').append(batch.getString(col, row)).append('\'');
             case QwpConstants.TYPE_BINARY -> sink.append(Arrays.toString(batch.getBinary(col, row)));
             case QwpConstants.TYPE_UUID ->
                     sink.append(batch.getUuidHi(col, row)).append('/').append(batch.getUuidLo(col, row));
+            case QwpConstants.TYPE_LONG128 ->
+                    sink.append(batch.getLong128Hi(col, row)).append('/').append(batch.getLong128Lo(col, row));
             case QwpConstants.TYPE_LONG256, QwpConstants.TYPE_DECIMAL256 -> {
                 for (int w = 3; w >= 0; w--) {
                     sink.append(batch.getLong256Word(col, row, w)).append(w > 0 ? "/" : "");

@@ -57,9 +57,11 @@ public class QwpEgressServerInfoTest extends AbstractQwpBootstrapTest {
             try (TestServerMain ignored = startFragmented()) {
                 try (QwpQueryClient client = QwpQueryClient.newPlainText("127.0.0.1", HTTP_PORT)) {
                     client.connect();
+                    // The pinned client asks for version 3, the highest the
+                    // query endpoint speaks.
                     Assert.assertEquals(
                             "server should advertise the protocol version",
-                            QwpConstants.VERSION,
+                            QwpConstants.EGRESS_MAX_VERSION,
                             client.getNegotiatedQwpVersion()
                     );
                     Assert.assertNotNull("SERVER_INFO must surface", client.getServerInfo());
