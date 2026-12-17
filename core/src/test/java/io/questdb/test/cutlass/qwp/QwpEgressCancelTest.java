@@ -78,6 +78,10 @@ import java.util.concurrent.TimeUnit;
  */
 public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
 
+    // 13 batches: with every send parked, the stream runs on the send path through
+    // enough breaker checks to read what the client sends, and its last batch and
+    // RESULT_END go out in one send
+    private static final String FINITE_STREAM = "SELECT x FROM long_sequence(200_000)";
     private static final byte[] PING_PAYLOAD = {1, 2, 3};
     // Status codes (copies; avoids dragging the server-side enum into the test path).
     private static final byte STATUS_CANCELLED = 0x0A;
@@ -505,6 +509,32 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
     }
 
     @Test
+    public void testCloseReadByStreamWhoseEndParksIsEchoed() throws Exception {
+        // A browser closes its WebSocket while a stream runs on the send path, and
+        // the stream's breaker reads the CLOSE. The send of the last batch and
+        // RESULT_END then parks, and the resumeSend that completes it finds the
+        // stream ended: it echoes the CLOSE, as no read event would bring the
+        // CLOSE to the frame loop.
+        recvChunk = 500;
+        sendChunk = 64;
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    final TestServerMain ignored = startFragmented();
+                    WireClient wire = new WireClient()
+            ) {
+                wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(1, FINITE_STREAM));
+                QwpWireTestFixtures.assertQwpMessageKind(wire.readFrame(WebSocketOpcode.BINARY), QwpEgressMsgKind.RESULT_BATCH);
+                // ws.close(1000), which then waits for the server's CLOSE
+                final byte[] normalClosure = {0x03, (byte) 0xE8};
+                wire.send(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.CLOSE, normalClosure));
+
+                Assert.assertEquals(QwpEgressMsgKind.RESULT_END, wire.readTerminator(1));
+                Assert.assertArrayEquals(normalClosure, wire.readFrame(WebSocketOpcode.CLOSE));
+            }
+        });
+    }
+
+    @Test
     public void testFramesReadByCancelledQueryAreProcessedAfterIt() throws Exception {
         // The breaker of a query computing its first batch reads a truncated
         // CANCEL, a PING, the next QUERY_REQUEST and the CANCEL of the query, one
@@ -552,6 +582,34 @@ public class QwpEgressCancelTest extends AbstractQwpBootstrapTest {
                 wire.assertCancelledThenPong(1);
                 Assert.assertFalse(isRunning(serverMain, "frames_stream"));
                 wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(2, "SELECT 42"));
+                Assert.assertEquals(QwpEgressMsgKind.RESULT_END, wire.readTerminator(2));
+            }
+        });
+    }
+
+    @Test
+    public void testFramesReadByStreamWhoseEndParksAreProcessedAfterIt() throws Exception {
+        // The breaker of a stream that runs on the send path reads a PING and the
+        // next QUERY_REQUEST. The send of the last batch and RESULT_END then
+        // parks, and the resumeSend that completes it finds the stream ended: it
+        // answers the PING and runs the query, as no read event would bring them
+        // to the frame loop. The client sends nothing more.
+        recvChunk = 500;
+        sendChunk = 64;
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    final TestServerMain ignored = startFragmented();
+                    WireClient wire = new WireClient()
+            ) {
+                wire.sendBinary(QwpWireTestFixtures.buildQueryRequest(1, FINITE_STREAM));
+                QwpWireTestFixtures.assertQwpMessageKind(wire.readFrame(WebSocketOpcode.BINARY), QwpEgressMsgKind.RESULT_BATCH);
+                wire.send(
+                        QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, PING_PAYLOAD),
+                        QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildQueryRequest(2, "SELECT 42"))
+                );
+
+                Assert.assertEquals(QwpEgressMsgKind.RESULT_END, wire.readTerminator(1));
+                Assert.assertArrayEquals(PING_PAYLOAD, wire.readFrame(WebSocketOpcode.PONG));
                 Assert.assertEquals(QwpEgressMsgKind.RESULT_END, wire.readTerminator(2));
             }
         });
