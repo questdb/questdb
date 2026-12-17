@@ -27,7 +27,12 @@ package io.questdb.test;
 import io.questdb.Bootstrap;
 import io.questdb.PropBootstrapConfiguration;
 import io.questdb.PropertyKey;
+import io.questdb.ServerConfiguration;
 import io.questdb.ServerMain;
+import io.questdb.TelemetryConfiguration;
+import io.questdb.TelemetryConfigurationWrapper;
+import io.questdb.TelemetryEndpoint;
+import io.questdb.TelemetrySendJob;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.wal.QdbrWalLocker;
@@ -45,6 +50,7 @@ import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Rule;
@@ -592,6 +598,111 @@ public class ServerMainBoundedShutdownTest extends AbstractBootstrapTest {
                 releaseHydration.countDown();
                 join(hydration);
                 server.closeBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(20));
+            }
+        });
+    }
+
+    @Test
+    public void testTelemetrySendDeadlineRetainsResourcesAndRetryCompletes() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final CountDownLatch entered = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final AtomicBoolean isTerminatingObserved = new AtomicBoolean();
+            final AtomicBoolean isJobClosed = new AtomicBoolean();
+            final TelemetryEndpoint endpoint = TelemetryEndpoint.parse("https://localhost:443");
+
+            final ServerMain serverMain = new ServerMain(getServerMainArgs()) {
+                @Override
+                protected TelemetrySendJob createTelemetrySendJob() {
+                    final CairoEngine eng = getEngine();
+                    final TelemetryConfiguration fastCfg = new TelemetryConfigurationWrapper(eng.getConfiguration().getTelemetryConfiguration()) {
+                        @Override
+                        public long getSendFirstDelayMaxMicros() {
+                            return 0L;
+                        }
+
+                        @Override
+                        public long getSendFirstDelayMinMicros() {
+                            return 0L;
+                        }
+
+                        @Override
+                        public long getSendIntervalJitterMicros() {
+                            return 0L;
+                        }
+                    };
+                    return new TelemetrySendJob(eng, endpoint, ServerConfiguration.OSS, fastCfg) {
+                        @Override
+                        public void close() {
+                            isJobClosed.set(true);
+                            super.close();
+                        }
+
+                        @Override
+                        protected void runCycle(
+                                long nowNanos,
+                                long nowMicros,
+                                long deliveryAtCycleStart,
+                                @NotNull WorkerContext workerContext
+                        ) {
+                            entered.countDown();
+                            final long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                            while (System.nanoTime() - waitDeadline < 0L) {
+                                if (workerContext.isTerminating()) {
+                                    isTerminatingObserved.set(true);
+                                }
+                                try {
+                                    if (release.await(5, TimeUnit.MILLISECONDS)) {
+                                        break;
+                                    }
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    break;
+                                }
+                            }
+                            if (workerContext.isTerminating()) {
+                                isTerminatingObserved.set(true);
+                            }
+                        }
+                    };
+                }
+            };
+
+            try {
+                serverMain.start();
+                Assert.assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+                final long retryDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (!isTerminatingObserved.get() && System.nanoTime() - retryDeadline < 0L) {
+                    Assert.assertFalse(serverMain.closeBy(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100)));
+                    Assert.assertFalse(isJobClosed.get());
+                }
+                Assert.assertTrue(isTerminatingObserved.get());
+                Assert.assertFalse(serverMain.closeBy(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50)));
+                Assert.assertFalse(isJobClosed.get());
+            } finally {
+                release.countDown();
+            }
+
+            Assert.assertTrue(serverMain.closeBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(10)));
+            Assert.assertTrue(isJobClosed.get());
+            Assert.assertTrue(serverMain.isCloseComplete());
+        });
+    }
+
+    @Test
+    public void testTelemetrySendStartupFailureDoesNotBreakBoot() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final ServerMain serverMain = new ServerMain(getServerMainArgs()) {
+                @Override
+                protected TelemetrySendJob createTelemetrySendJob() {
+                    throw new RuntimeException("simulated telemetry init failure");
+                }
+            };
+            try (serverMain) {
+                serverMain.start();
+                Assert.assertTrue(serverMain.closeBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(10)));
+                Assert.assertTrue(serverMain.isCloseComplete());
             }
         });
     }

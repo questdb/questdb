@@ -60,19 +60,21 @@ public class HttpClientLinux extends HttpClient {
         }
     }
 
-    protected void ioWait(int timeout, int op) {
+    @Override
+    protected int ioWaitOnce(int timeout, int op) {
         final int event = op == IOOperation.WRITE ? EpollAccessor.EPOLLOUT : EpollAccessor.EPOLLIN;
         if (epoll.control(socket.getFd(), 0, EpollAccessor.EPOLL_CTL_MOD, event) < 0) {
-            throw new HttpClientException("internal error: epoll_ctl failure [op=").put(op)
+            throw HttpClientException.instance("internal error: epoll_ctl failure [op=").put(op)
                     .put(", errno=").put(nf.errno())
                     .put(']');
         }
-        dieWaiting(epoll.poll(timeout));
+        return epoll.poll(timeout);
     }
 
+    @Override
     protected void setupIoWait() {
         if (epoll.control(socket.getFd(), 0, EpollAccessor.EPOLL_CTL_ADD, EpollAccessor.EPOLLOUT) < 0) {
-            throw new HttpClientException("internal error: epoll_ctl failure [cmd=add, errno=").put(nf.errno()).put(']');
+            throw HttpClientException.instance("internal error: epoll_ctl failure [cmd=add, errno=").put(nf.errno()).put(']');
         }
     }
 }

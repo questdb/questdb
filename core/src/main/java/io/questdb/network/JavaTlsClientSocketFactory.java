@@ -30,14 +30,20 @@ import io.questdb.log.Log;
 public final class JavaTlsClientSocketFactory implements SocketFactory {
     public static final SocketFactory DEFAULT = new JavaTlsClientSocketFactory(ClientTlsConfiguration.DEFAULT);
     public static final SocketFactory INSECURE_NO_VALIDATION = new JavaTlsClientSocketFactory(ClientTlsConfiguration.INSECURE_NO_VALIDATION);
+    private final boolean logErrors;
     private final ClientTlsConfiguration tlsConfig;
 
     public JavaTlsClientSocketFactory(ClientTlsConfiguration tlsConfig) {
+        this(tlsConfig, true);
+    }
+
+    public JavaTlsClientSocketFactory(ClientTlsConfiguration tlsConfig, boolean logErrors) {
         this.tlsConfig = tlsConfig;
+        this.logErrors = logErrors;
     }
 
     @Override
     public Socket newInstance(NetworkFacade nf, Log log) {
-        return new JavaTlsClientSocket(nf, log, tlsConfig);
+        return new JavaTlsClientSocket(nf, log, tlsConfig, logErrors);
     }
 }
