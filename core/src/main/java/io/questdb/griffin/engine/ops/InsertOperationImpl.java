@@ -85,7 +85,7 @@ public class InsertOperationImpl implements InsertOperation {
                             || !Chars.equals(tableToken.getTableName(), writer.getTableToken().getTableName())
                             || tableToken.isDelta() != writer.getTableToken().isDelta()
             ) {
-                writer.close();
+                writerSource.releaseWriter(writer);
                 throw TableReferenceOutOfDateException.of(tableToken.getTableName());
             }
             insertMethod.writer = writer;

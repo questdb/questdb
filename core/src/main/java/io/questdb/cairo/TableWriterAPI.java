@@ -88,9 +88,9 @@ public interface TableWriterAPI extends Closeable {
     void commit();
 
     /**
-     * Completes any pending WAL-to-Delta writer transition before acquiring a shared
-     * role-switch fence. Callers that commit multiple writers under a single role fence
-     * call this outside the fence, then {@link #commitUnderRoleFence(boolean)} inside it.
+     * Waits outside a shared role-switch fence for any table-level barrier required before
+     * executing a fenced operation (such as draining a Delta write buffer or waiting for an
+     * exclusive Delta writer before a DDL command).
      */
     default void awaitDeltaSwitchIfNeeded() {
     }
@@ -167,7 +167,6 @@ public interface TableWriterAPI extends Closeable {
     /**
      * Returns this writer's optional synchronous columnar append capability.
      * Batches share the existing transaction and never commit implicitly.
-     * Reacquire before each batch: a held WAL writer can switch to Delta at a batch boundary.
      */
     default @Nullable ColumnarRowAppender getColumnarRowAppender() {
         return null;

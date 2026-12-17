@@ -248,7 +248,8 @@ public class SeqTxnTracker {
     }
 
     public boolean isDeltaOrSwitchPending() {
-        return deltaTableSwitchState != DELTA_SWITCH_NONE;
+        final long state = deltaTableSwitchState;
+        return state > 0 || state == DELTA_SWITCH_COMPLETED;
     }
 
     public boolean isDeltaTableSwitchPending() {

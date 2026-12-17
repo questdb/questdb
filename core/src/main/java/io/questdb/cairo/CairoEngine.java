@@ -210,6 +210,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.LongConsumer;
 
 import static io.questdb.griffin.CompiledQuery.*;
@@ -317,6 +318,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final CopyImportContext copyImportContext;
     private final ConcurrentHashMap<TableToken> createTableLock = new ConcurrentHashMap<>();
     private final DataID dataID;
+    private final ReentrantReadWriteLock deltaSwitchFenceLock = new ReentrantReadWriteLock();
     private final DependentViewGraph dependentViewGraph;
     private final AtomicReference<DurabilityFailure> durabilityFailure = new AtomicReference<>();
     private final FunctionFactoryCache ffCache;
@@ -2779,6 +2781,14 @@ public class CairoEngine implements Closeable, WriterSource {
      */
     public int getResolvedCommitMode() {
         return LocalDurabilityPolicy.resolveCommitMode(configuration.getCommitMode(), localDurabilityPolicy);
+    }
+
+    public Lock getDeltaSwitchFenceReadLock() {
+        return deltaSwitchFenceLock.readLock();
+    }
+
+    public Lock getDeltaSwitchFenceWriteLock() {
+        return deltaSwitchFenceLock.writeLock();
     }
 
     public Lock getRoleSwitchReadLock() {

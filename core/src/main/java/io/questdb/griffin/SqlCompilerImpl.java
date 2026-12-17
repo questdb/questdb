@@ -153,6 +153,7 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.Os;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.datetime.CommonUtils;
@@ -7464,18 +7465,20 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                                                 ? ((FlyweightMessageContainer) e).getFlyweightMessage() : e.getMessage()).I$();
                                     }
                                     if (fenced) {
-                                        final Lock cleanupLock = engine.getRoleSwitchReadLock();
-                                        cleanupLock.lock();
-                                        try {
-                                            // A demotion between CTAS batches must not run cleanup DDL on the replica.
-                                            // The created table and any accepted prefix remain; preserve the original error.
-                                            if (!engine.isReadOnlyMode()) {
-                                                engine.dropTableOrViewOrMatView(path, tableToken);
-                                                engine.unlockTableName(tableToken);
-                                            }
-                                        } finally {
-                                            cleanupLock.unlock();
-                                        }
+                                        engine.runUnderRoleFence(
+                                                () -> {
+                                                    // A demotion between CTAS batches must not run cleanup DDL on the replica.
+                                                    // The created table and any accepted prefix remain; preserve the original error.
+                                                    if (!engine.isReadOnlyMode()) {
+                                                        engine.dropTableOrViewOrMatView(path, tableToken);
+                                                        engine.unlockTableName(tableToken);
+                                                    }
+                                                    return null;
+                                                },
+                                                // Error cleanup may run on an already-cancelled or disconnecting fiber;
+                                                // use a non-cancellable sleep so brief Delta publication does not abort cleanup.
+                                                () -> Os.sleep(1)
+                                        );
                                     } else {
                                         engine.dropTableOrViewOrMatView(path, tableToken);
                                         engine.unlockTableName(tableToken);
@@ -7741,6 +7744,9 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                     hasDroppedAny = true;
                     op.onTableOrViewOrMatViewDropped(engine.getDdlListener(tableName), tableToken);
                 } catch (Exception e) {
+                    if (CairoEngine.isDeltaPublicationRetry(e)) {
+                        throw e;
+                    }
                     LOG.error().$("Error while dropping table, view or materialized view [").$safe(tableName).$(", error=").$(e).I$();
                     dropAllTablesFailures.put(tableName, e.getMessage());
                 }

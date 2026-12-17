@@ -27,6 +27,7 @@ package io.questdb.griffin.engine.ops;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnarRowAppender;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.NativeFrameBatchAppender;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
@@ -275,7 +276,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                         .$(", compileMetaVersion=").$(metadataVersion)
                         .$(", writerMetaVersion=").$(writer.getMetadataVersion())
                         .$(']').$();
-                writer.close();
+                writerSource.releaseWriter(writer);
                 throw TableReferenceOutOfDateException.of(tableToken.getTableName());
             }
             insertMethod.writer = writer;
@@ -295,6 +296,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
 
     private class InsertSelectMethodImpl implements InsertMethod {
         private boolean intermediateCommitsAllowed;
+        private long initialSeqTxn = -1;
         private TableWriterAPI writer = null;
 
         @Override
@@ -306,6 +308,11 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
         public void commit() {
             try {
                 writer.commitWithRoleFence(engine, false);
+            } catch (EntryUnavailableException e) {
+                if (hasCommittedIntermediateBatch()) {
+                    throw nonRetryableBusyAfterPartialCommit(e);
+                }
+                throw e;
             } catch (CairoException e) {
                 if (e.isReadOnlyAccessRefusal()) {
                     writer.rollback();
@@ -316,6 +323,7 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
 
         @Override
         public long execute(SqlExecutionContext executionContext) throws SqlException {
+            initialSeqTxn = writer.getLastSeqTxn();
             executionContext.setUseSimpleCircuitBreaker(true);
             // The flag is restored even when getCursor() throws, as it does for a plan whose view
             // was redefined since it compiled. The caller recompiles and retries on this context,
@@ -334,6 +342,12 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                     intermediateCommitsAllowed && isAdaptive,
                                     intermediateCommitsAllowed ? batchSize : -1,
                                     o3MaxLag);
+                        } catch (EntryUnavailableException e) {
+                            rollbackFailedCopy();
+                            if (hasCommittedIntermediateBatch()) {
+                                throw nonRetryableBusyAfterPartialCommit(e);
+                            }
+                            throw e;
                         } catch (Throwable e) {
                             rollbackFailedCopy();
                             throw e;
@@ -360,6 +374,12 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                                     rowCount = SqlCompilerImpl.copyOrderedBatched(executionContext, writer, factory.getMetadata(), cursor, copier, timestampIndex, Long.MAX_VALUE, 0);
                                 }
                             }
+                        } catch (EntryUnavailableException e) {
+                            rollbackFailedCopy();
+                            if (hasCommittedIntermediateBatch()) {
+                                throw nonRetryableBusyAfterPartialCommit(e);
+                            }
+                            throw e;
                         } catch (Throwable e) {
                             rollbackFailedCopy();
                             throw e;
@@ -370,6 +390,18 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
                 executionContext.setUseSimpleCircuitBreaker(false);
             }
             return rowCount;
+        }
+
+        private boolean hasCommittedIntermediateBatch() {
+            return intermediateCommitsAllowed && writer != null && writer.getLastSeqTxn() != initialSeqTxn;
+        }
+
+        private CairoException nonRetryableBusyAfterPartialCommit(EntryUnavailableException e) {
+            // Earlier batches of this INSERT SELECT are already committed, so allowing EntryUnavailableException
+            // to escape to HTTP WaitProcessor would re-execute the statement from row 0 and duplicate rows.
+            return CairoException.nonCritical()
+                    .put("table busy after partial insert commit [table=").put(tableToken)
+                    .put(", reason=").put(e.getReason()).put(']');
         }
 
         @Override

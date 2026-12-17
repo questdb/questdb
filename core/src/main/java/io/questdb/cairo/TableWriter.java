@@ -4027,9 +4027,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         long txn = txWriter.getPartitionNameTxn(partitionIndex);
                         setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, activePartitionTs, txn);
                         try {
-                            if (!readDeltaParquetBaseMinMaxTimestamps(partitionIndex)) {
-                                readPartitionMinMaxTimestamps(activePartitionTs, path, metadata.getColumnName(metadata.getTimestampIndex()), isParquet, parquetFileSize, activePartitionRows);
-                            }
+                            readBasePartitionMinMaxTimestamps(partitionIndex, activePartitionTs, path, metadata.getColumnName(metadata.getTimestampIndex()), isParquet, parquetFileSize, activePartitionRows);
                             includeDeltaTimestampBounds(partitionIndex);
                             maxTimestamp = attachMaxTimestamp;
                         } finally {
@@ -11577,9 +11575,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     final long parquetFileSize = prevIsParquet ? txWriter.getPartitionParquetFileSize(prevIndex) : -1L;
                     try {
                         setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, prevTimestamp, txWriter.getPartitionNameTxn(prevIndex));
-                        if (!readDeltaParquetBaseMinMaxTimestamps(prevIndex)) {
-                            readPartitionMinMaxTimestamps(prevTimestamp, path, metadata.getColumnName(metadata.getTimestampIndex()), prevIsParquet, parquetFileSize, newTransientRowCount);
-                        }
+                        readBasePartitionMinMaxTimestamps(prevIndex, prevTimestamp, path, metadata.getColumnName(metadata.getTimestampIndex()), prevIsParquet, parquetFileSize, newTransientRowCount);
                         includeDeltaTimestampBounds(prevIndex);
                         nextMaxTimestamp = attachMaxTimestamp;
                     } finally {
@@ -15697,9 +15693,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         long partitionSize = txWriter.getPartitionSize(0);
                         setPathForNativePartition(path, timestampType, partitionBy, firstPartitionTimestamp, txWriter.getPartitionNameTxn(0));
                         CharSequence tsColumnName = metadata.getColumnName(metadata.getTimestampIndex());
-                        if (!readCompositePartitionBoundaryTimestamp(0, path, tsColumnName, false)
-                                && !readDeltaParquetBaseMinMaxTimestamps(0)) {
-                            readPartitionMinMaxTimestamps(firstPartitionTimestamp, path, tsColumnName, txWriter.isPartitionParquet(0), -1, partitionSize);
+                        if (!readCompositePartitionBoundaryTimestamp(0, path, tsColumnName, false)) {
+                            readBasePartitionMinMaxTimestamps(0, firstPartitionTimestamp, path, tsColumnName, txWriter.isPartitionParquet(0), -1, partitionSize);
                         }
                         includeDeltaTimestampBounds(0);
                         txWriter.minTimestamp = attachMinTimestamp;
@@ -15711,9 +15706,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         long partitionSize = txWriter.getPartitionSize(lastPartitionIndex);
                         setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, lastPartitionTimestamp, txWriter.getPartitionNameTxn(lastPartitionIndex));
                         CharSequence tsColumnName = metadata.getColumnName(metadata.getTimestampIndex());
-                        if (!readCompositePartitionBoundaryTimestamp(lastPartitionIndex, path, tsColumnName, true)
-                                && !readDeltaParquetBaseMinMaxTimestamps(lastPartitionIndex)) {
-                            readPartitionMinMaxTimestamps(lastPartitionTimestamp, path, tsColumnName, txWriter.isPartitionParquet(lastPartitionIndex), -1, partitionSize);
+                        if (!readCompositePartitionBoundaryTimestamp(lastPartitionIndex, path, tsColumnName, true)) {
+                            readBasePartitionMinMaxTimestamps(lastPartitionIndex, lastPartitionTimestamp, path, tsColumnName, txWriter.isPartitionParquet(lastPartitionIndex), -1, partitionSize);
                         }
                         includeDeltaTimestampBounds(lastPartitionIndex);
                         txWriter.maxTimestamp = attachMaxTimestamp;
@@ -16196,15 +16190,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 final int prevIndex = txWriter.getPartitionCount() - 2;
                 if (prevIndex >= 0) {
                     final long prevSize = txWriter.getPartitionSize(prevIndex);
-                    if (prevSize > 0) {
+                    if (prevSize > 0 || txWriter.getPartitionHasDelta(prevIndex)) {
                         final boolean prevIsParquet = txWriter.isPartitionParquet(prevIndex);
                         final long prevTimestamp = txWriter.getPartitionTimestampByIndex(prevIndex);
                         final long parquetFileSize = prevIsParquet ? txWriter.getPartitionParquetFileSize(prevIndex) : -1L;
                         try {
                             setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, prevTimestamp, txWriter.getPartitionNameTxn(prevIndex));
-                            if (!readDeltaParquetBaseMinMaxTimestamps(prevIndex)) {
-                                readPartitionMinMaxTimestamps(prevTimestamp, path, metadata.getColumnName(metadata.getTimestampIndex()), prevIsParquet, parquetFileSize, prevSize);
-                            }
+                            readBasePartitionMinMaxTimestamps(prevIndex, prevTimestamp, path, metadata.getColumnName(metadata.getTimestampIndex()), prevIsParquet, parquetFileSize, prevSize);
                             includeDeltaTimestampBounds(prevIndex);
                             o3MoveUncommittedMaxTimestamp = attachMaxTimestamp;
                         } finally {
@@ -19888,6 +19880,28 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    private void readBasePartitionMinMaxTimestamps(
+            int partitionIndex,
+            long partitionTimestamp,
+            Path partitionPath,
+            CharSequence tsColumnName,
+            boolean mayBeParquet,
+            long parquetFileSize,
+            long partitionSize
+    ) {
+        if (readDeltaParquetBaseMinMaxTimestamps(partitionIndex)) {
+            return;
+        }
+        if (partitionSize == 0 && txWriter.getPartitionHasDelta(partitionIndex)) {
+            // A pure-Delta partition has no native column files on disk; its timestamp bounds come
+            // solely from the Delta catalog via includeDeltaTimestampBounds().
+            attachMinTimestamp = Long.MAX_VALUE;
+            attachMaxTimestamp = Long.MIN_VALUE;
+            return;
+        }
+        readPartitionMinMaxTimestamps(partitionTimestamp, partitionPath, tsColumnName, mayBeParquet, parquetFileSize, partitionSize);
+    }
+
     /**
      * Reads the timestamp bounds of a Delta partition's Parquet base into attachMinTimestamp and
      * attachMaxTimestamp, from the metadata slot the catalog selects at its committed length. Returns
@@ -19997,6 +20011,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             final long minTimestamp;
             if (readDeltaParquetBaseMinMaxTimestamps(partitionIndex)) {
                 minTimestamp = attachMinTimestamp;
+            } else if (txWriter.getPartitionSize(partitionIndex) == 0 && txWriter.getPartitionHasDelta(partitionIndex)) {
+                minTimestamp = Long.MAX_VALUE;
             } else {
                 minTimestamp = isParquet
                         ? readMinTimestampParquet(other, partitionIndex)

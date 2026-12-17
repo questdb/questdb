@@ -27,6 +27,7 @@ package io.questdb.cutlass.http.processors;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitFailedException;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cutlass.http.ConnectionAware;
@@ -366,6 +367,9 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             } else if (exception.isTableModeTransition()) {
                 errorRec = LOG.info();
                 status = Status.TABLE_SCHEMA_CHANGED;
+            } else if (exception instanceof EntryUnavailableException) {
+                errorRec = LOG.info();
+                status = Status.SERVER_BUSY;
             } else {
                 errorRec = LOG.critical();
                 status = Status.INTERNAL_ERROR;
@@ -444,7 +448,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
 
     private Status handleLineError(LineTcpParser parser, CairoException ex) {
         errorId = ERROR_COUNT.incrementAndGet();
-        final LogRecord errorRec = ex.isCritical() ? LOG.critical() : LOG.error();
+        final LogRecord errorRec = ex.isCritical() ? LOG.critical() : (ex instanceof EntryUnavailableException ? LOG.info() : LOG.error());
         errorRec
                 .$('[').$(fd).$("] could not process line data 4 [table=").$(parser.getMeasurementName())
                 .$(", errorId=").$(ERROR_ID).$('-').$(errorId)
@@ -465,6 +469,9 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
         }
         if (ex.isTableModeTransition()) {
             return Status.TABLE_SCHEMA_CHANGED;
+        }
+        if (ex instanceof EntryUnavailableException) {
+            return Status.SERVER_BUSY;
         }
         return ex.isAuthorizationError() ? Status.SECURITY_ERROR : Status.INTERNAL_ERROR;
     }
@@ -573,7 +580,8 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
         COMMITTED(null, 204),
         NOT_ACCEPTING_WRITES("not accepting writes", 421),
         TABLE_SCHEMA_CHANGED("retry operation", 503),
-        MANAGED_ZONE_REFUSAL("retry operation", 503);
+        MANAGED_ZONE_REFUSAL("retry operation", 503),
+        SERVER_BUSY("retry operation", 503);
 
         private final String codeStr;
         private final int responseCode;

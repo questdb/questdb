@@ -9133,7 +9133,7 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
                     case "getSegmentId" -> 0;
                     case "getLastSeqTxn" -> 0L;
                     // The interface's role fence dispatches to commit() or ic() below.
-                    case "commitWithRoleFence" -> InvocationHandler.invokeDefault(proxy, method, args);
+                    case "commitWithRoleFence", "tryCommitWithRoleFence" -> InvocationHandler.invokeDefault(proxy, method, args);
                     // commit(false) -> commit(), commit(true) -> ic(); both must
                     // surface the same simulated failure.
                     case "commit", "ic" -> {

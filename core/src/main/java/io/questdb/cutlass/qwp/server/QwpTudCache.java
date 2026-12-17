@@ -900,7 +900,8 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         final TableWriterAPI writer = tud.getWriter();
         if (writer.isDistressed()) {
             throw CairoException.critical(0)
-                    .put("table writer is distressed, discarding cached table [table=").put(tud.getTableNameUtf8())
+                    .put(writer instanceof WalWriter ? "WAL writer is distressed, discarding cached table [table=" : "table writer is distressed, discarding cached table [table=")
+                    .put(tud.getTableNameUtf8())
                     .put(", uncommittedRows=").put(writer.getUncommittedRowCount()).put(']');
         }
     }

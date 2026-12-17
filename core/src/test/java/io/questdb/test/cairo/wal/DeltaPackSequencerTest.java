@@ -110,6 +110,12 @@ public class DeltaPackSequencerTest extends AbstractCairoTest {
                             return WalTxnTypeHandler.super.recoverDeltaTable(engine, token);
                         }
                         legacyRecoveryCalls++;
+                        final TableSequencerAPI api = engine.getTableSequencerAPI();
+                        if (!api.isTxnTrackerInitialised(token)) {
+                            api.initTxnTracker(token, legacyRecoveryTxn, Math.max(legacyRecoveryTxn, api.lastTxn(token)));
+                        } else {
+                            api.updateWriterTxns(token, legacyRecoveryTxn, legacyRecoveryTxn);
+                        }
                         return legacyRecoveryTxn;
                     }
                 };

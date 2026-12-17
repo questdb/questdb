@@ -38,6 +38,7 @@ import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.wal.seq.WalTxnFiberWait;
 import io.questdb.cutlass.http.ActiveConnectionTracker;
 import io.questdb.cutlass.http.HttpChunkedResponse;
 import io.questdb.cutlass.http.HttpConnectionContext;
@@ -74,7 +75,6 @@ import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.Path;
 
 import java.io.Closeable;
-import java.util.concurrent.locks.Lock;
 
 import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_LIMIT;
 import static io.questdb.cutlass.http.HttpConstants.URL_PARAM_QUERY;
@@ -694,22 +694,28 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             throw CairoException.readOnlyAccess();
         }
         // WAL CTAS fences its metadata creation and individual commits, so F1 waits can release the role fence.
-        final Lock lock = op instanceof CreateTableOperation create && create.isWalEnabled() && create.getSelectText() != null
-                ? null : engine.getRoleSwitchReadLock();
+        final boolean fenced = !(op instanceof CreateTableOperation create && create.isWalEnabled() && create.getSelectText() != null);
         final OperationFuture future;
-        if (lock != null) {
-            lock.lock();
-        }
-        try {
+        if (fenced) {
+            future = engine.runUnderRoleFence(
+                    () -> {
+                        if (engine.isReadOnlyMode()
+                                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
+                            throw CairoException.readOnlyAccess();
+                        }
+                        return op.execute(sqlExecutionContext, eventSubSequence);
+                    },
+                    () -> {
+                        engine.flushDeltaWriteBuffersForDdl();
+                        WalTxnFiberWait.sleepOrPark(engine, 10);
+                    }
+            );
+        } else {
             if (engine.isReadOnlyMode()
                     && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, op, engine.getConfiguration())) {
                 throw CairoException.readOnlyAccess();
             }
             future = op.execute(sqlExecutionContext, eventSubSequence);
-        } finally {
-            if (lock != null) {
-                lock.unlock();
-            }
         }
         try (future) {
             return future.await(awaitTimeout);

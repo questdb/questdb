@@ -30,6 +30,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnVersionReader;
 import io.questdb.cairo.CommitFailedException;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.SecurityContext;
@@ -97,6 +98,7 @@ public class TableUpdateDetails implements Closeable {
     private MetadataService metadataService;
     private int networkIOOwnerCount = 0;
     private long nextCommitTime;
+    private long nextDeferredCommitMillis;
     // Set only for WAL tables, i.e. when writerThreadId == -1. Identifies who the commit is
     // authorized as; rebound by updateSecurityContext() on paths where one cached entry can
     // serve requests that authenticate separately (ILP over HTTP).
@@ -215,7 +217,7 @@ public class TableUpdateDetails implements Closeable {
             closeLocals();
             if (writerAPI != null) {
                 try {
-                    if (commitOnClose && writerAPI.hasPendingDataToCommit()) {
+                    if (commitOnClose && (!writerInError || tableToken == null || !tableToken.isDelta()) && writerAPI.hasPendingDataToCommit()) {
                         if (!engine.isReadOnlyMode()) {
                             authorizeCommit();
                             writerAPI.commitWithRoleFence(engine, false);
@@ -262,7 +264,7 @@ public class TableUpdateDetails implements Closeable {
                 if (ex.isReadOnlyAccessRefusal()) {
                     throw ex;
                 }
-                if (!ex.isTableDropped()) {
+                if (!ex.isTableDropped() && !(commitOnClose && ex.isTableModeTransition())) {
                     handleCommitException(ex);
                 }
                 throw CommitFailedException.instance(ex, ex.isTableDropped());
@@ -275,6 +277,43 @@ public class TableUpdateDetails implements Closeable {
             setWriterInError();
         }
         return true;
+    }
+
+    /**
+     * Non-blocking close-time commit with the same error-logging and release contract as
+     * {@link #closeNoLock()}. Returns {@code false} only when the commit is contended or hit
+     * a retryable condition and the caller should keep or defer closing this entry.
+     */
+    boolean tryCommitOnClose(boolean deferOnModeTransition) {
+        if (writerAPI == null || !commitOnClose || !writerAPI.hasPendingDataToCommit()) {
+            return true;
+        }
+        if (engine.isReadOnlyMode()) {
+            writerAPI = Misc.free(writerAPI);
+            metadataService = null;
+            return true;
+        }
+        try {
+            authorizeCommit();
+            return writerAPI.tryCommitWithRoleFence(engine, false);
+        } catch (EntryUnavailableException retryable) {
+            return false;
+        } catch (CairoException ex) {
+            if (deferOnModeTransition && ex.isTableModeTransition()) {
+                return false;
+            }
+            if (!ex.isTableDropped() && !ex.isReadOnlyAccessRefusal()) {
+                putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), ex).I$();
+            }
+            writerAPI = Misc.free(writerAPI);
+            metadataService = null;
+            return true;
+        } catch (Throwable ex) {
+            LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex=").$(ex).I$();
+            writerAPI = Misc.free(writerAPI);
+            metadataService = null;
+            return true;
+        }
     }
 
     /**
@@ -309,6 +348,26 @@ public class TableUpdateDetails implements Closeable {
 
     public long getLastMeasurementMillis() {
         return lastMeasurementMillis;
+    }
+
+    SecurityContext getOwnSecurityContext() {
+        return ownSecurityContext;
+    }
+
+    void setLastMeasurementMillis(long lastMeasurementMillis) {
+        this.lastMeasurementMillis = lastMeasurementMillis;
+    }
+
+    void setNextCommitTime(long nextCommitTime) {
+        this.nextCommitTime = nextCommitTime;
+    }
+
+    long getNextDeferredCommitMillis() {
+        return nextDeferredCommitMillis;
+    }
+
+    void setNextDeferredCommitMillis(long nextDeferredCommitMillis) {
+        this.nextDeferredCommitMillis = nextDeferredCommitMillis;
     }
 
     /**

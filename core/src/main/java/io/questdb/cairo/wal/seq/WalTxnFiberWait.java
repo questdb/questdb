@@ -32,6 +32,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.mp.continuation.CancellationBinding;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberCancellationSignal;
+import io.questdb.mp.continuation.FiberEventWaitQueue;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.FiberWalWaitRegistration;
 import io.questdb.mp.continuation.SourceRegistrationResult;
@@ -101,6 +102,85 @@ public final class WalTxnFiberWait {
             long targetWriterTxn,
             long waitMs
     ) {
+        return parkInternal(
+                configuration,
+                timerShards,
+                tracker,
+                targetWriterTxn,
+                null,
+                null,
+                null,
+                waitMs,
+                "WAL transaction wait aborted, connection closing"
+        );
+    }
+
+    /**
+     * Parks the mounted fiber until {@code waitMs} elapses or cancellation/shutdown fires.
+     * Uses {@code engine.getTimerShards()} directly so protocols that do not bind a query
+     * circuit breaker (ILP/HTTP, QWP) still park cooperatively. Returns {@code false} when no
+     * suspendable fiber is mounted.
+     */
+    public static boolean parkTimer(CairoEngine engine, long waitMs) {
+        return parkInternal(
+                engine.getConfiguration(),
+                engine.getTimerShards(),
+                null,
+                0,
+                null,
+                null,
+                null,
+                waitMs,
+                "Delta publication wait aborted, connection closing"
+        );
+    }
+
+    /**
+     * Parks the mounted fiber on {@code eventQueue} with a bounded {@code waitMs} timer backstop,
+     * re-checking {@code engine.isWriterBusy(tableToken)} and {@code engine.isReadOnlyMode()} after
+     * arming the queue so no writer-release signal can be lost. Returns {@code false} when no
+     * suspendable fiber is mounted.
+     */
+    public static boolean parkWriterEvent(
+            CairoEngine engine,
+            TableToken tableToken,
+            FiberEventWaitQueue eventQueue,
+            long waitMs
+    ) {
+        return parkInternal(
+                engine.getConfiguration(),
+                engine.getTimerShards(),
+                null,
+                0,
+                engine,
+                tableToken,
+                eventQueue,
+                waitMs,
+                "Delta publication wait aborted, connection closing"
+        );
+    }
+
+    /**
+     * Cooperatively parks a mounted fiber for {@code waitMs}, falling back to {@link Os#sleep(long)}
+     * when running off-fiber or when suspension is blocked.
+     */
+    public static void sleepOrPark(CairoEngine engine, long waitMs) {
+        if (!parkTimer(engine, waitMs)) {
+            Os.sleep(waitMs);
+        }
+    }
+
+    private static boolean parkInternal(
+            CairoConfiguration configuration,
+            @Nullable TimerShards timerShards,
+            @Nullable SeqTxnTracker tracker,
+            long targetWriterTxn,
+            @Nullable CairoEngine engine,
+            @Nullable TableToken tableToken,
+            @Nullable FiberEventWaitQueue eventQueue,
+            long waitMs,
+            String abortMessage
+    ) {
         if (!SuspensionScope.isFiberMode() || !Fiber.isMounted()) {
             return false;
         }
@@ -119,7 +199,7 @@ public final class WalTxnFiberWait {
             final AtomicBoolean cancelledFlag = binding.getFlag();
             if (cancelledFlag instanceof FiberCancellationSignal signal) {
                 cancellationSignal = signal;
-                cancellationSignalGeneration = binding.getGeneration(cancelledFlag);
+                cancellationSignalGeneration = binding.getGeneration(signal);
             }
         }
         if (supplementalCancellationSignal == cancellationSignal) {
@@ -133,52 +213,68 @@ public final class WalTxnFiberWait {
                 supplementalCancellationSignalGeneration
         );
         final long wakeIntervalMillis = Math.max(1, configuration.getQueryContinuationWakeIntervalMillis());
-        final boolean watchWal = targetWriterTxn > 0 && tracker.getWriterTxn() < targetWriterTxn;
-        final long chunk = Math.max(1, Math.min(waitMs, watchWal ? wakeIntervalMillis : Math.min(wakeIntervalMillis, 10L)));
+        final boolean watchWal = tracker != null && targetWriterTxn > 0 && tracker.getWriterTxn() < targetWriterTxn;
+        final long maxChunk = (tracker != null && !watchWal) ? Math.min(wakeIntervalMillis, 10L) : wakeIntervalMillis;
+        final long chunk = Math.max(1, Math.min(waitMs, maxChunk));
         final int sourceCount = 1
                 + (watchWal ? 1 : 0)
+                + (eventQueue != null ? 1 : 0)
                 + (cancellationSignal != null ? 1 : 0)
                 + (supplementalCancellationSignal != null ? 1 : 0);
         final FiberWaitCoordinator coordinator = fiber.getWaitCoordinator();
         final long waitToken = fiber.tryBeginWaitBuild(sourceCount);
         if (waitToken == Fiber.TOKEN_REFUSED) {
-            throw CairoException.nonCritical().put("WAL transaction wait aborted, connection closing");
+            throw CairoException.nonCritical().put(abortMessage);
         }
         try {
             if (cancellationSignal != null
                     && !coordinator.armCancellation(waitToken, cancellationSignal, cancellationSignalGeneration)) {
-                throw CairoException.nonCritical().put("WAL transaction wait aborted, connection closing");
+                throw CairoException.nonCritical().put(abortMessage);
             }
             if (supplementalCancellationSignal != null
                     && !coordinator.armCancellation(waitToken, supplementalCancellationSignal, supplementalCancellationSignalGeneration)) {
-                throw CairoException.nonCritical().put("WAL transaction wait aborted, connection closing");
+                throw CairoException.nonCritical().put(abortMessage);
             }
             if (watchWal) {
                 final FiberWalWaitRegistration walRegistration = coordinator.acquireWal(waitToken, targetWriterTxn);
                 if (tracker.registerWaiter(walRegistration) != SourceRegistrationResult.ACCEPTED) {
-                    throw CairoException.nonCritical().put("WAL transaction wait aborted, connection closing");
+                    throw CairoException.nonCritical().put(abortMessage);
                 }
             }
+            if (eventQueue != null && !coordinator.armEvent(waitToken, eventQueue)) {
+                throw CairoException.nonCritical().put(abortMessage);
+            }
             if (!coordinator.armTimer(waitToken, timerShards, configuration.getMillisecondClock(), chunk)) {
-                throw CairoException.nonCritical().put("WAL transaction wait aborted, connection closing");
+                throw CairoException.nonCritical().put(abortMessage);
+            }
+            if (eventQueue != null && engine != null && tableToken != null
+                    && (!engine.isWriterBusy(tableToken) || engine.isReadOnlyMode())) {
+                if (coordinator.preferPendingCancel(waitToken, FiberWaitCoordinator.REASON_NONE) == FiberWaitCoordinator.REASON_CANCEL) {
+                    throwCancelled(cancellationSource);
+                }
+                return true;
             }
             final int reason = fiber.suspendWait(waitToken, FiberWaitCoordinator.REASON_NONE);
             if (reason == FiberWaitCoordinator.REASON_NONE) {
                 return false;
             }
             if (reason == FiberWaitCoordinator.REASON_SHUTDOWN) {
-                throw CairoException.nonCritical().put("WAL transaction wait aborted, connection closing");
+                throw CairoException.nonCritical().put(abortMessage);
             }
             if (reason == FiberWaitCoordinator.REASON_CANCEL) {
-                if (cancellationSource != null) {
-                    cancellationSource.statefulThrowExceptionIfTrippedNoThrottle();
-                }
-                throw CairoException.queryCancelled();
+                throwCancelled(cancellationSource);
             }
         } finally {
             coordinator.teardownWait(waitToken);
         }
         return true;
+    }
+
+    private static void throwCancelled(@Nullable CancellationBinding.Source cancellationSource) {
+        if (cancellationSource != null) {
+            cancellationSource.statefulThrowExceptionIfTrippedNoThrottle();
+        }
+        throw CairoException.queryCancelled();
     }
 
     private static void awaitDeltaSwitchStep(CairoEngine engine, TableToken token, long switchTxn, long deadline) {

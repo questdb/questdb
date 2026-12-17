@@ -379,15 +379,34 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     public TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason) {
         final TableToken updated = engine.getUpdatedTableToken(tableToken);
         final TableToken current = updated != null ? updated : tableToken;
+        TableToken parkedKey = null;
+        TableWriterAPI parked = null;
         final int index = pendingWriters.keyIndex(current);
         if (index < 0) {
-            final TableWriterAPI parked = pendingWriters.valueAt(index);
+            parkedKey = current;
+            parked = pendingWriters.valueAt(index);
+        } else if (pendingWriters.size() > 0) {
+            // A concurrent RENAME TABLE changes TableToken.tableName (which TableToken.equals includes);
+            // match parked writers by tableId + dirName so we never open a second writer for the same table
+            // or bypass the modeChanged guard below.
+            for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
+                final TableWriterAPI candidate = entry.value;
+                if (candidate != null
+                        && entry.key.getTableId() == current.getTableId()
+                        && entry.key.getDirName().equals(current.getDirName())) {
+                    parkedKey = entry.key;
+                    parked = candidate;
+                    break;
+                }
+            }
+        }
+        if (parked != null) {
             final boolean parkedIsDelta = parked.getTableToken().isDelta();
             final boolean modeChanged = parkedIsDelta != current.isDelta()
                     || (!parkedIsDelta && engine.getTableSequencerAPI().isDeltaTableSwitchPendingIfOpen(current));
             if (modeChanged) {
                 if (parked.getUncommittedRowCount() == 0) {
-                    pendingWriters.remove(current);
+                    pendingWriters.remove(parkedKey);
                     Misc.free(parked);
                 } else {
                     throw CairoException.tableModeTransition().put("table switched to Delta [table=").put(current).put(']');
@@ -402,6 +421,24 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     @Override
     public TableWriterAPI getTableWriterAPI(CharSequence tableName, @NotNull String lockReason) {
         return getTableWriterAPI(engine.verifyTableName(tableName), lockReason);
+    }
+
+    @Override
+    public void releaseWriter(@Nullable TableWriterAPI writer) {
+        if (writer == null) {
+            return;
+        }
+        if (pendingWriters.get(writer.getTableToken()) == writer) {
+            return;
+        }
+        // A concurrent RENAME TABLE can update writer.getTableToken() in place while
+        // pendingWriters still keys the parked writer by its pre-rename token.
+        for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
+            if (entry.value == writer) {
+                return;
+            }
+        }
+        Misc.free(writer);
     }
 
     public NetworkSqlExecutionCircuitBreaker getCircuitBreaker() {
@@ -1370,6 +1407,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         // per-query resets do not clear it. prepareForNewQuery() runs once before each query (every
         // Sync, both protocols), at which point any sentinel belongs to a finished query.
         circuitBreaker.clearCancelSentinel();
+        circuitBreaker.unsetTimer();
         Misc.clear(bindVariableService);
         freezeRecvBuffer = false;
         sqlExecutionContext.setCacheHit(false);

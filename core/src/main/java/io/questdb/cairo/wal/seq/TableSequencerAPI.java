@@ -40,13 +40,13 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
-import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
@@ -131,6 +131,8 @@ public class TableSequencerAPI implements QuietCloseable {
                 if (engine.getConfiguration().getFilesFacade().exists(convertPath.$())) {
                     throw CairoException.nonCritical().put("table already has a pending type conversion");
                 }
+                final Lock switchFence = engine.getDeltaSwitchFenceWriteLock();
+                switchFence.lock();
                 try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
                     try {
                         if (!sequencer.getTableToken().equals(tableToken)) {
@@ -141,6 +143,8 @@ public class TableSequencerAPI implements QuietCloseable {
                     } finally {
                         sequencer.unlockWrite();
                     }
+                } finally {
+                    switchFence.unlock();
                 }
             }
         } finally {
@@ -206,6 +210,12 @@ public class TableSequencerAPI implements QuietCloseable {
                 try {
                     sequencer.checkDropped();
                     if (sequencer.isDeltaPublicationPending()) {
+                        if (SuspensionScope.hasAnyRoleSwitchLock()) {
+                            // Never wait while holding roleSwitchReadLock: a staging Delta commit holds
+                            // deltaReservedTxn and needs roleSwitchReadLock to accept, which would form
+                            // a 3-way deadlock with a pending role-switch writer. Release the fence first.
+                            throw CairoEngine.deltaPublicationRetry();
+                        }
                         if (System.nanoTime() < deadlineNanos) {
                             waitForDeltaPublication = true;
                         } else {
@@ -228,7 +238,7 @@ public class TableSequencerAPI implements QuietCloseable {
                     sequencer.unlockWrite();
                 }
             }
-            Os.sleep(1);
+            WalTxnFiberWait.sleepOrPark(engine, 1);
         }
     }
 
@@ -615,7 +625,7 @@ public class TableSequencerAPI implements QuietCloseable {
                     if (delta) {
                         throw CairoException.nonCritical().put("Delta schema changes require a Delta table");
                     }
-                    throw CairoException.nonCritical().put("WAL schema changes are not supported for Delta tables");
+                    throw CairoException.tableModeTransition().put("WAL schema changes are not supported for Delta tables");
                 }
                 if (reservedTxn != 0) {
                     txn = tableSequencer.acceptDeltaStructureTxn(reservedTxn, structureVersion, alterOp, walId, segmentId, segmentTxn);
@@ -1108,8 +1118,11 @@ public class TableSequencerAPI implements QuietCloseable {
 
     private TableSequencerImpl openSequencerInstance(CharSequence tableDir, Object tableToken) {
         TableToken token = (TableToken) tableToken;
+        // Preserve base openSequencerInstance semantics (replica registration can open a sequencer
+        // under a foreign/temp name), while upgrading stale pre-conversion !isDelta tokens after
+        // a table has switched to Delta.
         TableToken current = engine.getUpdatedTableToken(token);
-        if (current != null && current.getTableId() == token.getTableId()) {
+        if (current != null && current.getTableId() == token.getTableId() && current.isDelta() && !token.isDelta()) {
             token = current;
         }
         return new TableSequencerImpl(

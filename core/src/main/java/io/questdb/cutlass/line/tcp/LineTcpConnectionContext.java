@@ -48,6 +48,7 @@ import io.questdb.std.Utf8StringObjHashMap;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8String;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 
 public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext> {
@@ -116,13 +117,14 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
             final Utf8String tableNameUtf8 = tableUpdateDetailsUtf8.keys().get(n);
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
             if (millis - tud.getLastMeasurementMillis() >= idleTimeout) {
-                if (tud.isWal() && tud.getWriter() != null && !tud.isWriterInError()
-                        && (scheduler.isDoomedWalWriter(tud)
-                        || (tud.getWriter().hasPendingDataToCommit() && scheduler.isCommitContended(tud)))) {
+                final int action = scheduler.prepareWalTudForClose(tud, false);
+                if (action == LineTcpMeasurementScheduler.CLOSE_TUD_KEEP) {
                     continue;
                 }
                 tableUpdateDetailsUtf8.remove(tableNameUtf8);
-                tud.close();
+                if (action == LineTcpMeasurementScheduler.CLOSE_TUD_NOW) {
+                    tud.close();
+                }
             }
         }
     }
@@ -141,25 +143,11 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         for (int n = keys.size() - 1; n >= 0; --n) {
             final Utf8String tableNameUtf8 = keys.get(n);
             final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
-            if (tud.isWal()
-                    && tud.getWriter() != null
-                    && !tud.isWriterInError()) {
-                if (scheduler.isDoomedWalWriter(tud)) {
-                    tud.setWriterInError();
-                    tud.releaseWriter(false);
-                } else if (tud.getWriter().hasPendingDataToCommit() && scheduler.isCommitContended(tud)) {
-                    if (scheduler.deferClosingWalTableUpdateDetails(tud)) {
-                        // Defer commit + close until exclusive DDL completes so we neither
-                        // block the IODispatcher thread nor silently discard uncommitted rows.
-                        tableUpdateDetailsUtf8.remove(tableNameUtf8);
-                        continue;
-                    }
-                    // Scheduler is shutting down: release without blocking.
-                    tud.releaseWriter(false);
-                }
-            }
-            tud.close();
+            final int action = scheduler.prepareWalTudForClose(tud, true);
             tableUpdateDetailsUtf8.remove(tableNameUtf8);
+            if (action == LineTcpMeasurementScheduler.CLOSE_TUD_NOW) {
+                tud.close();
+            }
         }
     }
 
@@ -172,16 +160,20 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
 
     public long commitWalTables(long wallClockMillis) {
         long minTableNextCommitTime = Long.MAX_VALUE;
-        for (int n = 0, sz = tableUpdateDetailsUtf8.size(); n < sz; n++) {
+        for (int n = tableUpdateDetailsUtf8.size() - 1; n >= 0; n--) {
             final Utf8String tableNameUtf8 = tableUpdateDetailsUtf8.keys().get(n);
-            final TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
+            TableUpdateDetails tud = tableUpdateDetailsUtf8.get(tableNameUtf8);
 
             if (tud.isWal()) {
                 if (tud.getWriter() != null && !tud.isWriterInError() && scheduler.isDoomedWalWriter(tud)) {
-                    LOG.info().$("closing WAL writer because table is switching to Delta [table=").$(tud.getTableToken()).I$();
-                    tud.setWriterInError();
-                    tud.releaseWriter(false);
-                    continue;
+                    final TableUpdateDetails handedOff = scheduler.handoffDoomedWalWriterForCommit(this, tableNameUtf8, tud);
+                    if (handedOff == null) {
+                        if (!tud.isWriterInError() && tableUpdateDetailsUtf8.get(tableNameUtf8) == tud) {
+                            minTableNextCommitTime = Math.min(minTableNextCommitTime, wallClockMillis + Math.min(commitInterval, 50L));
+                        }
+                        continue;
+                    }
+                    tud = handedOff;
                 }
                 final MillisecondClock millisecondClock = tud.getMillisecondClock();
                 try {
@@ -199,9 +191,13 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
                         tud.setWriterInError();
                         tud.releaseWriter(false);
                     } else if (LineTcpMeasurementScheduler.isTableModeTransition(ex)) {
-                        LOG.info().$("closing WAL writer because table switched to Delta [table=").$(tud.getTableToken()).I$();
-                        tud.setWriterInError();
-                        tud.releaseWriter(false);
+                        if (tud.getWriter() == null || tud.getWriter().getUncommittedRowCount() == 0) {
+                            LOG.info().$("closing empty WAL writer because table switched to Delta [table=").$(tud.getTableToken()).I$();
+                            tud.setWriterInError();
+                            tud.releaseWriter(false);
+                        } else {
+                            minTableNextCommitTime = Math.min(minTableNextCommitTime, wallClockMillis + Math.min(commitInterval, 50L));
+                        }
                     } else if (TableUpdateDetails.isCleanRowRefusal(ex.getReason())) {
                         // The table refused the sender's rows and rolled them back, as a materialized view refuses a
                         // backfill row past its frozen zone, or every row once its REFRESH LIMIT is gone: bad data, not a
@@ -218,6 +214,12 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         }
         // if no tables, just use the default commit interval
         return minTableNextCommitTime != Long.MAX_VALUE ? minTableNextCommitTime : wallClockMillis + commitInterval;
+    }
+
+    void scheduleEarlyCommit(long commitAtMillis) {
+        if (commitAtMillis < nextCommitTime) {
+            nextCommitTime = commitAtMillis;
+        }
     }
 
     public void doMaintenance(long now) {
@@ -499,8 +501,10 @@ public class LineTcpConnectionContext extends IOContext<LineTcpConnectionContext
         return false;
     }
 
-    TableUpdateDetails removeTableUpdateDetails(DirectUtf8Sequence tableNameUtf8) {
-        final int keyIndex = tableUpdateDetailsUtf8.keyIndex(tableNameUtf8);
+    TableUpdateDetails removeTableUpdateDetails(Utf8Sequence tableNameUtf8) {
+        final int keyIndex = tableNameUtf8 instanceof Utf8String s
+                ? tableUpdateDetailsUtf8.keyIndex(s)
+                : tableUpdateDetailsUtf8.keyIndex((DirectUtf8Sequence) tableNameUtf8);
         if (keyIndex < 0) {
             TableUpdateDetails tud = tableUpdateDetailsUtf8.valueAtQuick(keyIndex);
             tableUpdateDetailsUtf8.removeAt(keyIndex);

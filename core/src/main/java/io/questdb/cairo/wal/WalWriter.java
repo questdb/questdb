@@ -54,6 +54,8 @@ import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TxReader;
+import io.questdb.cairo.VarcharTypeDriver;
+import io.questdb.cairo.arr.BorrowedArray;
 import io.questdb.cairo.idx.IndexFactory;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.pool.RecentWriteTracker;
@@ -64,8 +66,11 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.TableRecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.vm.AbstractMemoryCR;
 import io.questdb.cairo.vm.MemoryCARWImpl;
+import io.questdb.cairo.vm.NullMemoryCMR;
 import io.questdb.cairo.vm.Vm;
+import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.cairo.vm.api.MemoryMA;
 import io.questdb.cairo.vm.api.NullMemory;
 import io.questdb.cairo.wal.seq.MetadataServiceStub;
@@ -84,6 +89,8 @@ import io.questdb.log.LogRecord;
 import io.questdb.std.AtomicIntList;
 import io.questdb.std.BoolList;
 import io.questdb.std.Chars;
+import io.questdb.std.Decimal128;
+import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Files;
@@ -358,7 +365,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         throwIfCommitPrepared("apply ALTER");
         alterOp.authorize();
         if (needsDeltaSwitch()) {
-            throw CairoException.nonCritical().put("WAL schema changes are not supported for Delta tables [table=").put(tableToken).put(']');
+            throw CairoException.tableModeTransition().put("WAL schema changes are not supported for Delta tables [table=").put(tableToken).put(']');
         }
         // A compiled operation that runs again, such as a pg-wire prepared statement, asks for a fresh compile
         // when the view state its compile-time checks read has changed since.
@@ -1603,6 +1610,9 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     applyMetadataChangeLog(Long.MAX_VALUE);
                 }
             } catch (CairoException e) {
+                if (e.isTableModeTransition()) {
+                    throw e;
+                }
                 distressed = true;
                 if (sequencer.isDataSyncFailureFatal(e)) {
                     dropPendingDurable();
@@ -1754,6 +1764,10 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         validatePreCommit(txnType, dedupMode);
         try {
             if (inTransaction() || dedupMode == WAL_DEDUP_MODE_REPLACE_RANGE) {
+                if (needsDeltaSwitch()) {
+                    throw CairoException.tableModeTransition()
+                            .put("Delta table switch is pending or complete [table=").put(tableToken).put(']');
+                }
                 // Flush before asking the sequencer. A conditional cleanup commit does not hold the sequencer lock
                 // across append and fsync, so a fence rejection rolls back this unsequenced event. Under ADAPTIVE,
                 // syncIfRequired puts the column and event files on the medium ahead of the sequencer record, and
@@ -1773,10 +1787,24 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                         dedupMode,
                         commitMode
                 );
-                return sequenceCommit(txnRowCount, expectedSeqTxn, commitMode, commitInterceptor, false);
+                try {
+                    return sequenceCommit(txnRowCount, expectedSeqTxn, commitMode, commitInterceptor, false);
+                } catch (CairoException ex) {
+                    if (ex.isTableModeTransition()) {
+                        // TableSequencerImpl throws tableModeTransition strictly before sequencing the txn.
+                        // Undo only the unsequenced WAL event record so uncommitted column rows and symbol
+                        // maps remain intact for ILP/TCP handoff once the switch finishes.
+                        events.rollback();
+                        lastSegmentTxn--;
+                    }
+                    throw ex;
+                }
             }
             return true;
         } catch (CairoException | TableReferenceOutOfDateException ex) {
+            if (ex instanceof CairoException ce && ce.isTableModeTransition()) {
+                throw ce;
+            }
             distressed = true;
             if (sequencer.isDataSyncFailureFatal(ex)) {
                 dropPendingDurable();
@@ -2485,7 +2513,293 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 || (lastSegmentTxn > Integer.MAX_VALUE - 2);
     }
 
-    private boolean needsDeltaSwitch() {
+    /**
+     * Copies this WAL writer's uncommitted rows into {@code dest} without committing either writer.
+     * Used by ILP/TCP to transfer rows buffered in a legacy WAL writer into a Delta writer once
+     * {@code ALTER TABLE ... SET TYPE DELTA} finishes, keeping column reads strictly through
+     * contiguous read-only mappings of each open column fd.
+     */
+    public void transferUncommittedRowsTo(TableWriterAPI dest) {
+        checkDistressed();
+        throwIfInColumnarWrite("transfer");
+        final long rowCount = getUncommittedRowCount();
+        if (rowCount <= 0) {
+            return;
+        }
+        final long destMetaVersion = dest.getMetadataVersion();
+        if (getColumnStructureVersion() < destMetaVersion) {
+            applyMetadataChangeLog(destMetaVersion);
+        }
+        final TableRecordMetadata destMeta = dest.getMetadata();
+        final int srcColCount = metadata.getColumnCount();
+        final MemoryMA tsCol = getDataColumn(timestampIndex);
+        final long tsAppendOffset = tsCol.getAppendOffset();
+        if (tsAppendOffset < segmentRowCount * (Long.BYTES * 2L)) {
+            throw CairoException.critical(0)
+                    .put("WAL timestamp column shorter than uncommitted rows [table=").put(tableToken)
+                    .put(", appendOffset=").put(tsAppendOffset)
+                    .put(", segmentRowCount=").put(segmentRowCount).put(']');
+        }
+
+        final ObjList<MappedColumnView> mappedViews = new ObjList<>();
+        try {
+            final MappedColumnView tsMem = mapColumnView(tsCol, tsAppendOffset, mappedViews);
+            final int[] srcCols = new int[srcColCount];
+            final int[] destWriterCols = new int[srcColCount];
+            final int[] srcTypes = new int[srcColCount];
+            final MemoryCR[] dataMems = new MemoryCR[srcColCount];
+            final MemoryCR[] auxMems = new MemoryCR[srcColCount];
+            final SymbolMapReader[] symReaders = new SymbolMapReader[srcColCount];
+            final DirectCharSequenceIntHashMap[] symMaps = new DirectCharSequenceIntHashMap[srcColCount];
+            final IntList[] symLocalOffsets = new IntList[srcColCount];
+            final int[] symInitialCounts = new int[srcColCount];
+            int mappedCount = 0;
+
+            for (int i = 0; i < srcColCount; i++) {
+                if (i == timestampIndex) {
+                    continue;
+                }
+                final int srcType = metadata.getColumnType(i);
+                if (srcType < 0) {
+                    continue;
+                }
+                final CharSequence colName = metadata.getColumnName(i);
+                final int destColIdx = destMeta.getColumnIndexQuiet(colName);
+                if (destColIdx < 0) {
+                    continue;
+                }
+                final int destType = destMeta.getColumnType(destColIdx);
+                if (destType != srcType) {
+                    throw CairoException.nonCritical()
+                            .put("cannot transfer uncommitted WAL rows: column type changed [table=").put(tableToken)
+                            .put(", column=").put(colName)
+                            .put(", walType=").put(ColumnType.nameOf(srcType))
+                            .put(", destType=").put(ColumnType.nameOf(destType)).put(']');
+                }
+                srcCols[mappedCount] = i;
+                destWriterCols[mappedCount] = destMeta.getWriterIndex(destColIdx);
+                srcTypes[mappedCount] = srcType;
+
+                final MemoryMA dataCol = getDataColumn(i);
+                final long dataLen = dataCol.getAppendOffset();
+                dataMems[mappedCount] = dataLen > 0 ? mapColumnView(dataCol, dataLen, mappedViews) : NullMemoryCMR.INSTANCE;
+
+                if (ColumnType.isVarSize(srcType)) {
+                    final MemoryMA auxCol = getAuxColumn(i);
+                    final long auxLen = auxCol.getAppendOffset();
+                    auxMems[mappedCount] = auxLen > 0 ? mapColumnView(auxCol, auxLen, mappedViews) : NullMemoryCMR.INSTANCE;
+                } else if (ColumnType.isSymbol(srcType)) {
+                    final int initialCount = initialSymbolCounts.get(i);
+                    final int localCount = localSymbolIds.get(i);
+                    final DirectCharSequenceIntHashMap symMap = symbolMaps.getQuick(i);
+                    symReaders[mappedCount] = symbolMapReaders.getQuick(i);
+                    symMaps[mappedCount] = symMap;
+                    symInitialCounts[mappedCount] = initialCount;
+                    if (localCount > 0 && symMap != null) {
+                        final IntList offsets = new IntList(localCount);
+                        offsets.setAll(localCount, -1);
+                        for (int off = symMap.nextOffset(); off != -1; off = symMap.nextOffset(off)) {
+                            final int key = symMap.get(off);
+                            if (key >= initialCount) {
+                                final int localIdx = key - initialCount;
+                                if (localIdx < localCount) {
+                                    offsets.setQuick(localIdx, off);
+                                }
+                            }
+                        }
+                        symLocalOffsets[mappedCount] = offsets;
+                    }
+                }
+                mappedCount++;
+            }
+
+            final BorrowedArray borrowedArray = new BorrowedArray();
+            final Decimal128 decimal128 = new Decimal128();
+            final Decimal256 decimal256 = new Decimal256();
+            for (long r = currentTxnStartRowNum; r < segmentRowCount; r++) {
+                final long ts = tsMem.getLong(r << 4);
+                final TableWriter.Row destRow = dest.newRow(ts);
+                try {
+                    for (int c = 0; c < mappedCount; c++) {
+                        final int destIdx = destWriterCols[c];
+                        final int type = srcTypes[c];
+                        final MemoryCR dataMem = dataMems[c];
+                        switch (ColumnType.tagOf(type)) {
+                            case ColumnType.BOOLEAN:
+                                destRow.putBool(destIdx, dataMem.getBool(r));
+                                break;
+                            case ColumnType.BYTE:
+                            case ColumnType.GEOBYTE:
+                            case ColumnType.DECIMAL8:
+                                destRow.putByte(destIdx, dataMem.getByte(r));
+                                break;
+                            case ColumnType.SHORT:
+                            case ColumnType.GEOSHORT:
+                            case ColumnType.DECIMAL16:
+                                destRow.putShort(destIdx, dataMem.getShort(r << 1));
+                                break;
+                            case ColumnType.CHAR:
+                                destRow.putChar(destIdx, dataMem.getChar(r << 1));
+                                break;
+                            case ColumnType.INT:
+                            case ColumnType.GEOINT:
+                            case ColumnType.DECIMAL32:
+                                destRow.putInt(destIdx, dataMem.getInt(r << 2));
+                                break;
+                            case ColumnType.IPv4:
+                                destRow.putIPv4(destIdx, dataMem.getIPv4(r << 2));
+                                break;
+                            case ColumnType.FLOAT:
+                                destRow.putFloat(destIdx, dataMem.getFloat(r << 2));
+                                break;
+                            case ColumnType.LONG:
+                            case ColumnType.GEOLONG:
+                            case ColumnType.DECIMAL64:
+                                destRow.putLong(destIdx, dataMem.getLong(r << 3));
+                                break;
+                            case ColumnType.DATE:
+                                destRow.putDate(destIdx, dataMem.getLong(r << 3));
+                                break;
+                            case ColumnType.TIMESTAMP:
+                                destRow.putTimestamp(destIdx, dataMem.getLong(r << 3));
+                                break;
+                            case ColumnType.DOUBLE:
+                                destRow.putDouble(destIdx, dataMem.getDouble(r << 3));
+                                break;
+                            case ColumnType.LONG128:
+                            case ColumnType.UUID:
+                                destRow.putLong128(destIdx, dataMem.getLong(r << 4), dataMem.getLong((r << 4) + Long.BYTES));
+                                break;
+                            case ColumnType.LONG256:
+                                destRow.putLong256(destIdx, dataMem.getLong256A(r << 5));
+                                break;
+                            case ColumnType.DECIMAL128:
+                                dataMem.getDecimal128(r << 4, decimal128);
+                                destRow.putDecimal128(destIdx, decimal128.getHigh(), decimal128.getLow());
+                                break;
+                            case ColumnType.DECIMAL256:
+                                dataMem.getDecimal256(r << 5, decimal256);
+                                destRow.putDecimal256(destIdx, decimal256.getHh(), decimal256.getHl(), decimal256.getLh(), decimal256.getLl());
+                                break;
+                            case ColumnType.SYMBOL: {
+                                final int key = dataMem.getInt(r << 2);
+                                if (key == SymbolTable.VALUE_IS_NULL) {
+                                    destRow.putSym(destIdx, (CharSequence) null);
+                                } else {
+                                    final int initialCount = symInitialCounts[c];
+                                    if (key < initialCount) {
+                                        destRow.putSym(destIdx, symReaders[c].valueOf(key));
+                                    } else {
+                                        final int localIdx = key - initialCount;
+                                        final IntList offsets = symLocalOffsets[c];
+                                        final int off = offsets != null && localIdx < offsets.size() ? offsets.getQuick(localIdx) : -1;
+                                        if (off < 0) {
+                                            throw CairoException.critical(0)
+                                                    .put("missing local WAL symbol during transfer [table=").put(tableToken)
+                                                    .put(", column=").put(metadata.getColumnName(srcCols[c]))
+                                                    .put(", key=").put(key).put(']');
+                                        }
+                                        destRow.putSym(destIdx, symMaps[c].getKey(off));
+                                    }
+                                }
+                                break;
+                            }
+                            case ColumnType.STRING:
+                                if (dataMem == NullMemoryCMR.INSTANCE) {
+                                    destRow.putStr(destIdx, (CharSequence) null);
+                                } else {
+                                    destRow.putStr(destIdx, dataMem.getStrA(auxMems[c].getLong(r << 3)));
+                                }
+                                break;
+                            case ColumnType.BINARY:
+                                if (dataMem == NullMemoryCMR.INSTANCE) {
+                                    destRow.putBin(destIdx, null);
+                                } else {
+                                    destRow.putBin(destIdx, dataMem.getBin(auxMems[c].getLong(r << 3)));
+                                }
+                                break;
+                            case ColumnType.VARCHAR:
+                                destRow.putVarchar(destIdx, VarcharTypeDriver.getSplitValue(auxMems[c], dataMem, r, 1));
+                                break;
+                            case ColumnType.ARRAY: {
+                                final MemoryCR auxMem = auxMems[c];
+                                destRow.putArray(
+                                        destIdx,
+                                        borrowedArray.of(
+                                                type,
+                                                auxMem.getPageAddress(0),
+                                                auxMem.addressHi(),
+                                                dataMem.getPageAddress(0),
+                                                dataMem.addressHi(),
+                                                r
+                                        )
+                                );
+                                break;
+                            }
+                            default:
+                                throw new UnsupportedOperationException("unsupported column type during WAL transfer: " + ColumnType.nameOf(type));
+                        }
+                    }
+                    destRow.append();
+                } catch (Throwable th) {
+                    destRow.cancel();
+                    throw th;
+                }
+            }
+        } finally {
+            for (int i = 0, n = mappedViews.size(); i < n; i++) {
+                mappedViews.getQuick(i).close();
+            }
+        }
+    }
+
+    private MappedColumnView mapColumnView(MemoryMA col, long len, ObjList<MappedColumnView> mappedViews) {
+        final MappedColumnView view = new MappedColumnView();
+        mappedViews.add(view);
+        view.map(ff, col.getFd(), len);
+        return view;
+    }
+
+    private static final class MappedColumnView extends AbstractMemoryCR {
+        private long mapLen;
+
+        @Override
+        public long addressHi() {
+            return pageAddress + lim;
+        }
+
+        @Override
+        public void close() {
+            if (pageAddress != 0) {
+                ff.munmap(pageAddress, mapLen, MEM_TAG);
+                pageAddress = 0;
+                mapLen = 0;
+                size = 0;
+                lim = 0;
+            }
+            super.clear();
+        }
+
+        @Override
+        public void extend(long size) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public long getFd() {
+            return -1;
+        }
+
+        void map(FilesFacade ff, long fd, long len) {
+            this.ff = ff;
+            this.pageAddress = TableUtils.mapRO(ff, fd, len, MEM_TAG);
+            this.mapLen = len;
+            this.size = len;
+            this.lim = len;
+        }
+    }
+
+    public boolean needsDeltaSwitch() {
         return seqTxnTracker.isDeltaOrSwitchPending();
     }
 
