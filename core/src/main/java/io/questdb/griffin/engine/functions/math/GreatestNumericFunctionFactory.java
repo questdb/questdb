@@ -109,6 +109,19 @@ public class GreatestNumericFunctionFactory implements FunctionFactory {
         return "greatest(V)";
     }
 
+    /**
+     * The decimal the call produces may hold fewer integer digits than an argument, see
+     * {@link ResultTypes#isNumericExtremeFallible}.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        final IntList argTypes = ResultTypes.scratchArgTypes();
+        for (int i = 0, n = args.size(); i < n; i++) {
+            argTypes.add(args.getQuick(i).getDataType());
+        }
+        return ResultTypes.isNumericExtremeFallible(argTypes);
+    }
+
     @Override
     public Function newInstance(
             int position,

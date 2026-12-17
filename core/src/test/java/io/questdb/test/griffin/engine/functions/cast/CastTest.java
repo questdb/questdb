@@ -1950,16 +1950,16 @@ public class CastTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("a\n", """
                         a
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
                         """);
     }
 
@@ -2157,16 +2157,16 @@ public class CastTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("a\n", """
                         a
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
+                        1970-01-01T00:00:00.334Z
                         """);
     }
 
@@ -2452,6 +2452,84 @@ public class CastTest extends AbstractCairoTest {
                         0.22452340856088226
                         0.5093827001617407
                         """);
+    }
+
+    @Test
+    public void testSymbolCastOfConstantThatIsNull() throws Exception {
+        // a constant that evaluates to NULL without a NULL literal casts to the NULL symbol, as a NULL value of a
+        // column does
+        assertQuery("""
+                SELECT (2147483647 + 1)::SYMBOL IS NULL i, (9223372036854775807 + 1)::SYMBOL IS NULL l,
+                (1e308 * 10)::SYMBOL IS NULL d, (0.0 / 0.0)::FLOAT::SYMBOL IS NULL f,
+                (9223372036854775807 + 1)::TIMESTAMP::SYMBOL IS NULL ts, (9223372036854775807 + 1)::DATE::SYMBOL IS NULL dt
+                """)
+                .expectSize()
+                .returns("""
+                        i\tl\td\tf\tts\tdt
+                        true\ttrue\ttrue\ttrue\ttrue\ttrue
+                        """);
+    }
+
+    @Test
+    public void testTextCastOfNullIPv4Column() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ips (ip IPv4)");
+            execute("INSERT INTO ips VALUES (NULL), ('1.2.3.4')");
+            assertQuery("SELECT ip::STRING s, ip::VARCHAR v, ip::STRING IS NULL sn, ip::VARCHAR IS NULL vn FROM ips")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            s\tv\tsn\tvn
+                            \t\ttrue\ttrue
+                            1.2.3.4\t1.2.3.4\tfalse\tfalse
+                            """);
+        });
+    }
+
+    @Test
+    public void testTextCastOfConstantMatchesColumnAndBindVariable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT 7 i, 8L l, '2024-01-02'::DATE d, '2024-01-02T03:04:05.123456Z'::TIMESTAMP ts,
+                        '2024-01-02T03:04:05.123456789Z'::TIMESTAMP_NS tn, '1.2.3.4'::IPv4 ip, 1.5::FLOAT f, 2.25 db
+                        FROM long_sequence(1)
+                    )""");
+            final String[][] cases = {
+                    {"i", "7", "7", "7"},
+                    {"l", "8L", "8", "8"},
+                    {"d", "'2024-01-02'::DATE", "2024-01-02T00:00:00.000Z", "1704153600000"},
+                    {"ts", "'2024-01-02T03:04:05.123456Z'::TIMESTAMP", "2024-01-02T03:04:05.123456Z", "1704164645123456"},
+                    {"tn", "'2024-01-02T03:04:05.123456789Z'::TIMESTAMP_NS", "2024-01-02T03:04:05.123456789Z", "1704164645123456789"},
+                    {"ip", "'1.2.3.4'::IPv4", "1.2.3.4", null},
+                    {"f", "1.5::FLOAT", "1.5", "1.5"},
+                    {"db", "2.25", "2.25", "2.25"},
+            };
+            final String[] types = {"STRING", "VARCHAR", "SYMBOL"};
+            for (int i = 0; i < cases.length; i++) {
+                for (String type : types) {
+                    final String expected = "SYMBOL".equals(type) ? cases[i][3] : cases[i][2];
+                    if (expected == null) {
+                        continue;
+                    }
+                    final String rows = "v\n" + expected + "\n";
+                    assertQuery("SELECT " + cases[i][0] + "::" + type + " v FROM t").noLeakCheck().expectSize().returns(rows);
+                    assertQuery("SELECT " + cases[i][1] + "::" + type + " v").noLeakCheck().expectSize().returns(rows);
+                    bindVariableService.clear();
+                    switch (i) {
+                        case 0 -> bindVariableService.setInt(0, 7);
+                        case 1 -> bindVariableService.setLong(0, 8);
+                        case 2 -> bindVariableService.setDate(0, 1_704_153_600_000L);
+                        case 3 -> bindVariableService.setTimestamp(0, 1_704_164_645_123_456L);
+                        case 4 -> bindVariableService.setTimestampNano(0, 1_704_164_645_123_456_789L);
+                        case 5 -> bindVariableService.setIPv4(0, "1.2.3.4");
+                        case 6 -> bindVariableService.setFloat(0, 1.5f);
+                        default -> bindVariableService.setDouble(0, 2.25);
+                    }
+                    assertQuery("SELECT $1::" + type + " v").noLeakCheck().expectSize().returns(rows);
+                }
+            }
+        });
     }
 
     @Test
@@ -6787,16 +6865,16 @@ public class CastTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("a\n", """
                         a
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
+                        1970-01-01T00:00:00.000000334Z
+                        1970-01-01T00:00:00.000000334Z
+                        1970-01-01T00:00:00.000000334Z
+                        1970-01-01T00:00:00.000000334Z
+                        1970-01-01T00:00:00.000000334Z
+                        1970-01-01T00:00:00.000000334Z
+                        1970-01-01T00:00:00.000000334Z
+                        1970-01-01T00:00:00.000000334Z
+                        1970-01-01T00:00:00.000000334Z
+                        1970-01-01T00:00:00.000000334Z
                         """);
     }
 
@@ -7305,16 +7383,16 @@ public class CastTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("a\n", """
                         a
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
+                        1970-01-01T00:00:00.000334Z
+                        1970-01-01T00:00:00.000334Z
+                        1970-01-01T00:00:00.000334Z
+                        1970-01-01T00:00:00.000334Z
+                        1970-01-01T00:00:00.000334Z
+                        1970-01-01T00:00:00.000334Z
+                        1970-01-01T00:00:00.000334Z
+                        1970-01-01T00:00:00.000334Z
+                        1970-01-01T00:00:00.000334Z
+                        1970-01-01T00:00:00.000334Z
                         """);
     }
 

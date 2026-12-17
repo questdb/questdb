@@ -26,8 +26,10 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.JoinInput;
 import io.questdb.griffin.plan.logical.JoinPlan;
+import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
@@ -183,6 +185,15 @@ final class RowCopyPlanning {
     }
 
     /**
+     * True when the plan returns at most one row whatever its input holds: a LIMIT of at most one row bounds it, see
+     * {@link PhysicalProperties#rowBoundLimit}, or it is an aggregate without keys, under projections and filters.
+     */
+    private static boolean isAtMostOneRow(LogicalPlan plan) {
+        return PhysicalProperties.rowBoundLimit(plan) <= 1
+                || LogicalPlans.skipProjectsAndFilters(plan) instanceof AggregatePlan aggregate && aggregate.isSingleGroup();
+    }
+
+    /**
      * True when the plan is a join or a set operation each of whose inputs a rewind reads again, see
      * {@link PlanToFactoryRules#isRewoundInput}, computes no rows again for the read or can be replayed, see
      * {@link #copyRowsForReread}.
@@ -245,7 +256,8 @@ final class RowCopyPlanning {
      * join copies a slave without random access within the join budget, as a SPLICE join copies an input a join gives,
      * see {@link #isJoinCopied}. It reads them once more from copies that
      * replay them, see {@link #copyRowsForReread}, falling back to computing them once more at the memory limit, unless
-     * it passes their row ids on to its own consumer, see {@link PlanToFactoryRules#isInputRowIdPassedOn}. It reads
+     * it passes their row ids on to its own consumer, see {@link PlanToFactoryRules#isInputRowIdPassedOn}; a LIMIT
+     * reads a copy of its input itself, see {@link #copyRows}. It reads
      * them again for each row of another input from strict copies, which fail at the memory limit, as the map of a hash
      * GROUP BY would, instead of computing them again for each row, and a nested loop also caches, within the join
      * budget, a slave whose rewind computes its rows again, such as a join or a filtered scan, see
@@ -266,8 +278,16 @@ final class RowCopyPlanning {
                     input.setOutputCopy(RowCopy.JOIN_RANDOM_ACCESS);
                 }
             }
-            case REREAD -> copyRowsForReread(input,
-                    PlanToFactoryRules.isInputRowIdPassedOn(consumer) ? RowCopy.RANDOM_ACCESS : RowCopy.REPLAY, PlanToFactoryRules.InputAccess.REREAD);
+            case REREAD -> {
+                final RowCopy copy = PlanToFactoryRules.isInputRowIdPassedOn(consumer) ? RowCopy.RANDOM_ACCESS : RowCopy.REPLAY;
+                if (consumer instanceof LimitPlan) {
+                    // The LIMIT counts the rows and reads them again, which a copy of its input replays, as the legacy
+                    // planner does; copies of the inputs of a join would run the join and its filters again.
+                    copyRows(input, copy, PlanToFactoryRules.InputAccess.REREAD);
+                } else {
+                    copyRowsForReread(input, copy, PlanToFactoryRules.InputAccess.REREAD);
+                }
+            }
             case REWOUND -> {
                 copyRowsForReread(input, RowCopy.RANDOM_ACCESS, PlanToFactoryRules.InputAccess.REWOUND);
                 if (step != null && input.getOutputCopy() == null && isSlaveMaterialized((JoinPlan) consumer, index, step)) {
@@ -333,14 +353,15 @@ final class RowCopyPlanning {
      * may cache its slave rows}, a copy carries every column of the slave, see
      * {@link PlanToFactoryRules#copyRejectedColumn}, and the slave {@link LogicalPlans#isResultStable yields the same
      * rows on every evaluation}, so every rewind replays its rows. A step that memoizes its match filter, see
-     * {@link PlanToFactoryRules#isMatchMemoized}, keeps its slave uncached: the memo reads slave rows back by row id,
-     * which the cache does not give, and evaluates the filter over the slave once per master key rather than once per
-     * master row.
+     * {@link PlanToFactoryRules#isMatchMemoized}, reads a slave whose rewind computes no rows again, so it takes no
+     * cache. The first step over a master of at most one row, see {@link #isAtMostOneRow}, reads its slave once per
+     * pass and keeps it uncached.
      */
     private boolean isSlaveMaterialized(JoinPlan join, int index, JoinInput step) {
         final LogicalPlan slave = step.getInput();
         return PlanToFactoryRules.isSlaveMaterializable(step) && PlanToFactoryRules.copyRejectedColumn(slave) < 0
                 && LogicalPlans.isResultStable(slave, context.isParallelGroupByEnabled(), null)
-                && !PlanToFactoryRules.isMatchMemoized(join, index, context.isParallelGroupByEnabled());
+                && !(index == 1 && isAtMostOneRow(join.getOrderedInputs().getQuick(0).getInput()));
     }
+
 }

@@ -58,6 +58,10 @@ public class CastTimestampToSymbolFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function arg = args.getQuick(0);
         if (arg.isConstant()) {
+            if (arg.getTimestamp(null) == Numbers.LONG_NULL) {
+                Misc.freeObjList(args);
+                return SymbolConstant.NULL;
+            }
             final StringSink sink = Misc.getThreadLocalSink();
             sink.put(arg.getTimestamp(null));
             final Function result = SymbolConstant.newInstance(sink);

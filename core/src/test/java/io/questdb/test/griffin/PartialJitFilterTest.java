@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
@@ -32,6 +33,8 @@ import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.jit.JitUtil;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -341,6 +344,79 @@ public class PartialJitFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJitConjunctsStayBehindTextComparedWithTimestamp() throws Exception {
+        // a comparison of text with a TIMESTAMP parses the text of each row and fails on 'bad', which v = 1 drops only
+        // when it runs first
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE inputs (s VARCHAR, y SYMBOL, v INT, ts TIMESTAMP)");
+            execute("INSERT INTO inputs VALUES ('bad', 'bad', 0, '2024-01-01'),"
+                    + " ('2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z', 1, '2024-01-01')");
+            for (int jitMode : JIT_MODES) {
+                sqlExecutionContext.setJitMode(jitMode);
+                final String jitFilter = jitMode == SqlJitMode.JIT_MODE_DISABLED ? "Async Filter" : "Async JIT Filter";
+                final String[][] cases = {
+                        {"ts = s AND v = 1", "inconvertible value: `bad` [VARCHAR -> TIMESTAMP]"},
+                        {"ts <= s AND v = 1", "inconvertible value: `bad` [VARCHAR -> TIMESTAMP]"},
+                        {"y = ts AND v = 1", "inconvertible value: `bad` [SYMBOL -> TIMESTAMP]"},
+                        {"ts = y AND v = 1", "inconvertible value: `bad` [SYMBOL -> TIMESTAMP]"},
+                        {"y <> '2023-01-01T00:00:00.000000Z'::timestamp AND v = 1", "inconvertible value: `bad` [SYMBOL -> TIMESTAMP]"},
+                        {"ts IN (y, '2023-01-01') AND v = 1", "inconvertible value: `bad` [SYMBOL -> TIMESTAMP]"},
+                };
+                for (String[] c : cases) {
+                    assertQuery("SELECT v FROM inputs WHERE " + c[0]).noLeakCheck().assertsPlanContaining("Async Filter");
+                    assertQuery("SELECT v FROM inputs WHERE " + c[0]).noLeakCheck().failsWith(c[1]);
+                }
+                for (String filter : new String[]{"v = 1 AND ts = s", "v = 1 AND y = ts", "ts IN s AND v = 1"}) {
+                    assertQuery("SELECT v FROM inputs WHERE " + filter)
+                            .noLeakCheck()
+                            .withPlanContaining(jitFilter)
+                            .returns("v\n1\n");
+                }
+            }
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+        });
+    }
+
+    @Test
+    public void testJitConjunctsRunBeforeLenientPolicyComparison() throws Exception {
+        // an EXPIRE ROWS policy reads text that spells no timestamp as NULL, so its comparisons with a TIMESTAMP never
+        // fail on 'bad', and the JIT takes v = 1 ahead of them
+        Assume.assumeTrue(JitUtil.isJitSupported());
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (s VARCHAR, y SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base VALUES ('bad', 'bad', 0, '2024-01-01'),"
+                    + " ('2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z', 1, '2024-01-01T01:00:00.000000Z'),"
+                    + " ('2023-01-01T00:00:00.000000Z', '2023-01-01T00:00:00.000000Z', 1, '2023-01-01')");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base)");
+            drainWalAndMatViewQueues();
+            for (String policy : new String[]{
+                    "y = '2023-01-01T00:00:00.000000Z'::TIMESTAMP",
+                    "ts IN (y, '2023-01-01')",
+                    "ts = s",
+            }) {
+                execute("ALTER MATERIALIZED VIEW mv SET EXPIRE ROWS WHEN " + policy);
+                drainWalAndMatViewQueues();
+                // the policy hides the row of 2023, and keeps the row of 'bad', whose text reads as NULL
+                assertQuery("SELECT s, v FROM mv WHERE v = 1")
+                        .noLeakCheck()
+                        .withPlanContaining("Async JIT Filter")
+                        .returns("""
+                                s\tv
+                                2024-01-01T00:00:00.000000Z\t1
+                                """);
+                assertQuery("SELECT s, v FROM mv")
+                        .noLeakCheck()
+                        .returns("""
+                                s\tv
+                                bad\t0
+                                2024-01-01T00:00:00.000000Z\t1
+                                """);
+            }
+        });
+    }
+
+    @Test
     public void testOuterJoinKeepsJitOfPreservedSide() throws Exception {
         // WHERE reduces the FULL JOIN to a LEFT JOIN and pushes both conjuncts into the scan of l, whose JIT filter
         // keeps v = 3, as it would without the conjunct the JIT cannot compile.
@@ -360,6 +436,77 @@ public class PartialJitFilterTest extends AbstractCairoTest {
                         .returns(expected.toString());
             }
         });
+    }
+
+    @Test
+    public void testWorkersEvaluateTheirOwnResidualFilter() throws Exception {
+        // Four workers filter 1_000-row frames, and each evaluates the declined conjunct, which keeps state between
+        // rows, on the rows v > 3 keeps. A worker that shared another one's residual filter would mix up the rows it
+        // reads: row x has v = x % 10 and s = s2 = letter(x % 5) || x % 7, with letters A to E.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 1_000);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 64);
+        final int rowCount = 300_000;
+        long countA = 0;
+        long sumA = 0;
+        long countA1 = 0;
+        long sumA1 = 0;
+        final long[] countByS2 = new long[7];
+        final long[] sumByS2 = new long[7];
+        final StringBuilder idsA1 = new StringBuilder("id\n");
+        for (int x = 1; x <= rowCount; x++) {
+            final long v = x % 10;
+            if (v > 3 && x % 5 == 0) {
+                countA++;
+                sumA += v;
+                countByS2[x % 7]++;
+                sumByS2[x % 7] += v;
+                if (x % 7 == 1) {
+                    countA1++;
+                    sumA1 += v;
+                    idsA1.append(x).append('\n');
+                }
+            }
+        }
+        final StringBuilder rollup = new StringBuilder("s2\tc\tsv\n\t").append(countA).append('\t').append(sumA).append('\n');
+        for (int i = 0; i < 7; i++) {
+            rollup.append('A').append(i).append('\t').append(countByS2[i]).append('\t').append(sumByS2[i]).append('\n');
+        }
+        // the query, its plan, its rows and whether its factory supports random access (r) and knows its size (s)
+        final String[][] cases = {
+                {"SELECT count() c, sum(v) sv FROM pw WHERE v > 3 AND s ~ 'A'", "Async JIT Group By workers: 4", "c\tsv\n" + countA + '\t' + sumA + '\n', "s"},
+                {"SELECT count() c, sum(v) sv FROM pw WHERE v > 3 AND s2 ~ 'A'", "Async JIT Group By workers: 4", "c\tsv\n" + countA + '\t' + sumA + '\n', "s"},
+                {"SELECT count() c, sum(v) sv FROM pw WHERE v > 3 AND concat(s, 'x') = 'A1x'", "Async JIT Group By workers: 4", "c\tsv\n" + countA1 + '\t' + sumA1 + '\n', "s"},
+                {"SELECT count() c FROM pw WHERE v > 3 AND concat(s, 'x') = 'A1x'", "Async JIT Filter workers: 4", "c\n" + countA1 + '\n', "s"},
+                {"SELECT id FROM pw WHERE v > 3 AND concat(s, 'x') = 'A1x'", "Async JIT Filter workers: 4", idsA1.toString(), "r"},
+                {"SELECT s2, count() c, sum(v) sv FROM pw WHERE v > 3 AND s ~ 'A' GROUP BY ROLLUP(s2) ORDER BY s2", "Async JIT Group By workers: 4", rollup.toString(), "rs"}
+        };
+        assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4), (engine, _, context) -> {
+            engine.execute("CREATE TABLE pw (id INT, v LONG, s VARCHAR, s2 STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
+            engine.execute("""
+                    INSERT INTO pw
+                    SELECT x::INT, x % 10, (CASE x % 5 WHEN 0 THEN 'A' WHEN 1 THEN 'B' WHEN 2 THEN 'C' WHEN 3 THEN 'D' ELSE 'E' END || (x % 7))::VARCHAR,
+                        CASE x % 5 WHEN 0 THEN 'A' WHEN 1 THEN 'B' WHEN 2 THEN 'C' WHEN 3 THEN 'D' ELSE 'E' END || (x % 7),
+                        timestamp_sequence('2024-01-01', 1_000_000L)
+                    FROM long_sequence(300_000)
+                    """, context);
+            context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            for (String[] c : cases) {
+                for (int i = 0; i < 4; i++) {
+                    final QueryAssertion assertion = assertQuery(c[0])
+                            .withEngine(engine)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .withPlanContaining(c[1]);
+                    if (c[3].indexOf('r') < 0) {
+                        assertion.noRandomAccess();
+                    }
+                    if (c[3].indexOf('s') >= 0) {
+                        assertion.expectSize();
+                    }
+                    assertion.returns(c[2]);
+                }
+            }
+        }, configuration, LOG));
     }
 
     private static void createTable() throws Exception {

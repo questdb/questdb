@@ -2078,7 +2078,8 @@ public class LimitTest extends AbstractCairoTest {
             execute("CREATE TABLE s AS (SELECT (x * 37)::INT k, x % 7 l, x v, (x * 133_200_000_000 + 500_000)::TIMESTAMP ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE c AS (SELECT x::INT c FROM long_sequence(2))");
             // past the last four filtered master rows, the most the master filter holds, the LIMIT reads ranges of
-            // older page frames under the open join, the first of them cut at the oldest master row read before
+            // older page frames under the open join, the first of them cut at the oldest master row read before; the
+            // keyed LT join, which scans its slave from the first row on each rewind, runs once over every master row
             final String[] joins = {
                     "SELECT m.i, s.v FROM m JOIN s ON m.i = s.k WHERE m.l > 0",
                     "SELECT m.i, s.v FROM m JOIN s ON m.i = s.k AND m.l = s.l WHERE m.l > 0 AND s.v > 2",
@@ -2094,7 +2095,11 @@ public class LimitTest extends AbstractCairoTest {
                 final String all = sink.toString();
                 for (int n = 1; n < 5; n++) {
                     final String query = join + " LIMIT -" + n;
-                    assertQuery(query).noLeakCheck().assertsPlanContaining("limit: " + n);
+                    if (join.contains(" LT JOIN ")) {
+                        assertQuery(query).noLeakCheck().assertsPlanNotContaining("limit: ");
+                    } else {
+                        assertQuery(query).noLeakCheck().assertsPlanContaining("limit: " + n);
+                    }
                     assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(lastRows(all, n));
                     assertQuery(query).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(lastRows(all, n));
                 }
@@ -2244,7 +2249,8 @@ public class LimitTest extends AbstractCairoTest {
             execute("CREATE TABLE m AS (SELECT x::INT i, x % 7 l, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE s AS (SELECT (x * 37)::INT k, x % 7 l, x v, (x * 37_000_000 + 500_000)::TIMESTAMP ts FROM long_sequence(20)) TIMESTAMP(ts) PARTITION BY DAY");
             // each join emits rows for some master rows only, so a LIMIT reads a growing suffix of the master rows under
-            // the open join, and past the 100 rows the master filter holds, all of them
+            // the open join, and past the 100 rows the master filter holds, all of them; the keyed LT join, which scans
+            // its slave from the first row on each rewind, runs once over every master row
             final String[] joins = {
                     "SELECT m.i, s.v FROM m JOIN s ON m.i = s.k WHERE m.l > 0",
                     "SELECT m.i, s.v FROM m JOIN s ON m.i = s.k AND m.l = s.l WHERE m.l > 0 AND s.v > 2",
@@ -2259,7 +2265,11 @@ public class LimitTest extends AbstractCairoTest {
                 final String all = sink.toString();
                 for (int n : new int[]{1, 3, 64, 100}) {
                     final String query = join + " LIMIT -" + n;
-                    assertQuery(query).noLeakCheck().assertsPlanContaining("limit: " + n);
+                    if (join.contains(" LT JOIN ")) {
+                        assertQuery(query).noLeakCheck().assertsPlanNotContaining("limit: ");
+                    } else {
+                        assertQuery(query).noLeakCheck().assertsPlanContaining("limit: " + n);
+                    }
                     assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(lastRows(all, n));
                     assertQuery(query).noLeakCheck().noRandomAccess().expectSize().fullFatJoins().returns(lastRows(all, n));
                 }
@@ -2409,6 +2419,8 @@ public class LimitTest extends AbstractCairoTest {
                             1970-01-01T00:00:17.000000Z\t2\t103
                             1970-01-01T00:00:20.000000Z\t0\t101
                             """);
+            // the keyed LT join scans its slave from the first row, which a rewind over older master rows would read
+            // again, so the LIMIT runs the join once over every master row
             assertQuery("SELECT a.ts, a.l, b.v FROM t a LT JOIN sp b ON (l) WHERE a.i > 5 AND b.v > 100 LIMIT -3")
                     .noLeakCheck()
                     .timestamp("ts")
@@ -2421,11 +2433,10 @@ public class LimitTest extends AbstractCairoTest {
                                         Lt Join Light
                                           condition: b.l=a.l
                                             Async JIT Filter workers: 1
-                                              limit: 3
                                               filter: 5<i
                                                 PageFrame
-                                                    Row backward scan
-                                                    Frame backward scan on: t
+                                                    Row forward scan
+                                                    Frame forward scan on: t
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: sp

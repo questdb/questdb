@@ -370,6 +370,13 @@ public final class BoundExpressionRewriter implements Mutable {
         return constants.next().ofBoolean(value, position);
     }
 
+    /**
+     * The NULL of the type, as a constant, see {@link ConstantExpression#ofNullOfType}.
+     */
+    public BoundExpression newNullConstant(int type, int position) {
+        return constants.next().ofNullOfType(type, position);
+    }
+
     public BoundExpression newFalseConstant(int position) {
         return constants.next().ofBoolean(false, position);
     }
@@ -601,7 +608,10 @@ public final class BoundExpressionRewriter implements Mutable {
      * call as its factory declares it follows from its arguments, see {@link FunctionFactory#getConstness}: a call that
      * follows its arguments and then reads only constants is constant, as a constant in place of the last column the call
      * reads makes it. A call whose arguments keep their constness, a call without arguments included, keeps the
-     * constness its function reported, and so does an aggregate, which keeps its state over the rows of its group. No
+     * constness its function reported, and so does an aggregate, which keeps its state over the rows of its group. A
+     * scalar call whose constness the substitution changes is non-deterministic only when its factory or one of its
+     * arguments is, counting the arguments it discards or ignores, which binding skips, so the rewrite keeps the flag
+     * where binding might drop it. No
      * substitution rewrites a window function, which reads the rows of its window. An argument the function of the call
      * discards decides nothing, see {@link FunctionFactory#markDiscardedArguments}.
      */
@@ -612,11 +622,13 @@ public final class BoundExpressionRewriter implements Mutable {
         final boolean hasDiscarded = factory.markDiscardedArguments(arguments, discardedArguments);
         boolean isConstant = true;
         boolean isFixed = true;
+        boolean isNonDeterministic = factory.isNonDeterministic();
         for (int i = 0, n = arguments.size(); i < n; i++) {
+            final int argumentFlags = arguments.getQuick(i).getFunctionFlags();
+            isNonDeterministic |= (argumentFlags & BoundExpression.NON_DETERMINISTIC) != 0;
             if (hasDiscarded && discardedArguments.get(i)) {
                 continue;
             }
-            final int argumentFlags = arguments.getQuick(i).getFunctionFlags();
             final int originalFlags = call.argumentAt(i).getFunctionFlags();
             flags |= argumentFlags & ~originalFlags & PROPAGATED_FLAGS;
             flags &= argumentFlags | ~BoundExpression.STABLE_WITHIN_EXECUTION;
@@ -633,6 +645,11 @@ public final class BoundExpressionRewriter implements Mutable {
             assert !call.isWindow() : "a substitution rewrites a window call";
             flags &= ~constness;
             flags |= factory.getConstness(arguments).flagsOf(isConstant, isFixed);
+            if (!isNonDeterministic) {
+                // as binding derives it, from the factory and the arguments: a constant in place of the argument that
+                // made the call non-deterministic, as a bind variable does, leaves it deterministic
+                flags &= ~BoundExpression.NON_DETERMINISTIC;
+            }
         }
         return flags;
     }

@@ -123,6 +123,16 @@ public class EqSymTimestampFunctionFactory implements EqualityFunctionFactory {
         return true;
     }
 
+    /**
+     * A symbol that is not constant may spell no instant, which fails the call unless it is the policy variant, see
+     * {@link SymbolInstant}; {@link #bindCall} reads a constant symbol. Unlike text read when the cursor opens, see
+     * {@link FunctionFactory#isFallible}, the call reads a runtime-constant symbol on each row it reads.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return !isLenient && !(args.getQuick(0) instanceof ConstantExpression);
+    }
+
     @Override
     public Function newInstance(
             int position,

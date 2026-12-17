@@ -1071,7 +1071,8 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
                     """;
             assertQuery(sql).noLeakCheck().noRandomAccess().sizeMayVary().timestamp("ts")
                     .withPlanContaining("Materialize").returns(expected);
-            assertQuery(sql).noLeakCheck().fullFatJoins().noRandomAccess().expectSize().timestamp("ts").returns(expected);
+            // over the full-fat hash join the cursor reports no size
+            assertQuery(sql).noLeakCheck().fullFatJoins().noRandomAccess().timestamp("ts").returns(expected);
         });
     }
 

@@ -384,6 +384,11 @@ public class OrderedMap implements Map, Reopenable {
         return heapLimit - heapAddr;
     }
 
+    // The heap of the entries, and the offset table of one eight-byte slot per capacity, see MapMemory.
+    long allocatedBytes() {
+        return heapLimit - heapAddr + ((long) keyCapacity << 3);
+    }
+
     @Override
     public int getKeyCapacity() {
         return keyCapacity;

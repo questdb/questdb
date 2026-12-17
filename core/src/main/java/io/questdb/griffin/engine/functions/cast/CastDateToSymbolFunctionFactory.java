@@ -68,6 +68,10 @@ public class CastDateToSymbolFunctionFactory implements FunctionFactory {
     ) {
         final Function arg = args.getQuick(0);
         if (arg.isConstant()) {
+            if (arg.getDate(null) == Numbers.LONG_NULL) {
+                Misc.freeObjList(args);
+                return SymbolConstant.NULL;
+            }
             final StringSink sink = Misc.getThreadLocalSink();
             sink.put(arg.getDate(null));
             final Function result = SymbolConstant.newInstance(sink);

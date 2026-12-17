@@ -100,6 +100,27 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
             "regexp_replace(l.s, 'a', 'aaaaaaaaaa') <> 'zz'",
             "regexp_replace(l.v, 'a', 'aaaaaaaaaa') <> 'zz'",
             "bar(l.lat, 0.0, 1000.0, l.w) <> 'zz'",
+            "l.sy = '2024-01-10T00:00:00.000000Z'::timestamp",
+            "l.sy = l.ts",
+            "l.ts = l.sy",
+            "l.sy <> l.lo",
+            "l.lo != l.sy",
+            "l.sy <> '2024-01-01T00:00:00.000000Z'::timestamp",
+            "l.ts <= l.sy",
+            "l.ts = l.vt",
+            "l.vt = '2024-01-10T00:00:00.000000Z'::timestamp",
+            "l.ts >= l.st",
+            "l.ts::date = l.vt",
+            "l.ts IN (l.sy, '2024-01-05')",
+            "l.ts IN (l.sy)",
+            "l.lo NOT IN (l.sy, '2024-01-05')",
+            "l.ts IN (l.vt, '2024-01-05')",
+            "l.ts IN (l.st, l.lo)",
+            "greatest(l.d76, l.g38) > 0m",
+            "least(l.d76, l.g38) > 0m",
+            "greatest(l.f74, l.w) > 0m",
+            "greatest(NULL, l.d76, l.g38) > 0m",
+            "least(l.d76, NULL, l.g38) > 0m",
     };
 
     @Override
@@ -158,6 +179,7 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Outer Join")
+                        .withPlanContaining("filter: 0<k\n")
                         .returns("""
                                 k\tk1
                                 1\t1
@@ -175,6 +197,7 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .noRandomAccess()
                         .withPlanNotContaining("Outer Join")
+                        .withPlanContaining("filter: 0<k\n")
                         .returns("""
                                 k\tk1
                                 1\t1
@@ -226,6 +249,18 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
                     "ARRAY[l.a1][1, 1] > 0",
                     "ARRAY[ARRAY[1.0, 2.0], ARRAY[3.0, 4.0]][1, 1] <= l.lat",
                     "geo_within_radius_latlon(1.0, 1.0, 0.0, 0.0, l.w * 1e5)",
+                    "l.ts = '2024-01-10T00:00:00.000000Z'",
+                    "l.sy = '2024-01-10T00:00:00.000000Z'",
+                    "l.ts IN ('2024-01-10', '2024-01-05')",
+                    "l.ts IN l.vt",
+                    "l.ts IN l.st",
+                    "greatest(l.d10, l.g38) > 0m",
+                    "least(l.d40, l.d10) > 0m",
+                    "greatest(l.r76, l.f74) > 0m",
+                    "greatest(l.d10, NULL, l.g38) > 0m",
+                    "greatest(l.d76, l.g38, l.lat) > 0",
+                    "least(l.d76, l.g38, l.lat) > 0",
+                    "greatest(l.w, l.k) > 0",
             }) {
                 assertQuery("SELECT l.k, r.k FROM l RIGHT JOIN r ON l.k = r.k WHERE l.k > 0 AND " + conjunct)
                         .noLeakCheck()
@@ -234,6 +269,52 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
                         .returns("""
                                 k\tk1
                                 1\t1
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testRuntimeConstantTextComparedWithTimestampFiltersScanOfDroppedSide() throws Exception {
+        // the comparison reads the text of the bind variable once, when the cursor opens, so it fails in every
+        // execution or in none, whatever rows it reads
+        assertMemoryLeak(() -> {
+            createTables();
+            for (String text : new String[]{"2024-01-10T00:00:00.000000Z", "2024-01-10"}) {
+                bindVariableService.clear();
+                bindVariableService.setStr(0, text);
+                assertQuery("SELECT l.k, r.k FROM l RIGHT JOIN r ON l.k = r.k WHERE l.k > 0 AND l.ts = $1")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("Outer Join", "Filter filter: ")
+                        .returns("""
+                                k\tk1
+                                1\t1
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testTextComparedWithTimestampReadsMatchedRowsOfOuterJoin() throws Exception {
+        // the comparison alone reduces the join, and it fails on the text of each b row that no a row matches
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT)");
+            execute("INSERT INTO a VALUES (1)");
+            execute("CREATE TABLE b (id INT, vc VARCHAR)");
+            execute("INSERT INTO b VALUES (1, '2024-01-01T00:00:00.000000Z'), (2, ''), (3, 'n/a')");
+            for (String query : new String[]{
+                    "SELECT a.id, b.id, b.vc FROM a LEFT JOIN b ON a.id = b.id WHERE b.vc = '2024-01-01T00:00:00.000000Z'::timestamp",
+                    "SELECT a.id, b.id, b.vc FROM b RIGHT JOIN a ON a.id = b.id WHERE b.vc = '2024-01-01T00:00:00.000000Z'::timestamp",
+                    "SELECT a.id, b.id, b.vc FROM a LEFT JOIN b ON a.id = b.id WHERE '2024-01-01T00:00:00.000000Z'::timestamp = b.vc",
+            }) {
+                assertQuery(query)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .withPlanNotContaining("Outer Join", "Async JIT Filter", "Async Filter")
+                        .returns("""
+                                id\tid1\tvc
+                                1\t1\t2024-01-01T00:00:00.000000Z
                                 """);
             }
         });
@@ -250,16 +331,17 @@ public class FallibleConjunctOuterJoinTest extends AbstractCairoTest {
                     z10 DECIMAL(10, 2), f74 DECIMAL(74, 74), dr DECIMAL(10, 2), drn DECIMAL(10, 2), sc INT, r76 DECIMAL(76, 76), u CHAR,
                     stride INT, ts TIMESTAMP, ns INT, tz STRING, lo TIMESTAMP, hi TIMESTAMP, i0 INT, n INT,
                     a1 DOUBLE[], a2 DOUBLE[], m1 DOUBLE[][], m2 DOUBLE[][], lat DOUBLE, lon DOUBLE, s STRING,
-                    v VARCHAR, w INT
+                    v VARCHAR, w INT, sy SYMBOL, vt VARCHAR, st STRING, g38 DECIMAL(40, 38)
                 )""");
         execute("INSERT INTO l VALUES "
                 + "(1, 2m, 1m, 2m, 2.00m, 3.00m, 0.5m, -2.00m, 2.00m, 0, 0m, 'd', 1, '2024-01-10', 1, 'UTC', '2024-01-01',"
                 + " '2024-02-01', 1, 1, ARRAY[1.0, 2.0], ARRAY[3.0, 4.0], ARRAY[[1.0, 2.0]], ARRAY[[1.0], [2.0]], 1.0, 1.0,"
-                + " 'b', 'b', 5), "
+                + " 'b', 'b', 5, '2024-01-10T00:00:00.000000Z', '2024-01-10T00:00:00.000000Z', '2024-01-10T00:00:00.000000Z',"
+                + " 0.5m), "
                 + "(2, " + decimal("9", 75) + ", -" + decimal("9", 75) + ", " + decimal("1", 39) + ", 5.00m, 0.00m, 0.5m, 5.00m,"
                 + " -5.00m, -9, 0.5m, 'M', 2_147_483_647, '2024-02-10', NULL, 'bogus', '2024-03-01', '2024-01-01', 0, -1,"
                 + " ARRAY[1.0, 2.0], ARRAY[1.0, 2.0, 3.0], ARRAY[[1.0, 2.0]], ARRAY[[1.0, 2.0]], 999.0, 1.0,"
-                + " 'aaaaaaaaaaaaaaaaaaaa', 'aaaaaaaaaaaaaaaaaaaa', 1000)");
+                + " 'aaaaaaaaaaaaaaaaaaaa', 'aaaaaaaaaaaaaaaaaaaa', 1000, 'abc', 'n/a', '', 0.5m)");
         execute("CREATE TABLE r (k INT)");
         execute("INSERT INTO r VALUES (1), (3)");
     }

@@ -179,6 +179,19 @@ public class ArgSwappingFunctionFactory implements FunctionFactory {
         return delegate.isBoolean();
     }
 
+    /**
+     * Whether the delegate's call over the arguments in the opposite order may fail.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        swapBoundArgs(args);
+        try {
+            return delegate.isFallible(args);
+        } finally {
+            swapBoundArgs(args);
+        }
+    }
+
     @Override
     public boolean isNonDeterministic() {
         return delegate.isNonDeterministic();

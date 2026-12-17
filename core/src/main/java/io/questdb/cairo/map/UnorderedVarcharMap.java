@@ -298,6 +298,11 @@ public class UnorderedVarcharMap implements Map, Reopenable {
         return memLimit - memStart + allocator.allocated();
     }
 
+    // The slots and the heap of the keys, see MapMemory.
+    long allocatedBytes() {
+        return memLimit - memStart + allocator.allocated();
+    }
+
     @Override
     public int getKeyCapacity() {
         return keyCapacity;

@@ -271,15 +271,17 @@ final class PhysicalChoiceVerifier {
     /**
      * Whether the LIMIT reads the last rows of the join under it as its application says. A MASTER_SUFFIX LIMIT reads
      * the last rows of the master scan its bounds ask for, see {@link ScanPlan#isMasterSuffixRead}, whose suffix every
-     * step of the join emits in master order; any other LIMIT leaves the parallel filter of a master scan whose rows the
-     * join may drop to return every row.
+     * step of the join emits in master order and rewinds over without reading its slave again, see
+     * {@link PlanToFactoryRules#isSlaveReplayedOnRewind}; any other LIMIT leaves the parallel filter of a master scan
+     * whose rows the join may drop to return every row.
      */
     private static boolean isMasterSuffixConsistent(LimitPlan limit) {
         final ScanPlan scan = PlanToFactoryRules.masterSuffixScan(limit);
         if (limit.getApplication() == LimitPlan.Application.MASTER_SUFFIX) {
             final JoinPlan join = PlanToFactoryRules.masterSuffixJoin(limit);
             return scan != null && scan.isMasterSuffixRead() && scan.getLimitLo() == limit.getLo() && scan.getLimitHi() == limit.getHi()
-                    && scan.getCountedUnnest() == PlanToFactoryRules.countedUnnest(join, scan) && !OperatorPlanning.isMasterOrderLost(join);
+                    && scan.getCountedUnnest() == PlanToFactoryRules.countedUnnest(join, scan) && !OperatorPlanning.isMasterOrderLost(join)
+                    && !PlanToFactoryRules.isSlaveReplayedOnRewind(join);
         }
         return scan == null || !scan.isMasterSuffixRead() && (scan.getFilterLimit() == null || scan.getResidualAlgorithm() == null
                 || !scan.getResidualAlgorithm().isParallel() || LogicalPlans.isMasterRowPreserved(PlanToFactoryRules.masterSuffixJoin(limit)));

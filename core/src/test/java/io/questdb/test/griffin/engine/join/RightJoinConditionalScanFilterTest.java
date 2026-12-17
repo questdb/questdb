@@ -150,6 +150,37 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBindVariableOverNullExtendedRowFoldsToNull() throws Exception {
+        // Over the row the join NULL-extends, a.c0 + $1 is NULL whatever $1 holds, and the NULL text compares as
+        // equal to the NULL of a.vk, so the conjunct keeps that row. Row a1 holds 1.5 and '9', a2 1.5 and '5', a3 7.0
+        // and 'z', and b holds 1, 2 and 4: with $1 = 1 the texts 2.5 and 8.0 keep a1, a2 and a3, with $1 = 5 the texts
+        // 6.5 and 12.0 keep a1 and a3.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ta (k INT, vk VARCHAR, c0 DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE tb (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ta VALUES (1, '9', 1.5, '2024-01-01'), (2, '5', 1.5, '2024-01-01'), (3, 'z', 7.0, '2024-01-02')");
+            execute("INSERT INTO tb VALUES (1, '2024-01-01'), (2, '2024-01-01'), (4, '2024-01-02')");
+            final String filter = " ON a.k = b.k WHERE (a.c0 + $1)::STRING <= a.vk ORDER BY b.k, a.k";
+            final String[][] cases = {
+                    {"SELECT a.k, b.k FROM ta a RIGHT JOIN tb b" + filter, "k\tk1\n1\t1\n2\t2\nnull\t4\n", "k\tk1\n1\t1\nnull\t4\n"},
+                    {"SELECT a.k, b.k FROM tb b LEFT JOIN ta a" + filter, "k\tk1\n1\t1\n2\t2\nnull\t4\n", "k\tk1\n1\t1\nnull\t4\n"},
+                    {"SELECT a.k, b.k FROM ta a FULL JOIN tb b" + filter, "k\tk1\n3\tnull\n1\t1\n2\t2\nnull\t4\n", "k\tk1\n3\tnull\n1\t1\nnull\t4\n"}
+            };
+            for (String[] c : cases) {
+                bindVariableService.clear();
+                bindVariableService.setDouble(0, 1);
+                try (RecordCursorFactory factory = select(c[0])) {
+                    assertFactory(factory).withContext(sqlExecutionContext).returns(c[1]);
+                    bindVariableService.setDouble(0, 5);
+                    assertFactory(factory).withContext(sqlExecutionContext).returns(c[2]);
+                    bindVariableService.setDouble(0, 1);
+                    assertFactory(factory).withContext(sqlExecutionContext).returns(c[1]);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCombinedConjunctsAndRuntimeNow() throws Exception {
         assertMemoryLeak(() -> {
             createCoreTables();
@@ -450,6 +481,25 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                     s -> s.setInt(0, Numbers.INT_NULL),
                     s -> s.setInt(0, 2)
             );
+        });
+    }
+
+    @Test
+    public void testConstantOverNullExtendedRowFoldsToNull() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE ta (k INT, vk VARCHAR, c0 DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE tb (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ta VALUES (1, '9', 1.5, '2024-01-01'), (2, '5', 1.5, '2024-01-01'), (3, 'z', 7.0, '2024-01-02')");
+            execute("INSERT INTO tb VALUES (1, '2024-01-01'), (2, '2024-01-01'), (4, '2024-01-02')");
+            assertQuery("SELECT a.k, b.k, (a.c0 + 5.0)::STRING <= a.vk p FROM ta a RIGHT JOIN tb b ON a.k = b.k ORDER BY b.k, a.k")
+                    .noLeakCheck()
+                    .returns("k\tk1\tp\n1\t1\ttrue\n2\t2\tfalse\nnull\t4\ttrue\n");
+            assertQuery("SELECT a.k, b.k FROM ta a RIGHT JOIN tb b ON a.k = b.k WHERE (a.c0 + 1.0)::STRING <= a.vk ORDER BY b.k, a.k")
+                    .noLeakCheck()
+                    .returns("k\tk1\n1\t1\n2\t2\nnull\t4\n");
+            assertQuery("SELECT a.k, b.k FROM ta a RIGHT JOIN tb b ON a.k = b.k WHERE (a.c0 + 5.0)::STRING <= a.vk ORDER BY b.k, a.k")
+                    .noLeakCheck()
+                    .returns("k\tk1\n1\t1\nnull\t4\n");
         });
     }
 
@@ -1107,6 +1157,37 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
                             BindVarTuple.ok("NULL", "c\tk\tk1\nnull\tnull\t9\nnull\t2\t2\n", s -> s.setInt(0, Numbers.INT_NULL)),
                             BindVarTuple.ok("2", "c\tk\tk1\n2\t1\t1\n", s -> s.setInt(0, 2))
                     ));
+        });
+    }
+
+    @Test
+    public void testTextCastOverNullExtendedRowIsNull() throws Exception {
+        // the text cast of the NULL a NULL-extended row reads is NULL, so IS NULL keeps that row and so does <= a.vk,
+        // which compares two NULLs; the joined row holds values whose text sorts below 'zzz'
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE ta (k INT, l LONG, d DATE, t TIMESTAMP, ip IPv4, f FLOAT, c0 DOUBLE, vk VARCHAR, ts TIMESTAMP)
+                    TIMESTAMP(ts) PARTITION BY DAY""");
+            execute("CREATE TABLE tb (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO ta VALUES (1, 2, '2024-01-01', '2024-01-01', '1.1.1.1', 1.5, 2.5, 'zzz', '2024-01-01')");
+            execute("INSERT INTO tb VALUES (1, '2024-01-01'), (4, '2024-01-02')");
+            final String[] columns = {"k", "l", "d", "t", "ip", "f", "c0"};
+            final String[] types = {"STRING", "VARCHAR", "SYMBOL"};
+            for (String column : columns) {
+                for (String type : types) {
+                    if ("ip".equals(column) && "SYMBOL".equals(type)) {
+                        continue;
+                    }
+                    final String cast = "a." + column + "::" + type;
+                    final String from = "SELECT a.k, b.k FROM ta a RIGHT JOIN tb b ON a.k = b.k WHERE ";
+                    assertQuery(from + cast + " IS NULL ORDER BY b.k")
+                            .noLeakCheck()
+                            .returns("k\tk1\nnull\t4\n");
+                    assertQuery(from + cast + " <= a.vk ORDER BY b.k")
+                            .noLeakCheck()
+                            .returns("k\tk1\n1\t1\nnull\t4\n");
+                }
+            }
         });
     }
 

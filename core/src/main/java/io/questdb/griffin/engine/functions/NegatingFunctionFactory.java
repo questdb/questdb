@@ -177,6 +177,14 @@ public class NegatingFunctionFactory implements FunctionFactory {
         return true;
     }
 
+    /**
+     * The negation fails where the delegate's call fails: it is the delegate's function, negated.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return delegate.isFallible(args);
+    }
+
     @Override
     public boolean isNonDeterministic() {
         return delegate.isNonDeterministic();

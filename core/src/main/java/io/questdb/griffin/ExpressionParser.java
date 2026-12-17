@@ -1225,6 +1225,8 @@ public class ExpressionParser {
             int caseCount = 0;
             int argStackDepth = 0;
             int betweenStartScopeDepth = 0;
+            // the depth of the scope of the last BETWEEN while that scope stays open, -1 once it closes
+            int betweenOperandScopeDepth = -1;
             savedScopeStackBottom = scopeStack.getBottom();
             scopeStack.setBottom(scopeStack.sizeRaw());
             boolean parsedDeclaration = false;
@@ -1237,6 +1239,10 @@ public class ExpressionParser {
             int frameListPosition = -1;
             OUT:
             while ((tok = SqlUtil.fetchNext(lexer)) != null) {
+                if (scopeStack.size() < betweenOperandScopeDepth) {
+                    // the previous token closed the scope of the last BETWEEN
+                    betweenOperandScopeDepth = -1;
+                }
                 thisChar = tok.charAt(0);
                 prevBranch = thisBranch;
                 boolean processDefaultBranch = false;
@@ -1601,7 +1607,7 @@ public class ExpressionParser {
 
                         if (prevBranch != BRANCH_LITERAL && SqlKeywords.isDeclareKeyword(tok)) {
                             thisBranch = BRANCH_LAMBDA;
-                            if (betweenCount > 0) {
+                            if (scopeStack.size() == betweenOperandScopeDepth) {
                                 throw SqlException.$(lastPos, "constant expected");
                             }
                             argStackDepth = processLambdaQuery(lexer, listener, argStackDepth, sqlParserCallback, decls);
@@ -1788,6 +1794,7 @@ public class ExpressionParser {
                             }
                             betweenCount++;
                             betweenStartScopeDepth = scopeStack.size();
+                            betweenOperandScopeDepth = betweenStartScopeDepth;
                         }
                         processDefaultBranch = true;
                         break;
@@ -1812,10 +1819,12 @@ public class ExpressionParser {
                             // A scalar subquery is a valid BETWEEN bound, e.g.
                             // `ts BETWEEN (select ...) AND (select ...)`. It is always parenthesised,
                             // so it lives at a deeper scope than the BETWEEN itself; only a bare
-                            // SELECT directly in the operand position (same scope) is rejected. The
-                            // AND separator is matched at betweenStartScopeDepth (see the 'a'/'A'
-                            // branch), so a subquery's own AND at a deeper scope is not miscounted.
-                            if (betweenCount > 0 && scopeStack.size() == betweenStartScopeDepth) {
+                            // SELECT directly in the operand position (same scope) is rejected. Once
+                            // that scope closes, a subquery in a later scope of the same depth is no
+                            // operand of the BETWEEN. The AND separator is matched at
+                            // betweenStartScopeDepth (see the 'a'/'A' branch), so a subquery's own AND
+                            // at a deeper scope is not miscounted.
+                            if (scopeStack.size() == betweenOperandScopeDepth) {
                                 throw SqlException.$(lastPos, "constant expected");
                             }
                             argStackDepth = processLambdaQuery(lexer, listener, argStackDepth, sqlParserCallback, decls);

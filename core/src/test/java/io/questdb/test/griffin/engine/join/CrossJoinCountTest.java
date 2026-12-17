@@ -34,10 +34,12 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TableFunctionTestUtils;
@@ -55,6 +57,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public class CrossJoinCountTest extends AbstractCairoTest {
     // t0 holds 10_000 rows over 7 daily partitions, and c = 1 on the 100 rows x = 1, 101, 201, ...
     private static final long T0_ROWS = 10_000;
+    // the 100 rows of t0 with c = 1, through a filter that is not stable within the execution
+    private static final String UNSTABLE_T0 = "(SELECT * FROM t0 WHERE counted(c) = 1 AND rnd_double() >= 0)";
     private static final AtomicLong evaluationCount = new AtomicLong();
 
     @Test
@@ -375,10 +379,15 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             assertEvaluations(query, 100 + 9, T0_ROWS);
             assertQuery("SELECT count(*), count(s.ts) FROM t1 LEFT JOIN (SELECT * FROM t0 WHERE c = 1) s ON t1.k < s.c")
                     .noLeakCheck().noRandomAccess().expectSize().returns("count\tcount1\n109\t100\n");
-            // a memo of the match filter reads the slave rows back by row id, so the slave stays uncached
-            final String memoized = "SELECT t2.k, s.ts FROM t2 JOIN t1 ON t2.k = t1.k LEFT JOIN (SELECT * FROM t0 WHERE counted(c) = 1) s ON t1.k % 2 < s.c";
-            assertQuery(memoized).noLeakCheck().assertsPlanContaining("memoKeys");
-            assertQuery(memoized).noLeakCheck().assertsPlanNotContaining("Materialize");
+            // a master that repeats the values of t1.k keeps no memo over a filtered slave either: the copy gives the
+            // memo no row ids, so the step caches the slave and filters t0 once
+            final String repeating = "SELECT t2.k, s.ts FROM t2 JOIN t1 ON t2.k = t1.k LEFT JOIN (SELECT * FROM t0 WHERE counted(c) = 1) s ON t1.k % 2 < s.c";
+            assertQuery(repeating).noLeakCheck().assertsPlanContaining("Nested Loop Left Join", "Materialize");
+            assertQuery(repeating).noLeakCheck().assertsPlanNotContaining("memoKeys");
+            // the 5 even k of t1 join the 100 rows of t0 with c = 1, and the 5 odd ones join none
+            assertEvaluations(repeating, 5 * 100 + 5, T0_ROWS);
+            assertQuery("SELECT count(*), count(ts) FROM (" + repeating.replace("counted(c)", "c") + ")")
+                    .noLeakCheck().noRandomAccess().expectSize().returns("count\tcount1\n505\t500\n");
         });
     }
 
@@ -411,6 +420,157 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             // t3 holds the 16 rows of s1 above 50, x = 52, 55, ..., 97, which each of the 10 rows of t1 joins
             assertQuery("SELECT count(*), sum(v) FROM (" + withResidual + ")").noLeakCheck().noRandomAccess().expectSize()
                     .returns("count\tsum\n160\t11920\n");
+        });
+    }
+
+    @Test
+    public void testLastRowsOfJoinOverSampleBySlaveReadOnce() throws Exception {
+        assertWithCounted(() -> {
+            execute("CREATE TABLE trades AS (SELECT timestamp_sequence('2024-01-01', 300_000_000) ts,"
+                    + " (CASE WHEN x % 10 = 5 THEN 'RARE' ELSE 'A' END)::SYMBOL sym, x px"
+                    + " FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes AS (SELECT timestamp_sequence('2024-01-01', 300_000_000) ts,"
+                    + " (CASE WHEN x % 3 = 0 THEN 'RARE' WHEN x % 3 = 1 THEN 'A' ELSE 'B' END)::SYMBOL sym, x::DOUBLE bid"
+                    + " FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            try {
+                // the LIMIT counts the rows of the filtered join and reads them again from a copy of them, as the legacy
+                // planner does: the master filter evaluates counted() once for each of the 1_000 trades
+                final String join = "SELECT t.ts, t.px, q.b FROM trades t ASOF JOIN (SELECT ts, sym, avg(bid) b FROM quotes SAMPLE BY 15m) q"
+                        + " ON (sym) WHERE counted(t.px) > 0 AND q.b > 0";
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        compiler.setFullFatJoins(isFullFat);
+                        try (RecordCursorFactory factory = compiler.compile(join + " LIMIT -10", sqlExecutionContext).getRecordCursorFactory()) {
+                            final String plan = planText(factory);
+                            Assert.assertTrue(plan, plan.startsWith("Limit value: -10\n    Materialize\n"));
+                            final long rowCount = count(join);
+                            for (int run = 0; run < 2; run++) {
+                                evaluationCount.set(0);
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    println(factory, cursor);
+                                }
+                                Assert.assertEquals(1_000, evaluationCount.get());
+                                assertRowsOracle(join, "LIMIT " + (rowCount - 10) + ", " + rowCount);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setParallelFilterEnabled(true);
+            }
+        });
+    }
+
+    @Test
+    public void testLastRowsOfJoinWithBindBounds() throws Exception {
+        assertWithCounted(() -> {
+            // a serial filter that is not stable within the execution has no last rows to read first
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            try {
+                final String join = "SELECT f.ts, t2.k FROM " + UNSTABLE_T0 + " f JOIN t2 ON f.c = t2.k";
+                // the LIMIT counts the rows, reading the 10_000 rows of t0, and then reads t0 again up to the last joined
+                // row, x = 9_901, as the legacy planner does
+                final long countedRead = T0_ROWS + 9_901;
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        compiler.setFullFatJoins(isFullFat);
+                        bindVariableService.clear();
+                        bindVariableService.setLong(0, -3);
+                        try (RecordCursorFactory factory = compiler.compile(join + " LIMIT $1", sqlExecutionContext).getRecordCursorFactory()) {
+                            assertBoundRows(factory, join, -3, "LIMIT 97, 100", countedRead);
+                            assertBoundRows(factory, join, -5, "LIMIT 95, 100", countedRead);
+                            // the first rows stop the serial filter at the master row of the second one, x = 101
+                            assertBoundRows(factory, join, 2, "LIMIT 0, 2", 101);
+                            assertBoundRows(factory, join, -150, "LIMIT 0, 100", countedRead);
+                            // a NULL LIMIT keeps every row, which it counts and reads again as well
+                            assertBoundRows(factory, join, Numbers.LONG_NULL, "", countedRead);
+                            assertBoundRows(factory, join, -3, "LIMIT 97, 100", countedRead);
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setParallelFilterEnabled(true);
+            }
+        });
+    }
+
+    @Test
+    public void testLastRowsOverFullFatHashJoinSlaveReadAsLightOne() throws Exception {
+        assertWithCounted(() -> {
+            // the master has no size, so the join leaves the size of its slave, which a full-fat hash join counts
+            // over its master, unasked, as the light hash join, which has no size, does
+            final String query = "SELECT * FROM (SELECT * FROM t1 WHERE k >= 0) m CROSS JOIN (SELECT f.ts, t2.k FROM (SELECT * FROM t0 WHERE counted(c) = 1) f JOIN t2 ON f.c = t2.k) s LIMIT -3";
+            final long[] evaluations = new long[2];
+            for (int i = 0; i < 2; i++) {
+                final boolean isFullFat = i == 1;
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    compiler.setFullFatJoins(isFullFat);
+                    try (RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()) {
+                        final String plan = planText(factory);
+                        Assert.assertEquals(plan, !isFullFat, plan.contains("Hash Join Light"));
+                        for (int run = 0; run < 2; run++) {
+                            evaluationCount.set(0);
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                println(factory, cursor);
+                            }
+                            // t1 holds k = 0..9, and the last rows of t0 with c = 1 stand at minutes 9_700, 9_800 and 9_900
+                            TestUtils.assertEquals("""
+                                    k\tts\tk1
+                                    9\t2024-01-07T17:40:00.000000Z\t1
+                                    9\t2024-01-07T19:20:00.000000Z\t1
+                                    9\t2024-01-07T21:00:00.000000Z\t1
+                                    """, sink);
+                            if (run == 0) {
+                                evaluations[i] = evaluationCount.get();
+                            } else {
+                                Assert.assertEquals(query, evaluations[i], evaluationCount.get());
+                            }
+                        }
+                    }
+                }
+            }
+            Assert.assertEquals(query, evaluations[0], evaluations[1]);
+        });
+    }
+
+    @Test
+    public void testOneRowMasterReadsSlaveUncached() throws Exception {
+        assertWithCounted(() -> {
+            final String slave = "(SELECT c, ts, ts::VARCHAR v FROM t0 WHERE counted(c) = 1) s";
+            // masters of at most one row: the join reads the slave once per pass, so the plan copies none of it
+            for (String master : new String[]{
+                    "(SELECT min(k) k FROM t1)",
+                    "(SELECT k FROM t1 LIMIT 1)",
+                    "(SELECT k FROM t1 WHERE k >= 0 ORDER BY k LIMIT 1)",
+                    "(SELECT k FROM t1 WHERE k >= 0 ORDER BY k LIMIT -1)"
+            }) {
+                final boolean isLast = master.contains("LIMIT -1");
+                final String cross = "SELECT * FROM " + master + " m CROSS JOIN " + slave;
+                final String left = "SELECT * FROM " + master + " m LEFT JOIN " + slave + " ON m.k < s.c";
+                assertQuery(cross).noLeakCheck().assertsPlanContaining("Cross Join");
+                assertQuery(cross).noLeakCheck().assertsPlanNotContaining("Materialize");
+                assertQuery(left).noLeakCheck().assertsPlanContaining("Nested Loop Left Join");
+                assertQuery(left).noLeakCheck().assertsPlanNotContaining("Materialize");
+                // the join reads the 100 slave rows once, filtering t0 once
+                assertEvaluations(cross, 100, T0_ROWS);
+                assertEvaluations(left, isLast ? 1 : 100, T0_ROWS);
+            }
+            // the LEFT JOIN of the master of k = 9 keeps its row with no slave row
+            assertQuery("SELECT * FROM (SELECT k FROM t1 WHERE k >= 0 ORDER BY k LIMIT -1) m LEFT JOIN " + slave + " ON m.k < s.c")
+                    .noLeakCheck().noRandomAccess().returns("k\tc\tts\tv\n9\tnull\t\t\n");
+            for (String master : new String[]{"(SELECT min(k) k FROM t1)", "(SELECT k FROM t1 LIMIT 1)"}) {
+                for (String join : new String[]{" m CROSS JOIN " + slave, " m LEFT JOIN " + slave + " ON m.k < s.c"}) {
+                    assertQuery("SELECT count(*), sum(k), sum(c), min(ts), max(ts), sum(length(v)) FROM (SELECT * FROM " + master + join + ")")
+                            .noLeakCheck().noRandomAccess().expectSize().returns(
+                                    "count\tsum\tsum1\tmin\tmax\tsum2\n100\t0\t100\t2024-01-01T00:00:00.000000Z\t2024-01-07T21:00:00.000000Z\t2700\n"
+                            );
+                }
+            }
+            // a master of two rows reads the slave again, so the plan copies it
+            assertQuery("SELECT * FROM (SELECT k FROM t1 LIMIT 2) m CROSS JOIN " + slave).noLeakCheck().assertsPlanContaining("Materialize");
+            assertQuery("SELECT * FROM (SELECT k FROM t1 LIMIT 2) m LEFT JOIN " + slave + " ON m.k < s.c").noLeakCheck().assertsPlanContaining("Materialize");
+            assertEvaluations("SELECT * FROM (SELECT k FROM t1 LIMIT 2) m CROSS JOIN " + slave, 200, T0_ROWS);
         });
     }
 
@@ -547,6 +707,31 @@ public class CrossJoinCountTest extends AbstractCairoTest {
         } finally {
             sqlExecutionContext.setParallelFilterEnabled(true);
         }
+    }
+
+    // Reads the bound query with the LIMIT bound, and checks its rows against the join with the positive bounds that
+    // select them, and its evaluations of counted().
+    private static void assertBoundRows(RecordCursorFactory factory, String join, long limit, String referenceLimit, long expectedEvaluations) throws Exception {
+        bindVariableService.setLong(0, limit);
+        evaluationCount.set(0);
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            println(factory, cursor);
+        }
+        Assert.assertEquals("LIMIT " + limit, expectedEvaluations, evaluationCount.get());
+        assertRowsOracle(join, referenceLimit);
+    }
+
+    // The rows the read of a join left in the sink are those the join without counted() returns under the LIMIT.
+    private static void assertRowsOracle(String join, String limit) throws Exception {
+        final String rows = sink.toString();
+        printSql(join.replace("counted(m.k)", "m.k").replace("counted(c)", "c") + " " + limit);
+        TestUtils.assertEquals(sink, rows);
+    }
+
+    private static long count(String join) throws Exception {
+        printSql("SELECT count(*) FROM (" + join + ")");
+        final String text = sink.toString();
+        return Long.parseLong(text.substring(text.indexOf('\n') + 1).trim());
     }
 
     // Drains the query twice and checks, for each run, the rows it returns and the evaluations of counted() it makes.

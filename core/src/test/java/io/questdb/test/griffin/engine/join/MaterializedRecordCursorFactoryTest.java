@@ -1653,6 +1653,33 @@ public class MaterializedRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSharedCopyReportsSizeCheapAsPrimary() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (SELECT x::INT k FROM long_sequence(3))");
+            execute("CREATE TABLE b AS (SELECT x::INT k FROM long_sequence(3))");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiler.setFullFatJoins(true);
+                final RecordCursorFactory join = compiler.compile("SELECT a.k, b.k k1 FROM a JOIN b ON a.k = b.k", sqlExecutionContext).getRecordCursorFactory();
+                try (RecordCursorFactory factory = strictCopy(join, true)) {
+                    TestUtils.assertContains(planText(factory), "Hash Join");
+                    try (
+                            RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                            RecordCursor shared = factory.getSharedCursor(sqlExecutionContext, 1)
+                    ) {
+                        // the hash join counts its matches over its master until it holds the count
+                        Assert.assertFalse(cursor.isSizeCheap());
+                        Assert.assertFalse(shared.isSizeCheap());
+                        Assert.assertEquals(3, shared.size());
+                        Assert.assertTrue(cursor.isSizeCheap());
+                        Assert.assertTrue(shared.isSizeCheap());
+                        Assert.assertEquals(3, cursor.size());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSharedCopyCalculateSize() throws Exception {
         assertMemoryLeak(() -> {
             final CountingFactory base = new CountingFactory(select("SELECT x FROM long_sequence(5)"));

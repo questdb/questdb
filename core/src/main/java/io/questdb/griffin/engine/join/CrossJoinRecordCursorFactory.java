@@ -216,7 +216,8 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
 
         @Override
         public long remainingMasterRowCount() {
-            final long slaveRowCount = isSlaveSizeCalculated ? slaveSize : slaveCursor.size();
+            // A slave whose size costs a pass over its rows, as a hash join's does, leaves the count to the rows.
+            final long slaveRowCount = isSlaveSizeCalculated ? slaveSize : slaveCursor.isSizeCheap() ? slaveCursor.size() : -1;
             final long masterRowsLeft = masterCursor.remainingMasterRowCount();
             if (isMasterHasNextPending
                     || !masterHasNext
@@ -244,9 +245,13 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
 
         @Override
         public long size() {
-            long sizeA = masterCursor.size();
-            long sizeB = slaveCursor.size();
-            if (sizeA < 0 || sizeB < 0) {
+            // The slave's size may cost a pass over its rows, so a master without a size leaves it unasked.
+            final long sizeA = masterCursor.size();
+            if (sizeA < 0) {
+                return -1;
+            }
+            final long sizeB = slaveCursor.size();
+            if (sizeB < 0) {
                 return -1;
             }
             return multiplySaturating(sizeA, sizeB);

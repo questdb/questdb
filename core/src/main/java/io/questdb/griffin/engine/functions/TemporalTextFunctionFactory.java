@@ -40,7 +40,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TemporalReading;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
-import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.NullValue;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
@@ -135,15 +134,14 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
     }
 
     /**
-     * NULL text reads as NULL, and text that spells no instant fails, where the conversion is built for constant text,
-     * unless the conversion is a policy variant, which reads it as NULL.
+     * NULL text reads as NULL, and text of a row that spells no instant fails the conversion, see {@link #isFallible}.
      */
     @Override
     public int getNullArgumentValue(@Transient ObjList<BoundExpression> args, @Transient IntList argValues) {
         if (argValues.getQuick(0) == NullValue.NULL) {
             return NullValue.NULL;
         }
-        return isLenient || args.getQuick(0) instanceof ConstantExpression ? NullValue.UNKNOWN : NullValue.MAY_FAIL;
+        return isFallible(args) ? NullValue.MAY_FAIL : NullValue.UNKNOWN;
     }
 
     @Override
@@ -159,6 +157,17 @@ public final class TemporalTextFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return signature;
+    }
+
+    /**
+     * Text that varies by row may spell no instant, which fails the conversion, unless it is a policy variant, see
+     * {@link #getNullArgumentValue}. The conversion reads constant and runtime-constant text when the cursor opens, see
+     * {@link FunctionFactory#isFallible}. The conversion receives the text as the type it has, so only the factory knows
+     * that it parses it.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return !isLenient && !args.getQuick(0).isConstantOrRuntimeConstant();
     }
 
     @Override

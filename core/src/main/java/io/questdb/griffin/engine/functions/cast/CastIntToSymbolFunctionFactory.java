@@ -53,6 +53,10 @@ public class CastIntToSymbolFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function arg = args.getQuick(0);
         if (arg.isConstant()) {
+            if (arg.getInt(null) == Numbers.INT_NULL) {
+                Misc.freeObjList(args);
+                return SymbolConstant.NULL;
+            }
             final StringSink sink = Misc.getThreadLocalSink();
             sink.put(arg.getInt(null));
             final Function result = SymbolConstant.newInstance(sink);

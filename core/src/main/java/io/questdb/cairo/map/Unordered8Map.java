@@ -255,6 +255,11 @@ public class Unordered8Map implements Map, Reopenable {
         return cursor.init(memStart, memLimit, 0, size);
     }
 
+    // The slots, with one more for the zero key, see MapMemory.
+    long allocatedBytes() {
+        return memStart != 0 ? memLimit - memStart + entrySize : 0;
+    }
+
     @Override
     public int getKeyCapacity() {
         return keyCapacity;

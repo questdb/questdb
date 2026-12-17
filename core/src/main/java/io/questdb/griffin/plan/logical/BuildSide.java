@@ -45,14 +45,13 @@ public enum BuildSide {
     SLAVE,
     /**
      * The input that holds fewer rows. Where both cursors report their sizes when the light hash join opens, the input
-     * whose cursor reports fewer, and the slave when both report as many. Where one cursor cannot tell, such as that
-     * of a filter, the join hashes that input until it holds more rows than the other cursor reported, and then hashes
-     * the other input instead and probes it with the rows it read, by their row ids, before it reads on. A consumer
-     * that may stop early reads less of the master when the join streams it, so under such a consumer the join hashes
-     * the slave when the master cannot tell. A LIMIT whose bounds only execution knows may keep the first rows at one
-     * execution and the last ones at the next, so operator planning fixes the master of the steps it reads instead, and
-     * every bound slices the rows of one order. Where neither can tell, the slave. Operator planning records it only
-     * over a master that supports random access.
+     * whose cursor reports fewer, and the slave when both report as many. Where the master cannot tell its size, such
+     * as that of a filter, or neither can, the slave. Where only the slave cannot tell, the join hashes the slave until
+     * it holds more than 8 times the rows the master reported, and then hashes the master instead and probes it with
+     * the rows of the slave it read, by their row ids, before it reads on. Without row count estimates of filtered
+     * inputs, which would let operator planning choose before execution, a master that cannot tell its size and a
+     * slave up to 8 times the master keep the slave hashed. Operator planning records it only over a master that
+     * supports random access.
      */
     SMALLER;
 

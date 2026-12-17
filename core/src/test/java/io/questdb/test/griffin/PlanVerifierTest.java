@@ -2819,10 +2819,10 @@ public class PlanVerifierTest extends AbstractCairoTest {
                     ).getRecordCursorFactory()
             ) {
                 final LogicalPlan plan = compiler.getPlanForTesting();
-                final LogicalPlan buckets = find(plan, JoinPlan.class).getOrderedInputs().getQuick(0).getInput();
-                Assert.assertEquals(RowCopy.REPLAY, buckets.getOutputCopy());
+                final JoinPlan join = find(plan, JoinPlan.class);
+                Assert.assertEquals(RowCopy.REPLAY, join.getOutputCopy());
                 verifier.verify(plan, PlanStage.PHYSICAL, PASS);
-                buckets.setOutputCopy(null);
+                join.setOutputCopy(null);
                 assertFails(plan, PlanVerifier.INPUT_RECOMPUTED, "LimitPlan");
                 final FunctionSourcePlan source = find(plan, FunctionSourcePlan.class);
                 source.setEmpty(false);

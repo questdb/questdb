@@ -31,6 +31,7 @@ import io.questdb.std.FiberLocal;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Transient;
 
 import java.math.RoundingMode;
 
@@ -49,11 +50,20 @@ public final class ResultTypes {
      * scratch list of the fiber that the next call on the fiber overwrites.
      */
     public static IntList argTypes(ObjList<Function> args) {
-        final IntList argTypes = tlArgTypes.get();
-        argTypes.clear();
+        final IntList argTypes = scratchArgTypes();
         for (int i = 0, n = args.size(); i < n; i++) {
             argTypes.add(args.getQuick(i).getType());
         }
+        return argTypes;
+    }
+
+    /**
+     * The empty scratch list of the fiber that {@link #argTypes} fills, for a caller to collect argument types in; the
+     * next call on the fiber overwrites it.
+     */
+    public static IntList scratchArgTypes() {
+        final IntList argTypes = tlArgTypes.get();
+        argTypes.clear();
         return argTypes;
     }
 
@@ -170,6 +180,31 @@ public final class ResultTypes {
     public static boolean isNumericExtremeArgument(int type) {
         final short tag = ColumnType.tagOf(type);
         return tag == ColumnType.NULL || (ColumnType.isDecimal(type) && tag != ColumnType.DECIMAL) || extremeRank(tag) > 0;
+    }
+
+    /**
+     * Whether {@code greatest()} or {@code least()} over the arguments may fail on a value of one: the decimal they
+     * produce, see {@link #numericExtreme}, has at most {@link Decimals#MAX_PRECISION} digits, so when the most integer
+     * digits of an argument and the largest scale of an argument need more, the decimal holds fewer integer digits than
+     * an argument, and rescaling a large value of that argument to its scale overflows. The integer digits start at 0,
+     * not at the 1 digit {@link #numericExtreme} starts its precision with, which only keeps the decimal at one digit or
+     * more: an argument without integer digits holds no value whose rescale overflows. A NULL argument has no digits.
+     */
+    public static boolean isNumericExtremeFallible(@Transient IntList argTypes) {
+        boolean hasDecimal = false;
+        int widestRank = -1;
+        int integerDigits = 0;
+        int scale = 0;
+        for (int i = 0, n = argTypes.size(); i < n; i++) {
+            final int type = argTypes.getQuick(i);
+            hasDecimal |= ColumnType.isDecimal(type);
+            widestRank = Math.max(widestRank, extremeRank(type));
+            final int precisionScale = DecimalUtil.getTypePrecisionScale(type);
+            final int argScale = Numbers.decodeHighShort(precisionScale);
+            integerDigits = Math.max(integerDigits, Numbers.decodeLowShort(precisionScale) - argScale);
+            scale = Math.max(scale, argScale);
+        }
+        return hasDecimal && widestRank < extremeRank(ColumnType.FLOAT) && integerDigits + scale > Decimals.MAX_PRECISION;
     }
 
     /**

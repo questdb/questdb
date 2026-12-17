@@ -30,11 +30,13 @@ import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
 import io.questdb.griffin.engine.join.HashJoinLightRecordCursorFactory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -394,7 +396,7 @@ public class HashJoinTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createBuildSideTables();
             // the filter may leave fewer rows of a than o holds, so execution picks the input to hash: it hashes the
-            // filtered a until a holds more rows than the 3 of o, and then hashes o and reads a in its order
+            // filtered a, which keeps 8 rows, no more than 8 times the 3 rows of o, and reads o in its order
             assertQuery("SELECT o.id, a.id FROM o JOIN a ON a.x = o.x WHERE a.v != 7")
                     .noRandomAccess()
                     .withPlan("""
@@ -413,14 +415,14 @@ public class HashJoinTest extends AbstractCairoTest {
                             """)
                     .returns("""
                             id\tid1
-                            2\t1
-                            3\t2
+                            1\t9
+                            1\t6
                             1\t3
                             2\t4
-                            3\t5
-                            1\t6
+                            2\t1
                             3\t8
-                            1\t9
+                            3\t5
+                            3\t2
                             """);
             // the filtered o holds no more rows than its table, which holds fewer rows than a, so the join hashes it
             assertQuery("SELECT o.id, a.id FROM o JOIN a ON a.x = o.x WHERE o.id != 2")
@@ -1445,8 +1447,7 @@ public class HashJoinTest extends AbstractCairoTest {
                 execute("ALTER TABLE pl DROP PARTITION WHERE ts < '2024-01-11'");
                 assertCursor("id\tid1\n", factory);
                 Assert.assertTrue(join.isMasterHashed());
-                // the filtered ps may hold more rows than the 2 of pl, and its cursor cannot tell, but it keeps 2 rows,
-                // no more than pl, so the join keeps hashing ps
+                // the filtered ps may hold more rows than the 2 of pl, and its cursor cannot tell, so the join hashes pl
                 execute("TRUNCATE TABLE pl");
                 execute("INSERT INTO pl VALUES (1, '2024-01-01'), (3, '2024-01-03')");
                 assertCursor("""
@@ -1454,7 +1455,7 @@ public class HashJoinTest extends AbstractCairoTest {
                         1\t1
                         3\t3
                         """, factory);
-                Assert.assertTrue(join.isMasterHashed());
+                Assert.assertFalse(join.isMasterHashed());
                 // the 2 rows the filtered ps keeps outnumber the single row of pl, so the join hashes pl
                 execute("TRUNCATE TABLE pl");
                 execute("INSERT INTO pl VALUES (3, '2024-01-03')");
@@ -1614,6 +1615,85 @@ public class HashJoinTest extends AbstractCairoTest {
                         expected.put("2024-01-").put(i < 10 ? "0" : "").put(i).put("T00:00:00.000000Z\t").put(i).put("\tt").put(i).put('\t').put(i).put('\n');
                     }
                     assertCursorRows(expected, factory);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFullFatJoinReadsMasterOnceUnderSortAndLimit() throws Exception {
+        node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT k, timestamp_sequence('2024-01-01', 3_600_000_000) ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT (x % 5)::INT k, x::INT v FROM long_sequence(20))");
+            final String join = "SELECT m.k, s.v FROM (SELECT k FROM m WHERE test_timestamp_counter(ts) IS NOT NULL) m JOIN s ON s.k = m.k";
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiler.setFullFatJoins(true);
+                // s.k = x % 5 matches m.k = 1..4 four times each, with v = k, k + 5, k + 10 and k + 15
+                assertMasterReads(compiler, join + " ORDER BY s.v DESC", """
+                        19\t4
+                        18\t3
+                        17\t2
+                        16\t1
+                        14\t4
+                        13\t3
+                        12\t2
+                        11\t1
+                        9\t4
+                        8\t3
+                        7\t2
+                        6\t1
+                        4\t4
+                        3\t3
+                        2\t2
+                        1\t1
+                        """, 10);
+                assertMasterReads(compiler, join + " LIMIT 3", """
+                        1\t1
+                        6\t1
+                        11\t1
+                        """, 10);
+                try (RecordCursorFactory factory = compiler.compile(join, sqlExecutionContext).getRecordCursorFactory()) {
+                    TestUtils.assertContains(planText(factory), "Hash Join");
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        // the size of the join costs a pass over its master until the join has counted its rows
+                        Assert.assertFalse(cursor.isSizeCheap());
+                        Assert.assertEquals(-1, cursor.sizeEstimate());
+                        Assert.assertEquals(-1, cursor.sizeUpperBound());
+                        Assert.assertEquals(0, TestTimestampCounterFactory.COUNTER.get());
+                        Assert.assertEquals(16, cursor.size());
+                        Assert.assertEquals(10, TestTimestampCounterFactory.COUNTER.get());
+                        Assert.assertTrue(cursor.isSizeCheap());
+                        Assert.assertEquals(16, cursor.sizeEstimate());
+                        Assert.assertEquals(16, cursor.sizeUpperBound());
+                        Assert.assertEquals(10, TestTimestampCounterFactory.COUNTER.get());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFullFatJoinOfEmptySlaveSizesWithoutReadingMaster() throws Exception {
+        node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT k, timestamp_sequence('2024-01-01', 3_600_000_000) ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s (k INT, v INT)");
+            final String join = "SELECT m.k, s.v FROM (SELECT k FROM m WHERE test_timestamp_counter(ts) IS NOT NULL) m JOIN s ON s.k = m.k";
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiler.setFullFatJoins(true);
+                try (RecordCursorFactory factory = compiler.compile(join, sqlExecutionContext).getRecordCursorFactory()) {
+                    TestUtils.assertContains(planText(factory), "Hash Join");
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        // the join builds an empty map of the slave, so it has no rows, and its size reads no row
+                        // of the master
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertTrue(cursor.isSizeCheap());
+                        Assert.assertEquals(0, cursor.size());
+                        Assert.assertEquals(0, TestTimestampCounterFactory.COUNTER.get());
+                    }
                 }
             }
         });
@@ -2887,5 +2967,23 @@ public class HashJoinTest extends AbstractCairoTest {
                     ('c', 8, 'dates', '2024-01-01T00:00:08.000000Z'),
                     ('c', 9, NULL, '2024-01-01T00:00:09.000000Z')
                 """);
+    }
+
+    private static void assertMasterReads(SqlCompiler compiler, String sql, String expected, long expectedReads) throws Exception {
+        try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+            TestUtils.assertContains(planText(factory), "Hash Join");
+            for (int run = 0; run < 2; run++) {
+                TestTimestampCounterFactory.COUNTER.set(0);
+                final StringSink rows = new StringSink();
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final Record record = cursor.getRecord();
+                    while (cursor.hasNext()) {
+                        rows.put(record.getInt(1)).put('\t').put(record.getInt(0)).put('\n');
+                    }
+                }
+                TestUtils.assertEquals(expected, rows);
+                Assert.assertEquals(sql, expectedReads, TestTimestampCounterFactory.COUNTER.get());
+            }
+        }
     }
 }

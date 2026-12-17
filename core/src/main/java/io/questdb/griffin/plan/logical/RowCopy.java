@@ -51,7 +51,8 @@ public enum RowCopy {
     /**
      * Replays the rows of a slave a nested loop reads again for each master row, whose rewind would compute them
      * again, see {@link PlanToFactoryRules#isRewindRecomputingRows}; past the join budget the copy releases the rows and
-     * reads the slave again.
+     * reads the slave again. The first step of a join over a master of at most one row, such as a LIMIT 1 or an
+     * aggregate without keys, reads its slave once per pass and takes no copy.
      */
     JOIN_CACHE(false, true, false, false),
     /**

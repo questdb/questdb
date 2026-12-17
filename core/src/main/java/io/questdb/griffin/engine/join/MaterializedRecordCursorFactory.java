@@ -329,7 +329,8 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         // The cursor reads the base and holds no copy.
         private static final int STATE_STREAMING = 2;
         // Held while the owner copies a row or a thread frees the copy. A monitor, since C2 may keep a stale
-        // Thread.currentThread() once the owner's fiber moves to another carrier. Nothing may yield while holding it.
+        // Thread.currentThread() once the owner's fiber moves to another carrier. Nothing may yield or read the base
+        // while holding it, see MemoryTracker.Reclaimer.
         private final Object copyLock = new Object();
         private final DelegatingRecord record = new DelegatingRecord();
         private final RecordArray rows;
@@ -824,6 +825,11 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
                 return true;
             }
             return false;
+        }
+
+        @Override
+        public boolean isSizeCheap() {
+            return primary.isSizeCheap();
         }
 
         @Override

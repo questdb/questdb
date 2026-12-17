@@ -4236,6 +4236,40 @@ public class JoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCrossJoinRemainingMasterRowCountReadsSlaveSizeCountedBySkip() throws Exception {
+        assertMemoryLeak(() -> {
+            final GenericRecordMetadata joinMeta = new GenericRecordMetadata();
+            joinMeta.add(new TableColumnMetadata("a", ColumnType.LONG));
+            joinMeta.add(new TableColumnMetadata("b", ColumnType.LONG));
+            // the slave of 3 rows has no cheap size, so the join counts no rows left until skipRows() counts the slave
+            try (CrossJoinRecordCursorFactory factory = new CrossJoinRecordCursorFactory(
+                    joinMeta,
+                    new StubCountCursorFactory(1, 0, 1),
+                    new StubCountCursorFactory(3, 0, 3, false),
+                    1
+            ); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final Record record = cursor.getRecord();
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(1, record.getLong(1));
+                Assert.assertEquals(-1, cursor.remainingMasterRowCount());
+
+                cursor.toTop();
+                final RecordCursor.Counter counter = new RecordCursor.Counter();
+                counter.add(1);
+                cursor.skipRows(counter, Long.MAX_VALUE);
+                Assert.assertEquals(0, counter.get());
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(2, record.getLong(1));
+                Assert.assertEquals(1, cursor.remainingMasterRowCount());
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(3, record.getLong(1));
+                Assert.assertEquals(0, cursor.remainingMasterRowCount());
+                Assert.assertFalse(cursor.hasNext());
+            }
+        });
+    }
+
+    @Test
     public void testCrossJoinSkipRowsIsReentrant() throws Exception {
         // Regression test: CrossJoinRecordCursor.skipRows() used to be correct only when called from a
         // master-row boundary. A second skipRows() call (e.g. the one a wrapping LIMIT cursor issues from
@@ -30732,8 +30766,12 @@ public class JoinTest extends AbstractCairoTest {
         private final StubCountCursor cursor;
 
         private StubCountCursorFactory(long reportedSize, long remainingMasterRows, int actualRows) {
+            this(reportedSize, remainingMasterRows, actualRows, true);
+        }
+
+        private StubCountCursorFactory(long reportedSize, long remainingMasterRows, int actualRows, boolean isSizeCheap) {
             super(createSingleLongMetadata());
-            this.cursor = new StubCountCursor(reportedSize, remainingMasterRows, actualRows);
+            this.cursor = new StubCountCursor(reportedSize, remainingMasterRows, actualRows, isSizeCheap);
         }
 
         @Override
@@ -30767,14 +30805,16 @@ public class JoinTest extends AbstractCairoTest {
                 return row;
             }
         };
+        private final boolean isSizeCheap;
         private final long remainingMasterRows;
         private final long reportedSize;
         private int row;
 
-        private StubCountCursor(long reportedSize, long remainingMasterRows, int actualRows) {
+        private StubCountCursor(long reportedSize, long remainingMasterRows, int actualRows, boolean isSizeCheap) {
             this.reportedSize = reportedSize;
             this.remainingMasterRows = remainingMasterRows;
             this.actualRows = actualRows;
+            this.isSizeCheap = isSizeCheap;
         }
 
         @Override
@@ -30798,6 +30838,11 @@ public class JoinTest extends AbstractCairoTest {
                 return true;
             }
             return false;
+        }
+
+        @Override
+        public boolean isSizeCheap() {
+            return isSizeCheap;
         }
 
         @Override

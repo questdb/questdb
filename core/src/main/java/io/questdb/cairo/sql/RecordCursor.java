@@ -254,7 +254,10 @@ public interface RecordCursor extends RecordRandomAccess, Closeable, SymbolTable
      * without opening partitions or doing catalog I/O. Cursors whose {@link #size()} walks
      * per-partition state (such as tables with cold Delta partitions) return {@code false}
      * so callers like {@code LIMIT} that do not strictly need the total row count can avoid
-     * O(P) work.
+     * O(P) work. So do cursors whose {@link #size()} reads rows that reading the cursor reads
+     * again, such as a hash join that counts its matches over its master, until they hold the
+     * count. A cursor whose {@link #size()} builds the state that its first read builds anyway,
+     * such as DISTINCT, may return {@code true}: the work runs once either way.
      */
     default boolean isSizeCheap() {
         return true;

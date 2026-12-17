@@ -32,7 +32,6 @@ import io.questdb.std.MemoryTracker;
 import io.questdb.std.Mutable;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 import java.io.Closeable;
 
@@ -49,7 +48,8 @@ public class LongChain implements Closeable, Mutable, Reopenable {
     // Marks the end of a chain. Compressed offsets are unsigned, so callers test this for
     // equality: every offset from the 8GB mark upwards has its top bit set.
     private static final int CHAIN_END = -1;
-    private static final long CHAIN_VALUE_SIZE = 12;
+    // The bytes a value takes, see put().
+    static final long CHAIN_VALUE_SIZE = 12;
     // Upper bound enforced by the compressed-offset encoding (offsets are 4-byte-aligned and
     // stored as 32-bit ints), independent of any user-supplied byte cap.
     private static final long MAX_HEAP_SIZE_LIMIT = CompressedOffsets.MAX_ALIGNED4_HEAP_SIZE;
@@ -106,10 +106,8 @@ public class LongChain implements Closeable, Mutable, Reopenable {
 
     /**
      * Bytes currently backing the chain, or 0 while it is closed or has never been opened.
-     * Tests assert on this rather than on the engine-wide memory counter, which moves for
-     * reasons they do not control.
+     * The chain grows to twice this, or to its budget, once the values fill it.
      */
-    @TestOnly
     public long getHeapSize() {
         return heapSize;
     }

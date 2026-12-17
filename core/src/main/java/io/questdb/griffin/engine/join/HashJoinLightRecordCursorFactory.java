@@ -54,6 +54,9 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+    // A join that hashes the smaller input, see BuildSide.SMALLER, hashes a slave that cannot tell its size until it
+    // holds more than this many rows per row of a master that tells its size, and then hashes the master instead.
+    private static final long MAX_SLAVE_ROWS_PER_MASTER_ROW = 8;
     private final BuildSide buildSide;
     private final @Nullable BuildSideRule buildSideRule;
     private final @Nullable JoinKeyTable keyTable;
@@ -136,12 +139,18 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                 case SMALLER -> {
                     final long masterRows = masterCursor.sizeEstimate();
                     final long slaveRows = slaveCursor.sizeEstimate();
-                    // Where one cursor cannot tell its size, the join hashes that input while it holds no more
-                    // rows than the other cursor reports, unless a consumer that may stop early keeps the master
-                    // streamed, see BuildSide.SMALLER and expectLimitedIteration().
-                    if ((masterRows < 0) != (slaveRows < 0)) {
-                        buildRowLimit = Math.max(masterRows, slaveRows);
-                        yield masterRows < 0;
+                    // Both cursors tell their sizes: the join hashes the smaller input. Neither or only the slave
+                    // tells: the join hashes the slave. Only the master tells, L rows: the join hashes the slave until
+                    // it outgrows MAX_SLAVE_ROWS_PER_MASTER_ROW * L rows, then drops that hash and hashes the master
+                    // instead, see hashMasterInstead(); where the switch does not pay off, it adds no more than the
+                    // hash of the master, an eighth of the slave rows, to the hash of the slave. Without row count
+                    // estimates of filtered inputs this is the best tradeoff available: a master that cannot tell its
+                    // size stays streamed, as a trial on it would delay the first row by a scan nothing bounds, and a
+                    // slave up to 8 times the master stays hashed.
+                    if (masterRows > -1 && slaveRows < 0) {
+                        buildRowLimit = masterRows > Long.MAX_VALUE / MAX_SLAVE_ROWS_PER_MASTER_ROW
+                                ? Long.MAX_VALUE : masterRows * MAX_SLAVE_ROWS_PER_MASTER_ROW;
+                        yield false;
                     }
                     yield BuildSide.smaller(masterRows, slaveRows, BuildSide.SLAVE) == BuildSide.MASTER;
                 }
@@ -264,7 +273,7 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         private final JoinRecord record;
         private final LongChain slaveChain;
         // The most rows the cursor hashes of slaveCursor, which could not tell its size, before it hashes masterCursor
-        // instead, which reported that many; -1 once the input it hashes is final.
+        // instead, see MAX_SLAVE_ROWS_PER_MASTER_ROW; -1 once the input it hashes is final.
         private long buildRowLimit;
         private SqlExecutionCircuitBreaker circuitBreaker;
         private boolean isMapBuilt;
@@ -343,18 +352,12 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         }
 
         /**
-         * A consumer that may stop early reads less of the master when the cursor hashes the slave and streams the
-         * master, so the cursor counts no rows of a master that cannot tell its size, which it could read in full to
-         * count, and hashes the slave instead. It still counts the rows of a slave that cannot tell its size, which
-         * hashing the slave reads in full anyway; that slave may become the input it probes with, and an async filter
-         * sizes its frames for a limited read only before it reads its first row.
+         * The slave that the cursor hashes until it holds more than {@link #buildRowLimit} rows may become the input it
+         * probes with, and an async filter sizes its frames for a limited read only before it reads its first row, so
+         * the cursor passes the hint to that slave too.
          */
         @Override
         public void expectLimitedIteration() {
-            if (buildRowLimit > -1 && swapped) {
-                swapInputs();
-                setMasterRecord(masterCursor.getRecord());
-            }
             masterCursor.expectLimitedIteration();
             if (buildRowLimit > -1) {
                 slaveCursor.expectLimitedIteration();
@@ -561,18 +564,27 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
         }
 
         /**
-         * Drops the hash of the slave, which holds more rows than the master's cursor reported, and swaps the inputs, so
-         * that the cursor hashes the master and probes with the slave: first with the rows of the slave it hashed and
-         * the row past them, by their row ids, and then with the rows the slave reads on, so that it reads each input
-         * once. The chain keeps the row ids of those rows ahead of the chains of the master, which no key of the map
-         * reaches.
+         * Drops the hash of the slave, which holds more than {@link #buildRowLimit} rows, and swaps the inputs, so that
+         * the cursor hashes the master and probes with the slave: first with the rows of the slave it hashed and the
+         * row past them, by their row ids, and then with the rows the slave reads on, so that it reads each input once
+         * and emits the rows in the order a read after toTop() does. The chain keeps the row ids of those rows ahead of
+         * the chains of the master, which no key of the map reaches.
          */
         private void hashMasterInstead() {
+            assert !swapped : "switch of a cursor that hashes its master";
+            // a rebuild after a failure hashes the master whole
+            buildRowLimit = -1;
             joinKeyMap.clear();
             slaveChain.put(slaveCursor.getRecord().getRowId(), -1);
             trialRowCount = slaveChain.valueCount();
             trialRowIndex = 0;
-            swapInputs();
+            final RecordCursor probeCursor = slaveCursor;
+            probeCursor.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC);
+            slaveCursor = masterCursor;
+            slaveCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
+            masterCursor = probeCursor;
+            orient(masterCursor, slaveCursor, true);
+            isMasterHashed = true;
             setMasterRecord(masterCursor.getRecordB());
         }
 
@@ -679,21 +691,6 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                             slaveSymbolKeyColumnIndices, masterSymbolKeyColumnIndices);
                 }
             }
-        }
-
-        /**
-         * Hashes the input the cursor probes with and probes with the one it hashes, which ends the count of the rows
-         * of the input it hashed.
-         */
-        private void swapInputs() {
-            buildRowLimit = -1;
-            final RecordCursor probeCursor = slaveCursor;
-            probeCursor.setParquetDecodeHint(ParquetDecodeHint.MONOTONIC);
-            slaveCursor = masterCursor;
-            slaveCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
-            masterCursor = probeCursor;
-            orient(masterCursor, slaveCursor, !swapped);
-            isMasterHashed = swapped;
         }
 
         /**

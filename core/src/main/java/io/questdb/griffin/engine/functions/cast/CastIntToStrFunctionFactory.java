@@ -34,6 +34,7 @@ import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.std.*;
 import io.questdb.std.IntList;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 public class CastIntToStrFunctionFactory implements FunctionFactory {
     @Override
@@ -50,14 +51,21 @@ public class CastIntToStrFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Function intFunc = args.getQuick(0);
         if (intFunc.isConstant()) {
-            StringSink sink = Misc.getThreadLocalSink();
-            sink.put(intFunc.getInt(null));
-            final Function result = new StrConstant(Chars.toString(sink));
+            final Function result = StrConstant.fromValue(toStr(intFunc.getInt(null), Misc.getThreadLocalSink()));
             Misc.freeObjList(args);
             return result;
         }
         Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
+    }
+
+    public static @Nullable CharSequence toStr(int value, StringSink sink) {
+        if (value == Numbers.INT_NULL) {
+            return null;
+        }
+        sink.clear();
+        sink.put(value);
+        return sink;
     }
 
     public static class Func extends AbstractCastToStrFunction {
@@ -70,24 +78,12 @@ public class CastIntToStrFunctionFactory implements FunctionFactory {
 
         @Override
         public CharSequence getStrA(Record rec) {
-            final int value = arg.getInt(rec);
-            if (value == Numbers.INT_NULL) {
-                return null;
-            }
-            sinkA.clear();
-            sinkA.put(value);
-            return sinkA;
+            return toStr(arg.getInt(rec), sinkA);
         }
 
         @Override
         public CharSequence getStrB(Record rec) {
-            final int value = arg.getInt(rec);
-            if (value == Numbers.INT_NULL) {
-                return null;
-            }
-            sinkB.clear();
-            sinkB.put(value);
-            return sinkB;
+            return toStr(arg.getInt(rec), sinkB);
         }
     }
 }

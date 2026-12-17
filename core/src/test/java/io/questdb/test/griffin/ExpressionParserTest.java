@@ -172,6 +172,45 @@ public class ExpressionParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testBetweenFollowedBySubquery() throws Exception {
+        final String where = "SELECT x FROM long_sequence(5) WHERE ";
+        final String one = "(SELECT count() FROM long_sequence(1))";
+        final String[][] cases = {
+                {"(x BETWEEN 1 AND 3 OR x < 0) AND x > " + one, "x\n2\n3\n"},
+                {"x > " + one + " AND (x BETWEEN 1 AND 3 OR x < 0)", "x\n2\n3\n"},
+                {"((x BETWEEN 1 AND 4) OR x < 0) AND (x > " + one + ")", "x\n2\n3\n4\n"},
+                {"length(concat(x BETWEEN 2 AND 4)) = 4 AND x > " + one, "x\n2\n3\n4\n"},
+                {"CAST(x BETWEEN 2 AND 4 AS INT) = 1 AND x > " + one, "x\n2\n3\n4\n"},
+                {"CASE WHEN x BETWEEN 2 AND 4 THEN 1 ELSE 0 END = 1 AND x > " + one, "x\n2\n3\n4\n"},
+                {"x BETWEEN 1 AND 4 AND (x BETWEEN 2 AND 5 OR x < 0) AND x > " + one, "x\n2\n3\n4\n"},
+                {"(x BETWEEN 1 AND 4) AND (x BETWEEN 2 AND 5) AND x < (SELECT count() + 3 FROM long_sequence(1))", "x\n2\n3\n"},
+                {"x::TIMESTAMP BETWEEN (SELECT 1::TIMESTAMP) AND (SELECT 3::TIMESTAMP)", "x\n1\n2\n3\n"},
+                {"(x BETWEEN 1 AND 3 OR x < 0) AND x > (DECLARE @a := 1 SELECT @a)", "x\n2\n3\n"},
+                {"x > (DECLARE @a := 1 SELECT @a) AND x BETWEEN 1 AND 4", "x\n2\n3\n4\n"},
+        };
+        for (String[] c : cases) {
+            assertQuery(where + c[0]).returns(c[1]);
+        }
+    }
+
+    @Test
+    public void testBetweenOperandSelectOrDeclare() {
+        assertFail("x between 1 and select 10", 16, "constant expected");
+        assertFail("x between declare @a := 1 and 10", 10, "constant expected");
+        assertFail("x between 1 and 3 and y between select and 10", 32, "constant expected");
+        assertFail("(x between 1 and 3) and y between 1 and select 10", 40, "constant expected");
+        assertFail("x between (y between 1 and 2) and select 10", 13, "between statements cannot be nested");
+    }
+
+    @Test
+    public void testBetweenInArrayIndexFollowedBySubquery() throws SqlException {
+        // the BETWEEN ends with the brackets of the index, so the subquery after them is no operand of it
+        x("a b 1 2 between []  (select-choose c from (t)) =", "a[b between 1 and 2] = (select c from t)");
+        x("b 1 2 between ARRAY  (select-choose c from (t)) =", "ARRAY[b between 1 and 2] = (select c from t)");
+        assertFail("a[b between 1 and select c from t]", 18, "constant expected");
+    }
+
+    @Test
     public void testBinaryMinus() throws Exception {
         x("4 c -", "4-c");
     }

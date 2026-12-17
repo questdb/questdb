@@ -33,9 +33,9 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.std.*;
 import io.questdb.std.IntList;
-import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
+import org.jetbrains.annotations.Nullable;
 
 public class CastDateToVarcharFunctionFactory implements FunctionFactory {
 
@@ -59,14 +59,21 @@ public class CastDateToVarcharFunctionFactory implements FunctionFactory {
     ) {
         Function func = args.getQuick(0);
         if (func.isConstant()) {
-            StringSink sink = Misc.getThreadLocalSink();
-            sink.put(func.getDate(null));
-            final Function result = new VarcharConstant(Chars.toString(sink));
+            final Function result = VarcharConstant.fromValue(toVarchar(func.getDate(null), Misc.getThreadLocalUtf8Sink()));
             Misc.freeObjList(args);
             return result;
         }
         Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
+    }
+
+    public static @Nullable Utf8Sequence toVarchar(long value, Utf8StringSink sink) {
+        if (value == Numbers.LONG_NULL) {
+            return null;
+        }
+        sink.clear();
+        sink.putISODateMillis(value);
+        return sink;
     }
 
     public static class Func extends AbstractCastToVarcharFunction {
@@ -79,24 +86,12 @@ public class CastDateToVarcharFunctionFactory implements FunctionFactory {
 
         @Override
         public Utf8Sequence getVarcharA(Record rec) {
-            final long value = arg.getDate(rec);
-            if (value != Numbers.LONG_NULL) {
-                sinkA.clear();
-                sinkA.putISODateMillis(value);
-                return sinkA;
-            }
-            return null;
+            return toVarchar(arg.getDate(rec), sinkA);
         }
 
         @Override
         public Utf8Sequence getVarcharB(Record rec) {
-            final long value = arg.getDate(rec);
-            if (value != Numbers.LONG_NULL) {
-                sinkB.clear();
-                sinkB.putISODateMillis(value);
-                return sinkB;
-            }
-            return null;
+            return toVarchar(arg.getDate(rec), sinkB);
         }
     }
 }

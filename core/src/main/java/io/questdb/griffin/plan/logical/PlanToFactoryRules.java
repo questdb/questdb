@@ -748,7 +748,11 @@ public final class PlanToFactoryRules {
      * decorrelation ran, see {@link JoinInput#isDependent}, yields the same rows on every evaluation, see
      * {@link LogicalPlans#isResultStable}, where {@code isParallelGroupByEnabled} says whether a GROUP BY may run in
      * parallel, and supports random access as operator planning built it, see
-     * {@link PhysicalProperties#supportsRandomAccess}, since the step takes no copy for the memo. The master rows may repeat those values, see {@link #isMemoKeyRepeated}; a master of the first input
+     * {@link PhysicalProperties#supportsRandomAccess}, since the step takes no copy for the memo. Its rewind reads its
+     * rows again rather than computing them, see {@link #isRewindRecomputingRows}: a slave that computes them again,
+     * such as a filtered scan or a join, takes the copy that replays them, see {@link RowCopy#JOIN_CACHE}, which gives
+     * the memo no row ids, and a memo that is off would compute them again for each master row. The master rows may
+     * repeat those values, see {@link #isMemoKeyRepeated}; a master of the first input
      * alone, whose columns the filter reads, gives each value once per row of that input, so the memo would only cost
      * a lookup per master row.
      */
@@ -766,7 +770,8 @@ public final class PlanToFactoryRules {
         return memoReads(filter, ordered.getQuick(position - 1).getOutput()) == (MEMO_READS_MASTER | MEMO_READS_SLAVE)
                 && isMemoKeyRepeated(ordered, position, filter)
                 && PhysicalProperties.supportsRandomAccess(slave) == PhysicalProperties.Capability.YES
-                && LogicalPlans.isResultStable(slave, isParallelGroupByEnabled, null);
+                && LogicalPlans.isResultStable(slave, isParallelGroupByEnabled, null)
+                && !isRewindRecomputingRows(slave);
     }
 
     /**
@@ -1126,6 +1131,32 @@ public final class PlanToFactoryRules {
             master = project.getChild();
         }
         return master instanceof FilterPlan filter ? fusedScan(filter) : master instanceof ScanPlan scan ? scan : null;
+    }
+
+    /**
+     * Whether a rewind of a step of the join reads the slave of the step again from its first row up to the master row
+     * the join resumes at: a linear ASOF or LT join scans its slave forward from the first row, and a full-fat one
+     * copies the slave rows into its map again. A time-frame scan that remembers what it found of each key, a dense or
+     * memoized one, forgets it on a rewind, so it scans back again to the first slave row for each key the slave does
+     * not hold. A hash join keeps its hash table, a nested loop reads its slave for each master row anyway, and any
+     * other time-frame ASOF or LT join seeks its slave by the master timestamp.
+     */
+    public static boolean isSlaveReplayedOnRewind(JoinPlan join) {
+        final ObjList<JoinInput> ordered = join.getOrderedInputs();
+        for (int i = 1, n = ordered.size(); i < n; i++) {
+            final JoinInput step = ordered.getQuick(i);
+            final JoinInput.Algorithm algorithm = step.getAlgorithm();
+            if (algorithm == JoinInput.Algorithm.TEMPORAL || algorithm == JoinInput.Algorithm.FULL_FAT_TEMPORAL) {
+                return true;
+            }
+            if (algorithm == JoinInput.Algorithm.TEMPORAL_TIME_FRAME || algorithm == JoinInput.Algorithm.TEMPORAL_STOLEN_FILTER) {
+                final JoinInput.TimeFrameScan scan = step.getTimeFrameScan();
+                if (scan != null && scan != JoinInput.TimeFrameScan.FAST && scan != JoinInput.TimeFrameScan.INDEXED) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**

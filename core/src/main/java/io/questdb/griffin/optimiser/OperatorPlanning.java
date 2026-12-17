@@ -943,13 +943,11 @@ final class OperatorPlanning implements Mutable {
 
     /**
      * Fixes the master side of every light INNER hash join step whose rows a LIMIT with a bound only execution knows
-     * reads as they stream, see {@link OrderProof#pin}, so that every bound of the factory slices the rows of one order.
-     * A LIMIT that keeps the first rows tells the operators under it that it may stop early, and a step that leaves the
-     * input to hash to execution then streams a master that cannot tell its size, which it hashes under any other
-     * bound, see {@link BuildSide#SMALLER}: a constant LIMIT sends the same hint at every execution. The hint passes
-     * projections and filters, and reaches the input each join streams: its master, unless a step hashes its master,
-     * see {@link BuildSide#MASTER}, and streams its slave. A sort that keeps the order its input delivers pinned the
-     * steps that order relies on already.
+     * reads as they stream, see {@link OrderProof#pin}, so that every bound of the factory slices the rows of the
+     * master's order, which no step that leaves the input to hash to execution keeps, see {@link BuildSide#SMALLER}.
+     * The pin passes projections and filters, and reaches the input each join streams: its master, unless a step hashes
+     * its master, see {@link BuildSide#MASTER}, and streams its slave. A sort that keeps the order its input delivers
+     * pinned the steps that order relies on already.
      */
     private void pinBoundIndependentOrder(LimitPlan limit) {
         if (isConstantBound(limit.getLo()) && isConstantBound(limit.getHi())) {
@@ -1315,7 +1313,9 @@ final class OperatorPlanning implements Mutable {
      * Decides whether the LIMIT reads the last rows of the join under it from a growing suffix of the join's master
      * rows, see {@link LimitPlan.Application#MASTER_SUFFIX}, and has the master scan return them, see
      * {@link ScanPlan#readMasterSuffix}: from its parallel filter, which counts the rows of an UNNEST step as it
-     * filters, see {@link ScanPlan#getCountedUnnest}, or from its page frames, read last one first. The
+     * filters, see {@link ScanPlan#getCountedUnnest}, or from its page frames, read last one first. Each older read
+     * rewinds the join, so a join with a step whose rewind reads its slave again from the first row, see
+     * {@link PlanToFactoryRules#isSlaveReplayedOnRewind}, runs once over every master row instead. The
      * filter of a join that emits a row for each master row stops by itself at the plain count order planning gave it,
      * so the LIMIT applies over that join as over any input. The LIMIT reads the rows of each master row together, in
      * master order, from every step of the join, so it fixes the master side of every light INNER hash join step. Over a
@@ -1334,7 +1334,7 @@ final class OperatorPlanning implements Mutable {
         final boolean isPageFrames = scan.getAccessPath() == ScanPlan.AccessPath.PAGE_FRAMES && !scan.getTableToken().isLiveView()
                 && !scan.isUpdate() && !scan.isSequencedUpdate() && !OrderPlanning.isPastFilterCapacity(limit, configuration);
         final OrderProof proof = this.proof.open();
-        final boolean isOrdered = !isMasterOrderLost(join);
+        final boolean isOrdered = !isMasterOrderLost(join) && !PlanToFactoryRules.isSlaveReplayedOnRewind(join);
         proof.addSteps(join, join.getOrderedInputs().size());
         final boolean isSuffixRead;
         if (filter != null && filter.isParallel()) {

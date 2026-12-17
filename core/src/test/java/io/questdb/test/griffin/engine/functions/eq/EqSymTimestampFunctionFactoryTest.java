@@ -646,7 +646,8 @@ public class EqSymTimestampFunctionFactoryTest extends AbstractCairoTest {
             try {
                 for (boolean isNano : new boolean[]{false, true}) {
                     // In parallel, the JIT compiles id < 4 and leaves the cast to the residual filter of each worker,
-                    // which must reopen its symbol cache as the full Java filter does.
+                    // which must reopen its symbol cache as the full Java filter does. The comparison may fail on a
+                    // symbol that spells no timestamp, so the JIT takes id < 4 only when it is written first.
                     for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
                         sqlExecutionContext.setJitMode(mode);
                         execute("TRUNCATE TABLE x");
@@ -655,7 +656,7 @@ public class EqSymTimestampFunctionFactoryTest extends AbstractCairoTest {
                         final Class<?> factoryClass = !isParallel ? FilteredRecordCursorFactory.class
                                 : mode != SqlJitMode.JIT_MODE_DISABLED && JitUtil.isJitSupported() ? AsyncJitFilteredRecordCursorFactory.class
                                   : AsyncFilteredRecordCursorFactory.class;
-                        assertQuery("SELECT * FROM x WHERE stamp::SYMBOL = 1::" + timestamp + " AND id < 4")
+                        assertQuery("SELECT * FROM x WHERE id < 4 AND stamp::SYMBOL = 1::" + timestamp)
                                 .withBaseFactoryClass(factoryClass)
                                 .mutateWith("UPDATE x SET stamp = CASE WHEN id = 1 THEN '2'::VARCHAR WHEN id = 2 THEN '1'::VARCHAR ELSE stamp END")
                                 .returns("id\tstamp\n1\t1\n", "id\tstamp\n2\t1\n");

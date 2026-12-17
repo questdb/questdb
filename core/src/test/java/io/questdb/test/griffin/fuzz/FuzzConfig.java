@@ -49,6 +49,7 @@ public final class FuzzConfig {
     public static final String HASH_JOIN_PROP = "questdb.fuzz.hashjoin";
     public static final String HORIZON_JOIN_PROP = "questdb.fuzz.horizonjoin";
     public static final String LATEST_ON_PROP = "questdb.fuzz.lateston";
+    public static final String OUTER_JOIN_PROP = "questdb.fuzz.outerjoin";
     public static final String QUERIES_PROP = "questdb.fuzz.queries";
     public static final String SET_OPERATION_PROP = "questdb.fuzz.setop";
     public static final String VERIFY_CURSOR_PROP = "questdb.fuzz.verify.cursor";
@@ -93,6 +94,7 @@ public final class FuzzConfig {
     private final boolean isHashJoinEnabled;
     private final boolean isHorizonJoinEnabled;
     private final boolean isLatestOnEnabled;
+    private final boolean isOuterJoinEnabled;
     private final boolean isParallelFaultEnabled;
     private final boolean isSetOperationEnabled;
     private final boolean isVerifyCursorEnabled;
@@ -204,6 +206,10 @@ public final class FuzzConfig {
         // -Dquestdb.fuzz.lateston=false to drop them and give the band back to
         // SIMPLE.
         this.isLatestOnEnabled = Boolean.parseBoolean(System.getProperty(LATEST_ON_PROP, "true"));
+        // Outer joins that a WHERE reduces, and a key-less LEFT JOIN after a keyed join, carve a
+        // band out of the SAMPLE BY range (see QueryGenerator). On by default; pass
+        // -Dquestdb.fuzz.outerjoin=false to drop them and give the band back to SAMPLE BY.
+        this.isOuterJoinEnabled = Boolean.parseBoolean(System.getProperty(OUTER_JOIN_PROP, "true"));
         // Set operations over branches of different column types carve a band out of the SAMPLE BY
         // range (see QueryGenerator). On by default; pass -Dquestdb.fuzz.setop=false to drop them
         // and give the band back to SAMPLE BY.
@@ -313,6 +319,10 @@ public final class FuzzConfig {
 
     public boolean isLatestOnEnabled() {
         return isLatestOnEnabled;
+    }
+
+    public boolean isOuterJoinEnabled() {
+        return isOuterJoinEnabled;
     }
 
     public boolean isParallelFaultEnabled() {

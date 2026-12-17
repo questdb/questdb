@@ -569,6 +569,9 @@ public final class QueryFuzzDriver {
             case LATEST_ON -> config.isLatestOnEnabled()
                     ? null
                     : "-D" + FuzzConfig.LATEST_ON_PROP + "=false";
+            case OUTER_JOIN -> config.isOuterJoinEnabled()
+                    ? describeMissingJoinTables(tables)
+                    : "-D" + FuzzConfig.OUTER_JOIN_PROP + "=false";
             case POSTING -> hasPostingIndexedSymbol(tables)
                     ? null
                     : "the run's random schema drew no posting-indexed SYMBOL, so PostingClause.tryGenerate returns null on every draw";

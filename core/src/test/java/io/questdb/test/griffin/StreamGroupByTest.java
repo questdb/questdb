@@ -980,8 +980,13 @@ public class StreamGroupByTest extends AbstractCairoTest {
                 final String expected = compileAndRead(compiler, context, sql);
                 context.setStreamGroupByEnabled(true);
                 final String plan = compileAndRead(compiler, context, "EXPLAIN " + sql);
-                Assert.assertTrue(plan, plan.matches("(?s).*\n( *)Materialize\n\\1 +(SelectedRecord\n\\1 +)?(Async )?Stream Group By.*")
-                        && !plan.matches("(?s).*Materialize\n *(Cross Join|AsOf Join|Union|SelectedRecord\n *(Cross Join|AsOf Join|Union)).*"));
+                if (sql.endsWith(" LIMIT -7")) {
+                    // the LIMIT counts the rows and reads them again from a copy of its input, as the legacy planner does
+                    Assert.assertTrue(plan, plan.matches("(?s)QUERY PLAN\nLimit value: -7[^\n]*\n    Materialize\n.*"));
+                } else {
+                    Assert.assertTrue(plan, plan.matches("(?s).*\n( *)Materialize\n\\1 +(SelectedRecord\n\\1 +)?(Async )?Stream Group By.*")
+                            && !plan.matches("(?s).*Materialize\n *(Cross Join|AsOf Join|Union|SelectedRecord\n *(Cross Join|AsOf Join|Union)).*"));
+                }
                 try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
                     for (int pass = 0; pass < 2; pass++) {
                         Assert.assertEquals(sql, expected, read(factory, context));
@@ -1634,13 +1639,12 @@ public class StreamGroupByTest extends AbstractCairoTest {
             }
             // A SAMPLE BY over the copy computes its rows from the copy again, as it did before the copy.
             assertCopyCount(compiler, context, "SELECT ts, k, sum(c) s FROM (SELECT ts, k, count() c FROM t SAMPLE BY 1m LIMIT -100) SAMPLE BY 1h LIMIT -5", 1);
-            // A UNION ALL shows no copy under it, so the LIMIT over it makes one: the new planner over each stream input
-            // of the UNION, which a rewind reads again, see testRereadCopiesStreamInputsOfJoinsAndUnions, and the legacy
-            // planner over the UNION. Its last rows are those of its second query, which a hash GROUP BY returns in order
-            // only outside a UNION.
+            // A UNION ALL shows no copy under it, so the LIMIT over it makes one over the UNION, as the legacy planner
+            // does. Its last rows are those of its second query, which a hash GROUP BY returns in order only outside a
+            // UNION.
             final String union = "SELECT * FROM (SELECT ts, k, count() c FROM t SAMPLE BY 1h UNION ALL SELECT ts, k, count() c FROM t SAMPLE BY 1h) LIMIT -5";
             final String lastRows = "SELECT ts, k, count() c FROM t SAMPLE BY 1h LIMIT -5";
-            assertCopyCount(compiler, context, union, lastRows, 2);
+            assertCopyCount(compiler, context, union, lastRows, 1);
             setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, "true");
             assertCopyCount(compiler, context, union, lastRows, 1);
         });

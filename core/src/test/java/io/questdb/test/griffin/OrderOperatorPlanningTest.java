@@ -1476,8 +1476,9 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
             final String last = "SELECT * FROM (SELECT s, r FROM (SELECT g.s, information_schema._pg_expandarray(ARRAY[1.0]) r FROM (SELECT ts, sum(x) s FROM t GROUP BY ts) g) LIMIT -1)";
             assertPlanned(engine, sqlExecutionContext, last, JoinPlan.class, join -> {
                 Assert.assertTrue(PhysicalProperties.isKnownEmpty(join));
-                Assert.assertNull(join.getOutputCopy());
-                Assert.assertEquals(RowCopy.REPLAY, join.getOrderedInputs().getQuick(0).getInput().getOutputCopy());
+                // the LIMIT reads a copy of its input again, which the join under the column no copy holds gives
+                Assert.assertEquals(RowCopy.REPLAY, join.getOutputCopy());
+                Assert.assertNull(join.getOrderedInputs().getQuick(0).getInput().getOutputCopy());
             });
             assertQuery(last).noLeakCheck().noRandomAccess().withPlanContaining("Materialize").returns("s\tr\n");
             // a non-deterministic m stays the master the CROSS join reads once, so the join copies the rows of b and c,

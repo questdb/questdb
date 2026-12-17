@@ -31,6 +31,7 @@ import io.questdb.test.griffin.fuzz.clauses.GroupingSetsClause;
 import io.questdb.test.griffin.fuzz.clauses.HashJoinGroupByClause;
 import io.questdb.test.griffin.fuzz.clauses.HorizonJoinClause;
 import io.questdb.test.griffin.fuzz.clauses.LatestOnClause;
+import io.questdb.test.griffin.fuzz.clauses.OuterJoinClause;
 import io.questdb.test.griffin.fuzz.clauses.PostingClause;
 import io.questdb.test.griffin.fuzz.clauses.SampleByClause;
 import io.questdb.test.griffin.fuzz.clauses.SetOperationClause;
@@ -66,6 +67,9 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
  * default), its band is carved out of the top of the SAMPLE BY range
  * ([45, 50)); disabling it gives the band back to SAMPLE BY without an extra
  * rnd draw.
+ * When outer join fuzzing is enabled ({@code FuzzConfig#isOuterJoinEnabled}, on by default)
+ * and two or more tables exist, outer joins take the band [40, 45) of the SAMPLE BY range,
+ * see {@link OuterJoinClause}.
  * When grouping sets fuzzing is enabled ({@code groupingSetsEnabled}, on by
  * default), ROLLUP, CUBE and GROUPING SETS queries take the band [60, 65) of
  * the GROUP BY range in the same way.
@@ -142,6 +146,13 @@ public final class QueryGenerator {
         // knob off.
         if (setOperationEnabled && pick >= 45 && pick < 50) {
             return SetOperationClause.generate(rnd, tables, ctx, injectFaultFn).withShape(QueryShape.SET_OPERATION);
+        }
+
+        // Outer join: the band [40, 45) of the SAMPLE BY range, over direct, real tables of its
+        // own draw. The check draws nothing from rnd, so with the knob off, or with a single
+        // table, the query falls through to SAMPLE BY exactly as before the band existed.
+        if (config.isOuterJoinEnabled() && pick >= 40 && pick < 45 && tables.size() >= 2) {
+            return OuterJoinClause.generate(rnd, tables, t, ctx, injectFaultFn).withShape(QueryShape.OUTER_JOIN);
         }
 
         FuzzSource source = pickSource(rnd, t);

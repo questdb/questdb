@@ -204,15 +204,15 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                             """
             );
 
-            // The dense and memoized joins, which keep state from one master row to the next, start afresh on each read
-            // of older rows.
+            // The dense and memoized joins forget on a rewind where they found each key, so the LIMIT reads the master
+            // forward once rather than from its last rows.
             assertQuery("SELECT /*+ asof_dense(t qk) */ t.id, qk.v FROM t ASOF JOIN qk ON (k) WHERE t.x > 1 AND qk.v > 0 LIMIT -2")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .sizeMayVary()
-                    .withPlanContaining("AsOf Join Dense")
-                    .withPlanMatching(LAST_ROWS_READ)
+                    .withPlanContaining("AsOf Join Dense", "Row forward scan")
+                    .withPlanNotContaining("Row backward scan")
                     .returns("""
                             id\tv
                             7\t100
@@ -223,8 +223,8 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .sizeMayVary()
-                    .withPlanContaining("AsOf Join Memoized")
-                    .withPlanMatching(LAST_ROWS_READ)
+                    .withPlanContaining("AsOf Join Memoized", "Row forward scan")
+                    .withPlanNotContaining("Row backward scan")
                     .returns("""
                             id\tv
                             7\t100
@@ -2256,11 +2256,11 @@ public class JoinTailWindowLimitTest extends AbstractCairoTest {
             execute("INSERT INTO tsym SELECT id, k, x, sym, ts FROM t");
             bindVariableService.clear();
             bindVariableService.setStr(0, "p");
-            // the join hashes the 2 rows the filters keep of tsym, fewer than the 4 rows of w, and reads w in its order
+            // the filtered tsym cannot tell its size, so the join hashes w and reads tsym in its order
             assertQuery("SELECT tsym.id, w.k FROM tsym JOIN w ON tsym.k = w.k WHERE tsym.sym = $1 AND tsym.x > 1 LIMIT -2")
                     .noLeakCheck().noRandomAccess().expectSize().sizeMayVary()
                     .withPlanNotContaining(SCAN_LIMIT)
-                    .returns("id\tk\n7\t10\n4\t10\n");
+                    .returns("id\tk\n4\t10\n7\t10\n");
 
             // RuntimeConstGate and SelectedRecordCursorFactory below AsyncFiltered preserve reverse frames.
             bindVariableService.clear();

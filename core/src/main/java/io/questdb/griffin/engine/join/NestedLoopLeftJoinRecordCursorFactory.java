@@ -34,6 +34,7 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
+import io.questdb.cairo.map.MapMemory;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.ParquetDecodeHint;
@@ -67,12 +68,19 @@ import org.jetbrains.annotations.Nullable;
  */
 public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
     /**
-     * The most memory the row ids a cursor keeps in its memo take, unless the budget of the light hash join's chain is
-     * smaller. The join without a memo holds no rows, while the memo holds a row id per slave row each key it stores
-     * matched, which grows with the product of the inputs: this keeps the memo of a large join within a bounded share of
-     * memory. 64 MiB hold over five million row ids.
+     * The most memory a cursor's memo takes: its map of keys and the row ids of the slave rows they matched, unless the
+     * budget of the light hash join's chain caps the row ids lower. The join without a memo holds no rows, while the
+     * memo holds a key per master row it missed and a row id per slave row each key matched, which grows with the
+     * inputs: this keeps the memo of a large join within a bounded share of memory. 64 MiB hold over five million row
+     * ids, or over a million keys of eight bytes.
      */
     public static final long MEMO_MAX_HEAP_SIZE = 64L * 1_024 * 1_024;
+    /**
+     * The most memory the row ids of a cursor's memo take, unless the budget of the light hash join's chain is smaller.
+     * The chain doubles as it grows, so this leaves a sixteenth of {@link #MEMO_MAX_HEAP_SIZE} for the map to double
+     * into: without it, the chain's last doubling to the whole budget would never fit beside a map.
+     */
+    public static final long MEMO_MAX_ROW_IDS_SIZE = MEMO_MAX_HEAP_SIZE - MEMO_MAX_HEAP_SIZE / 16;
     /**
      * The fewest slave rows over which a cursor keeps its memo. A master row the memo holds costs a lookup of its key
      * and a read by row id per slave row that matched, one it misses costs the scan, the lookup and the insert of the
@@ -215,14 +223,25 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
      * The memo holds the rows of one execution: it stays across a rewind and empties when the cursor opens. Over a slave
      * of fewer than {@link #MEMO_MIN_SLAVE_ROWS} rows the cursor keeps no memo; when the slave cursor does not know its
      * size, the first full scan counts the rows and stores nothing. The cursor allocates the memo for the first master
-     * row it looks up. The memo never fails the query: once the row ids pass the budget of the chain, at most
-     * {@link #MEMO_MAX_HEAP_SIZE}, the cursor stores no more keys and goes on reading the ones it stored; when the map
-     * cannot grow, the cursor frees the memo and scans the slave for every row.
+     * row it looks up.
+     * <p>
+     * The memo holds bounded memory and fails no query:
+     * <ul>
+     *     <li>the map and the row ids together take at most {@link #MEMO_MAX_HEAP_SIZE}, the row ids at most
+     *     {@link #MEMO_MAX_ROW_IDS_SIZE}: the cursor stores no more keys once the map's next growth, or the chain's,
+     *     would pass it, and goes on reading the keys it stored. Once the row ids reach the budget, the cursor still
+     *     stores the keys that match no slave row, which cost the most to scan for, while the map fits;</li>
+     *     <li>a query with a memory limit keeps no memo: the memo would take memory the operators the query needs may
+     *     not find under the limit, and the join scans the slave for every row, as the join without a memo does;</li>
+     *     <li>when the memo fails to open or its map fails to grow, the cursor frees the memo and scans the slave for
+     *     every row from then on.</li>
+     * </ul>
      */
     private static class MemoizedNestedLoopLeftRecordCursor extends NestedLoopLeftRecordCursor {
         // The cursor counts the slave rows while it scans the slave for the first time, and stores no key.
         private static final int MEMO_COUNTING = 0;
-        // The cursor scans the slave for every master row: the slave holds too few rows, or the memo failed to grow.
+        // The cursor scans the slave for every master row: the slave holds too few rows, the query has a memory limit,
+        // or the memo was freed.
         private static final int MEMO_OFF = 2;
         // The cursor looks up the key of every master row in the memo, and stores the key of a row it misses.
         private static final int MEMO_ON = 1;
@@ -233,11 +252,19 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
         private final RecordSink memoKeySink;
         // The row ids of the slave rows that matched, the run of each key in the order the scan found them.
         private final LongChain memoRows;
-        private boolean isMemoFull;
+        // The most bytes memoRows grows to, see LongChain.
+        private final long memoRowsMaxSize;
+        // The row ids are at the budget: the cursor stores only keys that match no slave row.
+        private boolean isChainFull;
+        // The map is at the budget: the cursor stores no more keys.
+        private boolean isMapFull;
         private boolean isRecording;
         private boolean isReplaying;
         private boolean isScanning;
         private Record masterRecord;
+        // The row ids memoRows holds, and the most it holds before it grows.
+        private long memoRowCapacity;
+        private long memoRowCount;
         private int memoState;
         private @Nullable MemoryTracker memoryTracker;
         private long recordLo;
@@ -261,8 +288,9 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             // Lazy: the memo allocates nothing until the cursor opens it, see openMemo().
             this.memo = MapFactory.createUnorderedMap(configuration, memoKeyTypes, MEMO_VALUE_TYPES, false, false);
             final long pageSize = configuration.getSqlHashJoinLightValuePageSize();
-            final int maxPages = (int) Math.min(configuration.getSqlHashJoinLightValueMaxPages(), Math.max(1, MEMO_MAX_HEAP_SIZE / pageSize));
+            final int maxPages = (int) Math.min(configuration.getSqlHashJoinLightValueMaxPages(), Math.max(1, MEMO_MAX_ROW_IDS_SIZE / pageSize));
             this.memoRows = new LongChain(pageSize, maxPages, true);
+            this.memoRowsMaxSize = pageSize * maxPages;
         }
 
         @Override
@@ -271,6 +299,7 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
                 super.close();
             } finally {
                 freeMemo();
+                memoryTracker = null;
             }
         }
 
@@ -342,7 +371,8 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             }
         }
 
-        // Frees the memo after the map failed to grow: the map may hold the key it was adding without its value.
+        // Frees the memo after it failed to open or grow: the map may hold the key it was adding without its value. The
+        // cursor scans the slave for every row from then on.
         private void abandonMemo() {
             memoState = MEMO_OFF;
             freeMemo();
@@ -365,33 +395,52 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             }
         }
 
-        // Looks up the key of the master row: reads the slave rows the key matched again, or scans the slave.
-        private void openMasterRow() {
-            if (memoState == MEMO_UNOPENED) {
-                openMemo();
-            }
-            if (memoState == MEMO_ON) {
+        // The memo of a closed cursor allocates nothing, and freeing it again frees nothing.
+        private void freeMemo() {
+            Misc.free(memo);
+            Misc.free(memoRows);
+        }
+
+        // Whether the memo fits its budget once the chain grows by chainGrowth bytes, keeping room for the map to
+        // double: the map grows to twice its size once it fills, on the insert of a key.
+        private boolean fitsBudget(long chainGrowth) {
+            final long mapBytes = MapMemory.allocatedBytes(memo);
+            return memoRows.getHeapSize() + chainGrowth + 2 * mapBytes <= MEMO_MAX_HEAP_SIZE;
+        }
+
+        // Looks up the key of the master row, and returns whether the memo holds it.
+        private boolean lookUpKey() {
+            try {
                 final MapKey key = memo.withKey();
                 key.put(masterRecord, memoKeySink);
                 final MapValue value = key.findValue();
                 if (value != null) {
                     replayIndex = value.getLong(0);
                     replayHi = replayIndex + value.getLong(1);
-                    isReplaying = true;
-                    record.of(masterRecord, slaveRecordB);
-                    return;
+                    return true;
                 }
-                isRecording = !isMemoFull;
-                recordLo = memoRows.valueCount();
+                isRecording = !isMapFull;
+                recordLo = memoRowCount;
+                return false;
+            } catch (CairoException e) {
+                // a key the map writes to its heap may not fit the memory the process may use
+                abandonMemo();
+                return false;
+            }
+        }
+
+        // Looks up the key of the master row: reads the slave rows the key matched again, or scans the slave.
+        private void openMasterRow() {
+            if (memoState == MEMO_UNOPENED) {
+                openMemo();
+            }
+            if (memoState == MEMO_ON && lookUpKey()) {
+                isReplaying = true;
+                record.of(masterRecord, slaveRecordB);
+                return;
             }
             isScanning = true;
             record.of(masterRecord, slaveRecord);
-        }
-
-        // The memo of a closed cursor allocates nothing, and freeing it again frees nothing.
-        private void freeMemo() {
-            Misc.free(memo);
-            Misc.free(memoRows);
         }
 
         private void openMemo() {
@@ -400,25 +449,50 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
                 memoRows.setMemoryTracker(memoryTracker);
                 memo.reopen();
                 memoRows.reopen();
+                memoRowCount = 0;
+                memoRowCapacity = memoRows.getHeapSize() / LongChain.CHAIN_VALUE_SIZE;
                 memoState = MEMO_ON;
             } catch (CairoException e) {
+                abandonMemo();
+                return;
+            }
+            if (!fitsBudget(0)) {
+                // the configured first page of the chain leaves the map no room
                 abandonMemo();
             }
         }
 
-        // Appends the row id of the slave row that passed, unless the chain is at its budget: the cursor then stores
-        // no more keys.
+        // Appends the row id of the slave row that passed, unless the row ids are at their budget: the cursor then
+        // stores only keys that match no slave row.
         private void recordMatch() {
+            if (isChainFull) {
+                isRecording = false;
+                return;
+            }
+            if (memoRowCount == memoRowCapacity) {
+                // the chain doubles, or grows to its own budget
+                final long heapSize = memoRows.getHeapSize();
+                final long growth = Math.min(heapSize << 1, memoRowsMaxSize) - heapSize;
+                if (growth <= 0 || !fitsBudget(growth)) {
+                    isRecording = false;
+                    isChainFull = true;
+                    return;
+                }
+            }
             try {
                 memoRows.put(slaveRecord.getRowId(), -1);
+                if (++memoRowCount > memoRowCapacity) {
+                    memoRowCapacity = memoRows.getHeapSize() / LongChain.CHAIN_VALUE_SIZE;
+                }
             } catch (CairoException e) {
+                // the chain failed to grow, and holds the row ids it held
                 isRecording = false;
-                isMemoFull = true;
+                isChainFull = true;
             }
         }
 
         private void storeKey() {
-            final long count = memoRows.valueCount() - recordLo;
+            final long count = memoRowCount - recordLo;
             try {
                 final MapKey key = memo.withKey();
                 key.put(masterRecord, memoKeySink);
@@ -427,6 +501,9 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
                 assert value.isNew() : "memo key stored twice";
                 value.putLong(0, recordLo);
                 value.putLong(1, count);
+                if (!fitsBudget(0)) {
+                    isMapFull = true;
+                }
             } catch (CairoException e) {
                 abandonMemo();
             }
@@ -436,10 +513,15 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
         void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext executionContext) throws SqlException {
             // the memo of an earlier execution, held under the tracker of that execution
             freeMemo();
-            final long slaveSize = slaveCursor.size();
-            memoState = slaveSize < 0 ? MEMO_COUNTING : slaveSize < MEMO_MIN_SLAVE_ROWS ? MEMO_OFF : MEMO_UNOPENED;
             memoryTracker = executionContext.getMemoryTracker();
-            isMemoFull = false;
+            if (memoryTracker != null && memoryTracker.getLimit() > 0) {
+                memoState = MEMO_OFF;
+            } else {
+                final long slaveSize = slaveCursor.size();
+                memoState = slaveSize < 0 ? MEMO_COUNTING : slaveSize < MEMO_MIN_SLAVE_ROWS ? MEMO_OFF : MEMO_UNOPENED;
+            }
+            isChainFull = false;
+            isMapFull = false;
             isRecording = false;
             isReplaying = false;
             isScanning = false;

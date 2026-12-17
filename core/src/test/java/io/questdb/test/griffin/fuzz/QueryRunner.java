@@ -138,10 +138,11 @@ import java.util.regex.Pattern;
  *       the fused plan on both sides.</li>
  *   <li>A query that carries a {@link GeneratedQuery#fencedSql()} runs it on
  *       the primary at JIT-off and compares it with the pivot. The fenced
- *       form keeps its filters above a set operation, so this catches a
- *       filter the planner pushed into the set's branches where it means
- *       something else than over the column the set returns: every other
- *       axis runs the pushed plan on both sides.</li>
+ *       form keeps its filters above a set operation, or above an outer join
+ *       it would otherwise reduce, so this catches a filter the planner pushed
+ *       into the set's branches where it means something else than over the
+ *       column the set returns, or below the join onto rows the join never
+ *       pairs: every other axis runs the pushed plan on both sides.</li>
  *   <li>the map page axis, on when the runner gets the engine's
  *       {@link Overrides}, runs every query on the primary at JIT-off once
  *       more, and an equi-join GROUP BY query several more times, with
@@ -1918,7 +1919,7 @@ public class QueryRunner {
                 rowsB,
                 rowsE,
                 query.deterministic(),
-                "set operation fence divergence, fenced sql: " + query.fencedSql(),
+                "fence divergence, fenced sql: " + query.fencedSql(),
                 "pushed",
                 "fenced"
         );

@@ -61,6 +61,10 @@ public class CastFloatToSymbolFunctionFactory implements FunctionFactory {
     ) {
         final Function arg = args.getQuick(0);
         if (arg.isConstant()) {
+            if (Numbers.isNull(arg.getFloat(null))) {
+                Misc.freeObjList(args);
+                return SymbolConstant.NULL;
+            }
             final StringSink sink = Misc.getThreadLocalSink();
             sink.put(arg.getFloat(null));
             final Function result = SymbolConstant.newInstance(sink);

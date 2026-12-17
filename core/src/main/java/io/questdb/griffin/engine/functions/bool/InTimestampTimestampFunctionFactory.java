@@ -204,6 +204,27 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
     }
 
     /**
+     * A text element that varies by row may spell neither an instant nor intervals, which fails the call unless it is
+     * the policy variant, see {@link TextElementReader}; the only text element of a list searches the intervals it
+     * spells and matches no row when it spells none. The call reads constant and runtime-constant text when the cursor
+     * opens, see {@link FunctionFactory#isFallible}.
+     */
+    @Override
+    public boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        if (isLenient) {
+            return false;
+        }
+        for (int i = 1, n = args.size(); i < n; i++) {
+            final BoundExpression element = args.getQuick(i);
+            if (ColumnType.isSymbolOrStringOrVarchar(element.getDataType()) && !element.isConstantOrRuntimeConstant()
+                    && !IntervalSearch.isSingleIntervalText(n, element.getDataType())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * A single STRING or VARCHAR text after the key is the interval text {@code ts IN '2024-01'} searches, and each text
      * element of a longer list may spell intervals too, see {@link IntervalSearch#parseElement}.
      */

@@ -157,10 +157,11 @@ final class NullRowEvaluator implements Mutable {
      * The predicate over the row whose every column it reads is NULL, see
      * {@link BoundExpressionRewriter#overNullRow(BoundExpression)}, folded as binding folds constants: each call over
      * constants whose value a constant reads as the call does in place of that value, see
-     * {@link OptimiserContext#foldConstantCall}, each boolean call whose value
-     * there holds in every execution in place of that value, and each AND and OR over a constant in place of what the
-     * constant leaves, see {@link AndFunctionFactory#bindCall}. So the function built for each call declares the flags
-     * it has. Null when a call over constants fails, as it then does in every execution.
+     * {@link OptimiserContext#foldConstantCall}, each call of a type with a NULL whose value there is NULL in every
+     * execution in place of that NULL, as binding folds a call that propagates the NULL of an argument, each boolean call
+     * whose value there holds in every execution in place of that value, and each AND and OR over a constant in place
+     * of what the constant leaves, see {@link AndFunctionFactory#bindCall}. So the function built for each call
+     * declares the flags it has. Null when a call over constants fails, as it then does in every execution.
      */
     @Nullable
     BoundExpression overNullRow(BoundExpression predicate) {
@@ -268,6 +269,12 @@ final class NullRowEvaluator implements Mutable {
             if (ColumnType.isBoolean(call.getDataType()) && (value == NullValue.TRUE || value == NullValue.FALSE)) {
                 foldedValue = value;
                 return rewriter.newBooleanConstant(value == NullValue.TRUE, call.getPosition());
+            }
+            if (value == NullValue.NULL && NullValue.ofNullColumn(call.getDataType()) == NullValue.NULL
+                    && isNullRepresentable(call.getDataType())) {
+                // NULL in every execution, as a call that propagates the NULL of an argument, which binding folds
+                foldedValue = value;
+                return rewriter.newNullConstant(call.getDataType(), call.getPosition());
             }
             final FunctionExpression rebuilt = rewriter.overNullRow(call, arguments);
             if ((rebuilt.getFunctionFlags() & (BoundExpression.CONSTANT | BoundExpression.NON_DETERMINISTIC)) != BoundExpression.CONSTANT) {

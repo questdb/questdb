@@ -265,6 +265,12 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
             return masterCursor.isKnownEmpty() || slaveCursor.isKnownEmpty();
         }
 
+        // size() builds the map and reads the master to count the matches, unless it knows the answer already.
+        @Override
+        public boolean isSizeCheap() {
+            return size != -1 || isMasterRewindRecomputing || isMapEmpty;
+        }
+
         @Override
         public long preComputedStateSize() {
             return isMapBuilt ? 1 : 0;
