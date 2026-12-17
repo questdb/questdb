@@ -42,6 +42,8 @@ public class WhereClauseParserPoolBoundTest extends AbstractCairoTest {
 
     // Mirrors SqlCodeGenerator.MAX_RETAINED_WHERE_CLAUSE_PARSERS (private).
     private static final int MAX_RETAINED = 8;
+    // Mirrors WhereClauseParser.MAX_RETAINED_MODELS (private).
+    private static final int MAX_RETAINED_MODELS = 64;
     private static final int NESTING_LEVELS = 14;
 
     @Test
@@ -114,6 +116,50 @@ public class WhereClauseParserPoolBoundTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testModelsPoolRetainsUpToBoundAndTrimsAboveBound() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01'), ('2024-01-02'), ('2024-01-03')");
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                // A 20-leg UNION ALL grows the models pool above its initial capacity of 4,
+                // staying within MAX_RETAINED_MODELS = 64.
+                compileAndFree(compiler, buildUnionAllQuery(20));
+                final int capAfter20 = compiler.getMaxWhereClauseParserModelsPoolCapacityForTesting();
+                Assert.assertTrue(
+                        "20-leg UNION ALL must grow models pool to at least 20 and at most 64, was " + capAfter20,
+                        capAfter20 >= 20 && capAfter20 <= MAX_RETAINED_MODELS
+                );
+
+                // Crossing a top-level clear() boundary must retain the grown pool rather than
+                // resetting it back to the initial capacity of 4.
+                compileAndFree(compiler, "SELECT ts FROM t");
+                final int retainedAfter20 = compiler.getMaxWhereClauseParserModelsPoolCapacityForTesting();
+                Assert.assertEquals(
+                        "models pool within MAX_RETAINED_MODELS must stay retained across clear()",
+                        capAfter20,
+                        retainedAfter20
+                );
+
+                // Growing past MAX_RETAINED_MODELS = 64 must trim back on the next clear().
+                compileAndFree(compiler, buildUnionAllQuery(70));
+                final int capAfter70 = compiler.getMaxWhereClauseParserModelsPoolCapacityForTesting();
+                Assert.assertTrue(
+                        "70-leg UNION ALL must grow models pool past MAX_RETAINED_MODELS, was " + capAfter70,
+                        capAfter70 > MAX_RETAINED_MODELS
+                );
+
+                compileAndFree(compiler, "SELECT ts FROM t");
+                final int trimmedCap = compiler.getMaxWhereClauseParserModelsPoolCapacityForTesting();
+                Assert.assertTrue(
+                        "oversized models pool must trim back below MAX_RETAINED_MODELS on clear(), was " + trimmedCap,
+                        trimmedCap <= 4
+                );
+            }
+        });
+    }
+
     private static String buildDeeplyNestedQuery() {
         // Each level nests one scalar subquery inside the previous level's WHERE clause, so the
         // generator re-enters generate() once per level and the parser pool grows accordingly.
@@ -122,6 +168,17 @@ public class WhereClauseParserPoolBoundTest extends AbstractCairoTest {
             inner = "(SELECT min(ts) FROM t WHERE ts >= " + inner + ")";
         }
         return "SELECT ts FROM t WHERE ts >= " + inner;
+    }
+
+    private static String buildUnionAllQuery(int legs) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < legs; i++) {
+            if (i > 0) {
+                sb.append(" UNION ALL ");
+            }
+            sb.append("SELECT ts FROM t WHERE ts = '2024-01-01'");
+        }
+        return sb.toString();
     }
 
     private void compileAndFree(SqlCompilerImpl compiler, CharSequence sql) throws Exception {

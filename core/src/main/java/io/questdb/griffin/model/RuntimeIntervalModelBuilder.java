@@ -205,6 +205,28 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     /**
+     * Primary-aware variant of {@link #freeAndClear()} for error paths. Detaches all interval
+     * builder state before closing functions and suppresses any close failure onto {@code primary}
+     * instead of replacing it.
+     */
+    public Throwable freeAndClearBestEffort(Throwable primary) {
+        isOwnershipTransferred = false;
+        isOffsetOutOfRange = false;
+        isStaticOrDirty = false;
+        // Detach the pending endpoint and every adopted slot before invoking user close methods.
+        Throwable failure = clearBetweenParsing(primary);
+        failure = Misc.freeObjListBestEffort(failure, dynamicRangeList);
+        clearScratchLists();
+        final IntervalExpr expr = intervalExpr;
+        intervalExpr = null;
+        if (expr != null) {
+            failure = expr.closeBestEffort(failure);
+        }
+        intervalApplied = false;
+        return failure;
+    }
+
+    /**
      * Rolls back an unfinished BETWEEN extraction. WhereClauseParser calls this after every
      * BETWEEN analysis; when the second endpoint failed to become an intrinsic, the first dynamic
      * endpoint is still pending in betweenBoundaryFunc, and this method owns closing it. An
@@ -1394,23 +1416,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
 
     private Throwable freeAndClearBestEffort() {
         return freeAndClearBestEffort(null);
-    }
-
-    private Throwable freeAndClearBestEffort(Throwable primary) {
-        isOwnershipTransferred = false;
-        isOffsetOutOfRange = false;
-        isStaticOrDirty = false;
-        // Detach the pending endpoint and every adopted slot before invoking user close methods.
-        Throwable failure = clearBetweenParsing(primary);
-        failure = Misc.freeObjListBestEffort(failure, dynamicRangeList);
-        clearScratchLists();
-        final IntervalExpr expr = intervalExpr;
-        intervalExpr = null;
-        if (expr != null) {
-            failure = expr.closeBestEffort(failure);
-        }
-        intervalApplied = false;
-        return failure;
     }
 
     private void adoptFrom(RuntimeIntervalModelBuilder other) {

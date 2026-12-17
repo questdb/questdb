@@ -93,6 +93,15 @@ public class IntrinsicModel implements Mutable {
         runtimeIntervalBuilder.freeAndClear();
     }
 
+    /**
+     * Primary-aware variant of {@link #clearIntervalFilters()} for error paths: frees accumulated
+     * interval functions and suppresses any close failure onto {@code primary} so the primary
+     * exception is never masked.
+     */
+    public void clearIntervalFilters(Throwable primary) {
+        runtimeIntervalBuilder.freeAndClearBestEffort(primary);
+    }
+
     public void finishOrUnion() {
         runtimeIntervalBuilder.finishOrUnion();
     }

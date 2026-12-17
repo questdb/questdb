@@ -166,8 +166,8 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
 
             assertMatchesOracleOn("extreme_ts", "ts < '1970-01-01' OR ts >= '2024-01-01'");
             assertMatchesOracleOn("extreme_ts", "ts = '1960-01-01T00:00:00.000000Z' OR ts = '1970-01-01T00:00:00.000000Z'");
-            assertMatchesOracleOn("extreme_ts", "ts > 9223372036854775807 OR ts = '1970-01-01T00:00:00.000000Z'");
-            assertMatchesOracleOn("extreme_ts", "ts <= 9223372036854775807 OR ts = '2024-01-01T00:00:00.000000Z'");
+            assertMatchesOracleOn("extreme_ts", "ts > 9_223_372_036_854_775_807 OR ts = '1970-01-01T00:00:00.000000Z'");
+            assertMatchesOracleOn("extreme_ts", "ts <= 9_223_372_036_854_775_807 OR ts = '2024-01-01T00:00:00.000000Z'");
             assertMatchesOracleOn("extreme_ts", "ts = 0 OR ts < 0");
         });
     }
@@ -257,6 +257,137 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                 execute("INSERT INTO sub_b VALUES ('2024-01-01T00:00:00.000000Z')");
                 assertCursorCount(factory, 3);
             }
+        });
+    }
+
+    @Test
+    public void testCompoundSubqueryBoundsInOrMatchOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (sym SYMBOL INDEX, v INT, d DOUBLE, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('A', 1, 1.0, 1_000, 1_000),
+                        ('B', 2, 2.0, '1999-01-01T00:00:00.000000Z', '1999-01-01T00:00:00.000000Z'),
+                        ('A', 3, 3.0, '2020-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000Z'),
+                        ('B', 4, 4.0, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                        ('A', 5, 5.0, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z'),
+                        ('B', 6, 6.0, '2024-01-03T00:00:00.000000Z', '2024-01-03T00:00:00.000000Z')
+                    """);
+            execute("CREATE TABLE t2 (sym SYMBOL, v INT, b BOOLEAN, d DOUBLE, t TIMESTAMP)");
+            execute("""
+                    INSERT INTO t2 VALUES
+                        ('X', 1, false, 1000000000000.0, '2024-01-05T00:00:00.000000Z'),
+                        ('Y', 2, true,  1000.0,          '2024-01-01T12:00:00.000000Z'),
+                        ('Z', 3, false, 2000.0,          '2024-01-02T00:00:00.000000Z')
+                    """);
+
+            // Invalid CURSOR-in-operator/function expressions fail identically to the non-designated oracle
+            final String[] invalidQueries = {
+                    "SELECT v, ts FROM t WHERE %s > (SELECT max(d) FROM t2 WHERE v > 1) * 1000 OR %s < '2000-01-01'",
+                    "SELECT v, ts FROM t WHERE %s = (SELECT d FROM t2 WHERE v > 1 ORDER BY d DESC LIMIT 1) * 2 OR %s = '2020-01-01'",
+                    "SELECT v, ts FROM t WHERE %s > dateadd('h', 1, (SELECT max(t) FROM t2 WHERE v > 1)) OR sym = 'A'"
+            };
+            for (String q : invalidQueries) {
+                assertSameCompileFailure(q.replace("%s", "ts"), q.replace("%s", "nts"));
+            }
+
+            // Valid compound expressions wrapping scalar sub-queries with WHERE and/or ORDER BY ... LIMIT 1:
+            // WhereClauseParser must not speculatively compile them and consume their QueryModels.
+            final String[] validQueries = {
+                    // Non-castable DOUBLE expression wrapping scalar subquery with WHERE
+                    "SELECT v, ts FROM t WHERE %s > CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN 9999999999999999.0 ELSE 1.5 END OR %s < '2000-01-01'",
+                    // Non-castable DOUBLE expression wrapping ORDER BY ... LIMIT 1 subquery with WHERE
+                    "SELECT v, ts FROM t WHERE %s = CASE WHEN 10000.0 < (SELECT d FROM t2 WHERE v > 1 ORDER BY d DESC LIMIT 1) THEN 9999999999999999.0 ELSE 1000.0 END OR %s = '2020-01-01'",
+                    // Non-castable DOUBLE wrapping boolean scalar subquery (WHERE + LIMIT 1)
+                    "SELECT v, ts FROM t WHERE %s > CASE WHEN ((SELECT b FROM t2 WHERE v = 2 LIMIT 1) AND true) THEN 1.5 ELSE 9999999999999999.0 END OR %s < '2000-01-01'",
+                    // Castable TIMESTAMP expression wrapping subquery inside rolled-back OR
+                    "SELECT v, ts FROM t WHERE %s > CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END OR %s = d * 2",
+                    // Castable TIMESTAMP expression wrapping ORDER BY ... LIMIT 1 inside rolled-back OR
+                    "SELECT v, ts FROM t WHERE %s > CASE WHEN 10000.0 < (SELECT d FROM t2 WHERE v > 1 ORDER BY d DESC LIMIT 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END OR %s = d * 2",
+                    // Castable TIMESTAMP expression wrapping subquery inside BRANCH_SUPERSET OR
+                    "SELECT v, ts FROM t WHERE (%s > CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END AND sym = 'A') OR %s = '2020-01-01'",
+                    // Castable TIMESTAMP expression wrapping subquery with non-ts OR branch
+                    "SELECT v, ts FROM t WHERE %s > CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END OR sym = 'A'",
+                    // Top-level plain WHERE (non-OR) with compound subquery bound across comparison and IN forms
+                    "SELECT v, ts FROM t WHERE %s > CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END",
+                    "SELECT v, ts FROM t WHERE %s < CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END",
+                    "SELECT v, ts FROM t WHERE %s != CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-03T00:00:00.000000Z'::timestamp ELSE '2024-01-01T00:00:00.000000Z'::timestamp END",
+                    "SELECT v, ts FROM t WHERE %s IN (CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-03T00:00:00.000000Z'::timestamp ELSE '2024-01-01T00:00:00.000000Z'::timestamp END)",
+                    "SELECT v, ts FROM t WHERE %s IN (CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-03T00:00:00.000000Z'::timestamp ELSE '2024-01-01T00:00:00.000000Z'::timestamp END, '2020-01-01'::timestamp)",
+                    // dateadd wrapping compound subquery inside rolled-back OR
+                    "SELECT v, ts FROM t WHERE %s > dateadd('h', 1, CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END) OR %s = d * 2",
+                    // NOT IN multi-arg with compound subquery
+                    "SELECT v, ts FROM t WHERE %s NOT IN (CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-03T00:00:00.000000Z'::timestamp ELSE '2024-01-01T00:00:00.000000Z'::timestamp END, '2020-01-01'::timestamp)",
+                    // BETWEEN with compound subquery
+                    "SELECT v, ts FROM t WHERE %s BETWEEN CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T00:00:00.000000Z'::timestamp END AND '2024-01-03T00:00:00.000000Z'::timestamp",
+                    // Monotonic operand wrapping compound subquery and monotonic comparisons/IN with compound subquery bounds
+                    "SELECT v, ts FROM t WHERE dateadd('h', CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN 48 ELSE 0 END, %s) > '2024-01-02'",
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, %s) IN (CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-03T00:00:00.000000Z'::timestamp ELSE '2024-01-01T00:00:00.000000Z'::timestamp END, '2020-01-01'::timestamp)",
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, %s) > CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END"
+            };
+            for (String q : validQueries) {
+                assertMatchesOracle(q.replace("%s", "ts"), q.replace("%s", "nts"));
+            }
+
+            // Indexed symbol key predicate with compound subquery must also preserve inner WHERE
+            assertQuery("SELECT v, ts FROM t WHERE sym = CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN 'A' ELSE 'B' END")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            2\t1999-01-01T00:00:00.000000Z
+                            4\t2024-01-01T00:00:00.000000Z
+                            6\t2024-01-03T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testConjunctBeforeDynamicOrMatchesOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z"));
+
+            final long t1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final long t2 = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
+            final long t3 = MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z");
+            final long t4 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+            final long t5 = MicrosFormatUtils.parseTimestamp("2024-01-04T12:00:00.000000Z");
+
+            // ts BETWEEN $3 AND $4 AND (ts = $1 OR ts = $2)
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts BETWEEN $3 AND $4 AND (ts = $1 OR ts = $2)",
+                    "SELECT v, ts FROM t WHERE nts BETWEEN $3 AND $4 AND (nts = $1 OR nts = $2)",
+                    new long[][]{
+                            {t1, t2, t4, t5},
+                            {t1, t3, t1, t3},
+                            {t1, t2, Numbers.LONG_NULL, t5},
+                            {Numbers.LONG_NULL, t2, t4, t5}
+                    }
+            );
+
+            // ts != $3 AND (ts = $1 OR ts = $2)
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts != $3 AND (ts = $1 OR ts = $2)",
+                    "SELECT v, ts FROM t WHERE nts != $3 AND (nts = $1 OR nts = $2)",
+                    new long[][]{
+                            {t1, t2, t2},
+                            {t1, t2, t3},
+                            {t1, t2, Numbers.LONG_NULL},
+                            {Numbers.LONG_NULL, t2, t2}
+                    }
+            );
+
+            // ts NOT IN '$today' AND (ts = $1 OR ts >= $2)
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts NOT IN '$today' AND (ts = $1 OR ts >= $2)",
+                    "SELECT v, ts FROM t WHERE nts NOT IN '$today' AND (nts = $1 OR nts >= $2)",
+                    new long[][]{
+                            {t1, t2},
+                            {t2, t5},
+                            {Numbers.LONG_NULL, t2}
+                    }
+            );
         });
     }
 
@@ -482,11 +613,35 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFlatEarlyEmptyScalarSubQueryHolderInit() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+            execute("CREATE TABLE b (ts TIMESTAMP)");
+            execute("INSERT INTO b VALUES ('2024-01-02T00:00:00.000000Z'), ('2024-01-04T00:00:00.000000Z')");
+
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+            final String actualSql = "SELECT v, ts FROM t WHERE (ts >= $1 AND ts >= (SELECT max(ts) FROM b) AND sym = 'A') OR (ts > '2024-01-05' AND ts < '2024-01-04')";
+            final String oracleSql = "SELECT v, ts FROM t WHERE (nts >= $1 AND nts >= (SELECT max(ts) FROM b) AND sym = 'A') OR (nts > '2024-01-05' AND nts < '2024-01-04')";
+
+            assertFactoryMatchesNonDesignatedOracle(
+                    actualSql,
+                    oracleSql,
+                    new long[][]{
+                            {Numbers.LONG_NULL},
+                            {MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z")},
+                            {MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z")}
+                    }
+            );
+        });
+    }
+
+    @Test
     public void testFuzzRandomAndOrTreesAgainstFullScanOracle() throws Exception {
         assertMemoryLeak(() -> {
             createStandardTable("t", "DAY", "TIMESTAMP");
             final long seed = 0x2026_0001L;
-            final Rnd rnd = new Rnd(seed, seed ^ 0x9E3779B97F4A7C15L);
+            final Rnd rnd = new Rnd(seed, seed ^ 0x9E37_79B9_7F4A_7C15L);
             final String[] dates = {
                     "2024-01-01T00:00:00.000000Z",
                     "2024-01-01T12:00:00.000000Z",
@@ -881,6 +1036,64 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMaterializedViewFullAndIncrementalRefreshWithOr() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (sym SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO base VALUES
+                        ('A', 10, '2024-01-01T00:10:00.000000Z'),
+                        ('A', 20, '2024-01-01T00:20:00.000000Z'),
+                        ('B', 30, '2024-01-02T00:10:00.000000Z'),
+                        ('A', 40, '2024-01-03T00:10:00.000000Z')
+                    """);
+            drainWalQueue();
+
+            execute("""
+                    CREATE MATERIALIZED VIEW mv_or REFRESH MANUAL AS (
+                        SELECT ts, sum(v) AS total
+                        FROM base
+                        WHERE ts IN '2024-01-01' OR ts IN '2024-01-03'
+                        SAMPLE BY 1h
+                    ) PARTITION BY DAY
+                    """);
+            execute("REFRESH MATERIALIZED VIEW mv_or FULL");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT ts, total FROM mv_or ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\ttotal
+                            2024-01-01T00:00:00.000000Z\t30
+                            2024-01-03T00:00:00.000000Z\t40
+                            """);
+
+            // Insert new rows into both matching and non-matching days, then run INCREMENTAL refresh
+            execute("""
+                    INSERT INTO base VALUES
+                        ('B', 50, '2024-01-02T01:00:00.000000Z'),
+                        ('A', 60, '2024-01-03T01:05:00.000000Z'),
+                        ('A', 70, '2024-01-04T00:00:00.000000Z')
+                    """);
+            drainWalQueue();
+            execute("REFRESH MATERIALIZED VIEW mv_or INCREMENTAL");
+            drainWalAndMatViewQueues();
+
+            assertQuery("SELECT ts, total FROM mv_or ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\ttotal
+                            2024-01-01T00:00:00.000000Z\t30
+                            2024-01-03T00:00:00.000000Z\t40
+                            2024-01-03T01:00:00.000000Z\t60
+                            """);
+        });
+    }
+
+    @Test
     public void testMaxIntervalsAfterMergeAppliesToTickExpansionNotExplicitOr() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD, 2);
         setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 3);
@@ -928,6 +1141,73 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMonotonicInListNumericAndInvalidDateLiterals() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        (1, 120_249, 120_249),
+                        (2, 2_000_000, 2_000_000),
+                        (3, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                        (4, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z')
+                    """);
+
+            // Unquoted 6-digit epoch literal 120249 must NOT be stripped to "2024" (2024-01-01)
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (120249, 2000000)",
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (120249, 2000000)"
+            );
+            assertQuery("SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (120249, 2000000)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            1\t1970-01-01T00:00:00.120249Z
+                            2\t1970-01-01T00:00:02.000000Z
+                            """);
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (120249, 2000000) OR ts = '2024-01-02'",
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (120249, 2000000) OR nts = '2024-01-02'"
+            );
+
+            // Non-ISO date formats rejected by runtime InTimestampTimestampFunctionFactory
+            // must also be rejected when the designated timestamp is inside a monotonic wrapper
+            final String[] invalidInLists = {
+                    "('2024-01-02T00:00:00EST', '2024-01-01')",
+                    "('2024-01-02 00:00:00.000EST', '2024-01-01')",
+                    "('24-01-02 00:00:00.000Z', '2024-01-01')"
+            };
+            for (String inList : invalidInLists) {
+                assertSameCompileFailure(
+                        "SELECT v FROM t WHERE dateadd('s', 0, ts) IN " + inList,
+                        "SELECT v FROM t WHERE dateadd('s', 0, nts) IN " + inList
+                );
+                assertSameCompileFailure(
+                        "SELECT v FROM t WHERE dateadd('s', 0, ts) IN " + inList + " OR ts = '2024-01-01'",
+                        "SELECT v FROM t WHERE dateadd('s', 0, nts) IN " + inList + " OR nts = '2024-01-01'"
+                );
+            }
+            // LONG_NULL via constant functions (cast(null as timestamp), MIN_VALUE arithmetic) in monotonic IN list
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (cast(null as timestamp), 120249)",
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (cast(null as timestamp), 120249)"
+            );
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (cast(null as timestamp), 120249) OR ts = '2024-01-02'",
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (cast(null as timestamp), 120249) OR nts = '2024-01-02'"
+            );
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (-9_223_372_036_854_775_807L - 1L, 120249)",
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (-9_223_372_036_854_775_807L - 1L, 120249)"
+            );
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (cast(null as timestamp), cast(null as long))",
+                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (cast(null as timestamp), cast(null as long))"
+            );
+        });
+    }
+
+    @Test
     public void testMonotonicWrappersInsideOrAndMonotonicMultiIn() throws Exception {
         assertMemoryLeak(() -> {
             createStandardTable("t", "DAY", "TIMESTAMP");
@@ -949,7 +1229,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             assertMatchesOracleOn("t", "to_utc(ts, '+02:00') IN '2024-01-01' OR to_utc(ts, '+02:00') IN '2024-01-05'");
             assertMatchesOracleOn("t", "to_timezone(ts, 'America/New_York') IN '2024-01-01' OR to_timezone(ts, 'America/New_York') IN '2024-01-05'");
             assertMatchesOracleOn("t", "dateadd('h', 3, ts) IN '2024-01-01' OR dateadd('M', 1, ts) IN '2024-02-05'");
-            assertMatchesOracleOn("t", "(ts + 3600000000L) < '2024-01-02' OR (ts - 3600000000L) > '2024-01-05'");
+            assertMatchesOracleOn("t", "(ts + 3_600_000_000L) < '2024-01-02' OR (ts - 3_600_000_000L) > '2024-01-05'");
             assertMatchesOracleOn("t", "timestamp_floor('d', ts) = '2024-01-02' OR timestamp_ceil('d', ts) = '2024-01-06'");
             assertMatchesOracleOn("t", "year(ts) = 2023 OR ts IN '2024-01-06'");
             assertMatchesOracleOn("t", "ts::timestamp_ns < '2024-01-02T00:00:00.000000000Z' OR ts::timestamp_ns >= '2024-01-06T00:00:00.000000000Z'");
@@ -1261,6 +1541,105 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrWithNonTimestampFunctionBoundsMatchesOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t (
+                        v INT,
+                        d DOUBLE,
+                        f FLOAT,
+                        s SHORT,
+                        b BYTE,
+                        flag BOOLEAN,
+                        dec DECIMAL(10, 2),
+                        ts TIMESTAMP,
+                        nts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    INSERT INTO t VALUES
+                        (1, 0.0, 0.0f, 0, 0, true, 0.00m, 0, 0),
+                        (2, 500.0, 50.0f, 10, 5, false, 100.00m, 1000, 1000),
+                        (3, 1000.0, 100.0f, 20, 10, true, 200.00m, '2020-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000Z'),
+                        (4, 2000.0, 200.0f, 30, 15, false, 300.00m, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z')
+                    """);
+
+            final String[] validPredicates = {
+                    "ts = d * 2 OR ts = '2020-01-01'",
+                    "ts > d * 1000 OR ts < '2000-01-01'",
+                    "(ts > d * 1000 AND v > 0) OR ts < '2000-01-01'",
+                    "ts < d * 1000 OR ts = '2020-01-01'",
+                    "ts <= 1.5 OR ts = '2020-01-01'",
+                    "ts < 1.5 OR ts = '2020-01-01'",
+                    "ts < dateadd('h', 1, ts) OR ts = '2020-01-01'",
+                    "ts != d * 2 OR ts = '2020-01-01'",
+                    "ts != 1.5 OR ts = '2020-01-01'",
+                    "ts = 2.0 * 1000.0 OR ts = '2020-01-01'",
+                    "ts = 1.5 OR ts = '2020-01-01'",
+                    "ts > 1.5 OR ts < '2000-01-01'",
+                    "ts > f * 100.0f OR ts = '2020-01-01'",
+                    "ts = cast(s as short) OR ts = '2020-01-01'",
+                    "ts > cast(b as byte) OR ts = '2020-01-01'",
+                    "ts BETWEEN 0 AND v + 1000 OR ts = '2020-01-01'",
+                    "dateadd('s', 1, ts) > d * 1000 OR ts = '2020-01-01'",
+                    "dateadd('s', 1, ts) > 1.5 OR ts = '2024-01-01'"
+            };
+            for (String pred : validPredicates) {
+                final String oraclePred = pred.replace("ts", "nts");
+                assertMatchesOracle(
+                        "SELECT v, ts FROM t WHERE " + pred,
+                        "SELECT v, ts FROM t WHERE " + oraclePred
+                );
+            }
+
+            // Non-castable DOUBLE bind variable inside OR declines cleanly and matches oracle
+            bindVariableService.clear();
+            bindVariableService.setDouble(0, 1000.0);
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE ts = $1 OR ts = '2020-01-01'",
+                    "SELECT v, ts FROM t WHERE nts = $1 OR nts = '2020-01-01'"
+            );
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE ts < $1 OR ts = '2020-01-01'",
+                    "SELECT v, ts FROM t WHERE nts < $1 OR nts = '2020-01-01'"
+            );
+
+            // Types/operators rejected by FunctionParser (BOOLEAN, DECIMAL, BETWEEN/IN with DOUBLE/SHORT/BYTE)
+            // and invalid quoted timestamp literals must produce the exact same compile error as nts.
+            final String[] invalidPredicates = {
+                    "ts = (v > 0) OR ts = '2020-01-01'",
+                    "ts = true OR ts = '2020-01-01'",
+                    "ts = cast(dec as decimal(10, 2)) OR ts = '2020-01-01'",
+                    "ts = 1.5m OR ts = '2020-01-01'",
+                    "ts IN (1.5) OR ts = '2024-01-01'",
+                    "ts NOT IN (1.5) OR ts = '2024-01-01'",
+                    "ts IN (d * 2) OR ts = '2024-01-01'",
+                    "ts IN (1.5, '2024-01-01') OR ts = '2024-01-02'",
+                    "ts NOT IN (1.5, '2024-01-01') OR ts = '2024-01-02'",
+                    "ts BETWEEN 0 AND cast(s as short) OR ts = '2020-01-01'",
+                    "ts BETWEEN 0 AND cast(b as byte) OR ts = '2020-01-01'",
+                    "ts BETWEEN 0 AND d + 1000 OR ts = '2020-01-01'",
+                    "ts BETWEEN 0 AND 1.5 OR ts = '2020-01-01'",
+                    "ts = 'not-a-date'::varchar OR ts = '2020-01-01'"
+            };
+            for (String pred : invalidPredicates) {
+                final String oraclePred = pred.replace("ts", "nts");
+                assertSameCompileFailure(
+                        "SELECT v, ts FROM t WHERE " + pred,
+                        "SELECT v, ts FROM t WHERE " + oraclePred
+                );
+            }
+
+            // Invalid quoted literal still throws at compile time (same message as top-level ts = 'not-a-date')
+            assertException(
+                    "SELECT v, ts FROM t WHERE ts = 'not-a-date' OR ts = '2020-01-01'",
+                    31,
+                    "invalid timestamp"
+            );
+        });
+    }
+
+    @Test
     public void testScalarSubqueriesSharingRollbackDriftAndJoinCopy() throws Exception {
         assertMemoryLeak(() -> {
             createStandardTable("t", "DAY", "TIMESTAMP");
@@ -1383,8 +1762,8 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             execute("CREATE TABLE sub (x TIMESTAMP)");
             execute("INSERT INTO sub VALUES ('2024-01-03T00:00:00.000000Z')");
 
-            // 1. Exact B1 reproducer and all conjunct permutations: execution, EXPLAIN, and cached reuse
-            final String[] b1Queries = {
+            // 1. Contradictory static range with kept OR sharing a scalar-subquery bound: all conjunct permutations, EXPLAIN, and cached reuse
+            final String[] collapsedQueries = {
                     """
                     SELECT v FROM t
                     WHERE ts >= '2024-01-05'
@@ -1445,7 +1824,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     """
             };
 
-            for (String sql : b1Queries) {
+            for (String sql : collapsedQueries) {
                 final boolean hasShifted = sql.contains("SELECT shifted, v");
                 final String expectedHeader = hasShifted ? "shifted\tv\n" : "v\n";
                 if (hasShifted) {
@@ -1602,6 +1981,53 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSplitCompositeAndParquetPartitions() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Composite partition (O3 merge-append enabled)
+            execute("CREATE TABLE comp_t (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO comp_t SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, x::INT, to_timestamp('2024-01-01T00:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 60_000_000L FROM long_sequence(10)");
+            execute("INSERT INTO comp_t SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, (100 + x)::INT, to_timestamp('2024-01-02T00:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 60_000_000L FROM long_sequence(600)");
+            execute("INSERT INTO comp_t VALUES ('A', 301, '2024-01-05T00:00:00.000000Z')");
+            drainWalQueue();
+            execute("INSERT INTO comp_t SELECT 'A', (9000 + x)::INT, to_timestamp('2024-01-02T05:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 1_000_000L FROM long_sequence(50)");
+            drainWalQueue();
+            assertMatchesOracleOn("comp_t", "ts IN '2024-01-01' OR (ts >= '2024-01-02T04:55:00Z' AND ts <= '2024-01-02T05:10:00Z') OR ts IN '2024-01-05'");
+            assertMatchesOracle(
+                    "SELECT v, ts FROM comp_t WHERE ts IN '2024-01-02' OR ts IN '2024-01-05' ORDER BY ts DESC",
+                    "SELECT v, ts FROM comp_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR false ORDER BY ts DESC"
+            );
+
+            // 2. Split partitions + Parquet partitions
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+            node1.getConfigurationOverrides().setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1);
+            execute("CREATE TABLE stor_t (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO stor_t SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, x::INT, to_timestamp('2024-01-01T00:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 60_000_000L FROM long_sequence(10)");
+            execute("INSERT INTO stor_t SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, (100 + x)::INT, to_timestamp('2024-01-02T00:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 60_000_000L FROM long_sequence(600)");
+            execute("INSERT INTO stor_t VALUES ('A', 301, '2024-01-05T00:00:00.000000Z'), ('B', 302, '2024-01-06T12:00:00.000000Z')");
+            drainWalQueue();
+            // O3 insert into day 2 near the tail (prefix > 2 * (suffix + o3)) forces a real partition split
+            execute("INSERT INTO stor_t SELECT 'A', (9000 + x)::INT, to_timestamp('2024-01-02T09:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 1_000_000L FROM long_sequence(10)");
+            drainWalQueue();
+            try (TableReader reader = getReader("stor_t")) {
+                Assert.assertTrue("expected split partition", reader.getPartitionCount() > 4);
+            }
+            execute("ALTER TABLE stor_t CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01' AND ts < '2024-01-04'");
+            drainWalQueue();
+
+            assertMatchesOracleOn("stor_t", "ts IN '2024-01-01' OR ts IN '2024-01-02' OR ts IN '2024-01-05'");
+            assertMatchesOracleOn("stor_t", "(ts >= '2024-01-02T08:55:00Z' AND ts <= '2024-01-02T09:10:00Z') OR (ts IN '2024-01-06' AND sym = 'B')");
+            assertMatchesOracle(
+                    "SELECT count() FROM stor_t WHERE ts IN '2024-01-02' OR ts IN '2024-01-05'",
+                    "SELECT count() FROM stor_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR false"
+            );
+            assertMatchesOracle(
+                    "SELECT v, ts FROM stor_t WHERE ts IN '2024-01-02' OR ts IN '2024-01-05' ORDER BY ts DESC",
+                    "SELECT v, ts FROM stor_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR false ORDER BY ts DESC"
+            );
+        });
+    }
+
+    @Test
     public void testSqlShapesAndNotRewriteAndOuterAndCombinations() throws Exception {
         assertMemoryLeak(() -> {
             createStandardTable("t", "DAY", "TIMESTAMP");
@@ -1661,459 +2087,9 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testSplitCompositeAndParquetPartitions() throws Exception {
-        assertMemoryLeak(() -> {
-            // 1. Composite partition (O3 merge-append enabled)
-            execute("CREATE TABLE comp_t (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO comp_t SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, x::INT, to_timestamp('2024-01-01T00:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 60000000L FROM long_sequence(10)");
-            execute("INSERT INTO comp_t SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, (100 + x)::INT, to_timestamp('2024-01-02T00:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 60000000L FROM long_sequence(600)");
-            execute("INSERT INTO comp_t VALUES ('A', 301, '2024-01-05T00:00:00.000000Z')");
-            drainWalQueue();
-            execute("INSERT INTO comp_t SELECT 'A', (9000 + x)::INT, to_timestamp('2024-01-02T05:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 1000000L FROM long_sequence(50)");
-            drainWalQueue();
-            assertMatchesOracleOn("comp_t", "ts IN '2024-01-01' OR (ts >= '2024-01-02T04:55:00Z' AND ts <= '2024-01-02T05:10:00Z') OR ts IN '2024-01-05'");
-            assertMatchesOracle(
-                    "SELECT v, ts FROM comp_t WHERE ts IN '2024-01-02' OR ts IN '2024-01-05' ORDER BY ts DESC",
-                    "SELECT v, ts FROM comp_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR false ORDER BY ts DESC"
-            );
-
-            // 2. Split partitions + Parquet partitions
-            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
-            node1.getConfigurationOverrides().setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1);
-            execute("CREATE TABLE stor_t (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("INSERT INTO stor_t SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, x::INT, to_timestamp('2024-01-01T00:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 60000000L FROM long_sequence(10)");
-            execute("INSERT INTO stor_t SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, (100 + x)::INT, to_timestamp('2024-01-02T00:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 60000000L FROM long_sequence(600)");
-            execute("INSERT INTO stor_t VALUES ('A', 301, '2024-01-05T00:00:00.000000Z'), ('B', 302, '2024-01-06T12:00:00.000000Z')");
-            drainWalQueue();
-            // O3 insert into day 2 near the tail (prefix > 2 * (suffix + o3)) forces a real partition split
-            execute("INSERT INTO stor_t SELECT 'A', (9000 + x)::INT, to_timestamp('2024-01-02T09:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 1000000L FROM long_sequence(10)");
-            drainWalQueue();
-            try (TableReader reader = getReader("stor_t")) {
-                Assert.assertTrue("expected split partition", reader.getPartitionCount() > 4);
-            }
-            execute("ALTER TABLE stor_t CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01' AND ts < '2024-01-04'");
-            drainWalQueue();
-
-            assertMatchesOracleOn("stor_t", "ts IN '2024-01-01' OR ts IN '2024-01-02' OR ts IN '2024-01-05'");
-            assertMatchesOracleOn("stor_t", "(ts >= '2024-01-02T08:55:00Z' AND ts <= '2024-01-02T09:10:00Z') OR (ts IN '2024-01-06' AND sym = 'B')");
-            assertMatchesOracle(
-                    "SELECT count() FROM stor_t WHERE ts IN '2024-01-02' OR ts IN '2024-01-05'",
-                    "SELECT count() FROM stor_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR false"
-            );
-            assertMatchesOracle(
-                    "SELECT v, ts FROM stor_t WHERE ts IN '2024-01-02' OR ts IN '2024-01-05' ORDER BY ts DESC",
-                    "SELECT v, ts FROM stor_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR false ORDER BY ts DESC"
-            );
-        });
-    }
-
-    @Test
-    public void testStorageFormatsPartitionModesPrecisionsAndOperators() throws Exception {
-        assertMemoryLeak(() -> {
-            // Partition modes: NONE, HOUR, DAY, MONTH and both TIMESTAMP (micros) and TIMESTAMP_NS (nanos)
-            final String[] partModes = {"NONE", "HOUR", "DAY", "MONTH"};
-            final String[] tsTypes = {"TIMESTAMP", "TIMESTAMP_NS"};
-            for (String part : partModes) {
-                for (String tsType : tsTypes) {
-                    final String tbl = "tbl_" + part + "_" + tsType;
-                    createStandardTable(tbl, part, tsType);
-                    assertMatchesOracleOn(tbl, "(ts >= '2024-01-01T12:00:00Z' AND ts <= '2024-01-02T12:00:00Z') OR ts IN '2024-01-05'");
-                    // Forward, backward (ORDER BY ts DESC), LIMIT, negative LIMIT, count(*), LATEST ON, SAMPLE BY
-                    assertMatchesOracle(
-                            "SELECT v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' ORDER BY ts DESC",
-                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false ORDER BY ts DESC"
-                    );
-                    assertMatchesOracle(
-                            "SELECT v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' LIMIT 2",
-                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false LIMIT 2"
-                    );
-                    assertMatchesOracle(
-                            "SELECT v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' LIMIT -2",
-                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false LIMIT -2"
-                    );
-                    assertMatchesOracle(
-                            "SELECT count() FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05'",
-                            "SELECT count() FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false"
-                    );
-                    assertMatchesOracle(
-                            "SELECT sym, v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' LATEST ON ts PARTITION BY sym",
-                            "SELECT sym, v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false LATEST ON ts PARTITION BY sym"
-                    );
-                    assertMatchesOracle(
-                            "SELECT ts, sum(v) FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' SAMPLE BY 1d",
-                            "SELECT ts, sum(v) FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false SAMPLE BY 1d"
-                    );
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testConjunctBeforeDynamicOrMatchesOracle() throws Exception {
-        assertMemoryLeak(() -> {
-            createStandardTableWithNonDesignatedColumn("t");
-            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z"));
-
-            final long t1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
-            final long t2 = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
-            final long t3 = MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z");
-            final long t4 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
-            final long t5 = MicrosFormatUtils.parseTimestamp("2024-01-04T12:00:00.000000Z");
-
-            // ts BETWEEN $3 AND $4 AND (ts = $1 OR ts = $2)
-            assertFactoryMatchesNonDesignatedOracle(
-                    "SELECT v, ts FROM t WHERE ts BETWEEN $3 AND $4 AND (ts = $1 OR ts = $2)",
-                    "SELECT v, ts FROM t WHERE nts BETWEEN $3 AND $4 AND (nts = $1 OR nts = $2)",
-                    new long[][]{
-                            {t1, t2, t4, t5},
-                            {t1, t3, t1, t3},
-                            {t1, t2, Numbers.LONG_NULL, t5},
-                            {Numbers.LONG_NULL, t2, t4, t5}
-                    }
-            );
-
-            // ts != $3 AND (ts = $1 OR ts = $2)
-            assertFactoryMatchesNonDesignatedOracle(
-                    "SELECT v, ts FROM t WHERE ts != $3 AND (ts = $1 OR ts = $2)",
-                    "SELECT v, ts FROM t WHERE nts != $3 AND (nts = $1 OR nts = $2)",
-                    new long[][]{
-                            {t1, t2, t2},
-                            {t1, t2, t3},
-                            {t1, t2, Numbers.LONG_NULL},
-                            {Numbers.LONG_NULL, t2, t2}
-                    }
-            );
-
-            // ts NOT IN '$today' AND (ts = $1 OR ts >= $2)
-            assertFactoryMatchesNonDesignatedOracle(
-                    "SELECT v, ts FROM t WHERE ts NOT IN '$today' AND (ts = $1 OR ts >= $2)",
-                    "SELECT v, ts FROM t WHERE nts NOT IN '$today' AND (nts = $1 OR nts >= $2)",
-                    new long[][]{
-                            {t1, t2},
-                            {t2, t5},
-                            {Numbers.LONG_NULL, t2}
-                    }
-            );
-        });
-    }
-
-    @Test
-    public void testFlatEarlyEmptyScalarSubQueryHolderInit() throws Exception {
-        assertMemoryLeak(() -> {
-            createStandardTableWithNonDesignatedColumn("t");
-            execute("CREATE TABLE b (ts TIMESTAMP)");
-            execute("INSERT INTO b VALUES ('2024-01-02T00:00:00.000000Z'), ('2024-01-04T00:00:00.000000Z')");
-
-            bindVariableService.clear();
-            bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
-            final String actualSql = "SELECT v, ts FROM t WHERE (ts >= $1 AND ts >= (SELECT max(ts) FROM b) AND sym = 'A') OR (ts > '2024-01-05' AND ts < '2024-01-04')";
-            final String oracleSql = "SELECT v, ts FROM t WHERE (nts >= $1 AND nts >= (SELECT max(ts) FROM b) AND sym = 'A') OR (nts > '2024-01-05' AND nts < '2024-01-04')";
-
-            assertFactoryMatchesNonDesignatedOracle(
-                    actualSql,
-                    oracleSql,
-                    new long[][]{
-                            {Numbers.LONG_NULL},
-                            {MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z")},
-                            {MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z")}
-                    }
-            );
-        });
-    }
-
-    @Test
-    public void testMaterializedViewFullAndIncrementalRefreshWithOr() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE base (sym SYMBOL, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("""
-                    INSERT INTO base VALUES
-                        ('A', 10, '2024-01-01T00:10:00.000000Z'),
-                        ('A', 20, '2024-01-01T00:20:00.000000Z'),
-                        ('B', 30, '2024-01-02T00:10:00.000000Z'),
-                        ('A', 40, '2024-01-03T00:10:00.000000Z')
-                    """);
-            drainWalQueue();
-
-            execute("""
-                    CREATE MATERIALIZED VIEW mv_or REFRESH MANUAL AS (
-                        SELECT ts, sum(v) AS total
-                        FROM base
-                        WHERE ts IN '2024-01-01' OR ts IN '2024-01-03'
-                        SAMPLE BY 1h
-                    ) PARTITION BY DAY
-                    """);
-            execute("REFRESH MATERIALIZED VIEW mv_or FULL");
-            drainWalAndMatViewQueues();
-
-            assertQuery("SELECT ts, total FROM mv_or ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            ts\ttotal
-                            2024-01-01T00:00:00.000000Z\t30
-                            2024-01-03T00:00:00.000000Z\t40
-                            """);
-
-            // Insert new rows into both matching and non-matching days, then run INCREMENTAL refresh
-            execute("""
-                    INSERT INTO base VALUES
-                        ('B', 50, '2024-01-02T01:00:00.000000Z'),
-                        ('A', 60, '2024-01-03T01:05:00.000000Z'),
-                        ('A', 70, '2024-01-04T00:00:00.000000Z')
-                    """);
-            drainWalQueue();
-            execute("REFRESH MATERIALIZED VIEW mv_or INCREMENTAL");
-            drainWalAndMatViewQueues();
-
-            assertQuery("SELECT ts, total FROM mv_or ORDER BY ts")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .returns("""
-                            ts\ttotal
-                            2024-01-01T00:00:00.000000Z\t30
-                            2024-01-03T00:00:00.000000Z\t40
-                            2024-01-03T01:00:00.000000Z\t60
-                            """);
-        });
-    }
-
-    @Test
-    public void testMonotonicInListNumericAndInvalidDateLiterals() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (v INT, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO t VALUES
-                        (1, 120_249, 120_249),
-                        (2, 2_000_000, 2_000_000),
-                        (3, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
-                        (4, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z')
-                    """);
-
-            // Bug 3a: 6-digit epoch literal 120249 must NOT be stripped to "2024" (2024-01-01)
-            assertMatchesOracle(
-                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (120249, 2000000)",
-                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (120249, 2000000)"
-            );
-            assertQuery("SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (120249, 2000000)")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .returns("""
-                            v\tts
-                            1\t1970-01-01T00:00:00.120249Z
-                            2\t1970-01-01T00:00:02.000000Z
-                            """);
-            assertMatchesOracle(
-                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (120249, 2000000) OR ts = '2024-01-02'",
-                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (120249, 2000000) OR nts = '2024-01-02'"
-            );
-
-            // Bug 3b: non-ISO date formats rejected by runtime InTimestampTimestampFunctionFactory
-            // must also be rejected when the designated timestamp is inside a monotonic wrapper
-            final String[] invalidInLists = {
-                    "('2024-01-02T00:00:00EST', '2024-01-01')",
-                    "('2024-01-02 00:00:00.000EST', '2024-01-01')",
-                    "('24-01-02 00:00:00.000Z', '2024-01-01')"
-            };
-            for (String inList : invalidInLists) {
-                assertSameCompileFailure(
-                        "SELECT v FROM t WHERE dateadd('s', 0, ts) IN " + inList,
-                        "SELECT v FROM t WHERE dateadd('s', 0, nts) IN " + inList
-                );
-                assertSameCompileFailure(
-                        "SELECT v FROM t WHERE dateadd('s', 0, ts) IN " + inList + " OR ts = '2024-01-01'",
-                        "SELECT v FROM t WHERE dateadd('s', 0, nts) IN " + inList + " OR nts = '2024-01-01'"
-                );
-            }
-            // C6: LONG_NULL via constant functions (cast(null as timestamp), MIN_VALUE arithmetic) in monotonic IN list
-            assertMatchesOracle(
-                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (cast(null as timestamp), 120249)",
-                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (cast(null as timestamp), 120249)"
-            );
-            assertMatchesOracle(
-                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (cast(null as timestamp), 120249) OR ts = '2024-01-02'",
-                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (cast(null as timestamp), 120249) OR nts = '2024-01-02'"
-            );
-            assertMatchesOracle(
-                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (-9223372036854775807L - 1L, 120249)",
-                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (-9223372036854775807L - 1L, 120249)"
-            );
-            assertMatchesOracle(
-                    "SELECT v, ts FROM t WHERE dateadd('s', 0, ts) IN (cast(null as timestamp), cast(null as long))",
-                    "SELECT v, ts FROM t WHERE dateadd('s', 0, nts) IN (cast(null as timestamp), cast(null as long))"
-            );
-        });
-    }
-
-    @Test
-    public void testUnquotedSixDigitIntegerLiteralsMatchOracle() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (v INT, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO t VALUES
-                        (1, 100_000, 100_000),
-                        (2, 120_249, 120_249),
-                        (3, 2_000_000, 2_000_000),
-                        (4, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
-                        (5, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z'),
-                        (6, '2024-06-15T00:00:00.000000Z', '2024-06-15T00:00:00.000000Z')
-                    """);
-
-            // Unquoted 6-digit epoch 120249 must parse as integer 120249, never stripped to year "2024"
-            final String[] predicates = {
-                    "ts > 120249 OR ts < 2000000",
-                    "ts > 120249",
-                    "ts >= 120249",
-                    "ts < 120249",
-                    "ts <= 120249",
-                    "ts = 120249",
-                    "ts = 120249 OR ts = 2000000",
-                    "ts != 120249",
-                    "ts != 120249 OR ts = '2024-01-02'",
-                    "ts IN (120249)",
-                    "ts NOT IN (120249)",
-                    "ts IN (120249, 2000000)",
-                    "ts NOT IN (120249, 2000000)",
-                    "ts IN (120249, 2000000) OR ts = '2024-01-02'",
-                    "ts BETWEEN 120249 AND 2000000",
-                    "ts BETWEEN 120249 AND 2000000 OR ts = '2024-01-02'",
-                    "dateadd('s', 0, ts) > 120249",
-                    "dateadd('s', 0, ts) >= 120249 OR ts = '2024-01-02'"
-            };
-            for (String pred : predicates) {
-                assertMatchesOracle(
-                        "SELECT v, ts FROM t WHERE " + pred,
-                        "SELECT v, ts FROM t WHERE " + pred.replace("ts", "nts")
-                );
-            }
-
-            // Explicit row check confirming 120249 matches epoch 120_249, not 2024-01-01
-            assertQuery("SELECT v, ts FROM t WHERE ts = 120249 OR ts = 2000000")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .returns("""
-                            v\tts
-                            2\t1970-01-01T00:00:00.120249Z
-                            3\t1970-01-01T00:00:02.000000Z
-                            """);
-
-            // Quoted '2024' still parses as year 2024 interval/timestamp
-            assertQuery("SELECT v, ts FROM t WHERE ts IN '2024'")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .returns("""
-                            v\tts
-                            4\t2024-01-01T00:00:00.000000Z
-                            5\t2024-01-02T00:00:00.000000Z
-                            6\t2024-06-15T00:00:00.000000Z
-                            """);
-        });
-    }
-
-    @Test
-    public void testOrWithNonTimestampFunctionBoundsMatchesOracle() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("""
-                    CREATE TABLE t (
-                        v INT,
-                        d DOUBLE,
-                        f FLOAT,
-                        s SHORT,
-                        b BYTE,
-                        flag BOOLEAN,
-                        dec DECIMAL(10, 2),
-                        ts TIMESTAMP,
-                        nts TIMESTAMP
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """);
-            execute("""
-                    INSERT INTO t VALUES
-                        (1, 0.0, 0.0f, 0, 0, true, 0.00m, 0, 0),
-                        (2, 500.0, 50.0f, 10, 5, false, 100.00m, 1000, 1000),
-                        (3, 1000.0, 100.0f, 20, 10, true, 200.00m, '2020-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000Z'),
-                        (4, 2000.0, 200.0f, 30, 15, false, 300.00m, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z')
-                    """);
-
-            final String[] validPredicates = {
-                    "ts = d * 2 OR ts = '2020-01-01'",
-                    "ts > d * 1000 OR ts < '2000-01-01'",
-                    "(ts > d * 1000 AND v > 0) OR ts < '2000-01-01'",
-                    "ts < d * 1000 OR ts = '2020-01-01'",
-                    "ts <= 1.5 OR ts = '2020-01-01'",
-                    "ts < 1.5 OR ts = '2020-01-01'",
-                    "ts < dateadd('h', 1, ts) OR ts = '2020-01-01'",
-                    "ts != d * 2 OR ts = '2020-01-01'",
-                    "ts != 1.5 OR ts = '2020-01-01'",
-                    "ts = 2.0 * 1000.0 OR ts = '2020-01-01'",
-                    "ts = 1.5 OR ts = '2020-01-01'",
-                    "ts > 1.5 OR ts < '2000-01-01'",
-                    "ts > f * 100.0f OR ts = '2020-01-01'",
-                    "ts = cast(s as short) OR ts = '2020-01-01'",
-                    "ts > cast(b as byte) OR ts = '2020-01-01'",
-                    "ts BETWEEN 0 AND v + 1000 OR ts = '2020-01-01'",
-                    "dateadd('s', 1, ts) > d * 1000 OR ts = '2020-01-01'",
-                    "dateadd('s', 1, ts) > 1.5 OR ts = '2024-01-01'"
-            };
-            for (String pred : validPredicates) {
-                final String oraclePred = pred.replace("ts", "nts");
-                assertMatchesOracle(
-                        "SELECT v, ts FROM t WHERE " + pred,
-                        "SELECT v, ts FROM t WHERE " + oraclePred
-                );
-            }
-
-            // Non-castable DOUBLE bind variable inside OR declines cleanly and matches oracle
-            bindVariableService.clear();
-            bindVariableService.setDouble(0, 1000.0);
-            assertMatchesOracle(
-                    "SELECT v, ts FROM t WHERE ts = $1 OR ts = '2020-01-01'",
-                    "SELECT v, ts FROM t WHERE nts = $1 OR nts = '2020-01-01'"
-            );
-            assertMatchesOracle(
-                    "SELECT v, ts FROM t WHERE ts < $1 OR ts = '2020-01-01'",
-                    "SELECT v, ts FROM t WHERE nts < $1 OR nts = '2020-01-01'"
-            );
-
-            // Types/operators rejected by FunctionParser (BOOLEAN, DECIMAL, BETWEEN/IN with DOUBLE/SHORT/BYTE)
-            // and invalid quoted timestamp literals must produce the exact same compile error as nts.
-            final String[] invalidPredicates = {
-                    "ts = (v > 0) OR ts = '2020-01-01'",
-                    "ts = true OR ts = '2020-01-01'",
-                    "ts = cast(dec as decimal(10, 2)) OR ts = '2020-01-01'",
-                    "ts = 1.5m OR ts = '2020-01-01'",
-                    "ts IN (1.5) OR ts = '2024-01-01'",
-                    "ts NOT IN (1.5) OR ts = '2024-01-01'",
-                    "ts IN (d * 2) OR ts = '2024-01-01'",
-                    "ts IN (1.5, '2024-01-01') OR ts = '2024-01-02'",
-                    "ts NOT IN (1.5, '2024-01-01') OR ts = '2024-01-02'",
-                    "ts BETWEEN 0 AND cast(s as short) OR ts = '2020-01-01'",
-                    "ts BETWEEN 0 AND cast(b as byte) OR ts = '2020-01-01'",
-                    "ts BETWEEN 0 AND d + 1000 OR ts = '2020-01-01'",
-                    "ts BETWEEN 0 AND 1.5 OR ts = '2020-01-01'",
-                    "ts = 'not-a-date'::varchar OR ts = '2020-01-01'"
-            };
-            for (String pred : invalidPredicates) {
-                final String oraclePred = pred.replace("ts", "nts");
-                assertSameCompileFailure(
-                        "SELECT v, ts FROM t WHERE " + pred,
-                        "SELECT v, ts FROM t WHERE " + oraclePred
-                );
-            }
-
-            // Invalid quoted literal still throws at compile time (same message as top-level ts = 'not-a-date')
-            assertException(
-                    "SELECT v, ts FROM t WHERE ts = 'not-a-date' OR ts = '2020-01-01'",
-                    31,
-                    "invalid timestamp"
-            );
-        });
-    }
-
-    @Test
     public void testStaticConjunctionWithDynamicOrKeepsWindowJoinPruningAndSinglePartitionOrder() throws Exception {
         assertMemoryLeak(() -> {
-            // Finding 4: WINDOW JOIN slave retains Interval forward scan when master has static AND + dynamic OR
+            // WINDOW JOIN slave retains Interval forward scan when master has static AND + dynamic OR
             execute("CREATE TABLE trades (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE prices (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -2169,7 +2145,7 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     """
             );
 
-            // Finding 5: indexed SYMBOL single-partition ORDER BY sym avoids Encode sort light
+            // Indexed SYMBOL single-partition ORDER BY sym avoids Encode sort light
             execute("CREATE TABLE t_idx (sym SYMBOL INDEX, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO t_idx VALUES
@@ -2222,120 +2198,135 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testWindowJoinSlaveWithOrTimestampSubquerySucceeds() throws Exception {
+    public void testStorageFormatsPartitionModesPrecisionsAndOperators() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE trades (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE prices (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO trades VALUES
-                        ('A', 100.0, '2023-01-01T09:03:00.000000Z'),
-                        ('A', 101.0, '2023-01-01T09:07:00.000000Z')
-                    """);
-            execute("""
-                    INSERT INTO prices VALUES
-                        ('A', 10.0, '2023-01-01T09:03:00.000000Z'),
-                        ('A', 20.0, '2023-01-01T09:07:00.000000Z'),
-                        ('A', 30.0, '2023-01-01T09:08:00.000000Z')
-                    """);
-
-            // OR extraction turns the right-side subquery into an interval scan supporting time frames,
-            // so the WINDOW JOIN now succeeds with exact results.
-            assertQuery("""
-                    SELECT t.sym, t.price, t.ts, sum(p.price) AS window_price
-                    FROM (trades LIMIT 5) t
-                    WINDOW JOIN (
-                        SELECT * FROM prices
-                        WHERE ts IN '2023-01-01T09:03:00.000000Z'
-                           OR ts = '2023-01-01T09:07:00.000000Z' AND ts = '2023-01-01T09:08:00.000000Z'
-                    ) p
-                    ON (t.sym = p.sym)
-                    RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING EXCLUDE PREVAILING
-                    ORDER BY t.ts, t.sym
-                    """)
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .expectSize()
-                    .withPlanContaining("Interval forward scan on: prices")
-                    .returns("""
-                            sym\tprice\tts\twindow_price
-                            A\t100.0\t2023-01-01T09:03:00.000000Z\t10.0
-                            A\t101.0\t2023-01-01T09:07:00.000000Z\tnull
-                            """);
+            // Partition modes: NONE, HOUR, DAY, MONTH and both TIMESTAMP (micros) and TIMESTAMP_NS (nanos)
+            final String[] partModes = {"NONE", "HOUR", "DAY", "MONTH"};
+            final String[] tsTypes = {"TIMESTAMP", "TIMESTAMP_NS"};
+            for (String part : partModes) {
+                for (String tsType : tsTypes) {
+                    final String tbl = "tbl_" + part + "_" + tsType;
+                    createStandardTable(tbl, part, tsType);
+                    assertMatchesOracleOn(tbl, "(ts >= '2024-01-01T12:00:00Z' AND ts <= '2024-01-02T12:00:00Z') OR ts IN '2024-01-05'");
+                    // Forward, backward (ORDER BY ts DESC), LIMIT, negative LIMIT, count(*), LATEST ON, SAMPLE BY
+                    assertMatchesOracle(
+                            "SELECT v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' ORDER BY ts DESC",
+                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false ORDER BY ts DESC"
+                    );
+                    assertMatchesOracle(
+                            "SELECT v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' LIMIT 2",
+                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false LIMIT 2"
+                    );
+                    assertMatchesOracle(
+                            "SELECT v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' LIMIT -2",
+                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false LIMIT -2"
+                    );
+                    assertMatchesOracle(
+                            "SELECT count() FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05'",
+                            "SELECT count() FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false"
+                    );
+                    assertMatchesOracle(
+                            "SELECT sym, v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' LATEST ON ts PARTITION BY sym",
+                            "SELECT sym, v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false LATEST ON ts PARTITION BY sym"
+                    );
+                    assertMatchesOracle(
+                            "SELECT ts, sum(v) FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' SAMPLE BY 1d",
+                            "SELECT ts, sum(v) FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false SAMPLE BY 1d"
+                    );
+                }
+            }
         });
     }
 
     @Test
-    public void testCompoundSubqueryBoundsInOrMatchOracle() throws Exception {
+    public void testUnquotedSixDigitIntegerLiteralsMatchOracle() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (sym SYMBOL INDEX, v INT, d DOUBLE, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO t VALUES
-                        ('A', 1, 1.0, 1_000, 1_000),
-                        ('B', 2, 2.0, '1999-01-01T00:00:00.000000Z', '1999-01-01T00:00:00.000000Z'),
-                        ('A', 3, 3.0, '2020-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000Z'),
-                        ('B', 4, 4.0, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
-                        ('A', 5, 5.0, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z'),
-                        ('B', 6, 6.0, '2024-01-03T00:00:00.000000Z', '2024-01-03T00:00:00.000000Z')
-                    """);
-            execute("CREATE TABLE t2 (sym SYMBOL, v INT, b BOOLEAN, d DOUBLE, t TIMESTAMP)");
-            execute("""
-                    INSERT INTO t2 VALUES
-                        ('X', 1, false, 1000000000000.0, '2024-01-05T00:00:00.000000Z'),
-                        ('Y', 2, true,  1000.0,          '2024-01-01T12:00:00.000000Z'),
-                        ('Z', 3, false, 2000.0,          '2024-01-02T00:00:00.000000Z')
+                        (1, 100_000, 100_000),
+                        (2, 120_249, 120_249),
+                        (3, 2_000_000, 2_000_000),
+                        (4, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                        (5, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z'),
+                        (6, '2024-06-15T00:00:00.000000Z', '2024-06-15T00:00:00.000000Z')
                     """);
 
-            // Invalid CURSOR-in-operator/function expressions fail identically to the non-designated oracle
-            final String[] invalidQueries = {
-                    "SELECT v, ts FROM t WHERE %s > (SELECT max(d) FROM t2 WHERE v > 1) * 1000 OR %s < '2000-01-01'",
-                    "SELECT v, ts FROM t WHERE %s = (SELECT d FROM t2 WHERE v > 1 ORDER BY d DESC LIMIT 1) * 2 OR %s = '2020-01-01'",
-                    "SELECT v, ts FROM t WHERE %s > dateadd('h', 1, (SELECT max(t) FROM t2 WHERE v > 1)) OR sym = 'A'"
+            // Unquoted 6-digit epoch 120249 must parse as integer 120249, never stripped to year "2024"
+            final String[] predicates = {
+                    "ts > 120249 OR ts < 2000000",
+                    "ts > 120249",
+                    "ts >= 120249",
+                    "ts < 120249",
+                    "ts <= 120249",
+                    "ts = 120249",
+                    "ts = 120249 OR ts = 2000000",
+                    "ts != 120249",
+                    "ts != 120249 OR ts = '2024-01-02'",
+                    "ts IN (120249)",
+                    "ts NOT IN (120249)",
+                    "ts IN (120249, 2000000)",
+                    "ts NOT IN (120249, 2000000)",
+                    "ts IN (120249, 2000000) OR ts = '2024-01-02'",
+                    "ts BETWEEN 120249 AND 2000000",
+                    "ts BETWEEN 120249 AND 2000000 OR ts = '2024-01-02'",
+                    "dateadd('s', 0, ts) > 120249",
+                    "dateadd('s', 0, ts) >= 120249 OR ts = '2024-01-02'"
             };
-            for (String q : invalidQueries) {
-                assertSameCompileFailure(q.replace("%s", "ts"), q.replace("%s", "nts"));
+            for (String pred : predicates) {
+                assertMatchesOracle(
+                        "SELECT v, ts FROM t WHERE " + pred,
+                        "SELECT v, ts FROM t WHERE " + pred.replace("ts", "nts")
+                );
             }
 
-            // Valid compound expressions wrapping scalar sub-queries with WHERE and/or ORDER BY ... LIMIT 1:
-            // WhereClauseParser must not speculatively compile them and consume their QueryModels.
-            final String[] validQueries = {
-                    // Non-castable DOUBLE expression wrapping scalar subquery with WHERE
-                    "SELECT v, ts FROM t WHERE %s > CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN 9999999999999999.0 ELSE 1.5 END OR %s < '2000-01-01'",
-                    // Non-castable DOUBLE expression wrapping ORDER BY ... LIMIT 1 subquery with WHERE
-                    "SELECT v, ts FROM t WHERE %s = CASE WHEN 10000.0 < (SELECT d FROM t2 WHERE v > 1 ORDER BY d DESC LIMIT 1) THEN 9999999999999999.0 ELSE 1000.0 END OR %s = '2020-01-01'",
-                    // Non-castable DOUBLE wrapping boolean scalar subquery (WHERE + LIMIT 1)
-                    "SELECT v, ts FROM t WHERE %s > CASE WHEN ((SELECT b FROM t2 WHERE v = 2 LIMIT 1) AND true) THEN 1.5 ELSE 9999999999999999.0 END OR %s < '2000-01-01'",
-                    // Castable TIMESTAMP expression wrapping subquery inside rolled-back OR
-                    "SELECT v, ts FROM t WHERE %s > CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END OR %s = d * 2",
-                    // Castable TIMESTAMP expression wrapping ORDER BY ... LIMIT 1 inside rolled-back OR
-                    "SELECT v, ts FROM t WHERE %s > CASE WHEN 10000.0 < (SELECT d FROM t2 WHERE v > 1 ORDER BY d DESC LIMIT 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END OR %s = d * 2",
-                    // Castable TIMESTAMP expression wrapping subquery inside BRANCH_SUPERSET OR
-                    "SELECT v, ts FROM t WHERE (%s > CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END AND sym = 'A') OR %s = '2020-01-01'",
-                    // Castable TIMESTAMP expression wrapping subquery with non-ts OR branch
-                    "SELECT v, ts FROM t WHERE %s > CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END OR sym = 'A'",
-                    // Top-level plain WHERE (non-OR) with compound subquery bound
-                    "SELECT v, ts FROM t WHERE %s > CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END",
-                    // dateadd wrapping compound subquery inside rolled-back OR
-                    "SELECT v, ts FROM t WHERE %s > dateadd('h', 1, CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T12:00:00.000000Z'::timestamp END) OR %s = d * 2",
-                    // NOT IN multi-arg with compound subquery
-                    "SELECT v, ts FROM t WHERE %s NOT IN (CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-03T00:00:00.000000Z'::timestamp ELSE '2024-01-01T00:00:00.000000Z'::timestamp END, '2020-01-01'::timestamp)",
-                    // BETWEEN with compound subquery
-                    "SELECT v, ts FROM t WHERE %s BETWEEN CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN '2024-01-05T00:00:00.000000Z'::timestamp ELSE '2024-01-01T00:00:00.000000Z'::timestamp END AND '2024-01-03T00:00:00.000000Z'::timestamp",
-                    // Monotonic operand wrapping compound subquery
-                    "SELECT v, ts FROM t WHERE dateadd('h', CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN 48 ELSE 0 END, %s) > '2024-01-02'"
-            };
-            for (String q : validQueries) {
-                assertMatchesOracle(q.replace("%s", "ts"), q.replace("%s", "nts"));
-            }
+            // Explicit row check confirming 120249 matches epoch 120_249, not 2024-01-01, via interval scan
+            assertQuery("SELECT v, ts FROM t WHERE ts = 120249 OR ts = 2000000")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            2\t1970-01-01T00:00:00.120249Z
+                            3\t1970-01-01T00:00:02.000000Z
+                            """);
 
-            // Indexed symbol key predicate with compound subquery must also preserve inner WHERE
-            assertQuery("SELECT v, ts FROM t WHERE sym = CASE WHEN 10000.0 < (SELECT max(d) FROM t2 WHERE v > 1) THEN 'A' ELSE 'B' END")
+            // Quoted '2024' still parses as year 2024 interval/timestamp
+            assertQuery("SELECT v, ts FROM t WHERE ts IN '2024'")
                     .noLeakCheck()
                     .timestamp("ts")
                     .returns("""
                             v\tts
-                            2\t1999-01-01T00:00:00.000000Z
                             4\t2024-01-01T00:00:00.000000Z
-                            6\t2024-01-03T00:00:00.000000Z
+                            5\t2024-01-02T00:00:00.000000Z
+                            6\t2024-06-15T00:00:00.000000Z
+                            """);
+
+            // Same unquoted 6-digit integer literal coverage on TIMESTAMP_NS against non-designated TIMESTAMP_NS oracle
+            execute("CREATE TABLE t_ns (v INT, ts TIMESTAMP_NS, nts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_ns VALUES
+                        (1, 100_000, 100_000),
+                        (2, 120_249, 120_249),
+                        (3, 2_000_000, 2_000_000),
+                        (4, '2024-01-01T00:00:00.000000000Z', '2024-01-01T00:00:00.000000000Z'),
+                        (5, '2024-01-02T00:00:00.000000000Z', '2024-01-02T00:00:00.000000000Z'),
+                        (6, '2024-06-15T00:00:00.000000000Z', '2024-06-15T00:00:00.000000000Z')
+                    """);
+            for (String pred : predicates) {
+                assertMatchesOracle(
+                        "SELECT v, ts FROM t_ns WHERE " + pred,
+                        "SELECT v, ts FROM t_ns WHERE " + pred.replace("ts", "nts")
+                );
+            }
+            assertQuery("SELECT v, ts FROM t_ns WHERE ts = 120249 OR ts = 2000000")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_ns")
+                    .returns("""
+                            v\tts
+                            2\t1970-01-01T00:00:00.000120249Z
+                            3\t1970-01-01T00:00:00.002000000Z
                             """);
         });
     }
@@ -2370,6 +2361,71 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                             B\t2\t2024-01-02T00:00:00.000000Z
                             A\t103\t2024-01-03T00:00:00.000000Z
                             B\t1004\t2024-01-04T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testWindowJoinSlaveWithOrTimestampSubquerySucceeds() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE trades (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE prices (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO trades VALUES
+                        ('A', 100.0, '2023-01-01T09:03:00.000000Z'),
+                        ('A', 101.0, '2023-01-01T09:07:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO prices VALUES
+                        ('A', 10.0, '2023-01-01T09:03:00.000000Z'),
+                        ('A', 20.0, '2023-01-01T09:07:00.000000Z'),
+                        ('A', 30.0, '2023-01-01T09:08:00.000000Z')
+                    """);
+
+            // OR extraction turns the right-side subquery into an interval scan supporting time frames,
+            // so the WINDOW JOIN now succeeds with exact results under both EXCLUDE and INCLUDE PREVAILING.
+            assertQuery("""
+                    SELECT t.sym, t.price, t.ts, sum(p.price) AS window_price
+                    FROM (trades LIMIT 5) t
+                    WINDOW JOIN (
+                        SELECT * FROM prices
+                        WHERE ts IN '2023-01-01T09:03:00.000000Z'
+                           OR ts = '2023-01-01T09:07:00.000000Z' AND ts = '2023-01-01T09:08:00.000000Z'
+                    ) p
+                    ON (t.sym = p.sym)
+                    RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING EXCLUDE PREVAILING
+                    ORDER BY t.ts, t.sym
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: prices")
+                    .returns("""
+                            sym\tprice\tts\twindow_price
+                            A\t100.0\t2023-01-01T09:03:00.000000Z\t10.0
+                            A\t101.0\t2023-01-01T09:07:00.000000Z\tnull
+                            """);
+
+            assertQuery("""
+                    SELECT t.sym, t.price, t.ts, sum(p.price) AS window_price
+                    FROM (trades LIMIT 5) t
+                    WINDOW JOIN (
+                        SELECT * FROM prices
+                        WHERE ts IN '2023-01-01T09:03:00.000000Z'
+                           OR ts = '2023-01-01T09:07:00.000000Z' AND ts = '2023-01-01T09:08:00.000000Z'
+                    ) p
+                    ON (t.sym = p.sym)
+                    RANGE BETWEEN 1 minute PRECEDING AND 1 minute FOLLOWING INCLUDE PREVAILING
+                    ORDER BY t.ts, t.sym
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("Interval forward scan on: prices")
+                    .returns("""
+                            sym\tprice\tts\twindow_price
+                            A\t100.0\t2023-01-01T09:03:00.000000Z\t10.0
+                            A\t101.0\t2023-01-01T09:07:00.000000Z\t10.0
                             """);
         });
     }
@@ -2441,24 +2497,6 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
         }
     }
 
-    private void assertSameCompileFailure(String actualSql, String oracleSql) {
-        String oracleMsg = null;
-        try {
-            try (RecordCursorFactory ignored = select(oracleSql)) {
-                Assert.fail("expected oracle SQL to fail: " + oracleSql);
-            }
-        } catch (SqlException e) {
-            oracleMsg = e.getFlyweightMessage().toString();
-        }
-        try {
-            try (RecordCursorFactory ignored = select(actualSql)) {
-                Assert.fail("expected actual SQL to fail identically to oracle (" + oracleMsg + "): " + actualSql);
-            }
-        } catch (SqlException e) {
-            Assert.assertEquals("error mismatch for: " + actualSql, oracleMsg, e.getFlyweightMessage().toString());
-        }
-    }
-
     private void assertFactoryMatchesNonDesignatedOracle(
             String actualSql,
             String oracleSql,
@@ -2489,6 +2527,24 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
         final String actualSql = "SELECT v, ts FROM " + tableName + " WHERE " + whereExpr;
         final String oracleSql = "SELECT v, ts FROM " + tableName + " WHERE (" + whereExpr + ") OR false";
         assertSqlCursors(oracleSql, actualSql);
+    }
+
+    private void assertSameCompileFailure(String actualSql, String oracleSql) {
+        String oracleMsg = null;
+        try {
+            try (RecordCursorFactory ignored = select(oracleSql)) {
+                Assert.fail("expected oracle SQL to fail: " + oracleSql);
+            }
+        } catch (SqlException e) {
+            oracleMsg = e.getFlyweightMessage().toString();
+        }
+        try {
+            try (RecordCursorFactory ignored = select(actualSql)) {
+                Assert.fail("expected actual SQL to fail identically to oracle (" + oracleMsg + "): " + actualSql);
+            }
+        } catch (SqlException e) {
+            Assert.assertEquals("error mismatch for: " + actualSql, oracleMsg, e.getFlyweightMessage().toString());
+        }
     }
 
     private void createStandardTable(String name, String partitionBy, String tsType) throws SqlException {

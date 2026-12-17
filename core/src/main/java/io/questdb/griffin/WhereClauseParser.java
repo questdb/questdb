@@ -509,7 +509,7 @@ public final class WhereClauseParser implements Mutable {
             // the throw, and nothing else holds a reference to it. Release the model's interval filters
             // on the way out rather than leaving them for whenever the pool hands this slot out again.
             clearSharedBoundHolders(0);
-            model.clearIntervalFilters();
+            model.clearIntervalFilters(th);
             throw th;
         }
     }
@@ -963,7 +963,7 @@ public final class WhereClauseParser implements Mutable {
                 );
             } catch (Throwable th) {
                 rollbackSharedBounds(sharedBoundMark);
-                tempModel.clearIntervalFilters();
+                tempModel.clearIntervalFilters(th);
                 throw th;
             } finally {
                 isInsideAndOffset = isNestedAndOffset;
@@ -1780,7 +1780,7 @@ public final class WhereClauseParser implements Mutable {
                                 model.intrinsicValue = IntrinsicModel.FALSE;
                             }
                         } catch (Throwable th) {
-                            inModel.clearIntervalFilters();
+                            inModel.clearIntervalFilters(th);
                             throw th;
                         } finally {
                             try {
@@ -3811,7 +3811,7 @@ public final class WhereClauseParser implements Mutable {
                         }
                     } catch (Throwable th) {
                         rollbackSharedBounds(nestedSharedMark);
-                        nestedModel.clearIntervalFilters();
+                        nestedModel.clearIntervalFilters(th);
                         throw th;
                     } finally {
                         try {
