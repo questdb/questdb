@@ -60,6 +60,13 @@ import org.jetbrains.annotations.Nullable;
  * metadata, whose leading columns are those of the stages before it, as the operator's joined row
  * lists them.
  * <p>
+ * A residual that reads the master row alone, the probe row and the matches of the stages before
+ * the stage, and holds one value per master row, as the serial join's planner tells, see
+ * {@link #isMasterOnlyOnFilter()}, runs once per master row whose key has a match instead, as the
+ * serial join runs it: the master row joins every match when it holds, and reads NULLs when it fails.
+ * So does the rest of such a residual beyond the build ON filter. The stage still walks its matches
+ * on the workers, since each master row decides between its pairs and one row of NULLs.
+ * <p>
  * The first join of a parallel hash join may swap its inputs at execution, as the serial hash join
  * does, see {@link AsyncHashJoinSpec#isSwapCandidate()}: it then hashes its left input and streams
  * its build input. Such a stage also holds its keys with the inputs' roles swapped, its swap key
@@ -119,6 +126,9 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
     // True while the stage, the first join of a swap candidate, may still swap its inputs; see
     // AsyncHashJoinSpec.isInputSwapPossible(), which keeps it.
     private boolean isInputSwapPossible;
+    // True when the ON residual reads the master row alone and holds one value per master row; see
+    // isMasterOnlyOnFilter().
+    private boolean isMasterOnlyOnFilter;
     private boolean isPayloadCopyable;
     private Function onFilter;
     // The joined row's columns that the ON residual reads; null while unknown.
@@ -342,7 +352,10 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
      * True when the stage's pairs run a filter on the workers in an execution, so that the workers
      * walk the stage's matches rather than leaving them to the consumer: the post-join filter, or the
      * ON residual, or, in an execution whose build ran {@link #getBuildOnFilter()} over its rows, the
-     * rest of the residual, which is null when those conjuncts make up the whole residual.
+     * rest of the residual, which is null when those conjuncts make up the whole residual. A residual
+     * that reads the master row alone, see {@link #isMasterOnlyOnFilter()}, runs once per master row
+     * whose key has a match rather than over the pairs, but still makes the workers walk the stage's
+     * matches, since each master row decides between its pairs and one row of NULLs.
      *
      * @param isBuildOnFilterApplied true when the execution's build ran the build ON filter over its
      *                               rows; see {@link HashJoinBuildStage#isBuildOnFilterApplied()}
@@ -388,6 +401,17 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
         return buildOnFilter != null && buildOnFilter.isSized;
     }
 
+    /**
+     * True when the ON residual reads the master row alone, the probe row and the matches of the
+     * stages before the stage, and holds one value per master row: it is deterministic and stable
+     * within an execution, as the serial join's planner tells for the same join. The workers then
+     * run the residual, or the rest of it beyond the build ON filter, once per master row whose key
+     * has a match, rather than over each pair. False for a stage without a residual.
+     */
+    public boolean isMasterOnlyOnFilter() {
+        return isMasterOnlyOnFilter;
+    }
+
     public boolean isOuter() {
         return isOuter;
     }
@@ -430,6 +454,15 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
         this.postFilter = postFilter;
         this.workerPostFilters = workerPostFilters;
         this.postFilterColumns = postFilter != null ? postFilterColumns : null;
+    }
+
+    /**
+     * Records whether the ON residual reads the master row alone and holds one value per master row,
+     * as the serial join's planner tells; see {@link #isMasterOnlyOnFilter()}.
+     */
+    public void setMasterOnlyOnFilter(boolean isMasterOnlyOnFilter) {
+        assert !isMasterOnlyOnFilter || (onFilter != null && isOuter);
+        this.isMasterOnlyOnFilter = isMasterOnlyOnFilter;
     }
 
     /**

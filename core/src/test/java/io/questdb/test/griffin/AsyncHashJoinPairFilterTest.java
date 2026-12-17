@@ -28,10 +28,12 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.RuntimeConstGateRecordCursorFactory;
 import io.questdb.std.Unsafe;
@@ -52,9 +54,40 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
  * one of its matches, and the rows, their order, types and symbol tables match the ordinary plan of
  * the same SQL, whose filters run in its join and in a filter over the join. A filter that the
  * workers cannot run, and a post-join filter whose value is a runtime constant, keep the ordinary
- * plan's paths.
+ * plan's paths. A LEFT join's residual that reads the probe row alone, and, for a later stage of a
+ * stack, the stages before it, runs once per such row whose key has a match, as the serial join runs
+ * it, which test_latched_counter() counts in both plans.
  */
 public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
+    // A LEFT join of pa and pb under an ON residual that reads pa alone and holds for every row of pa,
+    // see createLeftOnlyResidualTables().
+    private static final String LEFT_ONLY_ALL = "SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.y = pb.k AND pa.id > 0 AND test_latched_counter()";
+    // Its rows: each row of pa with its matches newest first, id 3 through the NULL keys, and id 4 with
+    // NULLs, as no row of pb holds its key.
+    private static final String LEFT_ONLY_ALL_ROWS = """
+            id\tv
+            1\t12
+            1\t11
+            1\t10
+            2\t12
+            2\t11
+            2\t10
+            3\t30
+            4\tnull
+            5\t21
+            5\t20
+            """;
+    // The same join under a residual that holds for ids 4 and 5 alone, in the order of the ids.
+    private static final String LEFT_ONLY_LATE = "SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.y = pb.k AND pa.id > 3 AND test_latched_counter() ORDER BY pa.id, pb.v";
+    private static final String LEFT_ONLY_LATE_ROWS = """
+            id\tv
+            1\tnull
+            2\tnull
+            3\tnull
+            4\tnull
+            5\t20
+            5\t21
+            """;
     // ON residuals of t LEFT JOIN d ON t.k = d.k, each beyond the key.
     private static final String[] RESIDUALS = {
             // No pair passes, some do, and every pair does.
@@ -66,9 +99,15 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
             "d.s <> t.sym",
             "d.s = 's2'",
             "t.sym IN ('s1', 's3') AND d.w % 2 = 0",
-            // NULLs on both sides, and a residual that reads the probe row alone.
+            // NULLs on both sides, and residuals that read the probe row alone, which run once per probe
+            // row with a match: over INT, SYMBOL, STRING with NULLs, the designated TIMESTAMP and a
+            // DECIMAL that a cast computes.
             "d.vch IS NULL OR t.str IS NULL",
             "t.v % 4 = 0",
+            "t.sym IN ('s1', 's3')",
+            "t.str ~ 'str[24]'",
+            "t.ts > '2024-01-01T03:00:00.000000Z'",
+            "(t.v * 10)::DECIMAL(5,0) > 100::DECIMAL(5,0)",
             // A regex, which is not thread safe, so that each worker runs a copy of its own.
             "d.vch ~ 'v[12]'",
     };
@@ -103,6 +142,7 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
     @After
     public void restorePageFrameSizes() {
         sqlExecutionContext.restoreToDefaultPageFrameSizes();
+        TestLatchedCounterFunctionFactory.reset(null);
     }
 
     @Test
@@ -178,6 +218,456 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
                     "SELECT t.k, d.s, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.w > t.v - 10 WHERE d.w IS NULL OR d.w > 26",
             }) {
                 assertParallelHashJoin(sql, sqlExecutionContext);
+            }
+        });
+    }
+
+    @Test
+    public void testLeftOnlyResidualAcrossExecutions() throws Exception {
+        assertMemoryLeak(() -> {
+            createLeftOnlyResidualTables();
+            // A column that pt adds after its first five rows reads NULL in them, and 7 in the row of id
+            // 6, which meets pb's rows of key 1. The residual over it holds for ids 1 to 5 and runs for
+            // the four of them that meet a row; or holds for id 6 alone and runs for it alone.
+            execute("CREATE TABLE pt AS (SELECT * FROM pa)");
+            execute("ALTER TABLE pt ADD COLUMN c INT");
+            execute("INSERT INTO pt VALUES (6, 1, 1, 'hit_6', 7)");
+            final String columnTop = "SELECT pt.id, pb.v FROM pt LEFT JOIN pb ON pt.y = pb.k AND pt.c IS NULL AND test_latched_counter()";
+            assertQuery(columnTop)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tv
+                            1\t12
+                            1\t11
+                            1\t10
+                            2\t12
+                            2\t11
+                            2\t10
+                            3\t30
+                            4\tnull
+                            5\t21
+                            5\t20
+                            6\tnull
+                            """);
+            assertCalls(columnTop, 4);
+            final String columnValue = "SELECT pt.id, pb.v FROM pt LEFT JOIN pb ON pt.y = pb.k AND pt.c > 0 AND test_latched_counter()";
+            assertQuery(columnValue)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tv
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            4\tnull
+                            5\tnull
+                            6\t12
+                            6\t11
+                            6\t10
+                            """);
+            assertCalls(columnValue, 1);
+
+            // One factory over a probe table that a TRUNCATE empties and an INSERT fills again: an empty
+            // probe joins no row and runs no residual.
+            execute("CREATE TABLE pz AS (SELECT * FROM pa)");
+            final String truncated = "SELECT pz.id, pb.v FROM pz LEFT JOIN pb ON pz.y = pb.k AND pz.id > 0 AND test_latched_counter()";
+            try (RecordCursorFactory factory = select(truncated)) {
+                Assert.assertNotNull(find(factory));
+                Assert.assertEquals(4, countCalls(factory));
+                execute("TRUNCATE TABLE pz");
+                Assert.assertEquals(0, countCalls(factory));
+                Assert.assertEquals("", rows(result(factory, sqlExecutionContext)));
+                execute("INSERT INTO pz SELECT * FROM pa");
+                Assert.assertEquals(4, countCalls(factory));
+                Assert.assertEquals(ordinary(truncated, sqlExecutionContext), result(factory, sqlExecutionContext));
+            }
+
+            // One factory runs the residual once per row of pa with a match in each execution, and reads
+            // the rows that an insert into the build adds: id 4 then meets pb's row of key 3.
+            try (RecordCursorFactory factory = select(LEFT_ONLY_ALL)) {
+                Assert.assertNotNull(find(factory));
+                for (int execution = 0; execution < 2; execution++) {
+                    Assert.assertEquals(4, countCalls(factory));
+                }
+                execute("INSERT INTO pb VALUES (3, 31)");
+                Assert.assertEquals(5, countCalls(factory));
+                Assert.assertEquals(ordinary(LEFT_ONLY_ALL, sqlExecutionContext), result(factory, sqlExecutionContext));
+            }
+            assertQuery(LEFT_ONLY_ALL)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tv
+                            1\t12
+                            1\t11
+                            1\t10
+                            2\t12
+                            2\t11
+                            2\t10
+                            3\t30
+                            4\t31
+                            5\t21
+                            5\t20
+                            """);
+            assertCalls(LEFT_ONLY_ALL, 5);
+        });
+    }
+
+    @Test
+    public void testLeftOnlyResidualFailures() throws Exception {
+        assertMemoryLeak(() -> {
+            createLeftOnlyResidualTables();
+            // The residual fails on the row of id 4, which meets no row of pb and two of pc: the operator
+            // runs it only for a row with a match, as the serial join does, so the join with pb returns
+            // its rows, and the join with pc fails, in either plan, with the residual's error.
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    // Column 0 of the joined row is pa.id.
+                    if (rec.getInt(0) == 4) {
+                        throw CairoException.nonCritical().put("test failure at id 4");
+                    }
+                    return true;
+                }
+            });
+            assertParallelHashJoin(LEFT_ONLY_ALL, sqlExecutionContext);
+            final String failing = "SELECT pa.id, pc.w FROM pa LEFT JOIN pc ON pa.y = pc.k AND pa.id > 0 AND test_latched_counter()";
+            final String expected = error(failing, false, sqlExecutionContext);
+            TestUtils.assertContains(expected, "test failure at id 4");
+            Assert.assertEquals(expected, error(failing, true, sqlExecutionContext));
+            // The tables still answer, and the residual runs once per row with a match: ids 1, 2, 4 and
+            // 5 meet rows of pc.
+            TestLatchedCounterFunctionFactory.reset(null);
+            assertCalls(LEFT_ONLY_ALL, 4);
+            assertCalls(failing, 4);
+
+            // A residual that cannot compute its value for the row of tq whose p is 10, as 10,000 does
+            // not fit DECIMAL(4,0), fails only a join whose build holds that row's key: pb lacks key 3,
+            // pc holds it.
+            execute("CREATE TABLE tq (k INT, p LONG)");
+            execute("INSERT INTO tq VALUES (1, 1), (2, 3), (3, 10)");
+            final String poison = "(tq.p * 1000)::DECIMAL(4,0) > 0::DECIMAL(4,0)";
+            final String lacking = "SELECT tq.k, tq.p, pb.v FROM tq LEFT JOIN pb ON tq.k = pb.k AND " + poison;
+            assertParallelHashJoin(lacking, sqlExecutionContext);
+            assertQuery(lacking)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            k\tp\tv
+                            1\t1\t12
+                            1\t1\t11
+                            1\t1\t10
+                            2\t3\t21
+                            2\t3\t20
+                            3\t10\tnull
+                            """);
+            final String holding = "SELECT tq.k, tq.p, pc.w FROM tq LEFT JOIN pc ON tq.k = pc.k AND " + poison;
+            final String castError = error(holding, false, sqlExecutionContext);
+            TestUtils.assertContains(castError, "inconvertible value: 10000 [LONG -> DECIMAL(4,0)]");
+            Assert.assertEquals(castError, error(holding, true, sqlExecutionContext));
+            assertParallelHashJoin(lacking, sqlExecutionContext);
+        });
+    }
+
+    @Test
+    public void testLeftOnlyResidualInSqlContexts() throws Exception {
+        assertMemoryLeak(() -> {
+            createLeftOnlyResidualTables();
+            createTables();
+            final String join = "pa LEFT JOIN pb ON pa.y = pb.k AND pa.id > 3 AND test_latched_counter()";
+            // GROUP BY over the join: the residual reads the probe, so the fused GROUP BY does not take
+            // the join.
+            final String groupBy = "SELECT pa.id, count(pb.v) c FROM " + join + " GROUP BY pa.id ORDER BY pa.id";
+            assertQuery(groupBy)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tc
+                            1\t0
+                            2\t0
+                            3\t0
+                            4\t0
+                            5\t2
+                            """);
+            assertCalls(groupBy, 1);
+            // A CTE, and a sub-query under a WHERE over the build's column.
+            final String cte = "WITH j AS (SELECT pa.id, pb.v FROM " + join + ") SELECT id, v FROM j ORDER BY id, v";
+            assertQuery(cte).noLeakCheck().returns(LEFT_ONLY_LATE_ROWS);
+            assertCalls(cte, 1);
+            final String subQuery = "SELECT * FROM (SELECT pa.id, pb.v FROM " + join + ") WHERE v IS NULL OR v > 20";
+            assertQuery(subQuery)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tv
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            4\tnull
+                            5\t21
+                            """);
+            assertCalls(subQuery, 1);
+            // ORDER BY under a LIMIT and a negative LIMIT: the sort reads every row of the join.
+            final String first = "SELECT pa.id, pb.v FROM " + join + " ORDER BY pa.id, pb.v LIMIT 3";
+            assertQuery(first)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            """);
+            assertCalls(first, 1);
+            final String last = "SELECT pa.id, pb.v FROM " + join + " ORDER BY pa.id, pb.v LIMIT -2";
+            assertQuery(last)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tv
+                            5\t20
+                            5\t21
+                            """);
+            assertCalls(last, 1);
+            // A LIMIT without ORDER BY, of the join's own query and over a sub-query, which reaches the
+            // join: the operator returns the ordinary plan's first rows.
+            for (String limited : new String[]{
+                    LEFT_ONLY_ALL + " LIMIT 4",
+                    "SELECT * FROM (" + LEFT_ONLY_ALL + ") LIMIT 4",
+            }) {
+                assertParallelHashJoin(limited, sqlExecutionContext);
+                assertQuery(limited)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                id\tv
+                                1\t12
+                                1\t11
+                                1\t10
+                                2\t12
+                                """);
+            }
+            // Both branches of a UNION ALL, each a join of its own.
+            final String unionAll = "SELECT pa.id, pb.v FROM " + join + " UNION ALL SELECT pa.id, pb.v FROM " + join;
+            Assert.assertEquals(12, ordinaryRowCount(unionAll, sqlExecutionContext));
+            assertCalls(unionAll, 2);
+            // A LATERAL join's correlated condition over pa alone becomes the join's residual.
+            final String lateral = "SELECT pa.id, l.v FROM pa LEFT JOIN LATERAL (SELECT pb.v FROM pb WHERE pb.k = pa.y AND pa.id > 3) l ORDER BY pa.id, l.v";
+            TestUtils.assertContains(assertParallelHashJoin(lateral, sqlExecutionContext), "onFilter: 3<pa.id");
+            assertQuery(lateral).noLeakCheck().returns(LEFT_ONLY_LATE_ROWS);
+            // A probe filter over a SYMBOL column, which the operator runs before the join: t's rows of
+            // s1 whose v is a multiple of 3 are those of v = 9, 21, 33, 45 and 57; the key of v = 33 is
+            // 5, which d lacks, and those of v = 9 and v = 45 are NULL, which matches d's NULL keys.
+            final String probeFiltered = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND t.v % 3 = 0 AND test_latched_counter() WHERE t.sym = 's1'";
+            assertCalls(probeFiltered, 4);
+            // EXPLAIN prints the residual as the residual of any LEFT join.
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+            assertQuery(LEFT_ONLY_ALL)
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            SelectedRecord
+                                Async Hash Join workers: 1
+                                  stages: 1
+                                    Probe
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pa
+                                    Build
+                                      joinType: left outer
+                                      condition: pb.k=pa.y
+                                      buildPayload: copied when the probe is large enough
+                                      onFilter: (0<pa.id and test_latched_counter())
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: pb
+                            """);
+        });
+    }
+
+    @Test
+    public void testLeftOnlyResidualOfLaterStage() throws Exception {
+        assertMemoryLeak(() -> {
+            createLeftOnlyResidualTables();
+            // A later stage's residual that reads the probe row and the stages before it alone holds the
+            // same value for each of the stage's pairs of one of their rows, so it runs once per such row
+            // whose key has a match. pa LEFT JOIN pb yields ten rows: three for each of ids 1 and 2, one
+            // for each of ids 3 and 4, and two for id 5; their keys meet two rows of pc for ids 1, 2 and
+            // 4, none for id 3 and one for id 5.
+            // Over pb's column: the nine rows that meet pc but id 4's, whose pb.v is NULL.
+            assertLaterStageCalls(
+                    "SELECT pa.id, pb.v, pc.w FROM pa LEFT JOIN pb ON pa.y = pb.k LEFT JOIN pc ON pc.k = pa.y AND pb.v > 0 AND test_latched_counter()",
+                    2,
+                    16,
+                    8
+            );
+            // Over pa's column: the nine rows that meet pc.
+            assertLaterStageCalls(
+                    "SELECT pa.id, pb.v, pc.w FROM pa LEFT JOIN pb ON pa.y = pb.k LEFT JOIN pc ON pc.k = pa.y AND pa.id > 0 AND test_latched_counter()",
+                    2,
+                    17,
+                    9
+            );
+            // Over pb's and pc's columns in a third stage: the first two stages yield 17 rows, of which
+            // 16 meet pd, and id 4's two read a NULL pb.v.
+            assertLaterStageCalls(
+                    "SELECT pa.id, pb.v, pc.w, pd.w dw FROM pa LEFT JOIN pb ON pa.y = pb.k LEFT JOIN pc ON pc.k = pa.y"
+                            + " LEFT JOIN pd ON pd.k = pa.y AND pb.v + pc.w > 100 AND test_latched_counter()",
+                    3,
+                    29,
+                    14
+            );
+            // An INNER first join that swaps its inputs, as pa is the smaller one: the second stage's
+            // residual reads pa's column off the first stage's build. pa JOIN big yields eight rows,
+            // each of which meets pc.
+            final String swapped = "SELECT pa.id, big.z, pc.w FROM pa JOIN big ON pa.y = big.k LEFT JOIN pc ON pc.k = pa.y AND pa.id > 0 AND test_latched_counter()";
+            assertLaterStageCalls(swapped, 2, 14, 8);
+            try (RecordCursorFactory factory = select(swapped)) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertTrue(find(factory).getAtom().isSwapped());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLeftOnlyResidualOverParquetProbe() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // t's first six hourly partitions in Parquet: a probe task decodes the columns that the
+            // residual reads before it joins a frame.
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-01T06:00:00.000000Z'");
+            for (String residual : new String[]{"t.str ~ 'str[24]'", "t.v % 4 = 0", "t.sym IN ('s1', 's3')"}) {
+                for (String build : new String[]{"d", "u"}) {
+                    final String sql = "SELECT t.k, t.v, t.str, d.w FROM t LEFT JOIN " + build + " d ON t.k = d.k AND " + residual + " AND test_latched_counter()";
+                    assertCalls(sql, countCalls(sql, false));
+                    try (RecordCursorFactory factory = select(sql)) {
+                        Assert.assertEquals(sql, ordinary(sql, sqlExecutionContext), result(factory, sqlExecutionContext));
+                        Assert.assertEquals(sql, 6, find(factory).getAtom().getParquetProbeFrameCount());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLeftOnlyResidualRunsOncePerMasterRow() throws Exception {
+        assertMemoryLeak(() -> {
+            createLeftOnlyResidualTables();
+            // An ON residual that reads the probe row alone holds the same value for each of the row's
+            // pairs, so the operator runs it once per probe row whose key has a match, as the serial join
+            // does: the row joins its matches unfiltered when the residual holds, and reads NULLs without
+            // a walk of them when it fails. pa's ids 1, 2, 3 and 5 meet rows of pb, and id 4, which meets
+            // none, never runs the residual.
+            assertQuery(LEFT_ONLY_ALL).noLeakCheck().noRandomAccess().returns(LEFT_ONLY_ALL_ROWS);
+            assertCalls(LEFT_ONLY_ALL, 4);
+            // The residual fails for ids 1 to 3, which read NULLs, and holds for id 5.
+            assertQuery(LEFT_ONLY_LATE).noLeakCheck().returns(LEFT_ONLY_LATE_ROWS);
+            assertCalls(LEFT_ONLY_LATE, 1);
+            // A regex, which is not thread safe, so that a worker runs a copy of its own: ids 1, 3 and 4
+            // hold 'hit_', and id 4 meets no row.
+            final String regex = "SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.y = pb.k AND pa.s ~ '^hit_' AND test_latched_counter() ORDER BY pa.id, pb.v";
+            assertQuery(regex)
+                    .noLeakCheck()
+                    .returns("""
+                            id\tv
+                            1\t10
+                            1\t11
+                            1\t12
+                            2\tnull
+                            3\t30
+                            4\tnull
+                            5\tnull
+                            """);
+            assertCalls(regex, 2);
+            // A count, whose tasks count the rows rather than write them.
+            final String count = "SELECT count(*) FROM pa LEFT JOIN pb ON pa.y = pb.k AND pa.id > 3 AND test_latched_counter()";
+            assertQuery(count)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            6
+                            """);
+            assertCalls(count, 1);
+            // A build of one row per key, whose lookup positions the payload itself: id 3's NULL key meets
+            // no row of pu.
+            final String unique = "SELECT pa.id, pu.v FROM pa LEFT JOIN pu ON pa.y = pu.k AND pa.id <> 2 AND test_latched_counter()";
+            assertQuery(unique)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tv
+                            1\t10
+                            2\tnull
+                            3\tnull
+                            4\t30
+                            5\t20
+                            """);
+            assertCalls(unique, 3);
+            // An empty build: no row meets a match, so none runs the residual.
+            final String empty = "SELECT pa.id, pe.v FROM pa LEFT JOIN pe ON pa.y = pe.k AND pa.id > 0 AND test_latched_counter()";
+            assertQuery(empty)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tv
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            4\tnull
+                            5\tnull
+                            """);
+            assertCalls(empty, 0);
+            // A post-join filter runs over the NULLs of a row whose residual fails, as over a pair.
+            final String postFiltered = "SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.y = pb.k AND pa.id > 3 AND test_latched_counter() WHERE pb.v IS NULL OR pb.v > 20";
+            TestUtils.assertContains(assertParallelHashJoin(postFiltered, sqlExecutionContext), "postJoinFilter: ");
+            assertQuery(postFiltered)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tv
+                            1\tnull
+                            2\tnull
+                            3\tnull
+                            4\tnull
+                            5\t21
+                            """);
+            assertCalls(postFiltered, 1);
+            // The shared stepper template, and the stage's hidden copy from the first task.
+            for (boolean isCopy : new boolean[]{false, true}) {
+                useSteppers(isCopy);
+                try {
+                    assertCalls(LEFT_ONLY_ALL, 4);
+                    assertStepperRuns(LEFT_ONLY_ALL, sqlExecutionContext, isCopy);
+                } finally {
+                    restoreSteppers();
+                }
+            }
+            // Frames of one row, of three and of the default size, under the tasks' default cap of tuples
+            // and under a cap of one tuple, which a task lifts to its frame's rows: a frame's
+            // continuation resumes at a probe row's boundary, so each row runs the residual once.
+            for (boolean isCapped : new boolean[]{false, true}) {
+                if (isCapped) {
+                    setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 1);
+                }
+                for (int frameRows : new int[]{1, 3, 0}) {
+                    if (frameRows > 0) {
+                        sqlExecutionContext.changePageFrameSizes(frameRows, frameRows);
+                    } else {
+                        sqlExecutionContext.restoreToDefaultPageFrameSizes();
+                    }
+                    assertCalls(LEFT_ONLY_ALL, 4);
+                    assertCalls(LEFT_ONLY_LATE, 1);
+                    try (RecordCursorFactory factory = select(LEFT_ONLY_ALL)) {
+                        Assert.assertEquals(4, countCalls(factory));
+                        // Ids 1 and 2 meet three rows each, which reach the cap of a frame of three
+                        // rows, or of the default size, which holds pa's five rows.
+                        Assert.assertEquals(isCapped && frameRows != 1, find(factory).getAtom().getContinuationCount() > 0);
+                    }
+                }
             }
         });
     }
@@ -494,6 +984,10 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
                                 // A stage without filters, whose chains the consumer walks.
                                 "SELECT t.k, t.v, d.w FROM t LEFT JOIN " + build + " d ON " + on,
                                 "SELECT t.k, t.v, d.w FROM t LEFT JOIN " + build + " d ON " + on + " AND d.w % 3 = 0",
+                                // A residual over the probe row alone, which runs once per probe row
+                                // with a match.
+                                "SELECT t.k, t.v, d.w FROM t LEFT JOIN " + build + " d ON " + on + " AND t.v % 4 = 0",
+                                "SELECT t.k, t.v, d.w FROM t LEFT JOIN " + build + " d ON " + on + " AND t.v % 4 = 0 ORDER BY t.ts DESC",
                                 "SELECT t.k, t.v, d.w FROM t LEFT JOIN " + build + " d ON " + on + " WHERE d.w < t.v",
                                 "SELECT t.k, t.v, d.w FROM t LEFT JOIN " + build + " d ON " + on + " AND d.w % 3 = 0 ORDER BY t.ts DESC",
                                 "SELECT t.k, t.v, d.w FROM t LEFT JOIN " + build + " d ON " + on + " WHERE d.w IS NULL OR d.w < t.v",
@@ -569,6 +1063,69 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
                 }
             }
         });
+    }
+
+    /**
+     * The tables of the joins under residuals that read their probe rows alone: pa, the probe, and the
+     * builds of its joins on pa.y. pb repeats keys 1 and 2 and holds a NULL key, which matches pa's
+     * NULL key: ids 1 and 2 meet three rows of pb each, id 3 one, id 4 none and id 5 two. pc and its
+     * copy pd hold keys 1 and 3 twice and key 2 once, none NULL: ids 1, 2 and 4 meet two rows each, id
+     * 3 none and id 5 one. pu holds one row per key, pe no row, and big two rows of each of pa's keys
+     * and four of a key that pa lacks.
+     */
+    static void createLeftOnlyResidualTables() throws SqlException {
+        execute("CREATE TABLE pa (id INT, x INT, y INT, s VARCHAR)");
+        execute("INSERT INTO pa VALUES (1, 1, 1, 'hit_1'), (2, 2, 1, 'miss_2'), (3, null, null, 'hit_3'), (4, 3, 3, 'hit_4'), (5, 2, 2, 'miss_5')");
+        execute("CREATE TABLE pb (k INT, v INT)");
+        execute("INSERT INTO pb VALUES (1, 10), (1, 11), (1, 12), (2, 20), (2, 21), (null, 30)");
+        execute("CREATE TABLE pc (k INT, w INT)");
+        execute("INSERT INTO pc VALUES (1, 100), (1, 101), (2, 200), (3, 300), (3, 301)");
+        execute("CREATE TABLE pd AS (SELECT * FROM pc)");
+        execute("CREATE TABLE pu (k INT, v INT)");
+        execute("INSERT INTO pu VALUES (1, 10), (2, 20), (3, 30)");
+        execute("CREATE TABLE pe (k INT, v INT)");
+        execute("CREATE TABLE big (k INT, z INT)");
+        execute("INSERT INTO big VALUES (1, 1), (1, 2), (2, 3), (2, 4), (3, 5), (3, 6), (9, 7), (9, 8), (9, 9), (9, 10)");
+    }
+
+    // Asserts that the operator returns the ordinary plan's rows, in order, and that one execution of
+    // either plan runs test_latched_counter() the given number of times.
+    private static void assertCalls(String sql, int expectedCalls) throws SqlException {
+        assertParallelHashJoin(sql, sqlExecutionContext);
+        Assert.assertEquals(sql, expectedCalls, countCalls(sql, false));
+        Assert.assertEquals(sql, expectedCalls, countCalls(sql, true));
+    }
+
+    // Asserts the stack's stage count, the ordinary plan's row count and the calls of the residual; see
+    // assertCalls().
+    private static void assertLaterStageCalls(String sql, int stageCount, long expectedRows, int expectedCalls) throws SqlException {
+        TestUtils.assertContains(assertParallelHashJoin(sql, sqlExecutionContext), "stages: " + stageCount);
+        Assert.assertEquals(sql, expectedRows, ordinaryRowCount(sql, sqlExecutionContext));
+        assertCalls(sql, expectedCalls);
+    }
+
+    // Compiles the query with the operator on or off, and returns the calls of test_latched_counter() in
+    // one execution, see countCalls(RecordCursorFactory).
+    private static int countCalls(String sql, boolean isParallel) throws SqlException {
+        sqlExecutionContext.setParallelHashJoinEnabled(isParallel);
+        try (RecordCursorFactory factory = select(sql)) {
+            Assert.assertEquals(sql, isParallel, findAll(factory, sqlExecutionContext).size() > 0);
+            return countCalls(factory);
+        } finally {
+            sqlExecutionContext.setParallelHashJoinEnabled(true);
+        }
+    }
+
+    // Reads every row of one execution of the factory, and returns how many times test_latched_counter()
+    // ran in it.
+    private static int countCalls(RecordCursorFactory factory) throws SqlException {
+        TestLatchedCounterFunctionFactory.reset(null);
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            //noinspection StatementWithEmptyBody
+            while (cursor.hasNext()) {
+            }
+        }
+        return TestLatchedCounterFunctionFactory.getCount();
     }
 
     private static void assertPairFilter(String sql) throws SqlException {

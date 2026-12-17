@@ -245,6 +245,10 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
         assertCorpusHas(corpus, "a later LEFT join's residual over the left input and its own", q -> q.hasLaterResidualOverOwnAnd(true, "l"));
         assertCorpusHas(corpus, "a later LEFT join's residual over an earlier join's input and its own", q -> q.hasLaterResidualOverOwnAnd(true, "r"));
         assertCorpusHas(corpus, "a later INNER join's residual over an earlier join's input and its own", q -> q.hasLaterResidualOverOwnAnd(false, "r"));
+        // Residuals of later LEFT joins over their master rows alone, which run once per master row
+        // with a match: over an earlier join's input, and over the left input and an earlier join's.
+        assertCorpusHas(corpus, "a later LEFT join's residual over an earlier join's input alone", q -> q.hasLaterResidualOverMaster(false));
+        assertCorpusHas(corpus, "a later LEFT join's residual over the left input and an earlier join's input", q -> q.hasLaterResidualOverMaster(true));
         // A LEFT join's residual over its own input alone, which the join's build runs whole: on a
         // later join, and on a join that no later residual or post-join filter follows, whose stage
         // then hands its chains to the consumer.
@@ -951,6 +955,26 @@ public class EquiJoinStarShapeCoverageTest extends AbstractCairoTest {
         // A later join of the given type whose residual reads exactly the given aliases.
         boolean hasLaterResidual(boolean isLeftJoin, Set<String> aliases) {
             return hasLaterJoin(j -> j.isLeftJoin == isLeftJoin && j.residual() != null && aliases(j.residual()).equals(aliases));
+        }
+
+        // A later LEFT join whose residual reads an earlier join's input and, with isLeftRead, the left
+        // input, but not its own input: its master row alone.
+        boolean hasLaterResidualOverMaster(boolean isLeftRead) {
+            return hasLaterJoin(j -> {
+                if (!j.isLeftJoin || j.residual() == null) {
+                    return false;
+                }
+                final Set<String> aliases = aliases(j.residual());
+                if (aliases.contains(j.alias) || aliases.contains(EquiJoinClause.LEFT_ALIAS) != isLeftRead) {
+                    return false;
+                }
+                for (String alias : aliases) {
+                    if (alias.startsWith(EquiJoinClause.RIGHT_ALIAS)) {
+                        return true;
+                    }
+                }
+                return false;
+            });
         }
 
         // A later join of the given type whose residual reads its own input and either the left

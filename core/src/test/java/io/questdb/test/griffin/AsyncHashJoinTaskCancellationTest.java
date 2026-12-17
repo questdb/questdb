@@ -67,7 +67,8 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
  * <p>
  * The probe table t holds 8 frames of 16,384 rows in one partition; each of its rows meets one row
  * of d. A LEFT join's ON residual calls test_latched_counter() once per probe row, on the thread
- * that joins it, which reads the row's value v off the joined record. A worker that reaches the
+ * that joins it, which reads the row's value v off the joined record: one over both inputs, over the
+ * row's one pair, and one over the probe row alone, once per probe row with a match. A worker that reaches the
  * first row that a task of frame 2 joins waits there until the execution was cancelled, then joins
  * on: it calls the residual for 4,095 more rows, those up to its next check, and stops. A task
  * without the check would join to its frame's end, as a stage checks the breaker every 16,384 pairs,
@@ -83,11 +84,16 @@ public class AsyncHashJoinTaskCancellationTest extends AbstractCairoTest {
     // The rows that a task joins after the row it waited at: up to the next multiple of 4,096.
     private static final long ROWS_AFTER_PAUSE = 4_095;
     private static final int ROW_COUNT = FRAME_COUNT * FRAME_ROWS;
-    private static final String JOIN = "SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND (test_latched_counter() OR t.v < d.w)";
+    // The LEFT join, up to its ON residual.
+    private static final String JOIN = "SELECT t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND ";
     private static final Log LOG = LogFactory.getLog(AsyncHashJoinTaskCancellationTest.class);
     private static final int MAX_ATTEMPTS = 50;
+    // An ON residual over both inputs, which runs over each pair.
+    private static final String PAIR_RESIDUAL = "(test_latched_counter() OR t.v < d.w)";
     // An INNER join of one stage that walks no matches, whose tasks no residual interrupts.
     private static final String PLAIN_JOIN = "SELECT t.v, d.w FROM t JOIN d ON t.k = d.k";
+    // An ON residual over the probe row alone, which runs once per probe row with a match.
+    private static final String PROBE_ROW_RESIDUAL = "(test_latched_counter() OR t.v < 0)";
     private static final long WAIT_NANOS = TimeUnit.SECONDS.toNanos(60);
     private static final int WORKER_COUNT = 4;
 
@@ -99,22 +105,42 @@ public class AsyncHashJoinTaskCancellationTest extends AbstractCairoTest {
 
     @Test
     public void testCancelledExecutionLeavesOtherQueriesWholeOnFiberWorkers() throws Exception {
-        assertCancelledExecutionLeavesOtherQueriesWhole(WorkerPoolMode.FIBER_HOST);
+        assertCancelledExecutionLeavesOtherQueriesWhole(WorkerPoolMode.FIBER_HOST, PAIR_RESIDUAL);
     }
 
     @Test
     public void testCancelledExecutionLeavesOtherQueriesWholeOnThreadWorkers() throws Exception {
-        assertCancelledExecutionLeavesOtherQueriesWhole(WorkerPoolMode.LEGACY);
+        assertCancelledExecutionLeavesOtherQueriesWhole(WorkerPoolMode.LEGACY, PAIR_RESIDUAL);
+    }
+
+    @Test
+    public void testCancelledExecutionUnderProbeRowResidualLeavesOtherQueriesWholeOnFiberWorkers() throws Exception {
+        assertCancelledExecutionLeavesOtherQueriesWhole(WorkerPoolMode.FIBER_HOST, PROBE_ROW_RESIDUAL);
+    }
+
+    @Test
+    public void testCancelledExecutionUnderProbeRowResidualLeavesOtherQueriesWholeOnThreadWorkers() throws Exception {
+        assertCancelledExecutionLeavesOtherQueriesWhole(WorkerPoolMode.LEGACY, PROBE_ROW_RESIDUAL);
     }
 
     @Test
     public void testCloseStopsRunningTasksOnFiberWorkers() throws Exception {
-        assertCloseStopsRunningTasks(WorkerPoolMode.FIBER_HOST);
+        assertCloseStopsRunningTasks(WorkerPoolMode.FIBER_HOST, PAIR_RESIDUAL);
     }
 
     @Test
     public void testCloseStopsRunningTasksOnThreadWorkers() throws Exception {
-        assertCloseStopsRunningTasks(WorkerPoolMode.LEGACY);
+        assertCloseStopsRunningTasks(WorkerPoolMode.LEGACY, PAIR_RESIDUAL);
+    }
+
+    @Test
+    public void testCloseStopsRunningTasksUnderProbeRowResidualOnFiberWorkers() throws Exception {
+        assertCloseStopsRunningTasks(WorkerPoolMode.FIBER_HOST, PROBE_ROW_RESIDUAL);
+    }
+
+    @Test
+    public void testCloseStopsRunningTasksUnderProbeRowResidualOnThreadWorkers() throws Exception {
+        assertCloseStopsRunningTasks(WorkerPoolMode.LEGACY, PROBE_ROW_RESIDUAL);
     }
 
     @Test
@@ -129,12 +155,22 @@ public class AsyncHashJoinTaskCancellationTest extends AbstractCairoTest {
 
     @Test
     public void testFailedTaskStopsRunningCountTasksOnFiberWorkers() throws Exception {
-        assertFailedTaskStopsRunningCountTasks(WorkerPoolMode.FIBER_HOST);
+        assertFailedTaskStopsRunningCountTasks(WorkerPoolMode.FIBER_HOST, PAIR_RESIDUAL);
     }
 
     @Test
     public void testFailedTaskStopsRunningCountTasksOnThreadWorkers() throws Exception {
-        assertFailedTaskStopsRunningCountTasks(WorkerPoolMode.LEGACY);
+        assertFailedTaskStopsRunningCountTasks(WorkerPoolMode.LEGACY, PAIR_RESIDUAL);
+    }
+
+    @Test
+    public void testFailedTaskStopsRunningCountTasksUnderProbeRowResidualOnFiberWorkers() throws Exception {
+        assertFailedTaskStopsRunningCountTasks(WorkerPoolMode.FIBER_HOST, PROBE_ROW_RESIDUAL);
+    }
+
+    @Test
+    public void testFailedTaskStopsRunningCountTasksUnderProbeRowResidualOnThreadWorkers() throws Exception {
+        assertFailedTaskStopsRunningCountTasks(WorkerPoolMode.LEGACY, PROBE_ROW_RESIDUAL);
     }
 
     // The value of the first row that a task of the frame joins: in the scan's order, of the rows that
@@ -151,12 +187,12 @@ public class AsyncHashJoinTaskCancellationTest extends AbstractCairoTest {
     // first, where the window's ramp would send out the first frame alone, whose task joins the
     // frame's first rows only; see setUpExecution(). The LIMIT stands over a sub-query, through
     // which it reaches the join: the LIMIT of the join's own query would go to its probe filter.
-    private static String fullWindowSql(boolean isFiltered, boolean isDescending) {
-        return "SELECT * FROM (" + joinSql(isFiltered, isDescending) + ") LIMIT 1_000_000";
+    private static String fullWindowSql(String residual, boolean isFiltered, boolean isDescending) {
+        return "SELECT * FROM (" + joinSql(residual, isFiltered, isDescending) + ") LIMIT 1_000_000";
     }
 
-    private static String joinSql(boolean isFiltered, boolean isDescending) {
-        return JOIN + (isFiltered ? " WHERE t.v % 2 = 0" : "") + (isDescending ? " ORDER BY t.ts DESC" : "");
+    private static String joinSql(String residual, boolean isFiltered, boolean isDescending) {
+        return JOIN + residual + (isFiltered ? " WHERE t.v % 2 = 0" : "") + (isDescending ? " ORDER BY t.ts DESC" : "");
     }
 
     private static SqlExecutionContextImpl newContext(CairoEngine db) {
@@ -203,7 +239,7 @@ public class AsyncHashJoinTaskCancellationTest extends AbstractCairoTest {
     // template: once a worker holds frame 2's task, the task of frame 3 fails, whose reduce job
     // cancels the execution; the paused task stops 4,095 rows later, and the count fails with the
     // task's error. The factory counts every row again.
-    private void assertFailedTaskStopsRunningCountTasks(WorkerPoolMode mode) throws Exception {
+    private void assertFailedTaskStopsRunningCountTasks(WorkerPoolMode mode, String residual) throws Exception {
         setUpExecution();
         assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, null, configuration, LOG, (db, context) -> {
             context.setParallelHashJoinEnabled(true);
@@ -214,7 +250,7 @@ public class AsyncHashJoinTaskCancellationTest extends AbstractCairoTest {
             for (boolean isCopy : new boolean[]{true, false}) {
                 for (boolean isFiltered : new boolean[]{false, true}) {
                     for (boolean isDescending : new boolean[]{false, true}) {
-                        final String sql = joinSql(isFiltered, isDescending);
+                        final String sql = joinSql(residual, isFiltered, isDescending);
                         final String label = sql + ", copies: " + isCopy;
                         final long expectedCount = ordinaryRowCount(sql, context);
                         Assert.assertEquals(label, isFiltered ? ROW_COUNT / 2 : ROW_COUNT, expectedCount);
@@ -261,7 +297,7 @@ public class AsyncHashJoinTaskCancellationTest extends AbstractCairoTest {
     // another thread ran a query of its own to the end on the same workers: the other query's tasks
     // read their own execution's state, which no other execution's cancellation reaches, and return
     // every row, in order, as the ordinary plan does. Then the paused task stops 4,095 rows later.
-    private void assertCancelledExecutionLeavesOtherQueriesWhole(WorkerPoolMode mode) throws Exception {
+    private void assertCancelledExecutionLeavesOtherQueriesWhole(WorkerPoolMode mode, String residual) throws Exception {
         setUpExecution();
         assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, null, configuration, LOG, (db, context) -> {
             context.setParallelHashJoinEnabled(true);
@@ -276,7 +312,7 @@ public class AsyncHashJoinTaskCancellationTest extends AbstractCairoTest {
                 }
             }
             Assert.assertEquals(ROW_COUNT - ROW_COUNT / 5, expectedOther[1]);
-            final String sql = fullWindowSql(false, false);
+            final String sql = fullWindowSql(residual, false, false);
             final Router router = new Router();
             TestLatchedCounterFunctionFactory.reset(router);
             final long[] expected;
@@ -359,7 +395,7 @@ public class AsyncHashJoinTaskCancellationTest extends AbstractCairoTest {
     // template: the cursor reads its first row and closes while a worker holds frame 2's task, whose
     // close() cancels; the paused task stops 4,095 rows later, close() returns once it did, and the
     // factory reads every row again.
-    private void assertCloseStopsRunningTasks(WorkerPoolMode mode) throws Exception {
+    private void assertCloseStopsRunningTasks(WorkerPoolMode mode, String residual) throws Exception {
         setUpExecution();
         assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, null, configuration, LOG, (db, context) -> {
             context.setParallelHashJoinEnabled(true);
@@ -370,7 +406,7 @@ public class AsyncHashJoinTaskCancellationTest extends AbstractCairoTest {
             for (boolean isCopy : new boolean[]{true, false}) {
                 for (boolean isFiltered : new boolean[]{false, true}) {
                     for (boolean isDescending : new boolean[]{false, true}) {
-                        final String sql = fullWindowSql(isFiltered, isDescending);
+                        final String sql = fullWindowSql(residual, isFiltered, isDescending);
                         final String label = sql + ", copies: " + isCopy;
                         final String expected = ordinary(sql, context);
                         useSteppers(isCopy);

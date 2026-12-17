@@ -25,14 +25,19 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.sql.async.SlotGatedWorkStealingStrategy;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -45,7 +50,8 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
  * The parallel hash join's ON residuals and post-join filters on shared query workers that run on
  * threads and on fibers: the workers run the filters over each pair, each on a copy of its own when
  * the filter is not thread safe, with symbol tables of its own, and frames whose tuples outgrow the
- * cap continue on the consumer. Every query compares with the ordinary plan, in order.
+ * cap continue on the consumer; a residual that reads the probe row alone runs once per probe row
+ * with a match. Every query compares with the ordinary plan, in order.
  * {@link SlotGatedWorkStealingStrategy} holds the owner off until a worker took a slot, so that the
  * checks that every slot is back after a query, a failed one included, count slots that workers
  * really took.
@@ -62,6 +68,9 @@ public class AsyncHashJoinPairFilterWorkersTest extends AbstractCairoTest {
             "SELECT t.k, t.v, d.w, d.s FROM t JOIN d ON t.s = d.s WHERE t.v % 7 = 0 AND d.w % 11 <> t.v % 11",
             // Bind variables in the residual and the post-join filter.
             "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.w > $1 WHERE d.w IS NULL OR d.w < t.v + $2",
+            // A residual of the regex alone, which reads the probe row alone, so that each worker runs it
+            // once per probe row with a match, on its own copy.
+            "SELECT t.k, t.v, d.w, d.s FROM t LEFT JOIN d ON t.k = d.k AND t.s ~ 's1[0-9]'",
     };
     private static final int WORKER_COUNT = 4;
 
@@ -70,6 +79,21 @@ public class AsyncHashJoinPairFilterWorkersTest extends AbstractCairoTest {
     public void setUp() {
         factoryProvider = SlotGatedWorkStealingStrategy.newFactoryProvider();
         super.setUp();
+    }
+
+    @After
+    public void tearDownCounter() {
+        TestLatchedCounterFunctionFactory.reset(null);
+    }
+
+    @Test
+    public void testLeftOnlyResidualOnFiberWorkers() throws Exception {
+        assertLeftOnlyResidual(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testLeftOnlyResidualOnThreadWorkers() throws Exception {
+        assertLeftOnlyResidual(WorkerPoolMode.LEGACY);
     }
 
     @Test
@@ -90,6 +114,50 @@ public class AsyncHashJoinPairFilterWorkersTest extends AbstractCairoTest {
     @Test
     public void testPairFiltersOnThreadWorkers() throws Exception {
         assertPairFilters(WorkerPoolMode.LEGACY);
+    }
+
+    // A residual over the probe row alone runs once per probe row whose key has a match, on whichever
+    // thread joins the row, which the count of t's rows that meet d and pass the residual tells, as the
+    // ordinary plan counts the distinct values of t.v, one per row of t, in their INNER join; also when
+    // frames continue on the consumer past a cap of their rows.
+    private static void assertLeftOnlyResidual(WorkerPoolMode mode) throws Exception {
+        execute(mode, (db, context) -> {
+            final String sql = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND t.v % 7 = 0 AND test_latched_counter()";
+            final long expectedCalls = count(db, context, "SELECT count() FROM (SELECT DISTINCT t.v FROM t JOIN d ON t.k = d.k WHERE t.v % 7 = 0)");
+            for (int cap : new int[]{1, 1_000_000}) {
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, cap);
+                final String expected = ordinary(sql, context);
+                context.setParallelHashJoinEnabled(true);
+                try (RecordCursorFactory factory = db.select(sql, context)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(join);
+                    // The owner waits until a worker took a slot: the probe tasks, which run the
+                    // residual, run on the workers.
+                    final CountDownLatch probeSlot = new CountDownLatch(1);
+                    join.getAtom().getPerWorkerLocks().setTestAcquireLatch(probeSlot);
+                    try {
+                        TestLatchedCounterFunctionFactory.reset(null);
+                        Assert.assertEquals(expected, result(factory, context));
+                        Assert.assertEquals(expectedCalls, TestLatchedCounterFunctionFactory.getCount());
+                    } finally {
+                        join.getAtom().getPerWorkerLocks().setTestAcquireLatch(null);
+                    }
+                    Assert.assertEquals(0, probeSlot.getCount());
+                    Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                    Assert.assertEquals(cap == 1, join.getAtom().getContinuationCount() > 0);
+                }
+            }
+        });
+    }
+
+    // The count that the query's single LONG value holds, under the ordinary plan.
+    private static long count(CairoEngine db, SqlExecutionContext context, String sql) throws SqlException {
+        context.setParallelHashJoinEnabled(false);
+        try (RecordCursorFactory factory = db.select(sql, context); RecordCursor cursor = factory.getCursor(context)) {
+            Assert.assertNull(sql, find(factory));
+            Assert.assertTrue(cursor.hasNext());
+            return cursor.getRecord().getLong(0);
+        }
     }
 
     private static void assertMemoryLimitsReleaseSlots(WorkerPoolMode mode) throws Exception {

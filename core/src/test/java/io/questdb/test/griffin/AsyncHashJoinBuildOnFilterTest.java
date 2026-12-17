@@ -723,6 +723,67 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLeftOnlyResidualAfterBuildOnFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            AsyncHashJoinPairFilterTest.createLeftOnlyResidualTables();
+            // test_latched_counter() reads no column, so it leads the residual's conjuncts of the build
+            // alone; its calls over the build's rows and over the joined rows count apart.
+            final AtomicInteger buildCalls = new AtomicInteger();
+            final AtomicInteger joinedCalls = new AtomicInteger();
+            final AtomicBoolean isBuildFailing = new AtomicBoolean();
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    if (rec instanceof PageFrameMemoryRecord) {
+                        buildCalls.incrementAndGet();
+                        if (isBuildFailing.get()) {
+                            throw CairoException.nonCritical().put("test build failure");
+                        }
+                    } else if (rec instanceof MultiHashJoinRecord) {
+                        joinedCalls.incrementAndGet();
+                    }
+                    return true;
+                }
+            });
+            final AtomicInteger[] counters = {buildCalls, joinedCalls};
+            // The rest of the residual after the conjunct of the build alone reads pa alone: the build
+            // runs the conjunct over pb's six rows, and the rest runs once per row of pa with a match,
+            // ids 1, 2, 3 and 5, as the serial join runs the whole residual.
+            final String rest = "SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.y = pb.k AND test_latched_counter() AND pa.id > 0 AND test_latched_counter()";
+            TestUtils.assertContains(assertParallelHashJoin(rest, sqlExecutionContext), "buildOnFilter: test_latched_counter()");
+            assertSideCalls(rest, counters, true, 6, 4, 10);
+            // The conjunct alone leaves the pairs nothing to run, and a later stage's residual over pb's
+            // column makes the first stage walk its matches unfiltered: pa LEFT JOIN pb yields ten rows,
+            // which meet two rows of pc for ids 1, 2 and 4, none for id 3, one for id 5, and id 4's
+            // NULL pb.v fails the residual.
+            assertSideCalls("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.y = pb.k AND test_latched_counter()", counters, true, 6, 0, 10);
+            assertSideCalls(
+                    "SELECT pa.id, pb.v, pc.w FROM pa LEFT JOIN pb ON pa.y = pb.k AND test_latched_counter() LEFT JOIN pc ON pc.k = pa.y AND pb.v > 0",
+                    counters,
+                    true,
+                    6,
+                    0,
+                    16
+            );
+            // A build whose conjunct fails on its first row gives it up, and the whole residual runs once
+            // per row of pa with a match.
+            isBuildFailing.set(true);
+            assertSideCalls("SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.y = pb.k AND test_latched_counter() AND pa.id > 0", counters, false, 1, 4, 10);
+            isBuildFailing.set(false);
+            // A bind variable may take another value in each execution, so the serial join runs a
+            // residual that holds one over each pair, and so does the operator: the build runs $1, and
+            // the pairs run the rest, nine of them when $1 holds, none when it fails.
+            final String bound = "SELECT pa.id, pb.v FROM pa LEFT JOIN pb ON pa.y = pb.k AND $1 AND pa.id > 0 AND test_latched_counter()";
+            for (boolean value : new boolean[]{true, false}) {
+                bindVariableService.clear();
+                bindVariableService.setBoolean(0, value);
+                TestUtils.assertContains(assertParallelHashJoin(bound, sqlExecutionContext), "buildOnFilter: $0::boolean");
+                assertSideCalls(bound, counters, true, 0, value ? 9 : 0, value ? 10 : 5);
+            }
+        });
+    }
+
+    @Test
     public void testNonAbandonableFailuresFailTheQuery() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -1975,6 +2036,36 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
             if (rows >= 0) {
                 Assert.assertEquals(rows, buildStage.getFrozenBuild().getRowCount());
             }
+        }
+    }
+
+    // Asserts the query against the ordinary plan, in order, and that one execution of it on the operator
+    // returns the given rows, that the first stage's build ran its build ON filter, or not, and the
+    // calls of test_latched_counter() over the build's rows and over the joined rows, which the
+    // given counters, in that order, count.
+    private static void assertSideCalls(
+            String sql,
+            AtomicInteger[] counters,
+            boolean isApplied,
+            int expectedBuildCalls,
+            int expectedJoinedCalls,
+            long expectedRows
+    ) throws SqlException {
+        assertParallelHashJoin(sql, sqlExecutionContext);
+        Assert.assertEquals(sql, expectedRows, ordinaryRowCount(sql, sqlExecutionContext));
+        try (RecordCursorFactory factory = select(sql)) {
+            final HashJoinBuildStage stage = find(factory).getAtom().getStage(0);
+            resetCounters(counters);
+            long rows = 0;
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                while (cursor.hasNext()) {
+                    rows++;
+                }
+                Assert.assertEquals(sql, isApplied, stage.isBuildOnFilterApplied());
+            }
+            Assert.assertEquals(sql, expectedRows, rows);
+            Assert.assertEquals(sql, expectedBuildCalls, counters[0].get());
+            Assert.assertEquals(sql, expectedJoinedCalls, counters[1].get());
         }
     }
 

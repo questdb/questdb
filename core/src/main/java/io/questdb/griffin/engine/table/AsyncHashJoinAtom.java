@@ -101,12 +101,15 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
  * whose pairs run an ON residual or a post-join filter runs them over each pair on the slot's flat
  * joined record, with the slot's copies of the filters, and the workers walk the matches of every
  * stage up to the last such stage, whose filters may read them; the stages after it hand their chains
- * to the consumer. The leading conjuncts of a LEFT join's ON residual that read the build alone may
- * filter the build's rows instead, see {@link HashJoinStageSpec.BuildOnFilter}: an execution whose
- * build ran them runs the rest of the residual over the pairs, none when they make up the whole
- * residual, and any other one the whole residual, so each execution decides, once its builds are
- * done, which stages walk their matches; see {@link #build}. The task stops at a probe row's
- * boundary once the frame's tuples reach the task's cap,
+ * to the consumer. A LEFT join's residual that reads the master row alone, the probe row and the
+ * earlier stages' matches, see {@link HashJoinStageSpec#isMasterOnlyOnFilter()}, runs once per
+ * master row whose key has a match instead, before the stage walks the row's matches, which it then
+ * hands on unfiltered, or none of them. The leading conjuncts of a LEFT join's ON residual that read
+ * the build alone may filter the build's rows instead, see {@link HashJoinStageSpec.BuildOnFilter}:
+ * an execution whose build ran them runs the rest of the residual over the pairs, none when they
+ * make up the whole residual, and any other one the whole residual, so each execution decides, once
+ * its builds are done, which stages walk their matches; see {@link #build}. The task stops at a
+ * probe row's boundary once the frame's tuples reach the task's cap,
  * {@code max(cairo.sql.parallel.hash.join.task.output.max.rows, the frame's rows)}, and records in the
  * ring where the frame's continuation resumes: the consumer, once it has read those tuples, joins the
  * rest of the frame in chunks of the same cap on the owner's slot, see {@link #continueFrame}. One
@@ -368,7 +371,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                 // The slot's staged probe keys read its probe record.
                 stages.getQuick(k).getSlot(i).ofKeySource(slot.probeRecord);
                 final HashJoinStageSpec stageSpec = specs.getQuick(k);
-                slot.getStageProbe(k).ofFilters(stageSpec.getOnFilter(i), stageSpec.getPostFilter(i));
+                slot.getStageProbe(k).ofFilters(stageSpec.getOnFilter(i), stageSpec.getPostFilter(i), stageSpec.isMasterOnlyOnFilter());
             }
             if (swapStage != null) {
                 // Swapped, the probe record reads the right input's frames, which the keys read.
@@ -825,14 +828,16 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
             final HashJoinBuildStage stage = executionStages.getQuick(k);
             final HashJoinStageSpec stageSpec = specs.getQuick(k);
             // A build that ran the leading conjuncts of the ON residual over its rows leaves the pairs
-            // the rest of the residual; any other build, the whole residual. A swapped execution's
-            // first stage is an INNER join's, which has no residual.
+            // the rest of the residual; any other build, the whole residual. Either runs once per master
+            // row with a match instead when the residual reads the master row alone. A swapped
+            // execution's first stage is an INNER join's, which has no residual.
             final boolean isApplied = stage.isBuildOnFilterApplied();
             if (stageSpec.getBuildOnFilter() != null) {
                 for (int i = -1; i < workerCount; i++) {
                     getSlot(i).getStageProbe(k).ofFilters(
                             isApplied ? stageSpec.getRemainingOnFilter(i) : stageSpec.getOnFilter(i),
-                            stageSpec.getPostFilter(i)
+                            stageSpec.getPostFilter(i),
+                            stageSpec.isMasterOnlyOnFilter()
                     );
                 }
             }
@@ -1820,7 +1825,12 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         Record keyRecord;
         // The record whose columns the stage's key reads.
         Record keySource;
-        // The slot's copy of the stage's ON residual and post-join filter; null for none.
+        // The slot's copy of the stage's ON residual, or of the rest of it beyond the build ON filter,
+        // when it reads the master row alone, which runs once per master row with a match; null
+        // otherwise. See HashJoinStageSpec.isMasterOnlyOnFilter().
+        Function masterOnFilter;
+        // The slot's copy of the stage's ON residual, or of the rest of it, which runs over each pair,
+        // and of its post-join filter; null for none.
         Function onFilter;
         Function postFilter;
         HashJoinPayloadSource.Reader reader;
@@ -1838,8 +1848,11 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
             isBuildUnique = false;
         }
 
-        void ofFilters(@Nullable Function onFilter, @Nullable Function postFilter) {
-            this.onFilter = onFilter;
+        // Binds the slot's copies of the stage's filters: the residual, or the rest of it, runs over
+        // each pair, or, when it reads the master row alone, once per master row with a match.
+        void ofFilters(@Nullable Function onFilter, @Nullable Function postFilter, boolean isMasterOnlyOnFilter) {
+            this.onFilter = isMasterOnlyOnFilter ? null : onFilter;
+            this.masterOnFilter = isMasterOnlyOnFilter ? onFilter : null;
             this.postFilter = postFilter;
         }
     }

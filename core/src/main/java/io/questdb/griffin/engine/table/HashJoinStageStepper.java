@@ -74,6 +74,12 @@ import org.jetbrains.annotations.TestOnly;
  * so many pairs, see {@link AsyncHashJoinAtom.Slot#isInterrupted()}, and unwinds once the execution
  * is cancelled.
  * <p>
+ * A LEFT join's residual that reads the master row alone, the probe row and the earlier stages'
+ * current matches, see {@link HashJoinStageSpec#isMasterOnlyOnFilter()}, runs once per master row
+ * whose key has a match instead, before the walk, as the serial join runs it: the row's pairs then
+ * run the post-join filter alone, and a row whose residual fails walks no match and goes on once
+ * with {@link #NO_MATCH}.
+ * <p>
  * The loops over a frame's rows stop at a probe row's boundary once the tuples reach their cap, so
  * that the consumer continues the frame from there; see {@link AsyncHashJoinRecordCursor}.
  * <p>

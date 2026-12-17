@@ -13017,6 +13017,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 joinMetadata,
                                                 joinType,
                                                 joinFilterToTransfer,
+                                                isMasterOnlyJoinFilter,
                                                 parallelHashJoinKeys,
                                                 parallelHashJoinSwapKeys,
                                                 executionContext
@@ -13032,6 +13033,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 joinMetadata,
                                                 joinType,
                                                 joinFilterToTransfer,
+                                                isMasterOnlyJoinFilter,
                                                 parallelHashJoinKeys,
                                                 parallelHashJoinSwapKeys,
                                                 executionContext
@@ -15646,8 +15648,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * first, before either input gives up anything.
      * <p>
      * A LEFT join's ON residual runs on the workers too, for each pair, against the joined rows'
-     * metadata, with worker copies of its own. Its leading conjuncts that read the slave alone may
-     * filter the build's rows instead; see {@link #compileParallelHashJoinBuildOnFilter}.
+     * metadata, with worker copies of its own, or, when it reads the master alone and holds one value
+     * per master row, as the serial join's planner tells, once per master row whose key has a match.
+     * Its leading conjuncts that read the slave alone may filter the build's rows instead; see
+     * {@link #compileParallelHashJoinBuildOnFilter}.
      * <p>
      * An INNER join that may swap its inputs at execution, as its ordinary plan would, compiles its
      * keys in the swapped orientation too, from the swap keys, so that an execution can hash the
@@ -15656,8 +15660,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * The method owns both inputs and the ON residual on entry, and frees them on failure; the
      * join's metadata stays with the caller until the spec adopts it.
      *
-     * @param swapKeys the keys with the slave as the probe and the master as the build, for a join
-     *                 that may swap its inputs; null for one that never swaps
+     * @param isMasterOnlyOnFilter true when the ON residual reads the master alone and holds one value
+     *                             per master row; see {@link HashJoinStageSpec#isMasterOnlyOnFilter()}
+     * @param swapKeys             the keys with the slave as the probe and the master as the build, for
+     *                             a join that may swap its inputs; null for one that never swaps
      */
     private AsyncHashJoinSpec generateParallelHashJoinSpec(
             RecordCursorFactory master,
@@ -15667,6 +15673,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             JoinRecordMetadata joinMetadata,
             int joinType,
             @Nullable Function onFilter,
+            boolean isMasterOnlyOnFilter,
             HashJoinGroupByKeys keys,
             @Nullable HashJoinGroupByKeys swapKeys,
             SqlExecutionContext executionContext
@@ -15730,6 +15737,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             stage = new HashJoinStageSpec(buildInput, keyLayout, swapKeyLayout, joinType == IQueryModel.JOIN_LEFT_OUTER, condition,
                     joinMetadata, onFilter, workerOnFiltersToTransfer);
             stage.setOnFilterColumns(collectParallelHashJoinFilterColumns(onFilter, slaveModel.getOuterJoinExpressionClause(), joinMetadata));
+            stage.setMasterOnlyOnFilter(isMasterOnlyOnFilter);
             if (buildOnFilter != null) {
                 stage.ofBuildOnFilter(buildOnFilter);
                 buildOnFilter = null;
@@ -22928,6 +22936,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * whose eligibility {@link #getParallelHashJoinKeys} checked. The method owns {@code slave} and
      * {@code onFilter} on entry and frees them on failure; {@code spec} and {@code joinMetadata}
      * stay with the caller until {@link AsyncHashJoinSpec#addStage} adopts the stage and metadata.
+     *
+     * @param isMasterOnlyOnFilter true when the ON residual reads the master alone, the left input and
+     *                             the stages before this one, and holds one value per master row; see
+     *                             {@link HashJoinStageSpec#isMasterOnlyOnFilter()}
      */
     private void stackParallelHashJoin(
             AsyncHashJoinSpec spec,
@@ -22936,6 +22948,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             JoinRecordMetadata joinMetadata,
             int joinType,
             @Nullable Function onFilter,
+            boolean isMasterOnlyOnFilter,
             HashJoinGroupByKeys keys,
             @Nullable HashJoinGroupByKeys swapKeys,
             SqlExecutionContext executionContext
@@ -22993,6 +23006,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             stage = new HashJoinStageSpec(buildInputToTransfer, keyLayout, joinType == IQueryModel.JOIN_LEFT_OUTER, condition,
                     joinMetadata, onFilter, workerOnFiltersToTransfer, swapKeySourceLayout);
             stage.setOnFilterColumns(collectParallelHashJoinFilterColumns(onFilter, slaveModel.getOuterJoinExpressionClause(), joinMetadata));
+            stage.setMasterOnlyOnFilter(isMasterOnlyOnFilter);
             if (buildOnFilter != null) {
                 stage.ofBuildOnFilter(buildOnFilter);
                 buildOnFilter = null;

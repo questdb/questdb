@@ -158,7 +158,10 @@ import java.util.concurrent.locks.LockSupport;
  *       matches per probe row, where each meets one, which cuts the probe's frames to their
  *       smallest. {@code FANOUT_1000_RESIDUAL_ALL} joins the fact table's first {@code probeRows}
  *       rows, an interval scan, with a dimension of a thousand keys of 1,000 rows each under the
- *       same cheap residual. {@code FANOUT_MISESTIMATE_LEFT} LEFT joins the fact table's first
+ *       same cheap residual, and {@code FANOUT_1000_LEFT_ONLY_SELECTIVE} and
+ *       {@code FANOUT_1000_LEFT_ONLY_ALL} under an ON residual that reads the fact row alone, which 1
+ *       in 1,000 of the rows pass, and every row: the join runs it once per fact row with a match.
+ *       {@code FANOUT_MISESTIMATE_LEFT} LEFT joins the fact table's first
  *       {@code probeRows} rows with {@code dneg10}, one row for each of keys 0 to 9, which 1 in 100 fact
  *       rows meet, and 1,991 rows of a key that no fact row has, under the same residual: its 182 rows
  *       per key cut the probe's frames to 1,000 rows, whatever rows the scan keeps or keys it meets.
@@ -242,7 +245,7 @@ import java.util.concurrent.locks.LockSupport;
  *   <li>{@code isFreshCompile}: true compiles the query in every operation, so that each operation
  *       runs a factory of its own, whose per-factory classes start cold.</li>
  *   <li>{@code probeRows}: the fact rows that the {@code SMALL_*}, {@code PARQUET_VAR_BUILD_*},
- *       {@code FANOUT_1000_RESIDUAL_ALL}, {@code FANOUT_MISESTIMATE_LEFT*} and
+ *       {@code FANOUT_1000_*}, {@code FANOUT_MISESTIMATE_LEFT*} and
  *       {@code FANOUT_200_SMALL_WHERE_NONE} shapes join, the fsym rows that the
  *       {@code SYMBOL_10M_PREFIX_*} shapes join, and the fsym_shuffled rows, at most 700,000, that the
  *       {@code SYMBOL_10M_SHUFFLED_PREFIX_*} shapes join.</li>
@@ -401,7 +404,7 @@ public class ParallelHashJoinBenchmark {
             "SMALL_BUILD_REGEX", "SMALL_BUILD_LIKE_TINY",
             "FANOUT_5_RESIDUAL_ALL", "FANOUT_10_RESIDUAL_ALL", "FANOUT_20_RESIDUAL_ALL", "FANOUT_50_RESIDUAL_ALL",
             "FANOUT_50_POST_FILTER_ALL", "FANOUT_50_RESIDUAL_SELECTIVE", "FANOUT_MISESTIMATE",
-            "FANOUT_1000_RESIDUAL_ALL",
+            "FANOUT_1000_RESIDUAL_ALL", "FANOUT_1000_LEFT_ONLY_SELECTIVE", "FANOUT_1000_LEFT_ONLY_ALL",
             "FANOUT_MISESTIMATE_LEFT", "FANOUT_MISESTIMATE_LEFT_WHERE_SOME", "FANOUT_MISESTIMATE_LEFT_WHERE_NONE",
             "FANOUT_200_SMALL_WHERE_NONE",
             "SYMBOL_10M_INTERVAL_D1K", "SYMBOL_10M_INTERVAL_D50K", "SYMBOL_10M_LIMIT_10", "SYMBOL_10M_LIMIT_1001",
@@ -983,7 +986,7 @@ public class ParallelHashJoinBenchmark {
         // SMALL_LEFT_TINY_LIMIT scans its whole table under the LIMIT.
         if ((shape.startsWith("SMALL_") && !"SMALL_LEFT_TINY_LIMIT".equals(shape)
                 || shape.startsWith("PARQUET_VAR_") || shape.startsWith("COUNT_TINY_PROBE")
-                || "FANOUT_1000_RESIDUAL_ALL".equals(shape) || shape.startsWith("FANOUT_MISESTIMATE_LEFT")
+                || shape.startsWith("FANOUT_1000_") || shape.startsWith("FANOUT_MISESTIMATE_LEFT")
                 || "FANOUT_200_SMALL_WHERE_NONE".equals(shape) || shape.startsWith("SYMBOL_10M_PREFIX_")
                 || shape.startsWith("SYMBOL_10M_SHUFFLED_PREFIX_")
                 || !symbol10mPredicate(shape).isEmpty()) && !planText.contains("Interval forward scan")) {
@@ -1258,6 +1261,14 @@ public class ParallelHashJoinBenchmark {
             // condition keeps.
             case "FANOUT_1000_RESIDUAL_ALL" ->
                     "SELECT f.id, f.v, x.w FROM fact f LEFT JOIN dup1000 x ON f.k1 = x.k AND x.w + f.v >= 0 WHERE f.ts < "
+                            + smallProbeBound();
+            // The same rows under a condition that reads the fact row alone, which 1 in 1,000 of them
+            // pass, or every one.
+            case "FANOUT_1000_LEFT_ONLY_SELECTIVE" ->
+                    "SELECT f.id, f.v, x.w FROM fact f LEFT JOIN dup1000 x ON f.k1 = x.k AND f.id % 1_000 = 0 WHERE f.ts < "
+                            + smallProbeBound();
+            case "FANOUT_1000_LEFT_ONLY_ALL" ->
+                    "SELECT f.id, f.v, x.w FROM fact f LEFT JOIN dup1000 x ON f.k1 = x.k AND f.v >= 0 WHERE f.ts < "
                             + smallProbeBound();
             case "FANOUT_50_POST_FILTER_ALL" ->
                     "SELECT f.id, f.v, x.w FROM fact f JOIN dup50 x ON f.k1 = x.k WHERE x.w + f.v >= 0 AND f.ts < "

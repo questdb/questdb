@@ -76,6 +76,10 @@ public class PGAsyncHashJoinTest extends BasePGTest {
             "SELECT f.ts, f.k, f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w >= ? AND f.v + d.w < ? AND f.ts IN '2024-01-01'",
             // A residual over both inputs and a bound post-join filter of a LEFT join.
             "SELECT f.k, f.v, d.w FROM f LEFT JOIN d ON f.k = d.k AND d.w + ? > f.v WHERE d.w IS NULL OR d.w < ? ORDER BY f.ts DESC",
+            // A residual over the probe row alone, which runs once per probe row with a match, under
+            // a bound probe filter, and one with bind variables, which runs over each pair.
+            "SELECT f.ts, f.k, f.v, d.w FROM f LEFT JOIN d ON f.k = d.k AND f.v % 3 = 0 WHERE f.v BETWEEN ? AND ?",
+            "SELECT f.ts, f.k, f.v, d.w FROM f LEFT JOIN d ON f.k = d.k AND f.v > ? AND f.v < ?",
     };
     private static final StackWalker STACK_WALKER = StackWalker.getInstance();
     private static final String STAGE = HashJoinBuildStage.class.getName();

@@ -105,9 +105,11 @@ import java.util.regex.Pattern;
  * differ by a few rows, so such a join swaps its inputs in some queries and not in others.
  * <p>
  * A LEFT join's ON condition may carry a residual over the left input, over its own input, over
- * both or over its own input and an earlier join's, which the operator runs per pair; one over its
- * own input alone filters the build instead. An INNER join moves its residual into the WHERE
- * clause. The WHERE
+ * both or over its own input and an earlier join's, and a later join's also over an earlier join's
+ * input alone or over the left input and an earlier join's input. The operator runs one that reads
+ * the join's input and another per pair, one over the join's master row alone, the left input and
+ * the earlier joins' inputs, once per master row with a match, and one over its own input alone
+ * filters the build instead. An INNER join moves its residual into the WHERE clause. The WHERE
  * clause may filter any input, compare two inputs (a post-join filter on the later of their
  * joins), keep a LEFT join's misses alone ({@code r.k IS NULL}, an anti-join), narrow a designated
  * timestamp to an interval, or hold a constant. The inputs never pass through an operator whose
@@ -410,15 +412,17 @@ public final class EquiJoinClause {
                     join.isPastBudget
             );
             if (rnd.nextInt(3) == 0) {
-                // A residual over the left input, over both inputs or over the join's input and an
-                // earlier join's runs per pair on a LEFT join; an INNER join moves the condition
-                // into its WHERE clause. One over the join's input alone filters the build either
-                // way.
+                // A residual over both inputs or over the join's input and an earlier join's runs per
+                // pair on a LEFT join, and one over the join's master row alone, the left input, an
+                // earlier join's input, or both, once per master row with a match; an INNER join moves
+                // the condition into its WHERE clause. One over the join's input alone filters the
+                // build either way.
                 sql.put(" AND (");
-                int kind = rnd.nextInt(j == 0 ? 3 : 4);
-                if (isSwapProne && !join.isLeftJoin && (kind == 0 || (j == 0 && kind == 1))) {
-                    // The INNER join hands the condition to the left input's filter or to the first
-                    // join's build filter, either of which keeps the first join from swapping.
+                int kind = rnd.nextInt(j == 0 ? 3 : 6);
+                if (isSwapProne && !join.isLeftJoin && (kind == 0 || (j == 0 && kind == 1) || kind == 4)) {
+                    // The INNER join hands the condition to the left input's filter or to an earlier
+                    // join's input, the first join's build filter among them, any of which keeps the
+                    // first join from swapping.
                     kind = 2;
                 }
                 switch (kind) {
@@ -429,9 +433,17 @@ public final class EquiJoinClause {
                     }
                     case 1 -> sql.put(predicate(rnd, join.input, join.alias, ctx));
                     case 2 -> sql.put(crossPredicate(rnd, l, LEFT_ALIAS, join.input, join.alias));
-                    default -> {
+                    case 3 -> {
                         final Join earlier = joins.getQuick(rnd.nextInt(j));
                         sql.put(crossPredicate(rnd, earlier.input, earlier.alias, join.input, join.alias));
+                    }
+                    case 4 -> {
+                        final Join earlier = joins.getQuick(rnd.nextInt(j));
+                        sql.put(predicate(rnd, earlier.input, earlier.alias, ctx));
+                    }
+                    default -> {
+                        final Join earlier = joins.getQuick(rnd.nextInt(j));
+                        sql.put(crossPredicate(rnd, l, LEFT_ALIAS, earlier.input, earlier.alias));
                     }
                 }
                 sql.put(')');

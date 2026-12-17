@@ -278,6 +278,46 @@ ORDER BY s.id, c.cname, st.city
 8 Dan Austin
 8 Dan Boston
 
+# A LEFT join's ON residual over the fact table alone: sales 3, 4 and 7 hold a quantity above 2 and
+# a product that the products table holds, and sale 5 one that it lacks
+query ITT nosort
+SELECT s.id, c.cname, p.pname
+FROM sales s
+JOIN customers c ON s.cust = c.cust
+LEFT JOIN products p ON s.prod = p.prod AND s.qty > 2
+ORDER BY s.id, c.cname, p.pname
+----
+1 Ann NULL
+2 Bea NULL
+2 Bob NULL
+3 Cid apple
+5 Bea NULL
+5 Bob NULL
+6 Ann NULL
+7 Cid cheddar
+7 Cid cheese
+8 Dan NULL
+
+# A later LEFT join's ON residual over an earlier join's columns alone: Bob and Dan live in the US
+query ITT nosort
+SELECT s.id, c.cname, st.city
+FROM sales s
+LEFT JOIN customers c ON s.cust = c.cust
+LEFT JOIN stores st ON s.store = st.store AND c.region = 'US'
+ORDER BY s.id, c.cname, st.city
+----
+1 Ann NULL
+2 Bea NULL
+2 Bob Paris
+3 Cid NULL
+4 NULL NULL
+5 Bea NULL
+5 Bob Paris
+6 Ann NULL
+7 Cid NULL
+8 Dan Austin
+8 Dan Boston
+
 # A post-join WHERE over the fact table and two dimensions
 query ITT nosort
 SELECT s.id, c.cname, p.pname

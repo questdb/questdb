@@ -64,7 +64,9 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
  * on a row on any worker gives them up and leaves the residual to the pairs. An execution whose build
  * ran the whole residual hands the stage's chains to the consumer, and any other execution of the
  * same factory walks the stage's matches on the workers, also right after an execution whose workers
- * still walked them as the consumer closed. Every query compares with the ordinary plan, in order.
+ * still walked them as the consumer closed. A rest of the residual that reads the probe row alone
+ * runs once per probe row with a match, on each worker's own copy. Every query compares with the
+ * ordinary plan, in order.
  * {@link SlotGatedWorkStealingStrategy} holds the owner off until a worker took a slot of the build's
  * rounds, so that the workers run the pushed conjuncts.
  */
@@ -87,6 +89,16 @@ public class AsyncHashJoinBuildOnFilterWorkersTest extends AbstractCairoTest {
     @Test
     public void testInactiveBuildOnFilterSkipsVariantInitOnThreadWorkers() throws Exception {
         assertInactiveBuildOnFilterSkipsVariantInit(WorkerPoolMode.LEGACY);
+    }
+
+    @Test
+    public void testLeftOnlyRestOnFiberWorkers() throws Exception {
+        assertLeftOnlyRest(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testLeftOnlyRestOnThreadWorkers() throws Exception {
+        assertLeftOnlyRest(WorkerPoolMode.LEGACY);
     }
 
     @Test
@@ -134,6 +146,71 @@ public class AsyncHashJoinBuildOnFilterWorkersTest extends AbstractCairoTest {
         assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, bindVariableService, configuration, LOG, (db, context) -> {
             Assert.assertEquals(WORKER_COUNT, context.getSharedQueryWorkerCount());
             AsyncHashJoinBuildOnFilterTest.assertInactiveBuildOnFilterSkipsVariantInit(db, context);
+        }));
+    }
+
+    // test_latched_counter() reads no column, so it leads the residual's conjuncts of the build alone, and
+    // the rest of the residual reads the probe row alone, with a regex, which is not thread safe, so
+    // that each worker runs a copy of its own. Each execution binds every slot to its copy of the rest,
+    // which runs once per probe row whose key has a match, as the count of t's rows that meet d and
+    // pass the regex tells: the ordinary plan counts the distinct values of t.v, one per row of t, in
+    // their INNER join.
+    private static void assertLeftOnlyRest(WorkerPoolMode mode) throws Exception {
+        assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, bindVariableService, configuration, LOG, (db, context) -> {
+            createTables(db, context);
+            context.changePageFrameSizes(256, 256);
+            final AtomicInteger joinedCalls = new AtomicInteger();
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    if (rec instanceof MultiHashJoinRecord) {
+                        joinedCalls.incrementAndGet();
+                    }
+                    return true;
+                }
+            });
+            try {
+                final String sql = "SELECT t.k, t.v, d.w FROM t LEFT JOIN d ON t.k = d.k AND test_latched_counter() AND t.s ~ 's1[0-9]' AND test_latched_counter()";
+                final long expectedCalls;
+                context.setParallelHashJoinEnabled(false);
+                try (
+                        RecordCursorFactory factory = db.select("SELECT count() FROM (SELECT DISTINCT t.v FROM t JOIN d ON t.k = d.k WHERE t.s ~ 's1[0-9]')", context);
+                        RecordCursor cursor = factory.getCursor(context)
+                ) {
+                    Assert.assertNull(find(factory));
+                    Assert.assertTrue(cursor.hasNext());
+                    expectedCalls = cursor.getRecord().getLong(0);
+                }
+                final String expected = ordinary(sql, context);
+                context.setParallelHashJoinEnabled(true);
+                try (RecordCursorFactory factory = db.select(sql, context)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(join);
+                    TestUtils.assertContains(plan(factory, context), "buildOnFilter: test_latched_counter()");
+                    for (int execution = 0; execution < 2; execution++) {
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertTrue(join.getAtom().getStage(0).isBuildOnFilterApplied());
+                        }
+                        // The owner waits until a worker took a slot: the probe tasks, which run the
+                        // rest of the residual, run on the workers.
+                        final CountDownLatch probeSlot = new CountDownLatch(1);
+                        join.getAtom().getPerWorkerLocks().setTestAcquireLatch(probeSlot);
+                        try {
+                            joinedCalls.set(0);
+                            Assert.assertEquals(expected, result(factory, context));
+                            Assert.assertEquals(expectedCalls, joinedCalls.get());
+                        } finally {
+                            join.getAtom().getPerWorkerLocks().setTestAcquireLatch(null);
+                        }
+                        Assert.assertEquals(0, probeSlot.getCount());
+                        Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                        Assert.assertEquals(0, join.getBuildRoundAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                    }
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
         }));
     }
 
