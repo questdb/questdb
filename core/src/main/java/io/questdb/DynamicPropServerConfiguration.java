@@ -88,6 +88,7 @@ public class DynamicPropServerConfiguration implements ServerConfiguration, Conf
             PropertyKey.HTTP_REQUEST_HEADER_BUFFER_SIZE,
             PropertyKey.HTTP_MULTIPART_HEADER_BUFFER_SIZE,
             PropertyKey.HTTP_RECV_BUFFER_SIZE,
+            PropertyKey.HTTP_RECV_TIME_SLICE,
             PropertyKey.HTTP_SEND_BUFFER_SIZE,
             PropertyKey.HTTP_NET_CONNECTION_LIMIT,
             PropertyKey.HTTP_ILP_CONNECTION_LIMIT,

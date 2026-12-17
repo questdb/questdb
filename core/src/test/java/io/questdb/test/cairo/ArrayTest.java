@@ -2485,6 +2485,12 @@ public class ArrayTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEmptyArrayRoundTripOverParquet() throws Exception {
+        testEmptyArrayRoundTripOverParquet(true);
+        testEmptyArrayRoundTripOverParquet(false);
+    }
+
+    @Test
     public void testEmptyArrayToJsonDouble() {
         try (DirectArray array = new DirectArray(configuration);
              DirectUtf8Sink sink = new DirectUtf8Sink(20)
@@ -5457,6 +5463,112 @@ public class ArrayTest extends AbstractCairoTest {
         }
     }
 
+    private void testEmptyArrayRoundTripOverParquet(boolean rawArrayEncoding) throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(rawArrayEncoding));
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tango_nd (ts TIMESTAMP, k INT, a1 DOUBLE[], a2 DOUBLE[][], a3 DOUBLE[][][]) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO tango_nd VALUES
+                    ('1970-01-01T00:00:00.000000Z', 1, ARRAY[1.0, 2.0], ARRAY[[1.0, 2.0]], ARRAY[[[1.0]]]),
+                    ('1970-01-01T00:00:01.000000Z', 2, NULL, NULL, NULL),
+                    ('1970-01-01T00:00:02.000000Z', 3, ARRAY[], ARRAY[], ARRAY[]),
+                    ('1970-01-01T00:00:03.000000Z', 4, ARRAY[null], ARRAY[[null]], ARRAY[[[null]]]),
+                    ('1970-01-01T00:00:04.000000Z', 5, ARRAY[], ARRAY[[]], ARRAY[[], []]),
+                    ('1970-01-01T00:00:05.000000Z', 6, ARRAY[], ARRAY[[], []], ARRAY[[[1.0], [2.0], [3.0]], [[4.0], [5.0], [6.0]]][1:3, 1:4, 1:1]),
+                    ('1970-01-01T00:00:06.000000Z', 7, ARRAY[], ARRAY[[1.0, 2.0], [3.0, 4.0]][1:3, 1:1], ARRAY[]),
+                    ('1970-01-01T00:00:07.000000Z', 8, ARRAY[], ARRAY[[], [], []], ARRAY[]),
+                    ('1970-01-01T00:00:08.000000Z', 9, ARRAY[], ARRAY[[1.0, 2.0, 3.0]][1:1], ARRAY[]),
+                    ('1970-01-02T00:00:00.000000Z', 10, ARRAY[3.0], ARRAY[[3.0]], ARRAY[[[3.0]]])
+                    """);
+            execute("ALTER TABLE tango_nd CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+
+            final String expectedValues = """
+                    k\ta1\ta2\ta3
+                    1\t[1.0,2.0]\t[[1.0,2.0]]\t[[[1.0]]]
+                    2\tnull\tnull\tnull
+                    3\t[]\t[]\t[]
+                    4\t[null]\t[[null]]\t[[[null]]]
+                    5\t[]\t[]\t[]
+                    6\t[]\t[]\t[]
+                    7\t[]\t[]\t[]
+                    8\t[]\t[]\t[]
+                    9\t[]\t[]\t[]
+                    10\t[3.0]\t[[3.0]]\t[[[3.0]]]
+                    """;
+            // Parquet LIST encoding cannot store dimensions after a zero (e.g. [0, 3] normalizes to [0, 0]);
+            // raw array encoding preserves the original shape verbatim.
+            final int row9Dim2 = rawArrayEncoding ? 3 : 0;
+            final String expectedShapes = """
+                    k\ta2_d1\ta2_d2\ta2_row1\ta3_d1\ta3_d2\ta3_d3
+                    1\t1\t2\t[1.0,2.0]\t1\t1\t1
+                    2\tnull\tnull\tnull\tnull\tnull\tnull
+                    3\t0\t0\tnull\t0\t0\t0
+                    4\t1\t1\t[null]\t1\t1\t1
+                    5\t1\t0\t[]\t2\t0\t0
+                    6\t2\t0\t[]\t2\t3\t0
+                    7\t2\t0\t[]\t0\t0\t0
+                    8\t3\t0\t[]\t0\t0\t0
+                    9\t0\t""" + row9Dim2 + "\tnull\t0\t0\t0\n"
+                    + "10\t1\t1\t[3.0]\t1\t1\t1\n";
+
+            assertQuery("SELECT k, a1, a2, a3 FROM tango_nd")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedValues);
+            assertQuery("""
+                    SELECT k,
+                           dim_length(a2, 1) a2_d1,
+                           dim_length(a2, 2) a2_d2,
+                           a2[1] a2_row1,
+                           dim_length(a3, 1) a3_d1,
+                           dim_length(a3, 2) a3_d2,
+                           dim_length(a3, 3) a3_d3
+                    FROM tango_nd
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedShapes);
+
+            // Empty [2, 0] arrays remain equal to a native [2, 0] slice after Parquet conversion.
+            assertQuery("SELECT count() FROM tango_nd WHERE a2 = ARRAY[[1.0, 2.0], [3.0, 4.0]][1:3, 1:1]")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            count
+                            2
+                            """);
+
+            // Filtered scan selecting NULL and empty array rows.
+            assertQuery("SELECT k, a1, a2, dim_length(a2, 1) d1, dim_length(a2, 2) d2 FROM tango_nd WHERE k IN (2, 3, 5, 6)")
+                    .noLeakCheck()
+                    .returns("""
+                            k\ta1\ta2\td1\td2
+                            2\tnull\tnull\tnull\tnull
+                            3\t[]\t[]\t0\t0
+                            5\t[]\t[]\t1\t0
+                            6\t[]\t[]\t2\t0
+                            """);
+
+            // Shapes must survive a full Parquet -> Native round-trip as well.
+            execute("ALTER TABLE tango_nd CONVERT PARTITION TO NATIVE LIST '1970-01-01'");
+            assertQuery("""
+                    SELECT k,
+                           dim_length(a2, 1) a2_d1,
+                           dim_length(a2, 2) a2_d2,
+                           a2[1] a2_row1,
+                           dim_length(a3, 1) a3_d1,
+                           dim_length(a3, 2) a3_d2,
+                           dim_length(a3, 3) a3_d3
+                    FROM tango_nd
+                    """)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(expectedShapes);
+            execute("DROP TABLE tango_nd");
+        });
+    }
+
     private void testLengthOverParquetOneDimension(boolean rawArrayEncoding) throws Exception {
         // A 1D double array's length comes from the aux entry's data size rather than from its shape
         // header (see PageFrameMemoryRecord.getArrayDimLen0): the entry is Double.BYTES * (length + 1)
@@ -5467,12 +5579,6 @@ public class ArrayTest extends AbstractCairoTest {
         // while the levels one rebuilds it in the decoder, so only the latter could drift from the
         // layout the fast path assumes. The last row stays native, putting both frame types in one
         // scan.
-        // The empty array is pinned on a native frame below rather than here, because the levels
-        // encoding loses it: an ARRAY[] stored in a partition that also holds a NULL array reads back
-        // as a one-element [null]. That is the decoder writing a shape of 1, not this path
-        // misreading it - the fast path's assert agrees with the shape header, and plain SELECT arr
-        // reproduces it on an unmodified master without going near getArrayDimLen0() at all. The raw
-        // encoding, which is the default, round-trips ARRAY[] correctly.
         setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_RAW_ARRAY_ENCODING_ENABLED, String.valueOf(rawArrayEncoding));
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tango (ts TIMESTAMP, arr DOUBLE[]) TIMESTAMP(ts) PARTITION BY DAY");
@@ -5481,6 +5587,7 @@ public class ArrayTest extends AbstractCairoTest {
                     ('1970-01-01T00:00:00.000000Z', ARRAY[1.0, 2.0, 3.0]),
                     ('1970-01-01T00:00:01.000000Z', ARRAY[9.0]),
                     ('1970-01-01T00:00:02.000000Z', NULL),
+                    ('1970-01-01T00:00:03.000000Z', ARRAY[]),
                     ('1970-01-02T00:00:00.000000Z', ARRAY[4.0, 5.0])
                     """);
             execute("ALTER TABLE tango CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
@@ -5492,6 +5599,7 @@ public class ArrayTest extends AbstractCairoTest {
                             3\t1.0
                             1\t9.0
                             null\tnull
+                            0\tnull
                             2\t4.0
                             """);
 
