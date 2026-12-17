@@ -257,11 +257,12 @@ final class RawPGClient implements AutoCloseable {
             byte[] body = readMessage(type);
             switch (type[0]) {
                 case 'D' -> rows.add(readDataRow(body));
-                case 'E' ->
-                        // keep reading: the ReadyForQuery that closes the batch has to be consumed
-                        // before we bail, or the next query on this connection reads it instead of
-                        // its own response and silently reports no rows
-                        error = new String(body, StandardCharsets.UTF_8).replace('\0', '|');
+                case 'E' -> {
+                    // keep reading: the ReadyForQuery that closes the batch has to be consumed
+                    // before we bail, or the next query on this connection reads it instead of
+                    // its own response and silently reports no rows
+                    error = new String(body, StandardCharsets.UTF_8).replace('\0', '|');
+                }
                 case 'Z' -> {
                     if (error != null) {
                         Assert.fail("server returned an error: " + error);
