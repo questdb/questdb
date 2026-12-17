@@ -123,6 +123,7 @@ import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.engine.functions.date.AbstractDayIntervalFunction;
 import io.questdb.griffin.engine.functions.eq.EqTimestampKeyFunctionFactory;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.IQueryModel;
@@ -1682,6 +1683,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     if (isTrackingNonThrowing
                             && isNonThrowing
                             && !(zeroArg instanceof ConstantFunction)
+                            && !(zeroArg instanceof AbstractDayIntervalFunction)
                             && !SqlKeywords.isNowKeyword(node.token)
                             && !SqlKeywords.isNowNsKeyword(node.token)) {
                         if (zeroArg != null && zeroArg.isConstant() && zeroArg.extendedOps() == null && !(zeroArg instanceof TypeConstant)) {
@@ -2650,5 +2652,8 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         NON_THROWING_UNARY_STR_FUNCS.add("length_bytes");
         NON_THROWING_UNARY_STR_FUNCS.add("to_timestamp");
         NON_THROWING_UNARY_STR_FUNCS.add("to_timestamp_ns");
+        NON_THROWING_UNARY_STR_FUNCS.add("today");
+        NON_THROWING_UNARY_STR_FUNCS.add("tomorrow");
+        NON_THROWING_UNARY_STR_FUNCS.add("yesterday");
     }
 }

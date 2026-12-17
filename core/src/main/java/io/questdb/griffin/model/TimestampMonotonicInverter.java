@@ -183,7 +183,10 @@ public class TimestampMonotonicInverter extends UntypedFunction {
     }
 
     public boolean hasLowerBound() {
-        return isBetween || loBound != null || loConst != Numbers.LONG_NULL;
+        // Non-BETWEEN inverters only set one side (or both sides to the same dynamic bound for '='),
+        // so loConst is only finite when isBetween is true.
+        assert isBetween || loConst == Numbers.LONG_NULL;
+        return isBetween || loBound != null;
     }
 
     @Override

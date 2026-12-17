@@ -25,6 +25,7 @@
 package io.questdb.griffin.model;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.PlanSink;
@@ -82,8 +83,22 @@ public final class LowerBoundRuntimeIntervalModel implements RuntimeIntrinsicInt
             outIntervals.clear();
         }
 
-        final LongList srcIntervals = lowerBoundSource.calculateIntervals(sqlExecutionContext);
-        if (srcIntervals.size() > 0) {
+        // Advisory lower-bound source may widen a TIMESTAMP_MICRO/DATE bound onto TIMESTAMP_NS;
+        // if that conversion overflows at runtime, fall back to the un-narrowed base scan so the
+        // retained outer WHERE filter handles short-circuiting and errors with exact semantics.
+        LongList srcIntervals;
+        try {
+            srcIntervals = lowerBoundSource.calculateIntervals(sqlExecutionContext);
+        } catch (ImplicitCastException ignored) {
+            srcIntervals = null;
+        }
+        if (srcIntervals == null) {
+            if (baseModel != null) {
+                outIntervals.add(baseModel.calculateIntervals(sqlExecutionContext));
+            } else {
+                outIntervals.add(Numbers.LONG_NULL, Long.MAX_VALUE);
+            }
+        } else if (srcIntervals.size() > 0) {
             final long minLo = srcIntervals.getQuick(0);
             if (baseModel != null) {
                 final LongList baseIntervals = baseModel.calculateIntervals(sqlExecutionContext);

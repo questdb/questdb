@@ -146,66 +146,54 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         }
         final int dynamicCount = dynamicRangeList != null ? dynamicRangeList.size() : 0;
         final int dynamicStart = size - dynamicCount * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
-        for (int i = 0; i < dynamicStart; i += 2) {
-            if (intervals.getQuick(i) > Numbers.LONG_NULL) {
-                return true;
-            }
-        }
+        // Static prefix intervals are sorted ascending and non-overlapping, so index 0 holds the minimum lo.
+        boolean hasAccumulated = dynamicStart > 0;
+        boolean isLowerBounded = hasAccumulated && intervals.getQuick(0) > Numbers.LONG_NULL;
+
         int dynamicIndex = 0;
         for (int i = dynamicStart; i < size; i += STATIC_LONGS_PER_DYNAMIC_INTERVAL) {
             final Function dynamicFunction = dynamicRangeList.getQuick(dynamicIndex);
             dynamicIndex++;
             final short operation = IntervalUtils.getEncodedOperation(intervals, i);
+            final boolean entryConstrainsLowerBound;
             switch (dynamicFunction) {
                 case null -> {
+                    entryConstrainsLowerBound = IntervalUtils.decodeIntervalLo(intervals, i) > Numbers.LONG_NULL;
                     if (operation == IntervalOperation.INTERSECT_INTERVALS) {
+                        // Encoded static interval sets are sorted ascending; index i holds the minimum lo.
                         final int intervalCount = IntervalUtils.decodePeriod(intervals, i);
-                        for (int k = 0; k < intervalCount; k++) {
-                            final int idx = i + k * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
-                            if (IntervalUtils.decodeIntervalLo(intervals, idx) > Numbers.LONG_NULL) {
-                                return true;
-                            }
-                        }
+                        assert intervalCount > 0;
                         i += (intervalCount - 1) * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
                         dynamicIndex += intervalCount - 1;
-                    } else if (operation != IntervalOperation.SUBTRACT
-                            && operation != IntervalOperation.SUBTRACT_BETWEEN
-                            && operation != IntervalOperation.SUBTRACT_INTERVALS
-                            && IntervalUtils.decodeIntervalLo(intervals, i) > Numbers.LONG_NULL) {
-                        return true;
                     }
                 }
-                case CompiledTickExpression ignored -> {
-                    if (operation != IntervalOperation.SUBTRACT_INTERVALS) {
-                        return true;
-                    }
-                }
-                case TimestampMonotonicInverter inverter -> {
-                    if (operation != IntervalOperation.SUBTRACT_INTERVALS && inverter.hasLowerBound()) {
-                        return true;
-                    }
-                }
+                case CompiledTickExpression ignored -> entryConstrainsLowerBound = true;
+                case TimestampMonotonicInverter inverter -> entryConstrainsLowerBound = inverter.hasLowerBound();
                 default -> {
                     final short dynamicHiLo = IntervalUtils.getEncodedDynamicIndicator(intervals, i);
                     if (dynamicHiLo == IntervalDynamicIndicator.IS_LO_SEPARATE_DYNAMIC) {
                         i += STATIC_LONGS_PER_DYNAMIC_INTERVAL;
                         dynamicIndex++;
+                        entryConstrainsLowerBound = true;
+                    } else {
+                        entryConstrainsLowerBound = dynamicHiLo != IntervalDynamicIndicator.IS_HI_DYNAMIC
+                                || IntervalUtils.decodeIntervalLo(intervals, i) > Numbers.LONG_NULL;
                     }
-                    if (operation == IntervalOperation.SUBTRACT
-                            || operation == IntervalOperation.SUBTRACT_BETWEEN
-                            || operation == IntervalOperation.SUBTRACT_INTERVALS) {
-                        continue;
-                    }
-                    if (operation == IntervalOperation.INTERSECT
-                            && dynamicHiLo == IntervalDynamicIndicator.IS_HI_DYNAMIC
-                            && IntervalUtils.decodeIntervalLo(intervals, i) == Numbers.LONG_NULL) {
-                        continue;
-                    }
-                    return true;
                 }
             }
+            switch (operation) {
+                case IntervalOperation.UNION ->
+                        isLowerBounded = hasAccumulated ? (isLowerBounded && entryConstrainsLowerBound) : entryConstrainsLowerBound;
+                case IntervalOperation.INTERSECT, IntervalOperation.INTERSECT_BETWEEN, IntervalOperation.INTERSECT_INTERVALS ->
+                        isLowerBounded |= entryConstrainsLowerBound;
+                default -> {
+                    // SUBTRACT, SUBTRACT_BETWEEN, SUBTRACT_INTERVALS cannot constrain the lower bound
+                    // above LONG_NULL on their own and preserve any lower bound already established.
+                }
+            }
+            hasAccumulated = true;
         }
-        return false;
+        return isLowerBounded;
     }
 
     @Override

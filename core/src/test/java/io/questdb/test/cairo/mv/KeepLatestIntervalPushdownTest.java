@@ -25,13 +25,19 @@
 package io.questdb.test.cairo.mv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.std.datetime.millitime.DateFormatUtils;
 import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestTimestampType;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -86,12 +92,14 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
             execute("CREATE TABLE t (ts " + timestampType.getTypeName()
+                    + ", other_ts " + timestampType.getTypeName()
                     + ", k VARCHAR, price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
                     INSERT INTO t VALUES
-                    ('2026-01-01T10:00:00.000000Z', 'k1', 10.0),
-                    ('2026-01-05T14:30:00.000000Z', 'k1', 20.0),
-                    ('2026-01-05T14:45:00.000000Z', 'k2', 3.0)
+                    ('2026-01-01T10:00:00.000000Z', '2026-01-01T10:00:00.000000Z', 'k1', 10.0),
+                    ('2026-01-01T14:30:00.000000Z', '2026-01-05T14:30:00.000000Z', 'k0', 5.0),
+                    ('2026-01-05T14:30:00.000000Z', '2026-01-01T10:00:00.000000Z', 'k1', 20.0),
+                    ('2026-01-05T14:45:00.000000Z', '2026-01-05T14:45:00.000000Z', 'k2', 3.0)
                     """);
 
             // Renamed timestamp in LATEST ON subquery
@@ -119,6 +127,35 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     .returns("""
                             k\tp2
                             k1\t40.0
+                            """);
+
+            // Shadowed timestamp alias (other_ts AS ts) must NOT push down onto t.ts
+            String shadowedSql = """
+                    SELECT k, price FROM (
+                        SELECT other_ts AS ts, k, price FROM t LATEST ON ts PARTITION BY k
+                    ) WHERE ts >= dateadd('h', -1, now())
+                    """;
+            assertQuery(shadowedSql)
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("""
+                            k\tprice
+                            k0\t5.0
+                            k2\t3.0
+                            """);
+
+            // Computed timestamp alias (dateadd(...) AS ts) must NOT push down onto t.ts
+            String computedSql = """
+                    SELECT k, price FROM (
+                        SELECT dateadd('d', 4, ts) AS ts, k, price FROM t LATEST ON ts PARTITION BY k
+                    ) WHERE ts >= dateadd('h', -1, now())
+                    """;
+            assertQuery(computedSql)
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("""
+                            k\tprice
+                            k0\t5.0
+                            k1\t20.0
+                            k2\t3.0
                             """);
         });
     }
@@ -203,9 +240,20 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
 
             // Contradiction yields empty table scan
             assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE TransactTime >= '2026-01-05' AND TransactTime < '2026-01-02'")
+                    .withPlanContaining("Empty table")
                     .returns("BTCSOrderID\tOrdStatus\n");
 
-            // NULL bound yields empty
+            // Typed NULL timestamp bound short-circuits to empty table scan
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE TransactTime >= NULL::timestamp")
+                    .withPlanContaining("Empty table")
+                    .returns("BTCSOrderID\tOrdStatus\n");
+
+            // Outer intrinsic FALSE (TransactTime > TransactTime) short-circuits and frees dynamic bound
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE TransactTime > TransactTime AND TransactTime >= now()")
+                    .withPlanContaining("Empty table")
+                    .returns("BTCSOrderID\tOrdStatus\n");
+
+            // Bare NULL bound yields empty
             assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE TransactTime >= NULL")
                     .returns("BTCSOrderID\tOrdStatus\n");
         });
@@ -326,6 +374,8 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             execute("""
                     INSERT INTO orders VALUES
                     ('2026-01-01T10:00:00.000000Z', 'o_old', 'BTC-USD', 'EX1', 'OLD', 'c1', 'a1'),
+                    ('2026-01-04T12:00:00.000000Z', 'o_yesterday', 'BTC-USD', 'EX1', 'YESTERDAY', 'c1', 'a1'),
+                    ('2026-01-04T13:00:00.000000Z', 'o_active', 'BTC-USD', 'EX1', 'YESTERDAY_STALE', 'c1', 'a1'),
                     ('2026-01-05T14:30:00.000000Z', 'o_active', 'BTC-USD', 'EX1', 'TODAY', 'c1', 'a1'),
                     ('2026-01-05T14:30:00.000000Z', 'o_future_now', 'BTC-USD', 'EX1', 'BEFORE_NOW', 'c1', 'a1'),
                     ('2026-01-05T16:00:00.000000Z', 'o_future_now', 'BTC-USD', 'EX1', 'AFTER_NOW_TODAY', 'c1', 'a1'),
@@ -369,6 +419,36 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                             o_active\tTODAY
                             o_future_now\tAFTER_NOW_TODAY
                             """);
+
+            // IN yesterday() / yesterday('UTC'): o_active has a newer row on Jan 5, so it must NOT surface its Jan 4 row!
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE TransactTime IN yesterday()")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("""
+                            BTCSOrderID\tOrdStatus
+                            o_yesterday\tYESTERDAY
+                            """);
+
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE TransactTime IN yesterday('UTC')")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("""
+                            BTCSOrderID\tOrdStatus
+                            o_yesterday\tYESTERDAY
+                            """);
+
+            // IN tomorrow() / tomorrow('UTC'): pushes down cleanly for both 0-arg and tz-arg day-interval functions
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE TransactTime IN tomorrow()")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("""
+                            BTCSOrderID\tOrdStatus
+                            o_tomorrow\tTOMORROW
+                            """);
+
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE TransactTime IN tomorrow('UTC')")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("""
+                            BTCSOrderID\tOrdStatus
+                            o_tomorrow\tTOMORROW
+                            """);
         });
     }
 
@@ -387,6 +467,11 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     ('2026-01-05T14:30:00.000000Z', 'k3', 5)
                     """);
 
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            final String tsHiSuffix = timestampType == TestTimestampType.NANO ? ".999999999Z" : ".999999Z";
+            engine.releaseAllReaders();
+            ff = failOpenForPartitions("2026-01-01", "2026-01-04", "2026-01-05");
+
             // Inner upper bound + outer dynamic lower bound -> exercises LowerBoundRuntimeIntervalModel with baseModel != null
             String sql = """
                     SELECT k, v FROM (
@@ -394,7 +479,10 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     ) WHERE ts >= dateadd('d', -3, now())
                     """;
             assertQuery(sql)
-                    .withPlanContaining("Interval backward scan on: t")
+                    .withPlanContaining(
+                            "Interval backward scan on: t",
+                            "intervals: [(\"2026-01-02T15:00:00" + tsSuffix + "\",\"2026-01-03T23:59:59" + tsHiSuffix + "\")]"
+                    )
                     .returns("""
                             k\tv
                             k2\t3
@@ -407,7 +495,10 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     ) WHERE ts >= '2026-01-02T00:00:00.000000Z'
                     """;
             assertQuery(staticSql)
-                    .withPlanContaining("Interval backward scan on: t")
+                    .withPlanContaining(
+                            "Interval backward scan on: t",
+                            "intervals: [(\"2026-01-02T00:00:00" + tsSuffix + "\",\"2026-01-03T23:59:59" + tsHiSuffix + "\")]"
+                    )
                     .returns("""
                             k\tv
                             k1\t2
@@ -478,6 +569,89 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIndexedSymbolColumnTopNullAndInnerWhereGuard() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName() + ", v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-01-01T10:00:00.000000Z', 0),
+                    ('2026-01-05T08:00:00.000000Z', 1),
+                    ('2026-01-05T14:10:00.000000Z', 2)
+                    """);
+            execute("ALTER TABLE t ADD COLUMN sym SYMBOL INDEX");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-01-05T14:20:00.000000Z', 3, 's1'),
+                    ('2026-01-05T14:30:00.000000Z', 4, 's2')
+                    """);
+
+            // Partial partition (indexRowLo = 1 > 0) including column-top NULL row (row 1, v = 2)
+            assertQuery("""
+                    SELECT sym, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY sym
+                    ) WHERE ts >= dateadd('h', -1, now())
+                    """)
+                    .withPlanContaining("LatestByAllIndexed", "Interval backward scan on: t")
+                    .returns("""
+                            sym\tv
+                            \t2
+                            s1\t3
+                            s2\t4
+                            """);
+
+            // Partial partition starting at column top (indexRowLo = 2): column-top NULL excluded
+            assertQuery("""
+                    SELECT sym, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY sym
+                    ) WHERE ts >= '2026-01-05T14:20:00.000000Z'
+                    """)
+                    .withPlanContaining("LatestByAllIndexed", "Interval backward scan on: t")
+                    .returns("""
+                            sym\tv
+                            s1\t3
+                            s2\t4
+                            """);
+
+            // Inner WHERE (even timestamp-only with filter == null) disables preserveAllIndexed
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            final String tsHiSuffix = timestampType == TestTimestampType.NANO ? ".999999999Z" : ".999999Z";
+            assertQuery("""
+                    SELECT sym, v FROM (
+                        SELECT * FROM t WHERE ts < '2026-01-06T00:00:00.000000Z' LATEST ON ts PARTITION BY sym
+                    ) WHERE ts >= dateadd('h', -1, now())
+                    """)
+                    .withPlanContaining(
+                            "LatestByDeferredListValuesFiltered",
+                            "Interval backward scan on: t",
+                            "intervals: [(\"2026-01-05T14:00:00" + tsSuffix + "\",\"2026-01-05T23:59:59" + tsHiSuffix + "\")]"
+                    )
+                    .withPlanNotContaining("LatestByAllIndexed")
+                    .returns("""
+                            sym\tv
+                            \t2
+                            s1\t3
+                            s2\t4
+                            """);
+
+            // Explicit indexed NULL after column top supersedes the column-top NULL row
+            execute("INSERT INTO t VALUES ('2026-01-05T14:40:00.000000Z', 5, NULL)");
+            assertQuery("""
+                    SELECT sym, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY sym
+                    ) WHERE ts >= dateadd('h', -1, now())
+                    """)
+                    .withPlanContaining("LatestByAllIndexed", "Interval backward scan on: t")
+                    .returns("""
+                            sym\tv
+                            s1\t3
+                            s2\t4
+                            \t5
+                            """);
+        });
+    }
+
+    @Test
     public void testIndexedSymbolKeepLatestPreservesLatestByAllIndexed() throws Exception {
         assertMemoryLeak(() -> {
             setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
@@ -486,17 +660,21 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     INSERT INTO orders VALUES
                     ('2026-01-01T10:00:00.000000Z', 'o1', 'BTC-USD', 'EX1', 'OLD', 'c1', 'a1'),
                     ('2026-01-01T11:00:00.000000Z', 'o2', 'BTC-USD', 'EX1', 'OLD_INACTIVE', 'c_inactive', 'a2'),
+                    ('2026-01-05T08:00:00.000000Z', 'o2b', 'BTC-USD', 'EX1', 'MORNING_ONLY', 'c_morning', 'a1'),
+                    ('2026-01-05T09:00:00.000000Z', 'o2c', 'BTC-USD', 'EX1', 'MORNING_OLD', 'c1', 'a1'),
                     ('2026-01-05T14:30:00.000000Z', 'o3', 'BTC-USD', 'EX1', 'NEW', 'c1', 'a1'),
+                    ('2026-01-05T14:40:00.000000Z', 'o3n', 'BTC-USD', 'EX1', 'NULL_KEY', NULL, 'a1'),
                     ('2026-01-05T14:45:00.000000Z', 'o4', 'BTC-USD', 'EX1', 'FILLED', 'c2', 'a2')
                     """);
             drainWalAndMatViewQueues();
 
-            // Must keep LatestByAllIndexed AND use Interval backward scan!
+            // Must keep LatestByAllIndexed AND use Interval backward scan on partial partition (indexRowLo > 0)
             assertQuery("SELECT ClientID, OrdStatus FROM mv WHERE TransactTime >= dateadd('h', -1, now())")
                     .withPlanContaining("LatestByAllIndexed", "Interval backward scan on: mv")
                     .returns("""
                             ClientID\tOrdStatus
                             c1\tNEW
+                            \tNULL_KEY
                             c2\tFILLED
                             """);
 
@@ -535,6 +713,28 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     .returns("""
                             BTCSOrderID\tOrdStatus
                             o1\tOLD
+                            """);
+
+            // Dynamic monotonic BETWEEN (both-dynamic, semi-dynamic, and reversed bounds)
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE dateadd('h', 1, TransactTime) BETWEEN now() AND dateadd('h', 1, now())")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("""
+                            BTCSOrderID\tOrdStatus
+                            o2\tRECENT
+                            """);
+
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE dateadd('h', 1, TransactTime) BETWEEN '2026-01-05T15:00:00.000000Z' AND dateadd('h', 1, now())")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("""
+                            BTCSOrderID\tOrdStatus
+                            o2\tRECENT
+                            """);
+
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE dateadd('h', 1, TransactTime) BETWEEN dateadd('h', 1, now()) AND '2026-01-05T15:00:00.000000Z'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("""
+                            BTCSOrderID\tOrdStatus
+                            o2\tRECENT
                             """);
         });
     }
@@ -645,6 +845,95 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE TransactTime >= date_trunc('day', now())")
                     .withPlanContaining("Interval backward scan on: mv")
                     .returns(expectedToday);
+
+            // SELECT * still skips older partitions and preserves designated timestamp metadata
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            assertQuery("SELECT * FROM mv WHERE TransactTime >= dateadd('h', -1, now()) AND OrdStatus = 'FILLED'")
+                    .timestamp("TransactTime")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("TransactTime\tBTCSOrderID\tBTCSInstrumentID\tExDestination\tOrdStatus\tClientID\tAccountId\n"
+                            + "2026-01-05T14:15:00" + tsSuffix + "\to1\tBTC-USD\tEX1\tFILLED\tc1\ta1\n");
+        });
+    }
+
+    @Test
+    public void testOuterDynamicBoundCleanupOnEarlyReturnAndError() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName()
+                    + ", k VARCHAR, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-01-01T10:00:00.000000Z', 'k1', 1),
+                    ('2026-01-05T14:30:00.000000Z', 'k2', 2)
+                    """);
+
+            // trim(:v) allocates native DirectUtf8Sink buffers at compile time while staying whitelisted
+            // non-throwing, so every discarded/early-return/error path below leaks native memory if Misc.free() is omitted.
+            bindVariableService.setVarchar("v", new Utf8String(" 2026-01-02 "));
+
+            // Positive check: confirms to_timestamp(trim(:v), 'yyyy-MM-dd') actually extracts a dynamic lower bound
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY k
+                    ) WHERE ts >= to_timestamp(trim(:v), 'yyyy-MM-dd')
+                    """)
+                    .withPlanContaining("Interval backward scan on: t")
+                    .returns("k\tv\nk2\t2\n");
+
+            // Upper-bound-only dynamic predicate: canConstrainLowerBound() is false, so outerIntrinsic must free trim(:v)
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY k
+                    ) WHERE ts < to_timestamp(trim(:v), 'yyyy-MM-dd')
+                    """)
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("k\tv\nk1\t1\n");
+
+            // Outer intrinsic FALSE: clears dynamic bound compiled into outerIntrinsic
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY k
+                    ) WHERE ts > ts AND ts >= to_timestamp(trim(:v), 'yyyy-MM-dd')
+                    """)
+                    .withPlanContaining("Empty table")
+                    .returns("k\tv\n");
+
+            // Inner intrinsic FALSE: frees outerLatestByLowerBoundDynamic
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t WHERE ts > ts LATEST ON ts PARTITION BY k
+                    ) WHERE ts >= to_timestamp(trim(:v), 'yyyy-MM-dd')
+                    """)
+                    .withPlanContaining("Empty table")
+                    .returns("k\tv\n");
+
+            // Inner constant-false residual filter: frees outerLatestByLowerBoundDynamic
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t WHERE 1 = 2 LATEST ON ts PARTITION BY k
+                    ) WHERE ts >= to_timestamp(trim(:v), 'yyyy-MM-dd')
+                    """)
+                    .withPlanContaining("Empty table")
+                    .returns("k\tv\n");
+
+            // Inner compile error inside try block: catch frees outerLatestByLowerBoundDynamic
+            String invalidInnerSql = """
+                    SELECT k, v FROM (
+                        SELECT * FROM t WHERE ts >= 'not-a-date' LATEST ON ts PARTITION BY k
+                    ) WHERE ts >= to_timestamp(trim(:v), 'yyyy-MM-dd')
+                    """;
+            assertQuery(invalidInnerSql)
+                    .fails(invalidInnerSql.indexOf("'not-a-date'"), "Invalid date [str='not-a-date']");
+
+            // Unverified/allocating runtime-constant function (alloc_ts) is safely rejected by scan-filter-copy guard and freed
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY k
+                    ) WHERE ts >= alloc_ts('2026-01-02T00:00:00.000000Z'::timestamp)
+                    """)
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("k\tv\nk2\t2\n");
         });
     }
 
@@ -692,6 +981,7 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             execute("""
                     INSERT INTO orders VALUES
                     ('2026-01-01T10:00:00.000000Z', 'o1', 'BTC-USD', 'EX1', 'OLD', 'c1', 'a1'),
+                    ('2026-01-01T11:00:00.000000Z', 'o_old', 'BTC-USD', 'EX1', 'OLD', 'c1', 'a1'),
                     ('2026-01-05T14:10:00.000000Z', 'o1', 'BTC-USD', 'EX1', 'NEW', 'c1', 'a1'),
                     ('2026-01-05T14:30:00.000000Z', 'o2', 'BTC-USD', 'EX1', 'FILLED', 'c2', 'a2')
                     """);
@@ -773,7 +1063,8 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                             o2
                             """);
 
-            // Shared (multi-use) CTE: must still return exact rows without corrupting the other consumer
+            // Multi-use CTE: QuestDB re-parses each reference independently, so branch 1 pushes down while
+            // branch 2 stays on full backward scan and still returns pre-2026-01-05 rows (o_old).
             assertQuery("""
                     WITH all_latest AS (SELECT * FROM mv)
                     SELECT BTCSOrderID FROM all_latest WHERE TransactTime >= dateadd('h', -1, now())
@@ -781,10 +1072,45 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     SELECT BTCSOrderID FROM all_latest WHERE TransactTime < '2026-01-05'
                     """)
                     .noRandomAccess()
+                    .withPlanContaining("Interval backward scan on: mv", "Frame backward scan on: mv")
                     .returns("""
                             BTCSOrderID
                             o1
                             o2
+                            o_old
+                            """);
+
+            // Correlated non-equi LATERAL join over a KEEP LATEST subquery creates sharedRefs and invokes
+            // generateSharedSource(): outer WHERE stays outside the shared source, while an inner WHERE pushes down.
+            assertQuery("""
+                    SELECT s.BTCSOrderID, l.c
+                    FROM (SELECT * FROM mv) s
+                    CROSS JOIN LATERAL (
+                        SELECT count() c FROM clients WHERE clients.ClientID != s.ClientID
+                    ) l
+                    WHERE s.TransactTime >= dateadd('h', -1, now())
+                    ORDER BY s.BTCSOrderID
+                    """)
+                    .withPlanContaining("Cross Join", "Frame backward scan on: mv")
+                    .returns("""
+                            BTCSOrderID\tc
+                            o1\t1
+                            o2\t1
+                            """);
+
+            assertQuery("""
+                    SELECT s.BTCSOrderID, l.c
+                    FROM (SELECT * FROM mv WHERE TransactTime >= dateadd('h', -1, now())) s
+                    CROSS JOIN LATERAL (
+                        SELECT count() c FROM clients WHERE clients.ClientID != s.ClientID
+                    ) l
+                    ORDER BY s.BTCSOrderID
+                    """)
+                    .withPlanContaining("Cross Join", "Interval backward scan on: mv")
+                    .returns("""
+                            BTCSOrderID\tc
+                            o1\t1
+                            o2\t1
                             """);
         });
     }
@@ -829,6 +1155,44 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
             assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime NOT BETWEEN dateadd('h', -2, now()) AND now()")
                     .withPlanContaining("Frame backward scan on: mv")
                     .returns("BTCSOrderID\no1\no2\n");
+
+            // Dynamic upper + static NOT IN in both conjunct orders (static prefix vs INTERSECT_INTERVALS):
+            // inverted range starts at LONG_NULL, so both must stay full scan
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime < now() AND TransactTime NOT IN '2026-01-02'")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\no1\no3\n");
+
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime NOT IN '2026-01-02' AND TransactTime < now()")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\no1\no3\n");
+
+            // Dynamic upper + static != in both conjunct orders
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime < now() AND TransactTime != '2026-01-02T10:00:00.000000Z'")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\no1\no3\n");
+
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime != '2026-01-02T10:00:00.000000Z' AND TransactTime < now()")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\no1\no3\n");
+
+            // 3 conjuncts: verifies INTERSECT_INTERVALS skips its NONE continuation slot cleanly
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime < '2026-01-05' AND TransactTime NOT IN '2026-01-02' AND TransactTime < now()")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\no1\n");
+
+            // IS_LO_SEPARATE_DYNAMIC (SUBTRACT_BETWEEN) followed by static upper bound (< '2026-01-05')
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime < '2026-01-05' AND TransactTime NOT BETWEEN dateadd('h', -2, now()) AND now()")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\no1\no2\n");
+
+            // Dynamic OR with NULL disjunct in both orders: UNION widens minLo to LONG_NULL -> stays full scan
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime = dateadd('m', -30, now()) OR TransactTime IN NULL")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\no3\n");
+
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime IN NULL OR TransactTime = dateadd('m', -30, now())")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\no3\n");
         });
     }
 
@@ -851,25 +1215,142 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     .withPlanContaining("Interval backward scan on: mv")
                     .returns("BTCSOrderID\no5\n");
 
-            // Dynamic upper + static lower prefix
+            // Semi-dynamic BETWEEN (IS_HI_DYNAMIC with finite static constValue > LONG_NULL)
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime BETWEEN '2026-01-04' AND now()")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\no4\no5\n");
+
+            // Dynamic upper on RHS followed by static lower on LHS (case null INTERSECT)
             assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime >= '2026-01-02' AND TransactTime < now()")
                     .withPlanContaining("Interval backward scan on: mv")
                     .returns("BTCSOrderID\no2\no4\no5\n");
 
-            // Dynamic upper followed by static lower
+            // Static lower on RHS (static prefix) followed by dynamic upper on LHS
             assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime < now() AND TransactTime >= '2026-01-04'")
                     .withPlanContaining("Interval backward scan on: mv")
                     .returns("BTCSOrderID\no4\no5\n");
 
-            // Dynamic upper followed by static multi-interval IN
+            // Static multi-interval IN on RHS (static prefix) + dynamic upper on LHS
             assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime < now() AND TransactTime IN '2026-01-02;1d;2d;2'")
                     .withPlanContaining("Interval backward scan on: mv")
                     .returns("BTCSOrderID\no2\no4\n");
 
-            // Dynamic upper-only + static upper-only -> still unbounded below, stays full scan
+            // Static multi-interval IN on LHS + dynamic upper on RHS (hits case null -> INTERSECT_INTERVALS)
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime IN '2026-01-02;1d;2d;2' AND TransactTime < now()")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\no2\no4\n");
+
+            // 3 conjuncts: < now() -> NOT IN (INTERSECT_INTERVALS, 2 slots, lo == LONG_NULL) -> trailing >= '2026-01-04'
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime >= '2026-01-04' AND TransactTime NOT IN '2026-01-02' AND TransactTime < now()")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\no4\no5\n");
+
+            // Dynamic OR where every disjunct is lower-bounded
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime = dateadd('m', -30, now()) OR TransactTime = '2026-01-02T10:00:00.000000Z'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\no2\no5\n");
+
+            // Lower bound combined with dynamic SUBTRACT* in both conjunct orders: subtracting cannot lower minLo
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime >= '2026-01-02' AND TransactTime NOT IN today()")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\no2\no4\n");
+
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime NOT IN today() AND TransactTime >= '2026-01-02'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\no2\no4\n");
+
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime >= '2026-01-02' AND TransactTime NOT IN '$today'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\no2\no4\n");
+
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime NOT IN '$today' AND TransactTime >= '2026-01-02'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\no2\no4\n");
+
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime >= '2026-01-02' AND TransactTime != dateadd('m', -30, now())")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\no2\no4\n");
+
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime != dateadd('m', -30, now()) AND TransactTime >= '2026-01-02'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\no2\no4\n");
+
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime >= '2026-01-02' AND TransactTime NOT BETWEEN dateadd('h', -2, now()) AND now()")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\no2\no4\n");
+
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime NOT BETWEEN dateadd('h', -2, now()) AND now() AND TransactTime >= '2026-01-02'")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\no2\no4\n");
+
+            // Dynamic upper-only + static upper-only in both conjunct orders -> stays full scan
             assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime < now() AND TransactTime < '2026-01-05'")
                     .withPlanContaining("Frame backward scan on: mv")
                     .returns("BTCSOrderID\no1\no2\no4\n");
+
+            assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime < '2026-01-05' AND TransactTime < now()")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\no1\no2\no4\n");
+        });
+    }
+
+    @Test
+    public void testGuardedAndEmptyTableThrowingCastBound() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName()
+                    + ", k VARCHAR, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2026-01-05T10:00:00.000000Z', 'k1', 1)");
+            bindVariableService.setChar("c", 'x');
+
+            // Throwing runtime-constant cast guarded by a false AND conjunct must short-circuit
+            String guardedSql = """
+                    SELECT k, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY k
+                    ) WHERE v > 100 AND ts >= cast(:c AS TIMESTAMP)
+                    """;
+            assertQuery(guardedSql)
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("k\tv\n");
+
+            // Same under BETWEEN and OR
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY k
+                    ) WHERE v > 100 AND ts BETWEEN cast(:c AS TIMESTAMP) AND '2026-01-06'
+                    """)
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("k\tv\n");
+
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t LATEST ON ts PARTITION BY k
+                    ) WHERE v > 100 AND (ts >= cast(:c AS TIMESTAMP) OR ts >= '2026-01-05')
+                    """)
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("k\tv\n");
+
+            // Empty table must not evaluate throwing cast eagerly
+            execute("CREATE TABLE empty_t (ts " + timestampType.getTypeName()
+                    + ", k VARCHAR, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM empty_t LATEST ON ts PARTITION BY k
+                    ) WHERE ts >= cast(:c AS TIMESTAMP)
+                    """)
+                    .withPlanContaining("Frame backward scan on: empty_t")
+                    .returns("k\tv\n");
+
+            // True guard still throws ImplicitCastException when outer filter runs on row
+            try {
+                assertQuery("""
+                        SELECT k, v FROM (
+                            SELECT * FROM t LATEST ON ts PARTITION BY k
+                        ) WHERE v > 0 AND ts >= cast(:c AS TIMESTAMP)
+                        """).returns("k\tv\n");
+                Assert.fail("Expected ImplicitCastException");
+            } catch (ImplicitCastException expected) {
+                // expected
+            }
         });
     }
 
@@ -904,14 +1385,610 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     .withPlanContaining("Interval backward scan on: t")
                     .returns("k\tv\nk2\t2\n");
 
-            // Multi-interval inner baseModel + dynamic lower bound exercises comma formatting in toPlan()
+            // Shorthand table-expression queries (with unselected ORDER BY column and without outer SELECT) push cleanly
+            assertQuery("""
+                    SELECT k FROM (
+                        t LATEST ON "transact time" PARTITION BY k
+                    ) WHERE "transact time" >= dateadd('h', -1, now()) AND v > 1
+                    ORDER BY v
+                    """)
+                    .withPlanContaining("Interval backward scan on: t")
+                    .returns("k\nk2\n");
+
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            assertQuery("""
+                    (t LATEST ON "transact time" PARTITION BY k)
+                    WHERE "transact time" >= dateadd('h', -1, now()) AND v > 1
+                    """)
+                    .timestamp("transact time")
+                    .withPlanContaining("Interval backward scan on: t")
+                    .returns("transact time\tk\tv\n2026-01-05T14:30:00" + tsSuffix + "\tk2\t2\n");
+
+            // Table-qualified quoted timestamp in projection and outer WHERE still pushes after column-prefix erasure
+            assertQuery("""
+                    SELECT s.k, s.v FROM (
+                        SELECT t."transact time", t.k, t.v FROM t LATEST ON "transact time" PARTITION BY k
+                    ) s WHERE s."transact time" >= dateadd('h', -1, now())
+                    """)
+                    .withPlanContaining("Interval backward scan on: t")
+                    .returns("k\tv\nk2\t2\n");
+
+            // Dotted timestamp alias pushes cleanly after column-prefix erasure
+            assertQuery("""
+                    SELECT s.k, s.v FROM (
+                        SELECT "transact time" AS "t.ts", k, v FROM t LATEST ON "transact time" PARTITION BY k
+                    ) s WHERE s."t.ts" >= dateadd('h', -1, now())
+                    """)
+                    .withPlanContaining("Interval backward scan on: t")
+                    .returns("k\tv\nk2\t2\n");
+
+            // Multi-interval inner baseModel + dynamic lower bound exercises minLo intersection and comma formatting in toPlan()
+            final String tsHiSuffix = timestampType == TestTimestampType.NANO ? ".999999999Z" : ".999999Z";
             assertQuery("""
                     SELECT k, v FROM (
                         SELECT * FROM t WHERE "transact time" IN '2026-01-01;1d;4d;2' LATEST ON "transact time" PARTITION BY k
-                    ) WHERE "transact time" >= dateadd('d', -10, now())
+                    ) WHERE "transact time" >= dateadd('h', -105, now())
                     """)
-                    .withPlanContaining("Interval backward scan on: t")
+                    .withPlanContaining(
+                            "Interval backward scan on: t",
+                            "intervals: [(\"2026-01-01T06:00:00" + tsSuffix + "\",\"2026-01-01T23:59:59" + tsHiSuffix
+                                    + "\"),(\"2026-01-05T00:00:00" + tsSuffix + "\",\"2026-01-05T23:59:59" + tsHiSuffix + "\")]"
+                    )
                     .returns("k\tv\nk1\t1\nk2\t2\n");
+        });
+    }
+
+    @Test
+    public void testMonotonicStringToStrAndDateBounds() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
+            createOrdersAndKeepLatestView("BTCSOrderID", false);
+            execute("""
+                    INSERT INTO orders VALUES
+                    ('2026-01-01T10:00:00.000000Z', 'o1', 'BTC-USD', 'EX1', 'OLD', 'c1', 'a1'),
+                    ('2026-01-05T14:30:00.000000Z', 'o2', 'BTC-USD', 'EX1', 'RECENT', 'c2', 'a2')
+                    """);
+            drainWalAndMatViewQueues();
+
+            // Monotonic function with valid ISO STRING bind must stay on Frame backward scan and return exact rows
+            bindVariableService.setStr(0, "2026-01-05");
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE date_trunc('day', TransactTime) >= $1")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\tOrdStatus\no2\tRECENT\n");
+
+            // Monotonic function with runtime STRING expression to_str(...)
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE date_trunc('day', TransactTime) >= to_str(now(), 'yyyy-MM-dd')")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\tOrdStatus\no2\tRECENT\n");
+
+            // Monotonic function with in-range DATE bind stays on Frame backward scan
+            bindVariableService.setDate("d", DateFormatUtils.parseUTCDate("2026-01-05T00:00:00.000Z"));
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE date_trunc('day', TransactTime) >= :d")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\tOrdStatus\no2\tRECENT\n");
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE date_trunc('day', TransactTime) = :d")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\tOrdStatus\no2\tRECENT\n");
+
+            // Direct comparison with DATE bind pushes down (widening allowed on advisory LATEST ON path)
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE TransactTime >= :d")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\tOrdStatus\no2\tRECENT\n");
+
+            // Pre-1970 negative-millis DATE bind returns all 2026 rows on both monotonic and direct comparisons
+            bindVariableService.setDate("d", DateFormatUtils.parseUTCDate("1969-12-31T00:00:00.000Z"));
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE date_trunc('day', TransactTime) >= :d")
+                    .withPlanContaining("Frame backward scan on: mv")
+                    .returns("BTCSOrderID\tOrdStatus\no1\tOLD\no2\tRECENT\n");
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE TransactTime >= :d")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\tOrdStatus\no1\tOLD\no2\tRECENT\n");
+
+            // RIGHT JOIN scan-filter-copy keeps isTimestampPrecisionWideningAllowed=false: DATE bind pushes on MICRO,
+            // but stays on Frame forward scan on NANO so overflowing DATE binds cannot fail eagerly.
+            execute("CREATE TABLE clients (ClientID SYMBOL, tier VARCHAR)");
+            execute("INSERT INTO clients VALUES ('c1', 'GOLD'), ('c2', 'SILVER')");
+            bindVariableService.setDate("d", DateFormatUtils.parseUTCDate("2026-01-05T00:00:00.000Z"));
+            String expectedJoinScan = timestampType == TestTimestampType.NANO
+                    ? "Frame forward scan on: orders"
+                    : "Interval forward scan on: orders";
+            assertQuery("""
+                    SELECT orders.BTCSOrderID, clients.tier
+                    FROM orders
+                    RIGHT JOIN clients ON orders.ClientID = clients.ClientID
+                    WHERE orders.TransactTime >= :d
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining(expectedJoinScan)
+                    .returns("BTCSOrderID\ttier\no2\tSILVER\n");
+
+            // RIGHT JOIN monotonic predicate with TIMESTAMP_MICRO vs TIMESTAMP_NS bind:
+            // :micro_ts pushes on MICRO and stays on Frame forward scan on NANO; :nano_ts pushes on both.
+            bindVariableService.setTimestamp("micro_ts", MicrosTimestampDriver.floor("2026-01-05T00:00:00.000000Z"));
+            assertQuery("""
+                    SELECT orders.BTCSOrderID, clients.tier
+                    FROM orders
+                    RIGHT JOIN clients ON orders.ClientID = clients.ClientID
+                    WHERE date_trunc('day', orders.TransactTime) >= :micro_ts
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining(expectedJoinScan)
+                    .returns("BTCSOrderID\ttier\no2\tSILVER\n");
+
+            bindVariableService.setTimestampNano("nano_ts", NanosTimestampDriver.floor("2026-01-05T00:00:00.000000000Z"));
+            assertQuery("""
+                    SELECT orders.BTCSOrderID, clients.tier
+                    FROM orders
+                    RIGHT JOIN clients ON orders.ClientID = clients.ClientID
+                    WHERE date_trunc('day', orders.TransactTime) >= :nano_ts
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Interval forward scan on: orders")
+                    .returns("BTCSOrderID\ttier\no2\tSILVER\n");
+
+            // Monotonic function with TIMESTAMP runtime-constant bound still pushes down
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM mv WHERE date_trunc('day', TransactTime) >= date_trunc('day', now())")
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("BTCSOrderID\tOrdStatus\no2\tRECENT\n");
+        });
+    }
+
+    @Test
+    public void testOuterWhereOnJoinedTableTimestampNotPushedIntoLatestOn() throws Exception {
+        assertMemoryLeak(() -> {
+            final String tsType = timestampType.getTypeName();
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+
+            execute("CREATE TABLE t (ts " + tsType + ", sym SYMBOL, k INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-01-01T10:00:00.000000Z', 's1', 1),
+                    ('2026-01-06T10:00:00.000000Z', 's2', 2),
+                    ('2026-01-01T11:00:00.000000Z', 's3', 3)
+                    """);
+
+            execute("CREATE TABLE u (ts " + tsType + ", k INT, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO u VALUES
+                    ('2026-01-01T12:00:00.000000Z', 2, 20),
+                    ('2026-01-05T12:00:00.000000Z', 1, 10),
+                    ('2026-01-05T13:00:00.000000Z', 4, 40)
+                    """);
+
+            // 1. Subquery with aliased u.ts AS u_ts
+            assertQuery("""
+                    SELECT sym, u_ts, v FROM (
+                        SELECT t.sym, u.ts AS u_ts, u.v
+                        FROM t LATEST ON ts PARTITION BY sym
+                        JOIN u ON t.k = u.k
+                    ) WHERE u_ts >= '2026-01-05T00:00:00.000000Z'
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("sym\tu_ts\tv\ns1\t2026-01-05T12:00:00" + tsSuffix + "\t10\n");
+
+            // 2. Unaliased u.ts
+            assertQuery("""
+                    SELECT sym, ts, v FROM (
+                        SELECT t.sym, u.ts, u.v
+                        FROM t LATEST ON ts PARTITION BY sym
+                        JOIN u ON t.k = u.k
+                    ) WHERE ts >= '2026-01-05T00:00:00.000000Z'
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("sym\tts\tv\ns1\t2026-01-05T12:00:00" + tsSuffix + "\t10\n");
+
+            // 3. SELECT * (u.ts becomes ts1)
+            assertQuery("""
+                    SELECT sym, ts1, v FROM (
+                        SELECT *
+                        FROM t LATEST ON ts PARTITION BY sym
+                        JOIN u ON t.k = u.k
+                    ) WHERE ts1 >= '2026-01-05T00:00:00.000000Z'
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("sym\tts1\tv\ns1\t2026-01-05T12:00:00" + tsSuffix + "\t10\n");
+
+            // 4. LEFT JOIN
+            assertQuery("""
+                    SELECT sym, u_ts, v FROM (
+                        SELECT t.sym, u.ts AS u_ts, u.v
+                        FROM t LATEST ON ts PARTITION BY sym
+                        LEFT JOIN u ON t.k = u.k
+                    ) WHERE u_ts >= '2026-01-05T00:00:00.000000Z'
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("sym\tu_ts\tv\ns1\t2026-01-05T12:00:00" + tsSuffix + "\t10\n");
+
+            // 5a. RIGHT JOIN filtered on u.ts
+            assertQuery("""
+                    SELECT sym, u_ts, v FROM (
+                        SELECT t.sym, u.ts AS u_ts, u.v
+                        FROM t LATEST ON ts PARTITION BY sym
+                        RIGHT JOIN u ON t.k = u.k
+                    ) WHERE u_ts >= '2026-01-05T00:00:00.000000Z'
+                    ORDER BY v
+                    """)
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("sym\tu_ts\tv\n"
+                            + "s1\t2026-01-05T12:00:00" + tsSuffix + "\t10\n"
+                            + "\t2026-01-05T13:00:00" + tsSuffix + "\t40\n");
+
+            // 5b. RIGHT JOIN filtered on t.ts IS NULL
+            assertQuery("""
+                    SELECT v FROM (
+                        SELECT t.ts AS t_ts, u.v
+                        FROM t LATEST ON ts PARTITION BY sym
+                        RIGHT JOIN u ON t.k = u.k
+                    ) WHERE t_ts IS NULL
+                    ORDER BY v
+                    """)
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("v\n40\n");
+
+            // 6. ASOF JOIN
+            execute("CREATE TABLE u_asof (ts2 " + tsType + ", k INT, ts " + tsType + ", v INT) TIMESTAMP(ts2) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO u_asof VALUES
+                    ('2026-01-01T09:00:00.000000Z', 1, '2026-01-05T12:00:00.000000Z', 10),
+                    ('2026-01-06T09:00:00.000000Z', 2, '2026-01-01T12:00:00.000000Z', 20)
+                    """);
+            assertQuery("""
+                    SELECT sym, u_ts, v FROM (
+                        SELECT t.sym, u_asof.ts AS u_ts, u_asof.v
+                        FROM t LATEST ON ts PARTITION BY sym
+                        ASOF JOIN u_asof ON (k)
+                    ) WHERE u_ts >= '2026-01-05T00:00:00.000000Z'
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("sym\tu_ts\tv\ns1\t2026-01-05T12:00:00" + tsSuffix + "\t10\n");
+
+            // 7. Trailing LATEST ON after JOIN
+            assertQuery("""
+                    SELECT sym, u_ts, v FROM (
+                        SELECT t.sym, u.ts AS u_ts, u.v
+                        FROM t JOIN u ON t.k = u.k
+                        LATEST ON ts PARTITION BY sym
+                    ) WHERE u_ts >= '2026-01-05T00:00:00.000000Z'
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("sym\tu_ts\tv\ns1\t2026-01-05T12:00:00" + tsSuffix + "\t10\n");
+
+            // 8. Deprecated LATEST BY syntax with JOIN
+            assertQuery("""
+                    SELECT sym, u_ts, v FROM (
+                        SELECT t.sym, u.ts AS u_ts, u.v
+                        FROM t LATEST BY sym
+                        JOIN u ON t.k = u.k
+                    ) WHERE u_ts >= '2026-01-05T00:00:00.000000Z'
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("sym\tu_ts\tv\ns1\t2026-01-05T12:00:00" + tsSuffix + "\t10\n");
+
+            // 9. Joined table ts column is LONG
+            execute("CREATE TABLE u_long (ts LONG, k INT, v INT)");
+            execute("INSERT INTO u_long VALUES (2_000_000_000_000_000_000L, 1, 10), (100L, 2, 20)");
+            assertQuery("""
+                    SELECT sym, u_ts, v FROM (
+                        SELECT t.sym, u_long.ts AS u_ts, u_long.v
+                        FROM t LATEST ON ts PARTITION BY sym
+                        JOIN u_long ON t.k = u_long.k
+                    ) WHERE u_ts >= 1_900_000_000_000_000_000L
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("sym\tu_ts\tv\ns1\t2000000000000000000\t10\n");
+
+            // 10. Joined table ts column is VARCHAR
+            execute("CREATE TABLE u_varchar (ts VARCHAR, k INT, v INT)");
+            execute("INSERT INTO u_varchar VALUES ('foo', 1, 10), ('bar', 2, 20)");
+            assertQuery("""
+                    SELECT sym, u_ts, v FROM (
+                        SELECT t.sym, u_varchar.ts AS u_ts, u_varchar.v
+                        FROM t LATEST ON ts PARTITION BY sym
+                        JOIN u_varchar ON t.k = u_varchar.k
+                    ) WHERE u_ts = 'foo'
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("sym\tu_ts\tv\ns1\tfoo\t10\n");
+
+            // 11. CTE wrapping LATEST ON ... JOIN
+            assertQuery("""
+                    WITH joined AS (
+                        SELECT t.sym, u.ts AS u_ts, u.v
+                        FROM t LATEST ON ts PARTITION BY sym
+                        JOIN u ON t.k = u.k
+                    )
+                    SELECT sym, u_ts, v FROM joined WHERE u_ts >= '2026-01-05T00:00:00.000000Z'
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("sym\tu_ts\tv\ns1\t2026-01-05T12:00:00" + tsSuffix + "\t10\n");
+
+            // 12. CREATE VIEW wrapping LATEST ON ... JOIN
+            execute("""
+                    CREATE VIEW v_joined AS (
+                        SELECT t.sym, u.ts AS u_ts, u.v
+                        FROM t LATEST ON ts PARTITION BY sym
+                        JOIN u ON t.k = u.k
+                    )
+                    """);
+            drainViewQueue();
+            assertQuery("SELECT sym, u_ts, v FROM v_joined WHERE u_ts >= '2026-01-05T00:00:00.000000Z'")
+                    // Outer assertMemoryLeak() still checks leaks; inner leak check resets ViewGraph needed for CREATE VIEW.
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlanContaining("Frame backward scan on: t")
+                    .returns("sym\tu_ts\tv\ns1\t2026-01-05T12:00:00" + tsSuffix + "\t10\n");
+
+            // 13. UNION ALL with LATEST ON in branch 1: optimiser pushes outer WHERE into each branch cleanly
+            execute("CREATE TABLE t_union (ts " + tsType + ", sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t_union VALUES ('2026-01-01T10:00:00.000000Z', 's1')");
+            execute("CREATE TABLE u_union (ts " + tsType + ", sym SYMBOL) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO u_union VALUES ('2026-01-05T10:00:00.000000Z', 's2')");
+            assertQuery("""
+                    SELECT ts, sym FROM (
+                        SELECT * FROM t_union LATEST ON ts PARTITION BY sym
+                        UNION ALL
+                        SELECT * FROM u_union
+                    ) WHERE ts >= '2026-01-05T00:00:00.000000Z'
+                    """)
+                    .noRandomAccess()
+                    .withPlanContaining("Interval backward scan on: t_union")
+                    .returns("ts\tsym\n2026-01-05T10:00:00" + tsSuffix + "\ts2\n");
+        });
+    }
+
+    @Test
+    public void testOutOfRangeMicroBindAndStaticConstOnTimestampNano() throws Exception {
+        Assume.assumeTrue(timestampType == TestTimestampType.NANO);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_ns (ts TIMESTAMP_NS, k VARCHAR, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_ns VALUES
+                    ('2026-01-01T10:00:00.000000000Z', 'k1', 1),
+                    ('2026-01-05T10:00:00.000000000Z', 'k2', 2),
+                    ('2026-01-07T10:00:00.000000000Z', 'k3', 3)
+                    """);
+            execute("CREATE TABLE empty_ns (ts TIMESTAMP_NS, k VARCHAR, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+
+            final long outOfRangeHigh = MicrosTimestampDriver.floor("9999-01-01T00:00:00.000000Z");
+            final long outOfRangeLow = MicrosTimestampDriver.floor("1600-01-01T00:00:00.000000Z");
+            final long inRange = MicrosTimestampDriver.floor("2026-01-03T00:00:00.000000Z");
+            final long outOfRangeDate = DateFormatUtils.parseUTCDate("9999-01-01T00:00:00.000Z");
+
+            // Guarded false conjunct + out-of-range microsecond bind must fall back and short-circuit (and EXPLAIN cleanly)
+            bindVariableService.setInt("min_v", 100);
+            bindVariableService.setTimestamp("micro_ts", outOfRangeHigh);
+            String guardedSql = """
+                    SELECT k, v FROM (
+                        SELECT * FROM t_ns LATEST ON ts PARTITION BY k
+                    ) WHERE v > :min_v AND ts >= :micro_ts
+                    """;
+            assertQuery(guardedSql)
+                    .withPlanContaining("Interval backward scan on: t_ns")
+                    .returns("k\tv\n");
+
+            // Empty table with out-of-range microsecond bind
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM empty_ns LATEST ON ts PARTITION BY k
+                    ) WHERE ts >= :micro_ts
+                    """)
+                    .withPlanContaining("Interval backward scan on: empty_ns")
+                    .returns("k\tv\n");
+
+            // Reused compiled factory without baseModel: toggles out-of-range fallback -> non-empty in-range recovery
+            try (RecordCursorFactory factory = select(guardedSql)) {
+                bindVariableService.setInt("min_v", 100);
+                bindVariableService.setTimestamp("micro_ts", outOfRangeLow);
+                assertFactory(factory).withContext(sqlExecutionContext).returns("k\tv\n");
+
+                bindVariableService.setInt("min_v", 0);
+                bindVariableService.setTimestamp("micro_ts", inRange);
+                assertFactory(factory).withContext(sqlExecutionContext).returns("k\tv\nk2\t2\nk3\t3\n");
+            }
+
+            // Reused compiled factory with inner baseModel (ts < Jan 6 excludes k3 with v=3):
+            // - outOfRangeHigh with min_v=2 returns empty ONLY if fallback applies baseModel (otherwise k3 triggers throw)
+            // - outOfRangeHigh with min_v=1 reaches k2 (v=2) and throws ImplicitCastException (proves fallback did NOT return empty)
+            // - inRange with min_v=0 recovers and returns k2 (excluding k1 by lower bound and k3 by baseModel)
+            String guardedWithInnerSql = """
+                    SELECT k, v FROM (
+                        SELECT * FROM t_ns WHERE ts < '2026-01-06T00:00:00.000000000Z' LATEST ON ts PARTITION BY k
+                    ) WHERE v > :min_v AND ts >= :micro_ts
+                    """;
+            try (RecordCursorFactory factory = select(guardedWithInnerSql)) {
+                bindVariableService.setInt("min_v", 2);
+                bindVariableService.setTimestamp("micro_ts", outOfRangeHigh);
+                assertFactory(factory).withContext(sqlExecutionContext).returns("k\tv\n");
+
+                bindVariableService.setInt("min_v", 1);
+                bindVariableService.setTimestamp("micro_ts", outOfRangeHigh);
+                try {
+                    assertFactory(factory).withContext(sqlExecutionContext).returns("k\tv\n");
+                    Assert.fail("Expected ImplicitCastException");
+                } catch (ImplicitCastException expected) {
+                    // expected: baseModel fallback still delivered k2 (v=2 > 1) to the outer filter
+                }
+
+                bindVariableService.setInt("min_v", 0);
+                bindVariableService.setTimestamp("micro_ts", inRange);
+                assertFactory(factory).withContext(sqlExecutionContext).returns("k\tv\nk2\t2\n");
+            }
+
+            // Verify exact EXPLAIN intervals for guardedWithInnerSql: fallback preserves baseModel, in-range intersects minLo
+            bindVariableService.setInt("min_v", 2);
+            bindVariableService.setTimestamp("micro_ts", outOfRangeHigh);
+            assertQuery(guardedWithInnerSql)
+                    .withPlanContaining(
+                            "Interval backward scan on: t_ns",
+                            "intervals: [(\"MIN\",\"2026-01-05T23:59:59.999999999Z\")]"
+                    )
+                    .returns("k\tv\n");
+
+            bindVariableService.setInt("min_v", 0);
+            bindVariableService.setTimestamp("micro_ts", inRange);
+            assertQuery(guardedWithInnerSql)
+                    .withPlanContaining(
+                            "Interval backward scan on: t_ns",
+                            "intervals: [(\"2026-01-03T00:00:00.000000000Z\",\"2026-01-05T23:59:59.999999999Z\")]"
+                    )
+                    .returns("k\tv\nk2\t2\n");
+
+            // Monotonic function with out-of-range TIMESTAMP_MICRO bind on TIMESTAMP_NS:
+            // false guard falls back cleanly; true guard throws; in-range pushes down.
+            String monotonicMicroSql = """
+                    SELECT k, v FROM (
+                        SELECT * FROM t_ns LATEST ON ts PARTITION BY k
+                    ) WHERE v > :min_v AND date_trunc('day', ts) >= :micro_ts
+                    """;
+            bindVariableService.setInt("min_v", 100);
+            bindVariableService.setTimestamp("micro_ts", outOfRangeHigh);
+            assertQuery(monotonicMicroSql)
+                    .withPlanContaining(
+                            "Interval backward scan on: t_ns",
+                            "intervals: [(\"MIN\",\"MAX\")]"
+                    )
+                    .returns("k\tv\n");
+
+            bindVariableService.setInt("min_v", 0);
+            try {
+                assertQuery(monotonicMicroSql).returns("k\tv\n");
+                Assert.fail("Expected ImplicitCastException");
+            } catch (ImplicitCastException expected) {
+                // expected
+            }
+
+            bindVariableService.setTimestamp("micro_ts", inRange);
+            assertQuery(monotonicMicroSql)
+                    .withPlanContaining(
+                            "Interval backward scan on: t_ns",
+                            "intervals: [(\"2026-01-03T00:00:00.000000000Z\",\"MAX\")]"
+                    )
+                    .returns("k\tv\nk2\t2\nk3\t3\n");
+
+            // Out-of-range DATE bind on TIMESTAMP_NS: false guard falls back and short-circuits; true guard throws
+            bindVariableService.setInt("min_v", 100);
+            bindVariableService.setDate("d", outOfRangeDate);
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t_ns LATEST ON ts PARTITION BY k
+                    ) WHERE v > :min_v AND ts >= :d
+                    """)
+                    .withPlanContaining("Interval backward scan on: t_ns")
+                    .returns("k\tv\n");
+
+            bindVariableService.setInt("min_v", 0);
+            try {
+                assertQuery("""
+                        SELECT k, v FROM (
+                            SELECT * FROM t_ns LATEST ON ts PARTITION BY k
+                        ) WHERE v > :min_v AND ts >= :d
+                        """).returns("k\tv\n");
+                Assert.fail("Expected ImplicitCastException");
+            } catch (ImplicitCastException expected) {
+                // expected
+            }
+
+            // True guard still throws ImplicitCastException when outer filter evaluates on a row
+            bindVariableService.setTimestamp("micro_ts", outOfRangeHigh);
+            try {
+                assertQuery("""
+                        SELECT k, v FROM (
+                            SELECT * FROM t_ns LATEST ON ts PARTITION BY k
+                        ) WHERE v > 0 AND ts >= :micro_ts
+                        """).returns("k\tv\n");
+                Assert.fail("Expected ImplicitCastException");
+            } catch (ImplicitCastException expected) {
+                // expected
+            }
+
+            // Static overflowing cast behind false guard must not fail compile or EXPLAIN
+            assertQuery("""
+                    SELECT k, v FROM (
+                        SELECT * FROM t_ns LATEST ON ts PARTITION BY k
+                    ) WHERE v > 100 AND ts >= cast('1600-01-01T00:00:00.000000Z' AS TIMESTAMP)
+                    """)
+                    .withPlanContaining("Frame backward scan on: t_ns")
+                    .returns("k\tv\n");
+
+            // Invalid date literal in outer WHERE: advisory extract skips cleanly, outer filter reports exact error
+            String invalidDateSql = """
+                    SELECT k, v FROM (
+                        SELECT * FROM t_ns LATEST ON ts PARTITION BY k
+                    ) WHERE v > 100 AND ts >= 'not-a-date'
+                    """;
+            assertQuery(invalidDateSql)
+                    .fails(invalidDateSql.indexOf("'not-a-date'"), "Invalid date [str=not-a-date]");
+        });
+    }
+
+    @Test
+    public void testQualifiedTableTimestampViewsOnViewsAndRightSideKeepLatestStillPush() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
+            createOrdersAndKeepLatestView("BTCSOrderID", false);
+            execute("""
+                    INSERT INTO orders VALUES
+                    ('2026-01-01T10:00:00.000000Z', 'o1', 'BTC-USD', 'EX1', 'OLD', 'c1', 'a1'),
+                    ('2026-01-05T14:10:00.000000Z', 'o1', 'BTC-USD', 'EX1', 'NEW', 'c1', 'a1'),
+                    ('2026-01-05T14:30:00.000000Z', 'o2', 'BTC-USD', 'EX1', 'FILLED', 'c2', 'a2')
+                    """);
+            execute("CREATE TABLE clients (ClientID SYMBOL, tier VARCHAR)");
+            execute("INSERT INTO clients VALUES ('c1', 'GOLD'), ('c2', 'SILVER')");
+            drainWalAndMatViewQueues();
+
+            // Qualified single-table timestamp alias (o.TransactTime) still pushes after column-prefix erasure
+            assertQuery("""
+                    SELECT BTCSOrderID, OrdStatus FROM (
+                        SELECT o.TransactTime AS t_alias, o.BTCSOrderID, o.OrdStatus
+                        FROM orders o LATEST ON TransactTime PARTITION BY BTCSOrderID
+                    ) WHERE t_alias >= dateadd('h', -1, now())
+                    """)
+                    .withPlanContaining("Interval backward scan on: orders")
+                    .returns("""
+                            BTCSOrderID\tOrdStatus
+                            o1\tNEW
+                            o2\tFILLED
+                            """);
+
+            // Views-on-views over KEEP LATEST MV still push
+            execute("CREATE VIEW v1 AS (SELECT TransactTime AS t1, BTCSOrderID, OrdStatus FROM mv)");
+            drainViewQueue();
+            execute("CREATE VIEW v2 AS (SELECT t1 AS t2, BTCSOrderID, OrdStatus FROM v1)");
+            drainViewQueue();
+            assertQuery("SELECT BTCSOrderID, OrdStatus FROM v2 WHERE t2 >= dateadd('h', -1, now())")
+                    // Outer assertMemoryLeak() still checks leaks; inner leak check resets ViewGraph needed for CREATE VIEW.
+                    .noLeakCheck()
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("""
+                            BTCSOrderID\tOrdStatus
+                            o1\tNEW
+                            o2\tFILLED
+                            """);
+
+            // KEEP LATEST MV on the RIGHT side of INNER JOIN still pushes
+            assertQuery("""
+                    SELECT clients.tier, mv.BTCSOrderID
+                    FROM clients
+                    JOIN mv ON clients.ClientID = mv.ClientID
+                    WHERE mv.TransactTime >= dateadd('h', -1, now())
+                    ORDER BY mv.BTCSOrderID
+                    """)
+                    .withPlanContaining("Interval backward scan on: mv")
+                    .returns("""
+                            tier\tBTCSOrderID
+                            GOLD\to1
+                            SILVER\to2
+                            """);
         });
     }
 
