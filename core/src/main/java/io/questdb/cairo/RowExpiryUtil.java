@@ -525,11 +525,11 @@ public final class RowExpiryUtil {
         } else {
             // keep the top-N per group by the column; the designated timestamp makes the order total so the
             // boundary is deterministic (and the policy monotonic). NULL ranks below every value, whatever
-            // the column type, so KEEP <N> HIGHEST expires NULL rows first and KEEP <N> LOWEST keeps them
-            // first. A policy cannot choose the place of NULL: "<col> IS NULL" is not a legal window sort
-            // key and a policy takes no NULLS FIRST or NULLS LAST. KEEP HIGHEST/LOWEST (no N) does not sort
-            // and keeps every NULL, except that a stored infinity is compared as a number there, so HIGHEST
-            // expires -Infinity and LOWEST expires Infinity.
+            // the column type except LONG128, so KEEP <N> HIGHEST expires NULL rows first and KEEP <N> LOWEST
+            // keeps them first. A policy cannot choose the place of NULL: "<col> IS NULL" is not a legal
+            // window sort key and a policy takes no NULLS FIRST or NULLS LAST. KEEP HIGHEST/LOWEST (no N)
+            // does not sort and keeps every NULL, except that it compares a stored infinity as a number,
+            // so HIGHEST expires -Infinity and LOWEST expires Infinity.
             sink.putAscii("row_number() OVER (");
             if (k.keys.length() > 0) {
                 sink.putAscii("PARTITION BY ").put(k.keys).putAscii(' ');

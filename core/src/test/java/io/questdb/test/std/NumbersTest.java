@@ -142,7 +142,7 @@ public class NumbersTest {
                 assertEquals(Integer.compare(i, j), Numbers.compareNullLowest(ascending[i], ascending[j]));
             }
         }
-        assertEquals(0, Numbers.compareNullLowest(0d, 1e-11)); // the tolerance of compare() stays
+        assertEquals(0, Numbers.compareNullLowest(0d, 1e-11)); // values within the tolerance of compare() compare as equal
         assertEquals(0, Numbers.compareNullLowest(-0.0d, 0.0d));
     }
 
@@ -164,7 +164,7 @@ public class NumbersTest {
                 assertEquals(Integer.compare(i, j), Numbers.compareNullLowest(ascending[i], ascending[j]));
             }
         }
-        assertEquals(0, Numbers.compareNullLowest(0f, 1e-11f)); // the tolerance of compare() stays
+        assertEquals(0, Numbers.compareNullLowest(0f, 1e-11f)); // values within the tolerance of compare() compare as equal
         assertEquals(0, Numbers.compareNullLowest(-0.0f, 0.0f));
     }
 

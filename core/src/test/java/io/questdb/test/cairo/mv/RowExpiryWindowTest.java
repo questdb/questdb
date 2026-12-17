@@ -412,8 +412,9 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
         // Documents top-N NULL handling for a FLOATING-POINT column (v is DOUBLE): a float NULL (NaN) ranks
         // lowest, so it sorts LAST under DESC, as an integer or timestamp NULL does, and under
         // KEEP <N> HIGHEST the NULL takes a trailing rank and is EXPIRED first. Here N=2 with one NULL:
-        // 9.0=rank1, 8.0=rank2, 7.0=rank3, NULL=rank4, so 7.0 and the NULL expire. Use KEEP HIGHEST without N
-        // to keep all NULLs.
+        // 9.0=rank1, 8.0=rank2, 7.0=rank3, NULL=rank4, so 7.0 and the NULL expire. KEEP HIGHEST without N
+        // does not sort and keeps the NaN NULL rows, but not a stored infinity (see
+        // testKeepNoNStoredInfinityIsComparedAsANumber).
         assertMemoryLeak(() -> {
             execute("create table base (k symbol, v double, ts timestamp) timestamp(ts) partition by day wal");
             execute("""
@@ -437,7 +438,7 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
     @Test
     public void testKeepTopNIntegerNullSortsLastExpiredFirst() throws Exception {
         // NULL placement under KEEP <N> HIGHEST. An INTEGER NULL (a MIN
-        // sentinel) ranks lowest, so it sorts LAST under DESC, so it takes a TRAILING rank and is EXPIRED first, as a DOUBLE NULL
+        // sentinel) ranks lowest, so it sorts LAST under DESC, takes a TRAILING rank and is EXPIRED first, as a DOUBLE NULL
         // does (see testKeepTopNFloatingPointNullSortsLastExpiredFirst). N=2 over an INT column with one NULL:
         // 9=rank1, 8=rank2, 7=rank3, NULL=rank4(last). Kept = {9, 8}; the NULL and 7 expire. Pinned with
         // explicit rows.
@@ -519,6 +520,46 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
                         2024-01-04T00:00:00.000000Z
                         """);
             }
+        });
+    }
+
+    @Test
+    public void testKeepNoNStoredInfinityIsComparedAsANumber() throws Exception {
+        // KEEP HIGHEST and KEEP LOWEST without N do not sort: a row expires when its value is below the
+        // maximum (HIGHEST) or above the minimum (LOWEST), and a NaN NULL row stays because the comparison
+        // is unknown. A stored infinity is a number there, so HIGHEST expires -Infinity and LOWEST expires
+        // Infinity. The bare string stores an infinity; 'Infinity'::DOUBLE would fold to NaN.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE hi (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO hi VALUES
+                    (1.0, '2024-01-01T00:00:00.000000Z'),
+                    (2.0, '2024-01-02T00:00:00.000000Z'),
+                    ('-Infinity', '2024-01-03T00:00:00.000000Z'),
+                    (NULL, '2024-01-04T00:00:00.000000Z')""");
+            execute("CREATE TABLE lo (v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO lo VALUES
+                    (1.0, '2024-01-01T00:00:00.000000Z'),
+                    (2.0, '2024-01-02T00:00:00.000000Z'),
+                    ('Infinity', '2024-01-03T00:00:00.000000Z'),
+                    (NULL, '2024-01-04T00:00:00.000000Z')""");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv_hi AS (SELECT * FROM hi) EXPIRE ROWS KEEP HIGHEST ON v");
+            execute("CREATE MATERIALIZED VIEW mv_lo AS (SELECT * FROM lo) EXPIRE ROWS KEEP LOWEST ON v");
+            drainWalAndMatViewQueues();
+            // maximum 2.0: 1.0 and -Infinity are below it and expire, the NaN row stays
+            assertQuery("SELECT ts FROM mv_hi ORDER BY ts").timestamp("ts").noLeakCheck().returns("""
+                    ts
+                    2024-01-02T00:00:00.000000Z
+                    2024-01-04T00:00:00.000000Z
+                    """);
+            // minimum 1.0: 2.0 and Infinity are above it and expire, the NaN row stays
+            assertQuery("SELECT ts FROM mv_lo ORDER BY ts").timestamp("ts").noLeakCheck().returns("""
+                    ts
+                    2024-01-01T00:00:00.000000Z
+                    2024-01-04T00:00:00.000000Z
+                    """);
         });
     }
 

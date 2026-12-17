@@ -238,6 +238,20 @@ public class ParallelTopKFuzzTest extends AbstractCairoTest {
                                 "SELECT * FROM tab ORDER BY col_int, col_sym, col_id LIMIT " + (1 + rnd.nextInt(200))
                         );
 
+                        // A LONG key fills the 9-byte leading-word budget of the threshold check but one byte, so the
+                        // placement byte of the STRING key is the last byte written. The LONG ties, so the STRING
+                        // decides, and it holds NULL. The reference spells the placement as an IS NULL key.
+                        engine.execute(
+                                "CREATE TABLE tab_edge AS (SELECT rnd_long(0, 10, 2) col_l, rnd_str(1, 24, 2) col_s," +
+                                        " (x * 1_000_000L)::timestamp ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY",
+                                ctx
+                        );
+                        assertTopKMatch(
+                                engine, ctx,
+                                "SELECT col_l, col_s FROM tab_edge ORDER BY col_l, col_s NULLS LAST LIMIT 100",
+                                "SELECT col_l, col_s FROM tab_edge ORDER BY col_l, col_s IS NULL, col_s LIMIT 100"
+                        );
+
                         // A single matched row exercises the count<=1 no-sort branch and single-entry emit.
                         assertTopKMatch(engine, ctx, "SELECT col_int FROM tab WHERE col_id = 1 ORDER BY col_int LIMIT 1");
 

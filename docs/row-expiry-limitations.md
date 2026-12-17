@@ -261,7 +261,7 @@ NULL `v`, so the row stays; `NOT (v >= 2.0)`, `v != 2.0` and `v IS NULL` are tru
 for it, so the row expires.
 
 `KEEP N HIGHEST|LOWEST` sorts by the column, and NULL ranks below every value,
-whatever the column type. `KEEP N HIGHEST` expires NULL rows first and
+whatever the column type except LONG128. `KEEP N HIGHEST` expires NULL rows first and
 `KEEP N LOWEST` keeps them first. A policy cannot choose the place of NULL:
 it takes no `NULLS FIRST` or `NULLS LAST`. `KEEP HIGHEST/LOWEST` without `N`
 does not sort and keeps every NULL row, except that a stored infinity is
@@ -272,7 +272,8 @@ compared as a number: `HIGHEST` expires `-Infinity` and `LOWEST` expires
   predicates to treat NULL uniformly would make a policy mean something other
   than its text.
 - **Pinned by:** `MatViewExpireRowsTest.testExpireScalarNullRowsFollowPredicateTruthValue`,
-  `RowExpiryWindowTest.testKeepNNullRankIsTheSameForEveryType`.
+  `RowExpiryWindowTest.testKeepNNullRankIsTheSameForEveryType`,
+  `RowExpiryWindowTest.testKeepNoNStoredInfinityIsComparedAsANumber`.
 
 ### Arithmetic that overflows wraps
 

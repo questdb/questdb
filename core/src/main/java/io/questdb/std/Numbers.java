@@ -662,8 +662,7 @@ public final class Numbers {
      * Compares two floats for sorting, with NULL (NaN, Infinity and -Infinity)
      * ordered lowest. NULL values compare equal to each other.
      * <p>
-     * {@link #compare(float, float)} cannot do this, for the same reason as
-     * {@link #compareNullLowest(double, double)}.
+     * The FLOAT counterpart of {@link #compareNullLowest(double, double)}.
      */
     public static int compareNullLowest(float a, float b) {
         if (isNull(a) || isNull(b)) {

@@ -366,8 +366,7 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                                 FROM long_sequence(11)
                             )"""
             );
-            // Signed zeros tie under the canonicalizing encoder, so their order is
-            // the rowId tiebreak: 0.0 (row 4) ahead of -0.0 (row 5).
+            // The encoded sort does not tie signed zeros: -0.0 sorts before 0.0.
             assertQuery("SELECT * FROM x ORDER BY d ASC")
                     .noLeakCheck()
                     .expectSize()

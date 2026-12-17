@@ -1433,7 +1433,7 @@ public class SortKeyEncoder implements QuietCloseable {
      * Writes the placement byte of column {@code i} at {@code addr} and the value bytes
      * of {@link #encodeFixedColumn(Record, int, long)} after it. A NULL then has zeros in
      * place of its value, so all NULLs tie, NaN and both infinities of a DOUBLE or FLOAT
-     * among them. Each value is read once, because a computed column evaluates again on
+     * among them. The method reads each value once, because a computed column evaluates again on
      * every read.
      */
     private void encodeNullOrderedFixedColumn(Record record, int i, long addr) {

@@ -60,7 +60,7 @@ public final class OrderDirection {
 
     /**
      * Drops a written placement that equals the plain direction: ASC NULLS FIRST becomes 0 and
-     * DESC NULLS LAST becomes 1. Every other value is returned unchanged, including the
+     * DESC NULLS LAST becomes 1. It returns every other value unchanged, including the
      * placements that differ from the plain direction.
      * <p>
      * This is correct only for a column whose NULL sorts lowest, as in every timestamp and
