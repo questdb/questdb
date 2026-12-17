@@ -84,6 +84,13 @@ final class RawPGClient implements AutoCloseable {
         socket.close();
     }
 
+    void assertHealthy() throws IOException {
+        final ObjList<ObjList<String>> rows = query("SELECT 1", new short[0]);
+        Assert.assertEquals(1, rows.size());
+        Assert.assertEquals(1, rows.getQuick(0).size());
+        Assert.assertEquals("1", rows.getQuick(0).getQuick(0));
+    }
+
     void closePortal(String portal) throws IOException {
         sendClose('P', portal);
     }

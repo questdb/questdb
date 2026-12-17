@@ -404,9 +404,9 @@ public class PGResultFormatCodesTest extends BasePGTest {
             }
             try (RawPGClient client = newRawClient(port)) {
                 assertLongArrayResultRejected(client, FORMAT_TEXT);
-                assertClientCanQueryAfterError(client);
+                client.assertHealthy();
                 assertLongArrayResultRejected(client, FORMAT_BINARY);
-                assertClientCanQueryAfterError(client);
+                client.assertHealthy();
             }
         });
 
@@ -905,13 +905,6 @@ public class PGResultFormatCodesTest extends BasePGTest {
                 Assert.assertEquals("row " + i + " column " + j, e.getQuick(j), a.getQuick(j));
             }
         }
-    }
-
-    private static void assertClientCanQueryAfterError(RawPGClient client) throws IOException {
-        final ObjList<ObjList<String>> rows = client.query("SELECT 1", formats(1, FORMAT_TEXT));
-        Assert.assertEquals(1, rows.size());
-        Assert.assertEquals(1, rows.getQuick(0).size());
-        Assert.assertEquals("1", rows.getQuick(0).getQuick(0));
     }
 
     private static void assertLongArrayResultRejected(RawPGClient client, short resultFormat) throws IOException {

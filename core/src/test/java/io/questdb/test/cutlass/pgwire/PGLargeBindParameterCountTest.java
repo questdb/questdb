@@ -104,7 +104,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                     );
                 }
 
-                // Re-execute with shifted values and a NULL bind variable.
+                // Re-execute with parameter 1 set to NULL and parameter 32_768 set to 50_000.
                 stmt.setNull(1, Types.INTEGER);
                 for (int i = 2; i < paramCount; i++) {
                     stmt.setInt(i, i);
@@ -146,6 +146,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                     capture.drain();
                     capture.assertLogged("cache=false");
                     capture.assertNotLogged("cache=true");
+                    capture.assertNotLogged("could not use cached select");
 
                     capture.start();
                     try (ResultSet rs = stmt.executeQuery("SELECT 42 AS v")) {
@@ -181,6 +182,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                     capture.drain();
                     capture.assertLogged("cache=false");
                     capture.assertNotLogged("cache=true");
+                    capture.assertNotLogged("could not use cached select");
                 }
             } finally {
                 capture.stop();
@@ -191,9 +193,6 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
     @Test
     public void testRawBindAndParseBoundsErrors() throws Exception {
         assertWithPgServerExtendedBinaryOnly((connection, binary, mode, port) -> {
-            execute("CREATE TABLE t (x INT, s VARCHAR)");
-            execute("INSERT INTO t VALUES (1, ''), (2, 'hello world')");
-
             try (RawPGClient client = new RawPGClient(port)) {
                 // 1. Truncated Parse declaring parameterTypeCount = 32_768 (0x8000) with 0 OID bytes.
                 client.sendParse("", "SELECT 1", 32_768, 0, 0);
@@ -308,15 +307,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 Assert.assertEquals(42, ByteBuffer.wrap(binaryCol0.getQuick(0)).getInt());
 
                 // Non-SELECT (INSERT) with valid result format codes (hasResultSet() == false branch).
-                client.sendParse("", "INSERT INTO t VALUES (99)", 0, 0, 0);
-                ByteBuffer insertRest = ByteBuffer.allocate(3 * Short.BYTES);
-                insertRest.putShort((short) 0); // 0 parameter values
-                insertRest.putShort((short) 1); // 1 result format code
-                insertRest.putShort(RawPGClient.FORMAT_TEXT);
-                client.sendRawBind("", "", 0, insertRest.array());
-                client.execute("");
-                client.sync();
-                Assert.assertEquals(0, client.readRowsToReadyForQuery().size());
+                Assert.assertEquals(0, client.query("INSERT INTO t VALUES (99)", new short[]{RawPGClient.FORMAT_TEXT}).size());
             }
         });
     }
@@ -577,28 +568,15 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 Assert.assertEquals(1, rows.size());
                 Assert.assertEquals("kept", rows.getQuick(0).getQuick(0));
 
-                assertConnectionHealthy(client);
+                client.assertHealthy();
             }
         });
-    }
-
-    private static void assertConnectionHealthy(RawPGClient client) throws IOException {
-        client.sendParse("", "SELECT 1", 0, 0, 0);
-        ByteBuffer rest = ByteBuffer.allocate(2 * Short.BYTES);
-        rest.putShort((short) 0); // 0 param values
-        rest.putShort((short) 0); // 0 result format codes
-        client.sendRawBind("", "", 0, rest.array());
-        client.execute("");
-        client.sync();
-        ObjList<ObjList<String>> rows = client.readRowsToReadyForQuery();
-        Assert.assertEquals(1, rows.size());
-        Assert.assertEquals("1", rows.getQuick(0).getQuick(0));
     }
 
     private static void assertErrorAndHealthy(RawPGClient client, String expectedError) throws IOException {
         client.sync();
         TestUtils.assertContains(client.readErrorToReadyForQuery(), expectedError);
-        assertConnectionHealthy(client);
+        client.assertHealthy();
     }
 
     private static void assertIntRows(ObjList<ObjList<String>> rows, int... expected) {
@@ -623,7 +601,7 @@ public class PGLargeBindParameterCountTest extends BasePGTest {
                 client.readErrorToReadyForQuery(),
                 "portal does not exist [name=" + portalName + ']'
         );
-        assertConnectionHealthy(client);
+        client.assertHealthy();
     }
 
     private static String buildInQuery(String prefix, String placeholder, int count, String suffix) {
