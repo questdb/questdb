@@ -1,6 +1,7 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use qdb_core::col_type::ColumnType;
 
+pub(crate) mod array_levels;
 pub mod column_sink;
 pub mod decode;
 pub mod decode_column;
