@@ -270,22 +270,28 @@ public class LatestByParquetTest extends AbstractCairoTest {
             final int jitMode = sqlExecutionContext.getJitMode();
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             try {
-                assertQuery(query).noLeakCheck().timestamp("ts").sizeMayVary().withPlanContaining("jit: true").returns("""
-                        id\tk\tv\tts
-                        299965\t3\t5\t1970-01-01T00:00:00.299965Z
-                        299966\t4\t6\t1970-01-01T00:00:00.299966Z
-                        299975\t0\t5\t1970-01-01T00:00:00.299975Z
-                        299976\t1\t6\t1970-01-01T00:00:00.299976Z
-                        299977\t2\t7\t1970-01-01T00:00:00.299977Z
-                        299985\t10\t5\t1970-01-01T00:00:00.299985Z
-                        299986\t11\t6\t1970-01-01T00:00:00.299986Z
-                        299987\t12\t7\t1970-01-01T00:00:00.299987Z
-                        299993\t5\t3\t1970-01-01T00:00:00.299993Z
-                        299994\t6\t4\t1970-01-01T00:00:00.299994Z
-                        299995\t7\t5\t1970-01-01T00:00:00.299995Z
-                        299996\t8\t6\t1970-01-01T00:00:00.299996Z
-                        299997\t9\t7\t1970-01-01T00:00:00.299997Z
-                        """);
+                // The serial scan keeps one decoded frame, the parallel one decodes a frame per task and reads
+                // the winning rows back; both stay under the limit.
+                for (boolean isParallel : new boolean[]{false, true}) {
+                    sqlExecutionContext.setParallelLatestByEnabled(isParallel);
+                    assertQuery(query).noLeakCheck().timestamp("ts").sizeMayVary()
+                            .withPlanContaining(isParallel ? "Async JIT Latest By" : "jit: true").returns("""
+                            id\tk\tv\tts
+                            299965\t3\t5\t1970-01-01T00:00:00.299965Z
+                            299966\t4\t6\t1970-01-01T00:00:00.299966Z
+                            299975\t0\t5\t1970-01-01T00:00:00.299975Z
+                            299976\t1\t6\t1970-01-01T00:00:00.299976Z
+                            299977\t2\t7\t1970-01-01T00:00:00.299977Z
+                            299985\t10\t5\t1970-01-01T00:00:00.299985Z
+                            299986\t11\t6\t1970-01-01T00:00:00.299986Z
+                            299987\t12\t7\t1970-01-01T00:00:00.299987Z
+                            299993\t5\t3\t1970-01-01T00:00:00.299993Z
+                            299994\t6\t4\t1970-01-01T00:00:00.299994Z
+                            299995\t7\t5\t1970-01-01T00:00:00.299995Z
+                            299996\t8\t6\t1970-01-01T00:00:00.299996Z
+                            299997\t9\t7\t1970-01-01T00:00:00.299997Z
+                            """);
+                }
             } finally {
                 sqlExecutionContext.setJitMode(jitMode);
             }

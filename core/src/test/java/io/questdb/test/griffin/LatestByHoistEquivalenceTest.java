@@ -389,14 +389,18 @@ public class LatestByHoistEquivalenceTest extends AbstractCairoTest {
                 final String suffix = getTimestampSuffix(timestampType.getTypeName());
                 // The newest k=1 row expires, so choose its older row. A NULL predicate keeps the
                 // newest k=2 row. The physical plan must return winners in timestamp order, not the
-                // key insertion order (1, 2, null) that LatestBy light would return.
-                assertQuery("SELECT * FROM " + view + " LATEST ON ts PARTITION BY k")
-                        .noLeakCheck().timestamp("ts").expectSize()
-                        .withPlanContaining("LatestByAllFiltered")
-                        .returns("k\tv\tts\n"
-                                + "1\t1000.0\t2024-01-01T00:00:00.000000" + suffix + "\n"
-                                + "null\t1002.0\t2024-01-03T00:00:00.000000" + suffix + "\n"
-                                + "2\tnull\t2024-01-05T00:00:00.000000" + suffix + "\n");
+                // key insertion order (1, 2, null) that LatestBy light would return. Both the serial
+                // and the parallel direct-table LATEST ON do.
+                for (boolean isParallel : new boolean[]{false, true}) {
+                    sqlExecutionContext.setParallelLatestByEnabled(isParallel);
+                    assertQuery("SELECT * FROM " + view + " LATEST ON ts PARTITION BY k")
+                            .noLeakCheck().timestamp("ts").expectSize()
+                            .withPlanContaining(isParallel ? "Latest By" : "LatestByAllFiltered")
+                            .returns("k\tv\tts\n"
+                                    + "1\t1000.0\t2024-01-01T00:00:00.000000" + suffix + "\n"
+                                    + "null\t1002.0\t2024-01-03T00:00:00.000000" + suffix + "\n"
+                                    + "2\tnull\t2024-01-05T00:00:00.000000" + suffix + "\n");
+                }
             }
         });
     }

@@ -227,7 +227,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // QUERY_POOL_NAME + '_' + workerId, which the FILE fault's query-execution
     // scope matches to admit reduce workers alongside the test thread.
     private static final String QUERY_POOL_NAME = "fuzzQuery";
-    private static final boolean[] SERIAL_FLAGS = new boolean[7];
+    private static final boolean[] SERIAL_FLAGS = new boolean[8];
     // Per-query chance, in percent, of running with parallel SQL execution disabled.
     private static final int SERIAL_PROBABILITY_PCT = 5;
 
@@ -1847,7 +1847,8 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 context.isParallelHorizonJoinEnabled(),
                 context.isParallelReadParquetEnabled(),
                 context.isParallelTopKEnabled(),
-                context.isParallelWindowJoinEnabled()
+                context.isParallelWindowJoinEnabled(),
+                context.isParallelLatestByEnabled()
         };
     }
 
@@ -2012,5 +2013,6 @@ public class QueryFuzzTest extends AbstractCairoTest {
         context.setParallelReadParquetEnabled(flags[4]);
         context.setParallelTopKEnabled(flags[5]);
         context.setParallelWindowJoinEnabled(flags[6]);
+        context.setParallelLatestByEnabled(flags[7]);
     }
 }

@@ -148,6 +148,7 @@ public final class QueryFuzzDriver {
         final boolean savedParallelGroupBy = sqlExecutionContext.isParallelGroupByEnabled();
         final boolean savedParallelHashJoinGroupBy = sqlExecutionContext.isParallelHashJoinGroupByEnabled();
         final boolean savedParallelHorizonJoin = sqlExecutionContext.isParallelHorizonJoinEnabled();
+        final boolean savedParallelLatestBy = sqlExecutionContext.isParallelLatestByEnabled();
         final boolean savedParallelReadParquet = sqlExecutionContext.isParallelReadParquetEnabled();
         final boolean savedParallelTopK = sqlExecutionContext.isParallelTopKEnabled();
         final boolean savedParallelWindowJoin = sqlExecutionContext.isParallelWindowJoinEnabled();
@@ -199,6 +200,7 @@ public final class QueryFuzzDriver {
                         sqlExecutionContext.setParallelGroupByEnabled(false);
                         sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
                         sqlExecutionContext.setParallelHorizonJoinEnabled(false);
+                        sqlExecutionContext.setParallelLatestByEnabled(false);
                         sqlExecutionContext.setParallelReadParquetEnabled(false);
                         sqlExecutionContext.setParallelTopKEnabled(false);
                         sqlExecutionContext.setParallelWindowJoinEnabled(false);
@@ -211,6 +213,7 @@ public final class QueryFuzzDriver {
                             sqlExecutionContext.setParallelGroupByEnabled(savedParallelGroupBy);
                             sqlExecutionContext.setParallelHashJoinGroupByEnabled(savedParallelHashJoinGroupBy);
                             sqlExecutionContext.setParallelHorizonJoinEnabled(savedParallelHorizonJoin);
+                            sqlExecutionContext.setParallelLatestByEnabled(savedParallelLatestBy);
                             sqlExecutionContext.setParallelReadParquetEnabled(savedParallelReadParquet);
                             sqlExecutionContext.setParallelTopKEnabled(savedParallelTopK);
                             sqlExecutionContext.setParallelWindowJoinEnabled(savedParallelWindowJoin);
@@ -269,6 +272,7 @@ public final class QueryFuzzDriver {
                         sqlExecutionContext.setParallelGroupByEnabled(false);
                         sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
                         sqlExecutionContext.setParallelHorizonJoinEnabled(false);
+                        sqlExecutionContext.setParallelLatestByEnabled(false);
                         sqlExecutionContext.setParallelReadParquetEnabled(false);
                         sqlExecutionContext.setParallelTopKEnabled(false);
                         sqlExecutionContext.setParallelWindowJoinEnabled(false);
@@ -282,6 +286,7 @@ public final class QueryFuzzDriver {
                             sqlExecutionContext.setParallelGroupByEnabled(savedParallelGroupBy);
                             sqlExecutionContext.setParallelHashJoinGroupByEnabled(savedParallelHashJoinGroupBy);
                             sqlExecutionContext.setParallelHorizonJoinEnabled(savedParallelHorizonJoin);
+                            sqlExecutionContext.setParallelLatestByEnabled(savedParallelLatestBy);
                             sqlExecutionContext.setParallelReadParquetEnabled(savedParallelReadParquet);
                             sqlExecutionContext.setParallelTopKEnabled(savedParallelTopK);
                             sqlExecutionContext.setParallelWindowJoinEnabled(savedParallelWindowJoin);

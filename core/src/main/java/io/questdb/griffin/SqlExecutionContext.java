@@ -465,6 +465,8 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
 
     boolean isParallelHorizonJoinEnabled();
 
+    boolean isParallelLatestByEnabled();
+
     boolean isParallelReadParquetEnabled();
 
     boolean isParallelTopKEnabled();
@@ -710,6 +712,8 @@ public interface SqlExecutionContext extends Sinkable, Closeable {
     void setParallelHashJoinGroupByEnabled(boolean isEnabled);
 
     void setParallelHorizonJoinEnabled(boolean parallelHorizonJoinEnabled);
+
+    void setParallelLatestByEnabled(boolean parallelLatestByEnabled);
 
     void setParallelReadParquetEnabled(boolean parallelReadParquetEnabled);
 

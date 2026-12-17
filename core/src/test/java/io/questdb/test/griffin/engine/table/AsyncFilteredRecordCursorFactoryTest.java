@@ -3003,6 +3003,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         }
 
         @Override
+        public boolean isParallelLatestByEnabled() {
+            return sqlExecutionContext.isParallelLatestByEnabled();
+        }
+
+        @Override
         public boolean isParallelReadParquetEnabled() {
             return sqlExecutionContext.isParallelReadParquetEnabled();
         }
@@ -3156,6 +3161,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         @Override
         public void setParallelHorizonJoinEnabled(boolean parallelHorizonJoinEnabled) {
             sqlExecutionContext.setParallelHorizonJoinEnabled(parallelHorizonJoinEnabled);
+        }
+
+        @Override
+        public void setParallelLatestByEnabled(boolean parallelLatestByEnabled) {
+            sqlExecutionContext.setParallelLatestByEnabled(parallelLatestByEnabled);
         }
 
         @Override

@@ -5233,9 +5233,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select i from a latest on ts partition by i")
                 .ddl("create table a ( i int, ts timestamp) timestamp(ts);")
                 .assertsPlan("""
-                        LatestByAllFiltered
-                            Row backward scan
-                            Frame backward scan on: a
+                        Async Latest By workers: 1
+                          keys: [i]
+                          filter: null
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: a
                         """);
     }
 
@@ -5332,9 +5335,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select * from a latest on ts partition by i")
                 .ddl("create table a ( i int, ts timestamp) timestamp(ts);")
                 .assertsPlan("""
-                        LatestByAllFiltered
-                            Row backward scan
-                            Frame backward scan on: a
+                        Async Latest By workers: 1
+                          keys: [i]
+                          filter: null
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: a
                         """);
     }
 
@@ -5498,11 +5504,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("create table a ( i int, ts timestamp) timestamp(ts);")
                 .assertsPlan("""
                         SelectedRecord
-                            LatestByAllFiltered
-                              jit: true
-                                Row backward scan
-                                  filter: (0<i and i<10)
-                                Frame backward scan on: a
+                            Async JIT Latest By workers: 1
+                              keys: [i]
+                              filter: (0<i and i<10)
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
                         """);
     }
 
@@ -5512,9 +5519,12 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("create table a ( i int, d double, ts timestamp) timestamp(ts);")
                 .assertsPlan("""
                         SelectedRecord
-                            LatestByAllFiltered
-                                Row backward scan
-                                Frame backward scan on: a
+                            Async Latest By workers: 1
+                              keys: [i]
+                              filter: null
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
                         """);
     }
 

@@ -1827,6 +1827,8 @@ public interface CairoConfiguration {
 
     boolean isSqlParallelHorizonJoinEnabled();
 
+    boolean isSqlParallelLatestByEnabled();
+
     boolean isSqlParallelReadParquetEnabled();
 
     boolean isSqlParallelTopKEnabled();
