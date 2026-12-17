@@ -227,6 +227,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     public static final int COVERING_INDEX_PUBLISHED = 1;
     // The write left rows [oldPartitionSize, newPartitionSize) unindexed; the sweep publishes them.
     public static final int COVERING_INDEX_DEFERRED = 2;
+    // The merge-append plan published and sealed every plain and covering posting index in place; the sweep skips the partition.
+    public static final int POSTING_INDEX_PUBLISHED = 3;
     public static final long TIMESTAMP_EPOCH = 0L;
     public static final int TIMESTAMP_MERGE_ENTRY_BYTES = Long.BYTES * 2;
     // Staging memory per row of a sorted WAL apply block on top of the row itself: o3TimestampMem and
@@ -322,7 +324,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // Scratch for compactPartition0: the (lo, hi) file rows of every piece a REWRITE copies, sized off once up front.
     private final LongList compactionRewriteRanges = new LongList();
     // The merge-append frames of the partitions inserts keep landing on, kept open across commits; null when
-    // the cache is sized 0. Emptied by every operation that is not a plain insert - see evictCompositeFrames.
+    // the cache is sized 0 or the table does not use merge-append. Emptied by operations outside plain inserts - see evictCompositeFrames.
     private final CompositeFrameCache compositeFrameCache;
     private final CairoConfiguration configuration;
     private final ParquetCoveredColumnAccumulator coveredColumnAccumulator = new ParquetCoveredColumnAccumulator();
@@ -566,6 +568,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // commit00() only takes the global metadata-cache write lock when the flag flips.
     private boolean hasNotifiedParquetPartitions;
     private boolean hasPostingIndexers;
+    private boolean hasTrimmedPartitionFile;
     // True once housekeeping's TTL pass has evicted a partition since the last WAL
     // apply counter reset. The eviction runs INSIDE a DATA commit, so its row loss
     // is invisible to the skip/dedup outcome that commit otherwise reports; the
@@ -745,10 +748,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         this.o3QuickSortEnabled = configuration.isO3QuickSortEnabled();
         this.downgradeLocked = !configuration.isCommitModeAdaptiveDowngrade();
         this.engine = cairoEngine;
-        final int frameCacheSize = configuration.getO3PartitionMergeAppendFrameCacheSize();
-        this.compositeFrameCache = frameCacheSize > 0
-                ? new CompositeFrameCache(frameCacheSize)
-                : null;
         this.lastWalCommitTimestampMicros = configuration.getMicrosecondClock().getTicks();
         this.isInCtorRecovery = true;
         try {
@@ -854,6 +853,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
             rollbackColumnVersionToTxn();
             this.o3ColumnOverrides = metadata.isWalEnabled() ? new ObjList<>() : null;
+            final int frameCacheSize = configuration.getO3PartitionMergeAppendFrameCacheSize();
+            this.compositeFrameCache = frameCacheSize > 0 && isMergeAppendTable()
+                    ? new CompositeFrameCache(frameCacheSize, timestampDriver, engine, tableToken, timestampType, partitionBy)
+                    : null;
             this.parquetBloomFilterIndexes = new DirectIntList(8, MemoryTag.NATIVE_TABLE_WRITER, true);
             this.parquetColumnIdsAndTypes = new DirectIntList(2, MemoryTag.NATIVE_TABLE_WRITER);
 
@@ -1148,6 +1151,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
 
         commit();
+        evictCompositeFrames(true);
 
         long columnNameTxn = getTxn();
         LOG.info()
@@ -1294,6 +1298,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         // Parquet partitions merged by QuestDB 9.3.4 - 10.0.1 carry stale column tops. Repair them in this same
         // transaction, so the new index is built over the tops the data really has.
+        evictCompositeFrames(true);
         prepareStaleParquetPartitionReindexes();
 
         final SymbolColumnIndexer indexer = new SymbolColumnIndexer(configuration, indexType);
@@ -1978,6 +1983,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         ConvertOperatorImpl convertOperator = getConvertOperator();
         try {
             commit();
+            evictCompositeFrames(true);
             tombstoneCoveredColumnInOtherIndexes(metadata.getColumnMetadata(existingColIndex).getWriterIndex());
 
             LOG.info().$("converting column [table=").$(tableToken).$(", column=").$safe(columnName)
@@ -2417,10 +2423,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
             commit00(effectiveCommitMode);
             if (compositeFrameCache != null) {
-                // Before housekeeping, which commits on its own and so leaves whatever it touches uncertified. An
-                // indexed column's files have writers other than the plans in this very txn - the posting seal, the
-                // writer's own indexers - so a table with any index keeps nothing.
-                compositeFrameCache.certify(txWriter, txWriter.getTxn(), !hasIndexedColumn());
+                // Before housekeeping, which commits on its own and so leaves whatever it touches uncertified.
+                compositeFrameCache.certify(txWriter, txWriter.getTxn(), true);
             }
             lastWalCommitTimestampMicros = wallClockMicros;
             housekeep(wallClockMicros);
@@ -2849,6 +2853,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             lastPartitionTimestamp = txWriter.getLastPartitionTimestamp();
             lastPartitionConverted = lastPartitionTimestamp == partitionTimestamp;
             partitionNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
+            if (compositeFrameCache != null) {
+                // Close and trim cached column/index writers before reading or hard-linking index files into Parquet.
+                compositeFrameCache.evict(partitionTimestamp, partitionNameTxn, true);
+            }
             setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
             if (!ff.exists(path.$())) {
                 throw CairoException.nonCritical().put("partition directory does not exist [path=").put(path).put(']');
@@ -3184,8 +3192,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     public void destroy() {
         // Closes all the files and makes this instance unusable e.g., it cannot return to the pool on close.
-        LOG.info().$("closing table files [table=").$(tableToken).I$();
         distressed = true;
+        LOG.info().$("closing table files [table=").$(tableToken).I$();
         doClose(false);
     }
 
@@ -3500,6 +3508,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             commit();
         }
 
+        evictCompositeFrames(true);
         reindexedPartitions.clear();
         try {
             LOG.info().$("removing index [txn=").$(txWriter.getTxn())
@@ -4367,6 +4376,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     @Override
     public UpdateOperator getUpdateOperator() {
+        evictCompositeFrames(true);
         if (updateOperatorImpl == null) {
             updateOperatorImpl = new UpdateOperatorImpl(configuration, this, path, pathSize, getPurgingOperator());
         }
@@ -4456,6 +4466,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         // Before the commit, like the flag: a reader below its txn reads the native base with no catalog pin.
         engine.getTableSequencerAPI().getTxnTracker(tableToken).setDeltaCatalogInitTxn(txWriter.getTxn() + 1);
+        evictCompositeFrames(true);
         deltaWriter.initialize(this, partitionIndex);
         txWriter.setPartitionHasDelta(partitionIndex, true);
         txWriter.bumpPartitionTableVersion();
@@ -5262,6 +5273,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
 
         commit();
+        evictCompositeFrames(true);
 
         if (indexType != IndexType.NONE) {
             dropColdDeltaIndex(index, getSeqTxn());
@@ -5390,6 +5402,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 .$("' in ").$substr(pathRootSize, path).$();
 
         commit();
+        evictCompositeFrames(true);
 
         boolean committed = false;
         String newColumnName = null;
@@ -5538,7 +5551,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (o3InError || inTransaction()) {
             // Only a rollback that rolls something back: the pool calls this on every return, with nothing in
             // flight, and the cache is meant to live across exactly those returns.
-            evictCompositeFrames();
+            evictCompositeFrames(true);
             try {
                 LOG.info().$("tx rollback [name=").$(tableToken).I$();
                 partitionRemoveCandidates.clear();
@@ -6013,7 +6026,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * @param partitionIndex index of the logical partition's first physical partition
      */
     public void squashPartitionForce(int partitionIndex) {
-        evictCompositeFrames();
+        evictCompositeFrames(true);
         // Delta switches freeze this directory even when the logical partition has no split siblings.
         compactPartitionToPlain(partitionIndex, "forced squash");
         int lastLogicalPartitionIndex = partitionIndex;
@@ -6342,6 +6355,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
 
         if (isIndexLinkedAtSwap) {
+            if (compositeFrameCache != null) {
+                // Close and trim any cached index writer before hard-linking its files into the Parquet staging dir.
+                compositeFrameCache.evict(logicalPartitionTimestamp, expectedSrcNameTxn, true);
+            }
             linkSourceIndexFilesIntoMergeStaging(logicalPartitionTimestamp, expectedSrcNameTxn, folderCount);
         }
 
@@ -6535,6 +6552,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     public void updateTableToken(TableToken tableToken) {
         this.tableToken = tableToken;
         this.metadata.updateTableToken(tableToken);
+        if (compositeFrameCache != null) {
+            compositeFrameCache.updateTableToken(tableToken);
+        }
     }
 
     public void upsertColumnVersion(long partitionTimestamp, int columnIndex, long columnTop) {
@@ -8697,6 +8717,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             final long wallClockMicros = configuration.getMicrosecondClock().getTicks();
 
             commit00(commitMode);
+            if (compositeFrameCache != null) {
+                compositeFrameCache.certify(txWriter, txWriter.getTxn(), o3);
+            }
             housekeep(wallClockMicros);
             tableWriterMetrics().addCommittedRows(rowsAdded);
             if (!o3) {
@@ -9552,7 +9575,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     // append-blocked partition, so leaving it alone would strand it on whatever
                     // EARLIER partition it was last configured for. No truncate - those are another
                     // partition's files, and this writer is not the one that owns their extent.
-                    if (isLastPartitionDeltaActive || columnTop >= lastPartitionSize) {
+                    if (isLastPartitionDeltaActive || isMergeAppendTable() || columnTop >= lastPartitionSize) {
                         indexer.releaseIndexWriterNoTruncate();
                         continue;
                     }
@@ -9606,9 +9629,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 compositeFolderCount++;
             }
             final long folderTimestamp = txWriter.getPartitionTimestampByIndex(partitionIndex);
+            final long folderNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
             final long folderRows = txWriter.getPartitionSize(partitionIndex);
+            if (compositeFrameCache != null) {
+                // Close and trim cached column/index writers before reading or hard-linking index files into Parquet.
+                compositeFrameCache.evict(folderTimestamp, folderNameTxn, true);
+            }
             folders.add(folderTimestamp);
-            folders.add(txWriter.getPartitionNameTxn(partitionIndex));
+            folders.add(folderNameTxn);
             folders.add(compositePartitionGeneration(partitionIndex));
             folders.add(folderRows);
             folders.add(columnVersionWriter.getMaxPartitionVersion(folderTimestamp));
@@ -10988,6 +11016,25 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         freeSymbolMapWriters();
         Misc.freeObjList(indexers);
         denseIndexers.clear();
+        if (compositeFrameCache != null) {
+            // Best-effort close cleanup must never unwind past Misc.free(...) and releaseLock(...) below.
+            if (fullyConstructed && truncate && !distressed && !o3InError && !engine.isDurabilityFailed()) {
+                try {
+                    compositeFrameCache.evictAll(true);
+                } catch (Throwable th) {
+                    LOG.error().$("preallocation trim close cleanup failed [table=").$(tableToken)
+                            .$(", err=").$(th)
+                            .I$();
+                }
+            }
+            try {
+                Misc.free(compositeFrameCache);
+            } catch (Throwable th) {
+                LOG.error().$("composite frame cache close failed [table=").$(tableToken)
+                        .$(", err=").$(th)
+                        .I$();
+            }
+        }
         Misc.free(txWriter);
         Misc.free(ddlMem);
         Misc.free(other);
@@ -10997,7 +11044,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         Misc.free(attachColumnVersionReader);
         Misc.free(attachIndexBuilder);
         Misc.free(columnVersionWriter);
-        Misc.free(compositeFrameCache);
         partitionGeometry = Misc.free(partitionGeometry);
         Misc.free(o3PartitionUpdateSink);
         Misc.free(slaveTxReader);
@@ -11359,14 +11405,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    void releaseCompositeFramesBeforeRebase() {
+        evictCompositeFrames(true);
+    }
+
     /**
-     * Closes every merge-append frame the writer kept open across commits. Commits need no call - a frame is reused
-     * only by the commit right after the one that certified it, see CompositeFrameCache - so this is for what can
-     * write a partition's files before the txn moves: a failed commit, a rollback, compaction and squash.
+     * Closes every merge-append frame the writer kept open across commits. Operations outside plain inserts call this
+     * ahead of touching column files or changing metadata so cached handles close and preallocated tails trim.
      */
-    private void evictCompositeFrames() {
+    private void evictCompositeFrames(boolean isTrimUnused) {
         if (compositeFrameCache != null) {
-            compositeFrameCache.evictAll();
+            compositeFrameCache.evictAll(isTrimUnused);
         }
     }
 
@@ -12642,15 +12691,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return false;
     }
 
-    private boolean hasIndexedColumn() {
-        for (int i = 0; i < columnCount; i++) {
-            if (metadata.getColumnType(i) > 0 && metadata.isColumnIndexed(i)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private boolean hasIndexedSymbolColumnTop(long partitionTimestamp) {
         for (int i = 0; i < columnCount; i++) {
             if (ColumnType.isSymbol(metadata.getColumnType(i))
@@ -13173,6 +13213,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             final PartitionDeltaWriter deltaWriter = getPartitionDeltaWriter();
             if (deltaWriter == null) {
                 return;
+            }
+            if (!hasInitialized) {
+                evictCompositeFrames(true);
             }
             deltaWriter.initialize(this, i);
             txWriter.setPartitionHasDelta(i, true);
@@ -13874,7 +13917,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             return false;
         }
         // MAKE-PLAIN clamps column tops and TRIM-FILES shortens the files: no merge-append frame stays open across it.
-        evictCompositeFrames();
+        evictCompositeFrames(true);
         final long partitionTs = txWriter.getPartitionTimestampByIndex(partitionIndex);
         final long partitionNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
         final long liveRows = txWriter.getPartitionSize(partitionIndex);
@@ -13990,10 +14033,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      */
     private boolean trimPartitionFiles(long partitionTs, long partitionNameTxn, long liveRows) {
         // A cached frame knows its files' lengths; these are about to shrink.
-        evictCompositeFrames();
+        evictCompositeFrames(true);
         path.trimTo(pathSize);
         setPathForNativePartition(path, timestampType, partitionBy, partitionTs, partitionNameTxn);
         final int plen = path.size();
+        hasTrimmedPartitionFile = false;
         try {
             for (int colIdx = 0; colIdx < columnCount; colIdx++) {
                 final int columnType = metadata.getColumnType(colIdx);
@@ -14041,12 +14085,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
             return true;
         } catch (Throwable th) {
+            final Utf8Sequence dir = formatPartitionForTimestamp(partitionTs, partitionNameTxn);
             LOG.error().$("TRIM-FILES failed, MAKE-PLAIN declined [table=").$(tableToken)
-                    .$(", dir=").$(formatPartitionForTimestamp(partitionTs, partitionNameTxn))
+                    .$(", dir=").$(dir)
                     .$(", e=").$(th)
                     .I$();
             return false;
         } finally {
+            if (hasTrimmedPartitionFile) {
+                hasTrimmedPartitionFile = false;
+                engine.getTableDiskSizeCache().evictPartition(tableToken, timestampType, partitionBy, partitionTs, partitionNameTxn);
+            }
             path.trimTo(pathSize);
         }
     }
@@ -14069,6 +14118,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     .put(", to=").put(targetBytes)
                     .put(']');
         }
+        hasTrimmedPartitionFile = true;
     }
 
     /**
@@ -14343,7 +14393,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             return COMPACTION_NONE;
         }
         // From here on no merge-append frame stays open across the tail's move.
-        evictCompositeFrames();
+        evictCompositeFrames(true);
 
         final long partitionTs = txWriter.getPartitionTimestampByIndex(partitionIndex);
         final long srcNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
@@ -16887,7 +16937,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             o3InError = !success || o3ErrorCount.get() > 0;
             if (o3InError) {
                 // A plan that failed part-way leaves its frames in a state nothing describes; the retry opens anew.
-                evictCompositeFrames();
+                evictCompositeFrames(o3DataSyncFailureOperation == null && !distressed);
             }
             // Rethrow a task's data-sync failure even when this thread has its own error, so the caller stops
             // the engine. Ordinary worker failures are still reported from a successful dispatch only.
@@ -21254,6 +21304,21 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     private void restorePostingIndexersToLastPartition() {
+        // On a merge-append table direct active-partition appends never happen and cached merge-append
+        // frames own the partition's posting index writers. Release any writer the seal sweep opened so it
+        // neither pins a partition housekeep may drop nor conflicts with CompositeFrameCache.
+        if (isMergeAppendTable()) {
+            for (int colIdx = 0, n = Math.min(columnCount, indexers.size()); colIdx < n; colIdx++) {
+                if (metadata.getColumnType(colIdx) > 0 && metadata.isColumnIndexed(colIdx)
+                        && IndexType.isPosting(metadata.getColumnIndexType(colIdx))) {
+                    final ColumnIndexer indexer = indexers.getQuick(colIdx);
+                    if (indexer != null) {
+                        indexer.releaseIndexWriterNoTruncate();
+                    }
+                }
+            }
+            return;
+        }
         // Reset writer.partitionPath back to lastOpenPartitionTs regardless of
         // whether each POSTING-indexed column has data in the last partition yet.
         // The caller's per-partition seal loop may have left partitionPath pointing
@@ -22279,6 +22344,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         : "parquet partition row count changed without a new file [newSize=" + newPartitionSize
                         + ", oldSize=" + oldPartitionSize + ']';
                 if (!isParquetPartitionUnchanged
+                        && coveringState != POSTING_INDEX_PUBLISHED
                         && sealPostingIndexForPartition(partitionTimestamp, canSkipRebuildForPartition, coveringState, oldPartitionSize, newPartitionSize)) {
                     anyPartitionProcessed = true;
                 }
@@ -22682,7 +22748,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // Nothing to do
             return;
         }
-        evictCompositeFrames();
+        evictCompositeFrames(true);
 
         assert partitionIndexHi >= 0 && partitionIndexHi <= txWriter.getPartitionCount() && partitionIndexLo >= 0;
 
@@ -23825,7 +23891,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 throwDistressException(e);
             }
         }
-
         // Steps 1 and 2: the columns and symbol maps, whatever the commit mode.
         // The flush must cover the whole filesystem, not only the open partition: under ADAPTIVE the apply is
         // lazy, so closed and O3-merged partitions can hold non-durable columns that the saved _txn and _cv
@@ -23834,6 +23899,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // as the batched path ends with syncfs(). Otherwise recovery could restore an epoch whose rows never
         // reached the disk. The per-commit apply path stays lazy.
         final boolean isSyncfsWide = ff.isSyncfsFileSystemWide();
+        if (!isSyncfsWide && compositeFrameCache != null) {
+            // Cached merge-append frames keep writable data-column mappings (.d/.i) and index writers
+            // open across commits. On Linux (isSyncfsWide), syncfs() below flushes all dirty mmap pages
+            // filesystem-wide in one batched barrier; non-syncfs platforms need explicit msync(MS_SYNC)
+            // because fsyncAttachedPartitionFiles does not guarantee live mmap dirty pages are flushed.
+            try {
+                compositeFrameCache.syncMapped();
+            } catch (CairoException e) {
+                throw createDistressException(e);
+            }
+        }
         if (isSyncfsWide && configuration.isAdaptiveEpochColumnSyncBatched()) {
             syncColumnsBatchedSync(); // 3-pass KICK/DRAIN/syncfs; also syncs symbol writers (fs-wide)
         } else {
@@ -24003,7 +24079,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         throw CairoException.txnApplyBlockError(tableToken);
     }
 
-    private void throwDistressException(Throwable cause) {
+    private CairoError createDistressException(Throwable cause) {
         try {
             Sinkable sinkable = (Sinkable) cause;
             LOG.critical().$("writer error [table=").$(tableToken).$(", e=").$(sinkable).I$();
@@ -24011,7 +24087,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             LOG.critical().$("writer error [table=").$(tableToken).$(", e=").$(cause).I$();
         }
         distressed = true;
-        throw new CairoError(cause);
+        return new CairoError(cause);
+    }
+
+    private void throwDistressException(Throwable cause) {
+        throw createDistressException(cause);
     }
 
     /**

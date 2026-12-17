@@ -39,6 +39,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.util.Arrays;
@@ -195,6 +196,19 @@ public class OsTest {
                     }
                 })
         ));
+    }
+
+    @Test
+    public void testLoadLibFromDottedDirectory() throws Exception {
+        File dir = temporaryFolder.newFolder("dotted.dir");
+        String lib = new File(dir, "libnotalib.so").getAbsolutePath();
+        try {
+            Os.loadLib(lib, new ByteArrayInputStream(new byte[]{1, 2, 3}));
+            Assert.fail();
+        } catch (UnsatisfiedLinkError e) {
+            // loadLib unpacked the stream to a temp file named after the library, and System.load rejected the junk bytes
+            TestUtils.assertContains(e.getMessage(), "libnotalib");
+        }
     }
 
     /**

@@ -38,9 +38,13 @@ import io.questdb.griffin.engine.join.AsOfJoinLightRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsOfJoinMemoizedRecordCursorFactory;
 import io.questdb.griffin.engine.join.SymbolJoinKeyMapping;
 import io.questdb.griffin.engine.join.SymbolToSymbolJoinKeyMapping;
+import io.questdb.std.Files;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
@@ -50,6 +54,7 @@ import org.junit.runners.Parameterized;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Verifies that {@link SymbolToSymbolJoinKeyMapping} translates master symbol keys to slave
@@ -176,6 +181,126 @@ public class SymbolToSymbolJoinKeyMappingTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testResidualShortCircuitInMixedAsOfJoinReleasesCachesAndSkipsBackwardScan() throws Exception {
+        assertMemoryLeak(() -> {
+            // Slave holds 1,000 symbols ('s999'..'s0') in a and constant 'k' in k1.
+            // Master holds 2,000 symbols ('s0'..'s1999') in s1, v1, str1 and 'k' in k1,
+            // so half of the master rows have s1/v1/str1 missing from slave.a while k1 exists in slave.k1.
+            execute(
+                    """
+                            CREATE TABLE slave AS (
+                                SELECT ('s' || (1_000 - x))::SYMBOL a,
+                                    'k'::SYMBOL k1,
+                                    (1_000 - x)::DOUBLE price,
+                                    (x * 1_000_000)::TIMESTAMP ts
+                                FROM long_sequence(1_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
+            );
+            execute(
+                    """
+                            CREATE TABLE master AS (
+                                SELECT ('s' || (x - 1))::SYMBOL s1,
+                                    ('s' || (x - 1))::VARCHAR v1,
+                                    ('s' || (x - 1))::STRING str1,
+                                    'k'::SYMBOL k1,
+                                    (2_000_000_000 + x * 1_000_000)::TIMESTAMP ts
+                                FROM long_sequence(2_000)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
+            );
+            final String expected = """
+                    count\tcount1\tsum
+                    2000\t1000\t499500.0
+                    """;
+
+            // 1. SqlOptimiser stores ON conjuncts in reverse order, so m.v1 = s.a AND m.s1 = s.a keeps s.a = m.s1
+            // at the earliest shared slave position -> residual SymbolToSymbolJoinKeyMapping(s1, a) +
+            // SymbolTranslatingRecord(k1 -> k1): 2 native caches total, both released on cursor close.
+            final String residualSymbolCacheQuery = "SELECT count(), count(s.price), sum(s.price) FROM master m ASOF JOIN slave s ON m.v1 = s.a AND m.s1 = s.a AND m.k1 = s.k1";
+            assertQuery(residualSymbolCacheQuery).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true", "sharedKeyCheck: true");
+            assertCachesReleased(residualSymbolCacheQuery, AsOfJoinFastRecordCursorFactory.class, expected, 2);
+
+            // 2. Reversed order keeps s.a = m.v1 at the earliest shared slave position -> residual
+            // VarcharToSymbolJoinKeyMapping(v1, a) (0 native bytes) + SymbolTranslatingRecord(k1 -> k1):
+            // 1 native cache total, released on cursor close.
+            final String residualVarcharQuery = "SELECT count(), count(s.price), sum(s.price) FROM master m ASOF JOIN slave s ON m.s1 = s.a AND m.v1 = s.a AND m.k1 = s.k1";
+            assertQuery(residualVarcharQuery).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true", "sharedKeyCheck: true");
+            assertExactNativeCacheUsageAndRelease(residualVarcharQuery, expected, INITIAL_CACHE_SIZE + PAGE_SIZE);
+
+            // 3. Unshared STRING = SYMBOL + static SYMBOL = SYMBOL -> residual StringToSymbolJoinKeyMapping + SymbolTranslatingRecord.
+            final String stringAndSymbolQuery = "SELECT count(), count(s.price), sum(s.price) FROM master m ASOF JOIN slave s ON m.str1 = s.a AND m.k1 = s.k1";
+            assertQuery(stringAndSymbolQuery).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true");
+            assertExactNativeCacheUsageAndRelease(stringAndSymbolQuery, expected, INITIAL_CACHE_SIZE + PAGE_SIZE);
+
+            // 4. Non-static master SYMBOL + static SYMBOL = SYMBOL -> residual SymbolToSymbolJoinKeyMapping + SymbolTranslatingRecord.
+            final String nonStaticAndStaticQuery = """
+                    SELECT count(), count(s.price), sum(s.price)
+                    FROM (SELECT (s1 || '')::SYMBOL s1, k1, ts FROM master) m
+                    ASOF JOIN slave s ON m.s1 = s.a AND m.k1 = s.k1
+                    """;
+            assertQuery(nonStaticAndStaticQuery).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true");
+            assertCachesReleased(nonStaticAndStaticQuery, AsOfJoinFastRecordCursorFactory.class, expected, 2);
+        });
+
+        // Deterministic O(1) short-circuit check: slave spans 50 daily partitions where a='EXISTS' and k1='K'.
+        // Master holds one row at day 50 with s1=v1=str1='MISSING' (absent from slave.a) and k1='K' (present in slave.k1).
+        // Without residual symbolShortCircuit, performKeyMatching() scans all 50 partitions backward; with it,
+        // the lookup short-circuits before opening earlier partitions.
+        final AtomicInteger slaveColOpens = new AtomicInteger();
+        ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ name) {
+                if (Utf8s.endsWithAscii(name, Files.SEPARATOR + "a.d")) {
+                    slaveColOpens.incrementAndGet();
+                }
+                return super.openRO(name);
+            }
+        };
+        assertMemoryLeak(() -> {
+            execute(
+                    """
+                            CREATE TABLE slave_part AS (
+                                SELECT 'EXISTS'::SYMBOL a, 'K'::SYMBOL k1, x::DOUBLE price,
+                                    timestamp_sequence(0, 86_400_000_000L) ts
+                                FROM long_sequence(50)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
+            );
+            execute(
+                    """
+                            CREATE TABLE master_part AS (
+                                SELECT 'MISSING'::SYMBOL s1, 'MISSING'::VARCHAR v1, 'MISSING'::STRING str1, 'K'::SYMBOL k1,
+                                    (50 * 86_400_000_000L)::TIMESTAMP ts
+                                FROM long_sequence(1)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
+            );
+            final String expectedNull = """
+                    price
+                    null
+                    """;
+            for (String on : new String[]{
+                    "m.s1 = s.a AND m.v1 = s.a AND m.k1 = s.k1",
+                    "m.v1 = s.a AND m.s1 = s.a AND m.k1 = s.k1",
+                    "m.str1 = s.a AND m.k1 = s.k1"
+            }) {
+                engine.releaseInactive();
+                slaveColOpens.set(0);
+                final String sql = "SELECT s.price FROM master_part m ASOF JOIN slave_part s ON " + on;
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("AsOf Join Fast", "symbolKeyJoin: true")
+                        .returns(expectedNull);
+                // Even across two cursor passes of returns(), at most the newest partition opens (never 50).
+                Assert.assertTrue(sql + " opened slave a.d " + slaveColOpens.get() + " times", slaveColOpens.get() <= 2);
+            }
+        });
+    }
+
+    @Test
     public void testTimeSeriesJoinsReleaseCacheOnCursorClose() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -235,6 +360,24 @@ public class SymbolToSymbolJoinKeyMappingTest extends AbstractCairoTest {
                         ) TIMESTAMP(ts) PARTITION BY DAY
                         """
         );
+    }
+
+    private void assertExactNativeCacheUsageAndRelease(String query, String expected, long expectedUsedBytes) throws Exception {
+        try (
+                SqlCompiler compiler = engine.getSqlCompiler();
+                RecordCursorFactory factory = compiler.compile(query, sqlExecutionContext).getRecordCursorFactory()
+        ) {
+            TestUtils.assertFactoryInTree(factory, AsOfJoinFastRecordCursorFactory.class, query);
+            final long baseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP);
+            for (int i = 0; i < 2; i++) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    println(factory, cursor);
+                    TestUtils.assertEquals(expected, sink);
+                    Assert.assertEquals(query, expectedUsedBytes, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP) - baseline);
+                }
+                Assert.assertEquals(query, baseline, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JOIN_MAP));
+            }
+        }
     }
 
     private void assertCachesReleased(String query, Class<?> factoryClass, String expected, int cacheCount) throws Exception {

@@ -232,6 +232,90 @@ public class QueryModelGenerationStateTest {
     }
 
     @Test
+    public void testSnapshotCapturesAndRestoresNestedSubQueriesLatestByAndLimitMarkers() {
+        Assert.assertNull(QueryModelGenerationState.Snapshot.captureModel(null));
+        Assert.assertNull(QueryModelGenerationState.Snapshot.captureSubQueries(null));
+        Assert.assertNull(QueryModelGenerationState.Snapshot.captureSubQueries(node("plain")));
+
+        QueryModel sub = model();
+        QueryModel inner = model();
+        QueryModel unionBranch = model();
+        ExpressionNode limit = node("1");
+        ExpressionNode innerLimit = node("2");
+        sub.setLimit(limit, null);
+        sub.setLimitAdvice(limit, null);
+        sub.setUnionModel(unionBranch);
+        sub.addLatestBy(node("sym"));
+        sub.setPostJoinWhereClause(node("post"));
+        sub.setBackupWhereClause(node("backup"));
+
+        ExpressionNode innerQuery = node("inner_query");
+        innerQuery.queryModel = inner;
+        ExpressionNode subWhere = node("and");
+        subWhere.lhs = node("v > 10");
+        subWhere.rhs = innerQuery;
+        subWhere.paramCount = 2;
+        sub.setWhereClause(subWhere);
+
+        inner.setWhereClause(node("inner_where"));
+        inner.addLatestBy(node("inner_latest"));
+        inner.setLimit(innerLimit, null);
+        unionBranch.setWhereClause(node("union_where"));
+        unionBranch.addLatestBy(node("union_latest"));
+
+        // Host the sub-query inside an n-ary ExpressionNode.args slot (e.g. BETWEEN).
+        ExpressionNode subQueryNode = node("sub_query");
+        subQueryNode.queryModel = sub;
+        ExpressionNode between = node("between");
+        between.args.add(node("ts"));
+        between.args.add(subQueryNode);
+        between.args.add(node("hi"));
+        between.paramCount = 3;
+
+        QueryModelGenerationState.Snapshot snapshot = QueryModelGenerationState.Snapshot.captureSubQueries(between);
+        Assert.assertNotNull(snapshot);
+
+        // Simulate destructive codegen mutations across sub, inner, and unionBranch.
+        sub.setWhereClause(null);
+        sub.setBackupWhereClause(node("clobbered"));
+        sub.setPostJoinWhereClause(null);
+        sub.getLatestBy().clear();
+        sub.setSkipped(true);
+        limit.implemented = true;
+
+        inner.setWhereClause(null);
+        inner.getLatestBy().clear();
+        innerLimit.implemented = true;
+
+        unionBranch.setWhereClause(null);
+        unionBranch.getLatestBy().clear();
+
+        ObjectPool<ExpressionNode> pool = pool();
+        snapshot.restore(pool);
+
+        Assert.assertEquals("and", sub.getWhereClause().token);
+        Assert.assertEquals("v > 10", sub.getWhereClause().lhs.token);
+        Assert.assertSame(inner, sub.getWhereClause().rhs.queryModel);
+        Assert.assertEquals("backup", sub.getBackupWhereClause().token);
+        Assert.assertEquals("post", sub.getPostJoinWhereClause().token);
+        Assert.assertEquals(1, sub.getLatestBy().size());
+        Assert.assertEquals("sym", sub.getLatestBy().getQuick(0).token);
+        Assert.assertFalse(sub.isSkipped());
+        Assert.assertFalse(limit.implemented);
+        Assert.assertSame(limit, sub.getLimitLo());
+        Assert.assertSame(limit, sub.getLimitAdviceLo());
+
+        Assert.assertEquals("inner_where", inner.getWhereClause().token);
+        Assert.assertEquals(1, inner.getLatestBy().size());
+        Assert.assertEquals("inner_latest", inner.getLatestBy().getQuick(0).token);
+        Assert.assertFalse(innerLimit.implemented);
+
+        Assert.assertEquals("union_where", unionBranch.getWhereClause().token);
+        Assert.assertEquals(1, unionBranch.getLatestBy().size());
+        Assert.assertEquals("union_latest", unionBranch.getLatestBy().getQuick(0).token);
+    }
+
+    @Test
     public void testUnionBranchRestoresNestedUnionsWithoutTouchingFollowingBranch() {
         QueryModel parent = model();
         QueryModel branch = model();
@@ -338,6 +422,72 @@ public class QueryModelGenerationStateTest {
             child.setWhereClause(null);
             Assert.assertTrue(state.enterRegion(child, pool));
             Assert.assertEquals("predicate", child.getWhereClause().token);
+            state.exitRegion(true);
+        }
+        state.exitModel(root);
+        state.clear();
+        Assert.assertEquals(0, state.getRetainedNodeCount());
+    }
+
+    @Test
+    public void testWindowClauseSubQueryRestoresPredicate() throws Exception {
+        QueryModel root = model();
+        QueryModel partitionChild = model();
+        ExpressionNode partitionPredicate = node("partition_predicate");
+        partitionChild.setWhereClause(partitionPredicate);
+        ExpressionNode partitionQuery = node("partition_query");
+        partitionQuery.queryModel = partitionChild;
+        ExpressionNode partitionIn = node("in");
+        partitionIn.lhs = node("k");
+        partitionIn.rhs = partitionQuery;
+        partitionIn.paramCount = 2;
+
+        QueryModel orderChild = model();
+        ExpressionNode orderPredicate = node("order_predicate");
+        orderChild.setWhereClause(orderPredicate);
+        ExpressionNode orderQuery = node("order_query");
+        orderQuery.queryModel = orderChild;
+
+        QueryModel frameChild = model();
+        ExpressionNode framePredicate = node("frame_predicate");
+        frameChild.setWhereClause(framePredicate);
+        ExpressionNode frameQuery = node("frame_query");
+        frameQuery.queryModel = frameChild;
+
+        ExpressionNode sum = node("sum");
+        sum.rhs = node("a");
+        sum.paramCount = 1;
+        WindowExpression window = WindowExpression.FACTORY.newInstance().of("total", sum);
+        window.getPartitionBy().add(partitionIn);
+        window.addOrderBy(orderQuery, 0);
+        window.setRowsLoExpr(frameQuery, 0);
+        sum.windowExpression = window;
+        root.addBottomUpColumn(window);
+
+        QueryModelGenerationState state = new QueryModelGenerationState();
+        ObjectPool<ExpressionNode> pool = pool();
+        state.begin(root, pool);
+        Assert.assertTrue(state.isReady());
+        Assert.assertNotSame(partitionPredicate, partitionChild.getWhereClause());
+        Assert.assertNotSame(orderPredicate, orderChild.getWhereClause());
+        Assert.assertNotSame(framePredicate, frameChild.getWhereClause());
+
+        state.enterModel(root);
+        for (int i = 0; i < 2; i++) {
+            partitionChild.setWhereClause(null);
+            orderChild.setWhereClause(null);
+            frameChild.setWhereClause(null);
+
+            Assert.assertTrue(state.enterRegion(partitionChild, pool));
+            Assert.assertEquals("partition_predicate", partitionChild.getWhereClause().token);
+            state.exitRegion(true);
+
+            Assert.assertTrue(state.enterRegion(orderChild, pool));
+            Assert.assertEquals("order_predicate", orderChild.getWhereClause().token);
+            state.exitRegion(true);
+
+            Assert.assertTrue(state.enterRegion(frameChild, pool));
+            Assert.assertEquals("frame_predicate", frameChild.getWhereClause().token);
             state.exitRegion(true);
         }
         state.exitModel(root);

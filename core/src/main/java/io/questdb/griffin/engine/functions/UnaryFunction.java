@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions;
 
+import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
@@ -31,6 +32,28 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 
 public interface UnaryFunction extends Function {
+
+    /**
+     * Computes default per-node own complexity for a composite function, charging
+     * {@link Function#COMPLEXITY_STRING_OP} for variable-length value producers
+     * ({@link StrFunction}, {@link VarcharFunction}, {@link BinFunction}, {@link ArrayFunction})
+     * so newly added allocating/copying functions are fail-closed for DIRECT scan pruning and
+     * sort-key materialization. Zero-copy passthroughs ({@code CASE}, {@code COALESCE},
+     * {@code NULLIF}, memoizers) override {@link #getOwnComplexity()} accordingly.
+     */
+    static int defaultCompositeOwnComplexity(Function function) {
+        if (function instanceof StrFunction
+                || function instanceof VarcharFunction
+                || function instanceof BinFunction
+                || function instanceof ArrayFunction) {
+            return Function.COMPLEXITY_STRING_OP;
+        }
+        return Function.COMPLEXITY_NONE;
+    }
+
+    default int childrenComplexity() {
+        return getArg().getComplexity();
+    }
 
     @Override
     default void close() {
@@ -51,7 +74,12 @@ public interface UnaryFunction extends Function {
 
     @Override
     default int getComplexity() {
-        return getArg().getComplexity();
+        return Function.addComplexity(getOwnComplexity(), childrenComplexity());
+    }
+
+    @Override
+    default int getOwnComplexity() {
+        return defaultCompositeOwnComplexity(this);
     }
 
     @Override
@@ -98,6 +126,11 @@ public interface UnaryFunction extends Function {
         if (that instanceof UnaryFunction other) {
             getArg().offerStateTo(other.getArg());
         }
+    }
+
+    @Override
+    default void releaseOversizedBuffers(long maxBytes) {
+        getArg().releaseOversizedBuffers(maxBytes);
     }
 
     @Override

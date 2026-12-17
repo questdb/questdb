@@ -83,12 +83,6 @@ public class MultiApproxPercentileLongGroupByFunction extends ArrayFunction impl
     }
 
     @Override
-    public void cursorClosed() {
-        UnaryFunction.super.cursorClosed();
-        percentileFunc.cursorClosed();
-    }
-
-    @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
         final Histogram histogram;
         if (histograms.size() <= histogramIndex) {
@@ -113,6 +107,17 @@ public class MultiApproxPercentileLongGroupByFunction extends ArrayFunction impl
         if (val != Numbers.LONG_NULL) {
             histogram.recordValue(val);
         }
+    }
+
+    @Override
+    public void cursorClosed() {
+        exprFunc.cursorClosed();
+        percentileFunc.cursorClosed();
+    }
+
+    @Override
+    public void cursorClosedShared() {
+        percentileFunc.cursorClosed();
     }
 
     @Override
@@ -176,6 +181,16 @@ public class MultiApproxPercentileLongGroupByFunction extends ArrayFunction impl
     }
 
     @Override
+    public void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        ((MultiApproxPercentileLongGroupByFunction) primary).percentileFunc.offerStateTo(percentileFunc);
+        percentileFunc.init(symbolTableSource, executionContext);
+    }
+
+    @Override
     public void initSharedFrom(GroupByFunction primary) {
         this.valueIndex = primary.getValueIndex();
         this.histograms = ((MultiApproxPercentileLongGroupByFunction) primary).histograms;
@@ -221,5 +236,10 @@ public class MultiApproxPercentileLongGroupByFunction extends ArrayFunction impl
     @Override
     public void toPlan(PlanSink sink) {
         sink.val("approx_percentile(").val(exprFunc).val(',').val(percentileFunc).val(')');
+    }
+
+    @Override
+    public void toTopShared() {
+        percentileFunc.toTop();
     }
 }

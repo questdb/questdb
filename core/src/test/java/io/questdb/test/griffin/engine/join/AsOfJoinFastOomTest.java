@@ -66,6 +66,41 @@ public class AsOfJoinFastOomTest extends AbstractOomSweepTest {
         );
     }
 
+    @Test
+    public void testMixedSymbolAndShortCircuitAsOfJoinCleansUpWhenCursorRunsOutOfMemory() throws Exception {
+        assertMemoryLeak(() -> {
+            execute(
+                    """
+                            CREATE TABLE master AS (
+                                SELECT rnd_symbol('a', 'b', 'c') s1,
+                                    rnd_symbol('a', 'b', 'c')::VARCHAR v1,
+                                    rnd_symbol('x', 'y') k1,
+                                    rnd_int() v,
+                                    timestamp_sequence(0, 60 * 1_000_000L) ts
+                                FROM long_sequence(200)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
+            );
+            execute(
+                    """
+                            CREATE TABLE slave AS (
+                                SELECT rnd_symbol('c', 'b', 'a') a,
+                                    rnd_symbol('y', 'x') k1,
+                                    rnd_int() v,
+                                    timestamp_sequence(0, 30 * 1_000_000L) ts
+                                FROM long_sequence(200)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """
+            );
+            final String query = "SELECT m.s1, m.v, s.v FROM master m ASOF JOIN slave s ON m.s1 = s.a AND m.v1 = s.a AND m.k1 = s.k1";
+            try (RecordCursorFactory factory = select(query)) {
+                TestUtils.assertFactoryInTree(factory, AsOfJoinFastRecordCursorFactory.class, query);
+            }
+            assertQuery(query).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true", "sharedKeyCheck: true");
+            assertCursorOpenOomSweep(query);
+        });
+    }
+
     private void assertNoLeakOnCursorOom(String query, Class<? extends RecordCursorFactory> expectedFactory) throws Exception {
         assertMemoryLeak(() -> {
             execute(
