@@ -516,9 +516,128 @@ public class SpliceJoinTest extends AbstractCairoTest {
                 }
                 perKey.put(") ORDER BY mv, sv");
                 assertSqlCursors(perKey, "SELECT m.mv, s.sv FROM m SPLICE JOIN s ON m.k = s.k ORDER BY mv, sv");
+                for (int key = 0; key < keyCount; key++) {
+                    assertSqlCursors(
+                            "SELECT m.mv, s.sv FROM (SELECT * FROM m WHERE k = " + key + ") m SPLICE JOIN (SELECT * FROM s WHERE k = " + key + ") s",
+                            "SELECT mv, sv FROM (SELECT m.k mk, m.mv, s.k sk, s.sv FROM m SPLICE JOIN s ON m.k = s.k) WHERE mk = " + key + " OR sk = " + key
+                    );
+                }
                 execute("DROP TABLE m");
                 execute("DROP TABLE s");
             }
+        });
+    }
+
+    @Test
+    public void testKeyedSpliceKeepsStoredOrderOfTiedRowsOfKey() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (k SYMBOL, mv INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE s (k SYMBOL, sv INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                    ('A', 1, '2024-01-01T00:00:01'),
+                    ('B', 2, '2024-01-01T00:00:01'),
+                    ('A', 3, '2024-01-01T00:00:01')
+                    """);
+            execute("INSERT INTO s VALUES ('B', 10, '2024-01-01T00:00:01')");
+            assertQuery("SELECT m.mv, s.sv FROM m SPLICE JOIN s ON m.k = s.k")
+                    .noRandomAccess()
+                    .returns("""
+                            mv\tsv
+                            2\t10
+                            1\tnull
+                            3\tnull
+                            """);
+            assertQuery("SELECT mv FROM (SELECT m.k mk, m.mv FROM m SPLICE JOIN s ON m.k = s.k) WHERE mk = 'A' LIMIT 1")
+                    .noRandomAccess()
+                    .returns("""
+                            mv
+                            1
+                            """);
+            assertQuery("""
+                    WITH j AS (SELECT * FROM (SELECT m.ts mts, m.k mk, m.mv FROM m SPLICE JOIN s ON m.k = s.k) TIMESTAMP(mts)),
+                    q AS (SELECT * FROM (SELECT 'A'::SYMBOL k, 99 qv, '2024-01-01T00:00:02'::TIMESTAMP ts FROM long_sequence(1)) TIMESTAMP(ts))
+                    SELECT q.qv, j.mv FROM q ASOF JOIN j ON q.k = j.mk
+                    """)
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            qv\tmv
+                            99\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testKeyedSpliceKeepsStoredOrderOfTiedRowsOfKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (k SYMBOL, mv INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("CREATE TABLE s (k SYMBOL, sv INT, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("""
+                    INSERT INTO m VALUES
+                    ('A', 1, '2024-01-01T00:00:01'),
+                    ('B', 2, '2024-01-01T00:00:01'),
+                    ('A', 3, '2024-01-01T00:00:01'),
+                    (NULL, 4, '2024-01-01T00:00:01'),
+                    ('A', 5, '2024-01-01T00:00:01'),
+                    ('C', 6, '2024-01-01T00:00:01'),
+                    ('B', 7, '2024-01-01T00:00:02'),
+                    ('B', 8, '2024-01-01T00:00:02')
+                    """);
+            execute("""
+                    INSERT INTO s VALUES
+                    ('B', 10, '2024-01-01T00:00:01'),
+                    (NULL, 40, '2024-01-01T00:00:01'),
+                    ('C', 31, '2024-01-01T00:00:02'),
+                    ('B', 11, '2024-01-01T00:00:02'),
+                    ('B', 12, '2024-01-01T00:00:02'),
+                    ('B', 13, '2024-01-01T00:00:02'),
+                    ('D', 50, '2024-01-01T00:00:02')
+                    """);
+            assertQuery("SELECT m.k mk, m.mv, s.k sk, s.sv FROM m SPLICE JOIN s ON m.k = s.k")
+                    .noRandomAccess()
+                    .returns("""
+                            mk\tmv\tsk\tsv
+                            B\t2\tB\t10
+                            \t4\t\t40
+                            A\t1\t\tnull
+                            A\t3\t\tnull
+                            A\t5\t\tnull
+                            C\t6\t\tnull
+                            C\t6\tC\t31
+                            B\t7\tB\t11
+                            B\t8\tB\t12
+                            B\t8\tB\t13
+                            \tnull\tD\t50
+                            """);
+            for (String key : new String[]{"A", "B", "C", "D"}) {
+                assertSqlCursors(
+                        "SELECT m.mv, s.sv FROM (SELECT * FROM m WHERE k = '" + key + "') m SPLICE JOIN (SELECT * FROM s WHERE k = '" + key + "') s",
+                        "SELECT mv, sv FROM (SELECT m.k mk, m.mv, s.k sk, s.sv FROM m SPLICE JOIN s ON m.k = s.k) WHERE mk = '" + key + "' OR sk = '" + key + "'"
+                );
+                assertSqlCursors(
+                        "SELECT s.sv, m.mv FROM (SELECT * FROM s WHERE k = '" + key + "') s SPLICE JOIN (SELECT * FROM m WHERE k = '" + key + "') m",
+                        "SELECT sv, mv FROM (SELECT m.k mk, m.mv, s.k sk, s.sv FROM s SPLICE JOIN m ON m.k = s.k) WHERE mk = '" + key + "' OR sk = '" + key + "'"
+                );
+            }
+            assertQuery("SELECT mv FROM (SELECT m.k mk, m.mv FROM m SPLICE JOIN s ON m.k = s.k) WHERE mk = 'A' LIMIT 1")
+                    .noRandomAccess()
+                    .returns("""
+                            mv
+                            1
+                            """);
+            assertQuery("""
+                    SELECT mk, mv, row_number() OVER (PARTITION BY mk) rn
+                    FROM (SELECT m.k mk, m.mv FROM m SPLICE JOIN s ON m.k = s.k)
+                    WHERE mk = 'A'
+                    """)
+                    .noRandomAccess()
+                    .returns("""
+                            mk\tmv\trn
+                            A\t1\t1
+                            A\t3\t2
+                            A\t5\t3
+                            """);
         });
     }
 

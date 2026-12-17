@@ -193,7 +193,8 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
         private final int slaveTimestampIndex;
         private final long slaveTimestampScale;
         private SqlExecutionCircuitBreaker circuitBreaker;
-        // the next entry of pendingMasters the end of a timestamp group emits, -1 outside that end
+        // the next entry of pendingMasters the flush emits once the slave rows of the open timestamp group run out,
+        // -1 outside that flush
         private long flushIndex;
         private long groupId;
         private long groupTimestamp;
@@ -293,19 +294,21 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
                         }
                         continue;
                     }
-                    if (isMasterInGroup) {
-                        masterLeads();
-                        return true;
-                    }
                     if (isSlaveInGroup) {
                         slaveLeads();
                         return true;
                     }
-                    isGroupOpen = false;
+                    // no slave row of the group is left to take a queued master row, so the queued rows come out
+                    // before the later master rows of the group, which keeps each key's master rows in stored order
                     if (pendingMasters.size() > 0) {
                         flushIndex = 0;
                         continue;
                     }
+                    if (isMasterInGroup) {
+                        masterLeads();
+                        return true;
+                    }
+                    isGroupOpen = false;
                 }
                 if (hasMaster && (!hasSlave || masterTimestamp < slaveTimestamp)) {
                     masterLeads();
@@ -374,7 +377,7 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
             isMasterConsumed = true;
         }
 
-        // emits the next master row of the ended timestamp group that no slave row of its key took
+        // emits the next queued master row of the open timestamp group that no slave row of its key took
         private boolean nextPendingMaster() {
             for (long n = pendingMasters.size(); flushIndex < n; flushIndex += ENTRY_SIZE) {
                 final long rowId = pendingMasters.get(flushIndex);

@@ -623,12 +623,15 @@ public final class BoundExpressionRewriter implements Mutable {
         boolean isConstant = true;
         boolean isFixed = true;
         boolean isNonDeterministic = factory.isNonDeterministic();
+        final boolean isArgumentIgnoring = factory.isArgumentIgnoring();
+        boolean isParallel = factory.supportsParallelism() && !ColumnType.isSymbol(call.getDataType());
         for (int i = 0, n = arguments.size(); i < n; i++) {
             final int argumentFlags = arguments.getQuick(i).getFunctionFlags();
             isNonDeterministic |= (argumentFlags & BoundExpression.NON_DETERMINISTIC) != 0;
             if (hasDiscarded && discardedArguments.get(i)) {
                 continue;
             }
+            isParallel &= isArgumentIgnoring || (argumentFlags & BoundExpression.NO_PARALLELISM) == 0;
             final int originalFlags = call.argumentAt(i).getFunctionFlags();
             flags |= argumentFlags & ~originalFlags & PROPAGATED_FLAGS;
             flags &= argumentFlags | ~BoundExpression.STABLE_WITHIN_EXECUTION;
@@ -650,6 +653,11 @@ public final class BoundExpressionRewriter implements Mutable {
                 // made the call non-deterministic, as a bind variable does, leaves it deterministic
                 flags &= ~BoundExpression.NON_DETERMINISTIC;
             }
+        }
+        if (!call.isAggregate() && !call.isWindow()) {
+            // as binding derives it: a constant in place of a SYMBOL call, which runs on one thread, lets the call run
+            // on several
+            flags = isParallel ? flags & ~BoundExpression.NO_PARALLELISM : flags | BoundExpression.NO_PARALLELISM;
         }
         return flags;
     }

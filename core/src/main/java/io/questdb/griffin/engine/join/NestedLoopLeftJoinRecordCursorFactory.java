@@ -76,6 +76,22 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
      */
     public static final long MEMO_MAX_HEAP_SIZE = 64L * 1_024 * 1_024;
     /**
+     * The lookups after which a cursor checks, once per execution, that the master values repeat often enough for its
+     * memo to pay. Until then, master values that never repeat cost at most this many inserts of a key, while values
+     * that repeat after fewer than seven eighths of it, about 114,000 other values, pass the check: interleaved series
+     * of thousands of devices keep their memo.
+     */
+    public static final int MEMO_CHECK_LOOKUPS = 131_072;
+    /**
+     * The fewest of the first {@link #MEMO_CHECK_LOOKUPS} lookups that hit for a cursor to keep its memo: an eighth.
+     * Beyond the scan the join without a memo does too, a miss costs a lookup and the insert of the key and its row ids,
+     * while a hit saves the scan of the slave, at least {@link #MEMO_MIN_SLAVE_ROWS} rows. Below an eighth of hits,
+     * each hit has to save the cost of seven misses, a scan of hundreds of slave rows, for the memo to pay: the cursor
+     * frees the memo and scans the slave for every row from then on, giving up its gain only over a long slave whose
+     * keys rarely repeat.
+     */
+    public static final int MEMO_CHECK_MIN_HITS = MEMO_CHECK_LOOKUPS / 8;
+    /**
      * The most memory the row ids of a cursor's memo take, unless the budget of the light hash join's chain is smaller.
      * The chain doubles as it grows, so this leaves a sixteenth of {@link #MEMO_MAX_HEAP_SIZE} for the map to double
      * into: without it, the chain's last doubling to the whole budget would never fit beside a map.
@@ -236,12 +252,15 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
      *     <li>when the memo fails to open or its map fails to grow, the cursor frees the memo and scans the slave for
      *     every row from then on.</li>
      * </ul>
+     * Once the memo has looked up {@link #MEMO_CHECK_LOOKUPS} keys, the cursor frees it unless at least
+     * {@link #MEMO_CHECK_MIN_HITS} of them hit, and scans the slave for every row from then on; it checks once per
+     * execution, so master values that repeat only past the first lookups keep no memo.
      */
     private static class MemoizedNestedLoopLeftRecordCursor extends NestedLoopLeftRecordCursor {
         // The cursor counts the slave rows while it scans the slave for the first time, and stores no key.
         private static final int MEMO_COUNTING = 0;
         // The cursor scans the slave for every master row: the slave holds too few rows, the query has a memory limit,
-        // or the memo was freed.
+        // or the memo was freed: it failed, or too few of its first lookups hit.
         private static final int MEMO_OFF = 2;
         // The cursor looks up the key of every master row in the memo, and stores the key of a row it misses.
         private static final int MEMO_ON = 1;
@@ -262,6 +281,9 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
         private boolean isReplaying;
         private boolean isScanning;
         private Record masterRecord;
+        // The lookups that found their key, and all lookups, since the memo opened.
+        private long memoHitCount;
+        private long memoLookupCount;
         // The row ids memoRows holds, and the most it holds before it grows.
         private long memoRowCapacity;
         private long memoRowCount;
@@ -371,8 +393,8 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             }
         }
 
-        // Frees the memo after it failed to open or grow: the map may hold the key it was adding without its value. The
-        // cursor scans the slave for every row from then on.
+        // Frees the memo after it failed to open or grow, when the map may hold the key it was adding without its value,
+        // or after too few of its first lookups hit. The cursor scans the slave for every row from then on.
         private void abandonMemo() {
             memoState = MEMO_OFF;
             freeMemo();
@@ -410,11 +432,13 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
 
         // Looks up the key of the master row, and returns whether the memo holds it.
         private boolean lookUpKey() {
+            memoLookupCount++;
             try {
                 final MapKey key = memo.withKey();
                 key.put(masterRecord, memoKeySink);
                 final MapValue value = key.findValue();
                 if (value != null) {
+                    memoHitCount++;
                     replayIndex = value.getLong(0);
                     replayHi = replayIndex + value.getLong(1);
                     return true;
@@ -434,6 +458,9 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
             if (memoState == MEMO_UNOPENED) {
                 openMemo();
             }
+            if (memoState == MEMO_ON && memoLookupCount == MEMO_CHECK_LOOKUPS && memoHitCount < MEMO_CHECK_MIN_HITS) {
+                abandonMemo();
+            }
             if (memoState == MEMO_ON && lookUpKey()) {
                 isReplaying = true;
                 record.of(masterRecord, slaveRecordB);
@@ -450,6 +477,8 @@ public class NestedLoopLeftJoinRecordCursorFactory extends AbstractJoinRecordCur
                 memo.reopen();
                 memoRows.reopen();
                 memoRowCount = 0;
+                memoHitCount = 0;
+                memoLookupCount = 0;
                 memoRowCapacity = memoRows.getHeapSize() / LongChain.CHAIN_VALUE_SIZE;
                 memoState = MEMO_ON;
             } catch (CairoException e) {

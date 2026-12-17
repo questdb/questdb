@@ -98,8 +98,26 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             boolean isCopiedInBatches,
             boolean isShared
     ) {
+        this(configuration, base, recordSink, isStrict, hasJoinBudget, isCopiedInBatches, isShared, false);
+    }
+
+    /**
+     * Consumes the base on entry, including on failure. A lax copy that streams its first pass copies the rows only
+     * from the first rewind, for a parent that may read its input only once, see {@link LaxRecordCursor}.
+     */
+    public MaterializedRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordCursorFactory base,
+            RecordSink recordSink,
+            boolean isStrict,
+            boolean hasJoinBudget,
+            boolean isCopiedInBatches,
+            boolean isShared,
+            boolean isFirstPassStreamed
+    ) {
         super(base.getMetadata());
         assert !isShared || isStrict && !isCopiedInBatches;
+        assert !isFirstPassStreamed || !isStrict;
         this.base = base;
         this.isStrict = isStrict;
         this.isShared = isShared;
@@ -115,7 +133,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
                     maxBytes,
                     isStrict
             );
-            cursor = isStrict ? new MaterializedRecordCursor(rows, maxBytes, isCopiedInBatches, isShared ? handover : null) : new LaxRecordCursor(rows);
+            cursor = isStrict ? new MaterializedRecordCursor(rows, maxBytes, isCopiedInBatches, isShared ? handover : null) : new LaxRecordCursor(rows, isFirstPassStreamed);
         } catch (Throwable th) {
             Misc.free(rows, th);
             Misc.free(this, th);
@@ -318,7 +336,9 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
      * reads the base's record on the first pass and never the copy, so any thread may free the copy then: while the
      * cursor copies, it is a {@link MemoryTracker.Reclaimer} of the query's tracker, and an allocation that would pass a
      * memory limit frees the copy before it fails. Once the copy is freed or reaches its page budget, the cursor streams
-     * the base, and a rewind runs the base again.
+     * the base, and a rewind runs the base again. A cursor that streams its first pass copies nothing until the first
+     * rewind, after which it copies as it reads: a nested loop that reads its slave once, for a single master row,
+     * then holds no copy and counts the slave as the base does.
      */
     private static class LaxRecordCursor implements DelegatingRecordCursor, MemoryTracker.Reclaimer {
         // The cursor reads the base and copies its rows; a thread that runs out of memory may free the copy.
@@ -332,11 +352,14 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         // Thread.currentThread() once the owner's fiber moves to another carrier. Nothing may yield or read the base
         // while holding it, see MemoryTracker.Reclaimer.
         private final Object copyLock = new Object();
+        private final boolean isFirstPassStreamed;
         private final DelegatingRecord record = new DelegatingRecord();
         private final RecordArray rows;
         private RecordCursor baseCursor;
         private Record baseRecord;
         private boolean isBaseExhausted;
+        // Set while the cursor streams its first pass, which the first rewind ends by starting the copy.
+        private boolean isCopyDeferred;
         // Set under copyLock while the owner copies a row, see reclaim().
         private boolean isOwnerCopying;
         // Whether a thread may free the copy, from startReclaims() to stopReclaims(), which turns it off under copyLock.
@@ -348,8 +371,9 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         // The owner reads it without the lock to choose its path, and again under the lock before it touches the copy.
         private volatile int state;
 
-        private LaxRecordCursor(RecordArray rows) {
+        private LaxRecordCursor(RecordArray rows, boolean isFirstPassStreamed) {
             this.rows = rows;
+            this.isFirstPassStreamed = isFirstPassStreamed;
         }
 
         @Override
@@ -436,8 +460,13 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             baseRecord = baseCursor.getRecord();
             record.of(baseRecord);
             isBaseExhausted = false;
-            state = STATE_COPYING;
-            startReclaims();
+            isCopyDeferred = isFirstPassStreamed;
+            if (isCopyDeferred) {
+                state = STATE_STREAMING;
+            } else {
+                state = STATE_COPYING;
+                startReclaims();
+            }
         }
 
         @Override
@@ -504,6 +533,10 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             if (state == STATE_STREAMING) {
                 baseCursor.toTop();
                 isBaseExhausted = false;
+                if (isCopyDeferred) {
+                    isCopyDeferred = false;
+                    copyAgain();
+                }
             } else {
                 // The copied rows first, then the base from where it stopped, see hasNext().
                 state = STATE_REPLAYING;
@@ -512,7 +545,8 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             }
         }
 
-        // Goes on copying the base after a replay of the rows copied so far.
+        // Goes on copying the base after a replay of the rows copied so far, or starts the copy after a first pass that
+        // streamed the base.
         private void copyAgain() {
             state = STATE_COPYING;
             record.of(baseRecord);

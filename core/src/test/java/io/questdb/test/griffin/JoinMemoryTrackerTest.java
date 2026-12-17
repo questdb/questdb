@@ -1134,7 +1134,7 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
             execute("CREATE TABLE c AS (SELECT 1 k FROM long_sequence(1))");
             final String sql = "SELECT a.id, b.v FROM a, b FULL JOIN c ON c.k = b.k";
             assertUsesMaterializedNestedLoop(sql);
-            // the cache holds the 100_000 LONG values of b once the first row of a is done
+            // the first row of a streams b, and the second copies its 100_000 LONG values into the cache
             final long copyBytes = 100_000 * Long.BYTES;
             final long roomyLimit = 64 * 1024 * 1024L;
             setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, roomyLimit);
@@ -1462,7 +1462,7 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
                     Assert.assertTrue(tracker.getUsed() <= limit);
                 }
                 Assert.assertEquals(5_000_050_000L, sum);
-                if (id == 1) {
+                if (id == 2) {
                     usedBytes = tracker.getUsed();
                 }
             }

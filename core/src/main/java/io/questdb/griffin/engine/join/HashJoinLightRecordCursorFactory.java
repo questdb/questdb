@@ -142,11 +142,12 @@ public class HashJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFa
                     // Both cursors tell their sizes: the join hashes the smaller input. Neither or only the slave
                     // tells: the join hashes the slave. Only the master tells, L rows: the join hashes the slave until
                     // it outgrows MAX_SLAVE_ROWS_PER_MASTER_ROW * L rows, then drops that hash and hashes the master
-                    // instead, see hashMasterInstead(); where the switch does not pay off, it adds no more than the
-                    // hash of the master, an eighth of the slave rows, to the hash of the slave. Without row count
-                    // estimates of filtered inputs this is the best tradeoff available: a master that cannot tell its
-                    // size stays streamed, as a trial on it would delay the first row by a scan nothing bounds, and a
-                    // slave up to 8 times the master stays hashed.
+                    // instead, see hashMasterInstead(). The switch costs the most just past that limit, where it also
+                    // reads the slave rows it hashed again, by row id, and probes with them, up to about twice the
+                    // work of hashing the slave whole; the more the slave holds, the more the smaller hash saves.
+                    // Without row count estimates of filtered inputs this is the best tradeoff available: a master
+                    // that cannot tell its size stays streamed, as a trial on it would delay the first row by a scan
+                    // nothing bounds, and a slave up to 8 times the master stays hashed.
                     if (masterRows > -1 && slaveRows < 0) {
                         buildRowLimit = masterRows > Long.MAX_VALUE / MAX_SLAVE_ROWS_PER_MASTER_ROW
                                 ? Long.MAX_VALUE : masterRows * MAX_SLAVE_ROWS_PER_MASTER_ROW;

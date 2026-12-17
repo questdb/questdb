@@ -9,6 +9,8 @@ import org.jetbrains.annotations.Nullable;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Modifier;
 import java.net.URI;
 import java.net.URL;
 import java.nio.file.FileSystems;
@@ -21,7 +23,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.jar.JarFile;
-import java.lang.reflect.Modifier;
 import java.util.zip.ZipFile;
 
 // This class loads Function Factories using reflection
@@ -183,8 +184,12 @@ public class FunctionFactoryScanner {
 
         if (FunctionFactory.class.isAssignableFrom(clazz) && !Modifier.isAbstract(clazz.getModifiers())) {
             try {
-                // Instantiate the class and add to the list
-                return (FunctionFactory) clazz.getDeclaredConstructor().newInstance();
+                final Constructor<?> constructor = clazz.getDeclaredConstructor();
+                if (!Modifier.isPublic(constructor.getModifiers())) {
+                    // the engine builds the factory itself, as it does GuardedFilterFunctionFactory, and SQL cannot call it
+                    return null;
+                }
+                return (FunctionFactory) constructor.newInstance();
             } catch (NoSuchMethodException e) {
                 // It's ok, not a function factory but a wrapper
             } catch (Exception e) {

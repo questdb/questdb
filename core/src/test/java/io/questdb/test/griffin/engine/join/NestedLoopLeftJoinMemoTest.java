@@ -437,7 +437,8 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
 
     @Test
     public void testMemoKeptOverLongRepeatPeriod() throws Exception {
-        // each key of a repeats only after the 70,000 other keys: the memo keeps every key and scans c once per key
+        // each key of a repeats only after the 70,000 other keys: 61,072 of the first 131,072 lookups hit, so the memo
+        // stays and scans c once per key
         assertMemoryLeak(() -> {
             final int keys = 70_000;
             final int slaveRows = NestedLoopLeftJoinRecordCursorFactory.MEMO_MIN_SLAVE_ROWS;
@@ -457,6 +458,68 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
                 xSum += 2 * x * Math.max(1, matches);
             }
             assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns("count\tsum\tsum1\n" + pairs + "\t" + vSum + "\t" + xSum + "\n");
+        });
+    }
+
+    @Test
+    public void testMemoHitCheck() throws Exception {
+        // Rows 1 to 131,072 - h of m hold distinct keys, the h rows after them repeat the first h keys, and the last 512
+        // rows repeat the first 512 keys. Each distinct key scans the 16 rows of s once. The cursor checks the hits of
+        // its first 131,072 lookups and keeps the memo from 16,384 hits on: the last 512 rows then scan nothing, while
+        // below 16,384 hits the cursor frees the memo and each of them scans s.
+        assertMemoryLeak(() -> {
+            final int slaveRows = NestedLoopLeftJoinRecordCursorFactory.MEMO_MIN_SLAVE_ROWS;
+            execute("CREATE TABLE s AS (SELECT x::INT v FROM long_sequence(" + slaveRows + "))");
+            final long[][] cases = {
+                    {0, (131_072 + 512) * 16},
+                    {16_383, (131_072 - 16_383 + 512) * 16},
+                    {16_384, (131_072 - 16_384) * 16},
+            };
+            for (long[] c : cases) {
+                final int h = (int) c[0];
+                execute("DROP TABLE IF EXISTS m");
+                execute("CREATE TABLE m AS (SELECT (CASE WHEN x <= " + (131_072 - h) + " THEN x WHEN x <= 131_072 THEN x - " + (131_072 - h)
+                        + " ELSE x - 131_072 END)::INT x FROM long_sequence(131_584))");
+                long rows = 0;
+                for (int i = 1; i <= 131_584; i++) {
+                    final int k = i <= 131_072 - h ? i : i <= 131_072 ? i - (131_072 - h) : i - 131_072;
+                    rows += Math.max(1, slaveRows - k);
+                }
+                assertEvaluations(
+                        "SELECT m.x, s.v FROM m CROSS JOIN UNNEST(ARRAY[1.0]) r(i) LEFT JOIN s ON test_latched_counter() AND m.x < s.v",
+                        rows,
+                        c[1]
+                );
+                assertMemoized(
+                        "SELECT m.x, r.i, s.v FROM m CROSS JOIN UNNEST(ARRAY[1.0]) r(i) LEFT JOIN s ON m.x < s.v",
+                        "SELECT m.x, r.i, s.v FROM m CROSS JOIN UNNEST(ARRAY[1.0]) r(i) LEFT JOIN s ON m.x < s.v AND r.i + s.v IS NOT NULL",
+                        "[m.x]"
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testMemoKeptOverRepeatingKeys() throws Exception {
+        // the 4,096 rows of m cycle through 64 keys: 63 in 64 lookups hit, so the memo stays and each key scans s once
+        assertMemoryLeak(() -> {
+            final int slaveRows = NestedLoopLeftJoinRecordCursorFactory.MEMO_MIN_SLAVE_ROWS;
+            execute("CREATE TABLE s AS (SELECT x::INT v FROM long_sequence(" + slaveRows + "))");
+            execute("CREATE TABLE m AS (SELECT (1 + (x - 1) % 64)::INT x FROM long_sequence(4_096))");
+            long rows = 0;
+            for (int k = 1; k <= 64; k++) {
+                rows += 64L * Math.max(1, slaveRows - k);
+            }
+            assertEvaluations(
+                    "SELECT m.x, s.v FROM m CROSS JOIN UNNEST(ARRAY[1.0]) r(i) LEFT JOIN s ON test_latched_counter() AND m.x < s.v",
+                    rows,
+                    64 * 16
+            );
+            assertMemoized(
+                    "SELECT m.x, r.i, s.v FROM m CROSS JOIN UNNEST(ARRAY[1.0]) r(i) LEFT JOIN s ON m.x < s.v",
+                    "SELECT m.x, r.i, s.v FROM m CROSS JOIN UNNEST(ARRAY[1.0]) r(i) LEFT JOIN s ON m.x < s.v AND r.i + s.v IS NOT NULL",
+                    "[m.x]"
+            );
         });
     }
 

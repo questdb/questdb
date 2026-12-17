@@ -1161,6 +1161,53 @@ public class RightJoinConditionalScanFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSymbolCastOverNullExtendedRowBesideBind() throws Exception {
+        // over a NULL-extended row the SYMBOL cast is a NULL constant, so the comparison with the bind variable no
+        // longer reads a SYMBOL call and may run on several threads, as the function built for it does
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t0 (sym SYMBOL, k INT, vk VARCHAR, c1 BYTE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t1 (sym SYMBOL, k INT, vk VARCHAR, c4 DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t0 VALUES
+                    ('A', 1, 'x', 81::BYTE, '2024-01-01T00:00:00.000000Z'),
+                    ('B', 2, 'y', 3::BYTE, '2024-01-01T01:00:00.000000Z'),
+                    ('C', 3, null, 0::BYTE, '2024-01-02T00:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO t1 VALUES
+                    ('A', 1, 'x', 1.5, '2024-01-01T00:30:00.000000Z'),
+                    ('Z', 4, 'q', null, '2024-01-01T02:00:00.000000Z'),
+                    (null, 5, 'y', 2.0, '2024-01-02T00:30:00.000000Z'),
+                    ('1.5', 2, 'x', 1.5, '2024-01-02T03:00:00.000000Z')
+                    """);
+            // b.k 1 and 2 join a.c1 81 and 3; b.k 4 and 5 join no row, so their a.c1 is NULL, which differs from any text
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "Q");
+            assertQuery("SELECT b.k FROM t0 a RIGHT JOIN t1 b ON a.k = b.k WHERE $1 != cast(a.c1 AS SYMBOL) ORDER BY b.k")
+                    .noLeakCheck()
+                    .returns("k\n1\n2\n4\n5\n");
+            assertQuery("SELECT a.k FROM t1 b LEFT JOIN t0 a ON a.k = b.k WHERE cast(a.c1 AS SYMBOL) != $1 ORDER BY b.k")
+                    .noLeakCheck()
+                    .returns("k\n1\n2\nnull\nnull\n");
+            bindVariableService.setStr(0, "81");
+            assertQuery("SELECT b.k FROM t0 a RIGHT JOIN t1 b ON a.k = b.k WHERE $1 != cast(a.c1 AS SYMBOL) ORDER BY b.k")
+                    .noLeakCheck()
+                    .returns("k\n2\n4\n5\n");
+            // a.k 1 joins b.c4 1.5 twice, as '1.5', below 'A' and equal to '1.5'; a.k 2 joins b.sym NULL; a.k 3 joins no
+            // row, so both texts are NULL; a comparison with a NULL text is false
+            bindVariableService.clear();
+            bindVariableService.setBoolean(0, true);
+            assertQuery("SELECT a.k FROM t0 a LEFT JOIN t1 b ON a.vk = b.vk WHERE (b.c4::SYMBOL > b.sym) = $1 ORDER BY a.k")
+                    .noLeakCheck()
+                    .returns("k\n");
+            bindVariableService.setBoolean(0, false);
+            assertQuery("SELECT a.k FROM t0 a LEFT JOIN t1 b ON a.vk = b.vk WHERE (b.c4::SYMBOL > b.sym) = $1 ORDER BY a.k")
+                    .noLeakCheck()
+                    .returns("k\n1\n1\n2\n3\n");
+        });
+    }
+
+    @Test
     public void testTextCastOverNullExtendedRowIsNull() throws Exception {
         // the text cast of the NULL a NULL-extended row reads is NULL, so IS NULL keeps that row and so does <= a.vk,
         // which compares two NULLs; the joined row holds values whose text sorts below 'zzz'

@@ -682,10 +682,13 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
     @Test
     public void testLentColumnsOfAlteredViewStackLookUpEachColumnOncePerWalk() throws Exception {
         // The walk of a read through a stack of views, of which only the innermost lends the last column it reads,
-        // looks up whether the columns it collected lend a column once per column and once per view.
+        // or every column but the first, takes as many steps as the views and the columns, not their product.
         assertMemoryLeak(() -> {
-            assertLentColumnLookups(4, 8);
-            assertLentColumnLookups(16, 64);
+            assertLentColumnLookups(4, 8, false);
+            assertLentColumnLookups(16, 64, false);
+            assertLentColumnLookups(20, 500, false);
+            assertLentColumnLookups(5, 8, true);
+            assertLentColumnLookups(20, 500, true);
         });
     }
 
@@ -718,26 +721,28 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
 
             // Some walks follow one that found as many names lent as they read, which a walk that does not start
             // over at its first name takes as lent at the outermost view.
-            Assert.assertEquals("[c0]", lentColumnsOf("v0", false));
+            // A view whose entry lists no more columns than the names left copies them into the sink; one that lists
+            // more adds only the names it lends.
+            Assert.assertEquals("[]", lentColumnsOf("v0", false));
             Assert.assertEquals("[c0]", lentColumnsOf("v0", false, "c0"));
             Assert.assertEquals("[c0, c2]", lentColumnsOf("v0", false, "c2", "c0"));
             Assert.assertEquals("[c0, c2]", lentColumnsOf("v0", false, "c0", "c2", "c0", "C2"));
-            Assert.assertEquals("[c0, c1, c2, c3]", lentColumnsOf("v0", false, "c3", "c0"));
-            Assert.assertEquals("[c0, c1, c2, c3]", lentColumnsOf("v0", false, "c0", "c3", "c2"));
+            Assert.assertEquals("[c0, c2, c3]", lentColumnsOf("v0", false, "c3", "c0"));
+            Assert.assertEquals("[c0, c2, c3]", lentColumnsOf("v0", false, "c0", "c3", "c2"));
             Assert.assertEquals("[c0, c1, c2, c3]", lentColumnsOf("v0", false, "c1", "c3", "c1"));
-            Assert.assertEquals("[c0, c1, c2, c3]", lentColumnsOf("v0", false, "c0", "c4", "c1"));
-            Assert.assertEquals("[c0, c1, c2, c3]", lentColumnsOf("v0", false, "c4"));
-            Assert.assertEquals("[c0, c2]", lentColumnsOf("v1", false, "c2"));
-            Assert.assertEquals("[c0, c1, c2, c3]", lentColumnsOf("v1", false, "c2", "c1"));
+            Assert.assertEquals("[c0, c1, c2]", lentColumnsOf("v0", false, "c0", "c4", "c1"));
+            Assert.assertEquals("[c0]", lentColumnsOf("v0", false, "c4"));
+            Assert.assertEquals("[c2]", lentColumnsOf("v1", false, "c2"));
+            Assert.assertEquals("[c0, c1, c2]", lentColumnsOf("v1", false, "c2", "c1"));
             Assert.assertEquals("[*, c0]", lentColumnsOf("w0", false, "c0", "c4"));
-            Assert.assertEquals("[c0, c1, c2, c3]", lentColumnsOf("v0", false, "c3"));
+            Assert.assertEquals("[c0, c3]", lentColumnsOf("v0", false, "c3"));
             Assert.assertEquals("[*, c0]", lentColumnsOf("w0", false, "c4", "c0"));
             Assert.assertEquals("[c0]", lentColumnsOf("w0", false, "c0", "c0"));
             Assert.assertEquals("[*]", lentColumnsOf("w1", false, "c4"));
             // a sink that lends every column before the walk ends it where it lends each of the names
-            Assert.assertEquals("[*, c0]", lentColumnsOf("v0", true, "c3"));
-            Assert.assertEquals("[*, c0]", lentColumnsOf("v0", true));
-            Assert.assertEquals("[*, c0, c2]", lentColumnsOf("v1", true, "c1", "c3"));
+            Assert.assertEquals("[*]", lentColumnsOf("v0", true, "c3"));
+            Assert.assertEquals("[*]", lentColumnsOf("v0", true));
+            Assert.assertEquals("[*]", lentColumnsOf("v1", true, "c1", "c3"));
 
             try (SqlExecutionContext context = denyBaseTableSelectContext()) {
                 assertQuery("SELECT * FROM v0")
@@ -4605,14 +4610,14 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
         }
     }
 
-    // Creates the table t_<depth> with the columns c0 to c<columnCount - 1>, and the views v_<depth>_0 to
-    // v_<depth>_<depth - 1>, each of which reads every column of the next one, and the innermost every column of the
-    // table but the last. Then alters the innermost view to read the last column too, and asserts that the walk of a
-    // read of every column of the table through the outermost view lends them all, and looks up depth + columnCount
-    // times whether the columns it collected lend a column.
-    private static void assertLentColumnLookups(int depth, int columnCount) throws Exception {
-        final String tableName = "t_" + depth;
-        final String viewPrefix = "v_" + depth + '_';
+    // Creates the table t_<depth>_<columnCount> with the columns c0 to c<columnCount - 1>, and the views v_..._0 to
+    // v_..._<depth - 1>, each of which reads every column of the next one, and the innermost every column of the table
+    // but the last, or only c0 when isFirstColumnOnly holds. Then alters the innermost view to read every column, and
+    // asserts that the walk of a read of every column of the table through the outermost view lends them all in as
+    // many steps as the views and the columns, see ViewGraph.getLentLookupCountForTesting().
+    private static void assertLentColumnLookups(int depth, int columnCount, boolean isFirstColumnOnly) throws Exception {
+        final String tableName = "t_" + depth + '_' + columnCount + (isFirstColumnOnly ? "_f" : "");
+        final String viewPrefix = "v_" + depth + '_' + columnCount + (isFirstColumnOnly ? "_f_" : "_");
         final StringSink sql = new StringSink();
         sql.put("CREATE TABLE ").put(tableName).put(" (");
         final StringSink columns = new StringSink();
@@ -4627,7 +4632,7 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
         sql.put(')');
         execute(sql);
         final String innermost = viewPrefix + (depth - 1);
-        execute("CREATE VIEW " + innermost + " AS (SELECT " + columns + "c0 AS z FROM " + tableName + ')');
+        execute("CREATE VIEW " + innermost + " AS (SELECT " + (isFirstColumnOnly ? "" : columns) + "c0 AS z FROM " + tableName + ')');
         drainWalAndViewQueues();
         for (int i = depth - 2; i >= 0; i--) {
             execute("CREATE VIEW " + viewPrefix + i + " AS (SELECT * FROM " + viewPrefix + (i + 1) + ')');
@@ -4637,13 +4642,22 @@ public class ViewColumnDependencyTest extends AbstractViewTest {
         execute("ALTER VIEW " + innermost + " AS (SELECT " + columns + lastColumn + " AS z FROM " + tableName + ')');
         drainWalAndViewQueues();
         final ViewDefinition outermost = getViewDefinition(viewPrefix + 0);
-        Assert.assertEquals(columnCount - 1, outermost.getDependencies().get(tableName).size());
+        final int outerColumnCount = isFirstColumnOnly ? 1 : columnCount - 1;
+        Assert.assertEquals(outerColumnCount, outermost.getDependencies().get(tableName).size());
         Assert.assertEquals(columnCount, getViewDefinition(innermost).getDependencies().get(tableName).size());
 
         final LowerCaseCharSequenceHashSet sink = new LowerCaseCharSequenceHashSet();
         final long lookupCount = ViewGraph.getLentLookupCountForTesting();
         engine.getViewGraph().collectLentColumns(engine, outermost, tableName, false, columnNames, sink);
-        Assert.assertEquals(depth + columnCount, ViewGraph.getLentLookupCountForTesting() - lookupCount);
+        // The wildcard lookup, then each view lists fewer columns than the names left or more:
+        // - a view of the stack, c0 only: copy c0, look up c0 in the sink once and the first unlent name once per view,
+        //   then the innermost looks up the other names in its entry;
+        // - the outermost view, every column but the last: copy them, look up each name in the sink, then each other
+        //   view looks up the last name in its entry.
+        final long expectedSteps = isFirstColumnOnly
+                ? 1 + (depth - 1) + (1 + depth - 1) + (columnCount - 1)
+                : 1 + (columnCount - 1) + columnCount + (depth - 1);
+        Assert.assertEquals(expectedSteps, ViewGraph.getLentLookupCountForTesting() - lookupCount);
         Assert.assertEquals(columnCount, sink.size());
         for (int i = 0; i < columnCount; i++) {
             Assert.assertTrue(sink.contains(columnNames.getQuick(i)));

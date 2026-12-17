@@ -38,6 +38,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -68,7 +69,8 @@ public class ViewGraph implements Mutable {
 
     /**
      * Returns the number of times the walks of {@link #collectLentColumns} on the calling thread or fiber have looked
-     * up whether the columns they collected lend a column. Tests check with it the cost of the walks.
+     * up whether a view lends a column of the names, or copied a column a view lends into the sink. Tests check with
+     * it the cost of the walks.
      */
     @TestOnly
     public static long getLentLookupCountForTesting() {
@@ -147,8 +149,8 @@ public class ViewGraph implements Mutable {
         final ReadWalk walk = startWalk();
         if (columnNames != null) {
             walk.lentLookupCount++;
-            if (sink.contains("*")) {
-                walk.firstUnlent = columnNames.size();
+            if (!sink.contains("*")) {
+                walk.unlentNames.addAll(columnNames);
             }
         }
         walkReads(engine, view, tableName, columnNames, sink, walk);
@@ -297,15 +299,12 @@ public class ViewGraph implements Mutable {
      * the first one the sink does not lend once per call. A walk into a sink that holds {@code *} already starts with
      * every name lent, see {@link #collectLentColumns}.
      */
-    private static boolean isEveryLent(
-            LowerCaseCharSequenceHashSet sink,
-            ReadOnlyObjList<CharSequence> columnNames,
-            ReadWalk walk
-    ) {
-        final int n = columnNames.size();
+    private static boolean isEveryLent(LowerCaseCharSequenceHashSet sink, ReadWalk walk) {
+        final ObjList<CharSequence> unlentNames = walk.unlentNames;
+        final int n = unlentNames.size();
         while (walk.firstUnlent < n) {
             walk.lentLookupCount++;
-            if (!sink.contains(columnNames.getQuick(walk.firstUnlent))) {
+            if (!sink.contains(unlentNames.getQuick(walk.firstUnlent))) {
                 return false;
             }
             walk.firstUnlent++;
@@ -313,9 +312,52 @@ public class ViewGraph implements Mutable {
         return true;
     }
 
+    /**
+     * Adds to the sink the columns of the names the dependency entry lends, as {@link #addReadColumns} with
+     * isOtherReadLent true would, and returns whether the sink then lends each of the names. A view of a stack that
+     * a later ALTER VIEW left behind can list many columns while few names remain unlent, and a view can list few
+     * while many remain: the method looks up the names from {@link ReadWalk#firstUnlent} on in the entry when they
+     * are fewer than its columns, and keeps those it does not lend, and copies the entry into the sink otherwise. Each
+     * view then costs the smaller of its columns and the names left, so a stack whose outer views lend all but a few
+     * of the names, or only a few of them, costs as many steps as the views and the names, not their product.
+     */
+    private static boolean lendNames(LowerCaseCharSequenceHashSet columns, LowerCaseCharSequenceHashSet sink, ReadWalk walk) {
+        final ObjList<CharSequence> unlentNames = walk.unlentNames;
+        final int firstUnlent = walk.firstUnlent;
+        final int n = unlentNames.size();
+        if (columns.size() <= n - firstUnlent) {
+            walk.lentLookupCount += columns.size();
+            return addReadColumns(columns, true, sink) || isEveryLent(sink, walk);
+        }
+        if (columns.contains("*") || columns.contains(ViewDefinition.OTHER_READ_WILDCARD)) {
+            sink.add("*");
+            return true;
+        }
+        final StringSink otherReadName = walk.otherReadName;
+        int keptCount = firstUnlent;
+        for (int i = firstUnlent; i < n; i++) {
+            final CharSequence name = unlentNames.getQuick(i);
+            walk.lentLookupCount++;
+            boolean isLent = columns.contains(name);
+            if (!isLent) {
+                otherReadName.clear();
+                otherReadName.put(ViewDefinition.OTHER_READ_COLUMN_PREFIX).put(name);
+                isLent = columns.contains(otherReadName);
+            }
+            if (isLent) {
+                sink.add(name);
+            } else if (!sink.contains(name)) {
+                unlentNames.setQuick(keptCount++, name);
+            }
+        }
+        unlentNames.setPos(keptCount);
+        return keptCount == firstUnlent;
+    }
+
     private static ReadWalk startWalk() {
         final ReadWalk walk = tlReadWalk.get();
         walk.visitedViews.clear();
+        walk.unlentNames.clear();
         walk.firstUnlent = 0;
         return walk;
     }
@@ -358,10 +400,10 @@ public class ViewGraph implements Mutable {
         final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies = view.getDependencies();
         final LowerCaseCharSequenceHashSet columns = dependencies.get(tableName);
         if (columns != null) {
-            if (sink == null || addReadColumns(columns, true, sink)) {
+            if (sink == null) {
                 return true;
             }
-            if (columnNames != null && isEveryLent(sink, columnNames, walk)) {
+            if (columnNames != null ? lendNames(columns, sink, walk) : addReadColumns(columns, true, sink)) {
                 return true;
             }
         }
@@ -377,6 +419,9 @@ public class ViewGraph implements Mutable {
     }
 
     private static final class ReadWalk {
+        final StringSink otherReadName = new StringSink();
+        // the names the walk has not found lent at or after firstUnlent, in the order of the read
+        final ObjList<CharSequence> unlentNames = new ObjList<>();
         final LowerCaseCharSequenceHashSet visitedViews = new LowerCaseCharSequenceHashSet();
         long dependencyLookupCount;
         int firstUnlent;
