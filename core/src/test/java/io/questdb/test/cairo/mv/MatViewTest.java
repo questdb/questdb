@@ -7384,7 +7384,7 @@ public class MatViewTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             assertQuery("select view_status, invalidation_reason from materialized_views() where view_name = 'by_last'")
                     .noLeakCheck().noRandomAccess()
-                    .returns("view_status\tinvalidation_reason\ninvalid\t[-1]: timestamp type mismatch between materialized view and query [view=TIMESTAMP, query=NULL]\n");
+                    .returns("view_status\tinvalidation_reason\ninvalid\t[-1]: timestamp type mismatch between materialized view and query [view=" + timestampType.getTypeName() + ", query=NULL]\n");
         });
     }
 
