@@ -18977,512 +18977,299 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     || executionContext.isOverriddenIntrinsics(reader.getTableToken())
                     || pushedIntervalModel != null
                     || hasOuterLatestByLowerBound) {
-            if (whereClause != null) {
-                collectScanFilterCopyIds(whereClause, preExtractScanFilterCopyIds);
-            }
-            final int preExtractEnd = preExtractScanFilterCopyIds.size();
-            final IntrinsicModel intrinsicModel;
-            if (whereClause != null) {
-                CharSequence preferredKeyColumn = null;
-                if (latestByColumnCount == 1) {
-                    final int latestByIndex = listColumnFilterA.getColumnIndexFactored(0);
-                    if (isSymbol(queryMeta.getColumnType(latestByIndex))) {
-                        preferredKeyColumn = latestBy.getQuick(0).token;
-                    }
+                if (whereClause != null) {
+                    collectScanFilterCopyIds(whereClause, preExtractScanFilterCopyIds);
                 }
-
-                // A LATEST ON query consumes an index key column only when that key is
-                // the single, symbol-typed latest-by column itself (preferredKeyColumn).
-                // With no such column - a non-symbol or multi-column latest by - no
-                // latest-by factory reads the key intrinsic, so suppress key extraction.
-                // Otherwise the parser pulls an unrelated indexed-symbol predicate (e.g.
-                // 'sym IS NOT NULL') out of the residual filter into the key intrinsic and
-                // the LatestByAllFiltered/LatestByAllSymbolsFiltered path, which ignores
-                // the key column, silently drops the predicate.
-                final boolean isKeyColumnSuppressed = (latestByColumnCount > 0 && preferredKeyColumn == null)
-                        || model == horizonJoinSlaveModel;
-
-                intrinsicModel = getWhereClauseParser().extract(
-                        model,
-                        whereClause,
-                        metadata,
-                        preferredKeyColumn,
-                        metadata.getTimestampIndex(),
-                        functionParser,
-                        queryMeta,
-                        executionContext,
-                        isKeyColumnSuppressed,
-                        reader,
-                        SqlHints.hasNoIndexHint(model),
-                        expressionNodePool
-                );
-            } else {
-                intrinsicModel = getWhereClauseParser().getEmpty(
-                        reader.getMetadata().getTimestampType(),
-                        reader.getPartitionedBy(),
-                        executionContext.getCairoEngine().getConfiguration()
-                );
-            }
-
-            if (outerLatestByLowerBoundEmpty) {
-                intrinsicModel.intersectEmpty();
-            } else if (outerLatestByLowerBoundStaticLo > Numbers.LONG_NULL) {
-                intrinsicModel.intersectIntervals(outerLatestByLowerBoundStaticLo, Long.MAX_VALUE);
-            }
-
-            // When we run materialized view refresh we want to restrict queries to the base table
-            // to the timestamp range that is updated by the previous transactions.
-            executionContext.overrideWhereIntrinsics(reader.getTableToken(), intrinsicModel, reader.getMetadata().getTimestampType());
-
-            // TODO: In theory, we can apply similar optimizations for ASOF, SPLICE and LT joins
-            if (model.getJoinType() == IQueryModel.JOIN_WINDOW && pushedIntervalModel instanceof RuntimeIntervalModel pushedRuntimeIntervalModel) {
-                WindowJoinContext windowJoinContext = model.getWindowJoinContext();
-                // Two preconditions. Dynamic per-row bounds have no compile-time maximum, so they
-                // cannot safely narrow the slave scan derived from the master's static intervals.
-                // And RuntimeIntervalModelBuilder.merge() drops the whole merge when the master
-                // model's timestamp type differs from this builder's, so converting under a
-                // mismatch would compute bounds nobody consumes - and, because the per-type
-                // ceilings differ, could only reject a frame the join site accepts. Apply
-                // merge()'s own type precondition here and skip the block outright.
-                final int slaveTimestampType = reader.getMetadata().getTimestampType();
-                if (!windowJoinContext.isDynamicLo() && !windowJoinContext.isDynamicHi()
-                        && pushedRuntimeIntervalModel.getTimestampDriver().getTimestampType()
-                        == slaveTimestampType) {
-                    // These bounds narrow the slave scan interval, so an unchecked conversion drops
-                    // rows before evaluation rather than merely widening a frame. Guard them the
-                    // same way, against the timestamp the interval is expressed in.
-                    long hi = windowJoinContext.getHi();
-                    if (windowJoinContext.getHiExprTimeUnit() != 0) {
-                        hi = WindowContextImpl.toTimestampUnits(
-                                slaveTimestampType, hi, windowJoinContext.getHiExprTimeUnit(), windowJoinContext.getHiExprPos(), "end");
-                    }
-                    long lo;
-                    if (windowJoinContext.isIncludePrevailing()) {
-                        lo = Numbers.LONG_NULL;
-                    } else {
-                        lo = windowJoinContext.getLo();
-                        if (windowJoinContext.getLoExprTimeUnit() != 0) {
-                            lo = WindowContextImpl.toTimestampUnits(
-                                    slaveTimestampType, lo, windowJoinContext.getLoExprTimeUnit(), windowJoinContext.getLoExprPos(), "start");
+                final int preExtractEnd = preExtractScanFilterCopyIds.size();
+                final IntrinsicModel intrinsicModel;
+                if (whereClause != null) {
+                    CharSequence preferredKeyColumn = null;
+                    if (latestByColumnCount == 1) {
+                        final int latestByIndex = listColumnFilterA.getColumnIndexFactored(0);
+                        if (isSymbol(queryMeta.getColumnType(latestByIndex))) {
+                            preferredKeyColumn = latestBy.getQuick(0).token;
                         }
                     }
-                    intrinsicModel.mergeIntervalModel(pushedRuntimeIntervalModel, lo, hi);
+
+                    // A LATEST ON query consumes an index key column only when that key is
+                    // the single, symbol-typed latest-by column itself (preferredKeyColumn).
+                    // With no such column - a non-symbol or multi-column latest by - no
+                    // latest-by factory reads the key intrinsic, so suppress key extraction.
+                    // Otherwise the parser pulls an unrelated indexed-symbol predicate (e.g.
+                    // 'sym IS NOT NULL') out of the residual filter into the key intrinsic and
+                    // the LatestByAllFiltered/LatestByAllSymbolsFiltered path, which ignores
+                    // the key column, silently drops the predicate.
+                    final boolean isKeyColumnSuppressed = (latestByColumnCount > 0 && preferredKeyColumn == null)
+                            || model == horizonJoinSlaveModel;
+
+                    intrinsicModel = getWhereClauseParser().extract(
+                            model,
+                            whereClause,
+                            metadata,
+                            preferredKeyColumn,
+                            metadata.getTimestampIndex(),
+                            functionParser,
+                            queryMeta,
+                            executionContext,
+                            isKeyColumnSuppressed,
+                            reader,
+                            SqlHints.hasNoIndexHint(model),
+                            expressionNodePool
+                    );
+                } else {
+                    intrinsicModel = getWhereClauseParser().getEmpty(
+                            reader.getMetadata().getTimestampType(),
+                            reader.getPartitionedBy(),
+                            executionContext.getCairoEngine().getConfiguration()
+                    );
                 }
-            }
 
-            // intrinsic parser can collapse where clause when removing parts it can replace
-            // need to make sure that filter is updated on the model in case it is processed up the call stack
-            //
-            // At this juncture filter can use used up by one of the implementations below.
-            // We will clear it preemptively. If nothing picks filter up we will set model "where"
-            // to the downsized filter
-            model.setWhereClause(null);
+                if (outerLatestByLowerBoundEmpty) {
+                    intrinsicModel.intersectEmpty();
+                } else if (outerLatestByLowerBoundStaticLo > Numbers.LONG_NULL) {
+                    intrinsicModel.intersectIntervals(outerLatestByLowerBoundStaticLo, Long.MAX_VALUE);
+                }
 
-            if (model == horizonJoinSlaveModel && intrinsicModel.intrinsicValue == IntrinsicModel.FALSE) {
-                intrinsicModel.clearIntervalFilters();
-                intrinsicModel.intrinsicValue = IntrinsicModel.UNDEFINED;
-                intrinsicModel.filter = expressionNodePool.next().of(CONSTANT, "false", 0, whereClause.position);
-            }
+                // When we run materialized view refresh we want to restrict queries to the base table
+                // to the timestamp range that is updated by the previous transactions.
+                executionContext.overrideWhereIntrinsics(reader.getTableToken(), intrinsicModel, reader.getMetadata().getTimestampType());
 
-            if (intrinsicModel.intrinsicValue == IntrinsicModel.FALSE) {
-                lastTableQueryUsedAccessPath = true;
-                // the WHERE clause is unsatisfiable, so the result is empty; clear the latest-by nodes
-                // so the later generateLatestBy() becomes a no-op
-                model.getLatestBy().clear();
-                // this early return skips buildIntervalModel(), which is what would otherwise transfer
-                // ownership of any interval-bound functions (e.g. a runtime timestamp bound) out of the
-                // builder; free them here so they are not orphaned
-                intrinsicModel.clearIntervalFilters();
-                outerLatestByLowerBoundDynamic = Misc.free(outerLatestByLowerBoundDynamic);
-                markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, null);
-                return new EmptyTableRecordCursorFactory(queryMeta);
-            }
+                // TODO: In theory, we can apply similar optimizations for ASOF, SPLICE and LT joins
+                if (model.getJoinType() == IQueryModel.JOIN_WINDOW && pushedIntervalModel instanceof RuntimeIntervalModel pushedRuntimeIntervalModel) {
+                    WindowJoinContext windowJoinContext = model.getWindowJoinContext();
+                    // Two preconditions. Dynamic per-row bounds have no compile-time maximum, so they
+                    // cannot safely narrow the slave scan derived from the master's static intervals.
+                    // And RuntimeIntervalModelBuilder.merge() drops the whole merge when the master
+                    // model's timestamp type differs from this builder's, so converting under a
+                    // mismatch would compute bounds nobody consumes - and, because the per-type
+                    // ceilings differ, could only reject a frame the join site accepts. Apply
+                    // merge()'s own type precondition here and skip the block outright.
+                    final int slaveTimestampType = reader.getMetadata().getTimestampType();
+                    if (!windowJoinContext.isDynamicLo() && !windowJoinContext.isDynamicHi()
+                            && pushedRuntimeIntervalModel.getTimestampDriver().getTimestampType()
+                            == slaveTimestampType) {
+                        // These bounds narrow the slave scan interval, so an unchecked conversion drops
+                        // rows before evaluation rather than merely widening a frame. Guard them the
+                        // same way, against the timestamp the interval is expressed in.
+                        long hi = windowJoinContext.getHi();
+                        if (windowJoinContext.getHiExprTimeUnit() != 0) {
+                            hi = WindowContextImpl.toTimestampUnits(
+                                    slaveTimestampType, hi, windowJoinContext.getHiExprTimeUnit(), windowJoinContext.getHiExprPos(), "end");
+                        }
+                        long lo;
+                        if (windowJoinContext.isIncludePrevailing()) {
+                            lo = Numbers.LONG_NULL;
+                        } else {
+                            lo = windowJoinContext.getLo();
+                            if (windowJoinContext.getLoExprTimeUnit() != 0) {
+                                lo = WindowContextImpl.toTimestampUnits(
+                                        slaveTimestampType, lo, windowJoinContext.getLoExprTimeUnit(), windowJoinContext.getLoExprPos(), "start");
+                            }
+                        }
+                        intrinsicModel.mergeIntervalModel(pushedRuntimeIntervalModel, lo, hi);
+                    }
+                }
 
-            if (latestByColumnCount > 0) {
-                markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
-                Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
-                if (filter != null && filter.isConstant() && !filter.getBool(null)) {
-                    // the residual filter is a constant false, so the result is empty; clear the latest-by
-                    // nodes so the later generateLatestBy() becomes a no-op
+                // intrinsic parser can collapse where clause when removing parts it can replace
+                // need to make sure that filter is updated on the model in case it is processed up the call stack
+                //
+                // At this juncture filter can use used up by one of the implementations below.
+                // We will clear it preemptively. If nothing picks filter up we will set model "where"
+                // to the downsized filter
+                model.setWhereClause(null);
+
+                if (model == horizonJoinSlaveModel && intrinsicModel.intrinsicValue == IntrinsicModel.FALSE) {
+                    intrinsicModel.clearIntervalFilters();
+                    intrinsicModel.intrinsicValue = IntrinsicModel.UNDEFINED;
+                    intrinsicModel.filter = expressionNodePool.next().of(CONSTANT, "false", 0, whereClause.position);
+                }
+
+                if (intrinsicModel.intrinsicValue == IntrinsicModel.FALSE) {
+                    lastTableQueryUsedAccessPath = true;
+                    // the WHERE clause is unsatisfiable, so the result is empty; clear the latest-by nodes
+                    // so the later generateLatestBy() becomes a no-op
                     model.getLatestBy().clear();
-                    Misc.free(filter);
-                    // like the unsatisfiable-WHERE early return above, this bails out before
-                    // buildIntervalModel() transfers ownership of the interval-bound functions, so free
-                    // them here instead of orphaning them
+                    // this early return skips buildIntervalModel(), which is what would otherwise transfer
+                    // ownership of any interval-bound functions (e.g. a runtime timestamp bound) out of the
+                    // builder; free them here so they are not orphaned
                     intrinsicModel.clearIntervalFilters();
                     outerLatestByLowerBoundDynamic = Misc.free(outerLatestByLowerBoundDynamic);
+                    markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, null);
                     return new EmptyTableRecordCursorFactory(queryMeta);
                 }
 
-                // a sub-query present in the filter may have used the latest by
-                // column index lists, so we need to regenerate them
-                prepareLatestByColumnIndexes(latestBy, queryMeta);
+                if (latestByColumnCount > 0) {
+                    markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
+                    Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
+                    if (filter != null && filter.isConstant() && !filter.getBool(null)) {
+                        // the residual filter is a constant false, so the result is empty; clear the latest-by
+                        // nodes so the later generateLatestBy() becomes a no-op
+                        model.getLatestBy().clear();
+                        Misc.free(filter);
+                        // like the unsatisfiable-WHERE early return above, this bails out before
+                        // buildIntervalModel() transfers ownership of the interval-bound functions, so free
+                        // them here instead of orphaning them
+                        intrinsicModel.clearIntervalFilters();
+                        outerLatestByLowerBoundDynamic = Misc.free(outerLatestByLowerBoundDynamic);
+                        return new EmptyTableRecordCursorFactory(queryMeta);
+                    }
 
-                final RuntimeIntrinsicIntervalModel adoptedLowerBound = outerLatestByLowerBoundDynamic;
-                outerLatestByLowerBoundDynamic = null;
-                return generateLatestByTableQuery(
-                        model,
-                        reader,
-                        queryMeta,
-                        tableToken,
-                        intrinsicModel,
-                        filter,
-                        executionContext,
-                        metadata.getTimestampIndex(),
-                        columnIndexes,
-                        columnSizeShifts,
-                        prefixes,
-                        hasInterval,
-                        adoptedLowerBound,
-                        whereClause == null && hasOuterLatestByLowerBound
-                );
-            }
+                    // a sub-query present in the filter may have used the latest by
+                    // column index lists, so we need to regenerate them
+                    prepareLatestByColumnIndexes(latestBy, queryMeta);
 
-            // below code block generates index-based filter
-            final boolean intervalHitsOnlyOnePartition;
-            final int order = model.isForceBackwardScan() ? ORDER_DESC : ORDER_ASC;
-            // Non-final: covering paths null this after handing it to the
-            // covering factory, so the outer catch will not double-free it.
-            PartitionFrameCursorFactory dfcFactory;
-
-            if (intrinsicModel.hasIntervalFilters()) {
-                lastTableQueryUsedAccessPath = true;
-                RuntimeIntrinsicIntervalModel intervalModel = intrinsicModel.buildIntervalModel();
-                if (hasInterval == 0) {
-                    executionContext.popIntervalModel();
-                    executionContext.pushIntervalModel(intervalModel);
+                    final RuntimeIntrinsicIntervalModel adoptedLowerBound = outerLatestByLowerBoundDynamic;
+                    outerLatestByLowerBoundDynamic = null;
+                    return generateLatestByTableQuery(
+                            model,
+                            reader,
+                            queryMeta,
+                            tableToken,
+                            intrinsicModel,
+                            filter,
+                            executionContext,
+                            metadata.getTimestampIndex(),
+                            columnIndexes,
+                            columnSizeShifts,
+                            prefixes,
+                            hasInterval,
+                            adoptedLowerBound,
+                            whereClause == null && hasOuterLatestByLowerBound
+                    );
                 }
-                dfcFactory = new IntervalPartitionFrameCursorFactory(
-                        tableToken,
-                        model.getMetadataVersion(),
-                        intervalModel,
-                        metadata.getTimestampIndex(),
-                        dfcFactoryMeta,
-                        order,
-                        getViewName(viewExpr),
-                        getViewPosition(viewExpr),
-                        isViewReadOverridden(viewExpr),
-                        model.isUpdate()
-                );
-                intervalHitsOnlyOnePartition = intervalModel.allIntervalsHitOnePartition();
-            } else {
-                dfcFactory = new FullPartitionFrameCursorFactory(
-                        tableToken,
-                        model.getMetadataVersion(),
-                        dfcFactoryMeta,
-                        order,
-                        getViewName(viewExpr),
-                        getViewPosition(viewExpr),
-                        isViewReadOverridden(viewExpr),
-                        model.isUpdate()
-                );
-                intervalHitsOnlyOnePartition = reader.getPartitionedBy() == PartitionBy.NONE;
-            }
 
-            try {
-                if (configureParquetRowGroupPruning(dfcFactory, intrinsicModel.filter, reader, executionContext)) {
+                // below code block generates index-based filter
+                final boolean intervalHitsOnlyOnePartition;
+                final int order = model.isForceBackwardScan() ? ORDER_DESC : ORDER_ASC;
+                // Non-final: covering paths null this after handing it to the
+                // covering factory, so the outer catch will not double-free it.
+                PartitionFrameCursorFactory dfcFactory;
+
+                if (intrinsicModel.hasIntervalFilters()) {
                     lastTableQueryUsedAccessPath = true;
+                    RuntimeIntrinsicIntervalModel intervalModel = intrinsicModel.buildIntervalModel();
+                    if (hasInterval == 0) {
+                        executionContext.popIntervalModel();
+                        executionContext.pushIntervalModel(intervalModel);
+                    }
+                    dfcFactory = new IntervalPartitionFrameCursorFactory(
+                            tableToken,
+                            model.getMetadataVersion(),
+                            intervalModel,
+                            metadata.getTimestampIndex(),
+                            dfcFactoryMeta,
+                            order,
+                            getViewName(viewExpr),
+                            getViewPosition(viewExpr),
+                            isViewReadOverridden(viewExpr),
+                            model.isUpdate()
+                    );
+                    intervalHitsOnlyOnePartition = intervalModel.allIntervalsHitOnePartition();
+                } else {
+                    dfcFactory = new FullPartitionFrameCursorFactory(
+                            tableToken,
+                            model.getMetadataVersion(),
+                            dfcFactoryMeta,
+                            order,
+                            getViewName(viewExpr),
+                            getViewPosition(viewExpr),
+                            isViewReadOverridden(viewExpr),
+                            model.isUpdate()
+                    );
+                    intervalHitsOnlyOnePartition = reader.getPartitionedBy() == PartitionBy.NONE;
                 }
 
-                if (intrinsicModel.keyColumn != null) {
-                    // existence of column would have been already validated
-                    final int keyColumnIndex = SqlUtil.getColumnIndexQuiet(queryMeta, intrinsicModel.keyColumn);
-                    final int nKeyValues = intrinsicModel.keyValueFuncs.size();
-                    final int nKeyExcludedValues = intrinsicModel.keyExcludedValueFuncs.size();
+                try {
+                    if (configureParquetRowGroupPruning(dfcFactory, intrinsicModel.filter, reader, executionContext)) {
+                        lastTableQueryUsedAccessPath = true;
+                    }
 
-                    if (intrinsicModel.keySubQuery != null) {
-                        RecordCursorFactory rcf = null;
-                        final Record.CharSequenceFunction func;
-                        Function filter;
-                        try {
-                            rcf = generateKeySubQuery(intrinsicModel, executionContext);
-                            func = validateSubQueryColumnAndGetGetter(intrinsicModel, rcf.getMetadata());
-                            markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
-                            filter = compileFilter(intrinsicModel, queryMeta, executionContext);
-                        } catch (Throwable th) {
-                            Misc.free(rcf);
-                            throw th;
-                        }
+                    if (intrinsicModel.keyColumn != null) {
+                        // existence of column would have been already validated
+                        final int keyColumnIndex = SqlUtil.getColumnIndexQuiet(queryMeta, intrinsicModel.keyColumn);
+                        final int nKeyValues = intrinsicModel.keyValueFuncs.size();
+                        final int nKeyExcludedValues = intrinsicModel.keyExcludedValueFuncs.size();
 
-                        if (filter != null && filter.isConstant() && !filter.getBool(null)) {
+                        if (intrinsicModel.keySubQuery != null) {
+                            RecordCursorFactory rcf = null;
+                            final Record.CharSequenceFunction func;
+                            Function filter;
+                            try {
+                                rcf = generateKeySubQuery(intrinsicModel, executionContext);
+                                func = validateSubQueryColumnAndGetGetter(intrinsicModel, rcf.getMetadata());
+                                markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
+                                filter = compileFilter(intrinsicModel, queryMeta, executionContext);
+                            } catch (Throwable th) {
+                                Misc.free(rcf);
+                                throw th;
+                            }
+
+                            if (filter != null && filter.isConstant() && !filter.getBool(null)) {
+                                lastTableQueryUsedAccessPath = true;
+                                Misc.free(dfcFactory);
+                                return new EmptyTableRecordCursorFactory(queryMeta);
+                            }
                             lastTableQueryUsedAccessPath = true;
-                            Misc.free(dfcFactory);
-                            return new EmptyTableRecordCursorFactory(queryMeta);
-                        }
-                        lastTableQueryUsedAccessPath = true;
-                        return new FilterOnSubQueryRecordCursorFactory(
-                                configuration,
-                                queryMeta,
-                                dfcFactory,
-                                rcf,
-                                keyColumnIndex,
-                                filter,
-                                func,
-                                columnIndexes,
-                                columnSizeShifts
-                        );
-                    }
-                    assert nKeyValues > 0 || nKeyExcludedValues > 0;
-
-                    boolean orderByKeyColumn = false;
-                    int indexDirection = IndexReader.DIR_FORWARD;
-                    // Skip the order-by-key-column shortcut when an outer time-series join
-                    // needs the master in timestamp order. Honoring the order-by advice would
-                    // strip the timestamp index and let a sym-ordered cursor feed a SPLICE/ASOF
-                    // /LT/WINDOW merge that assumes ts order.
-                    if (intervalHitsOnlyOnePartition && !executionContext.isTimestampRequired()) {
-                        final ObjList<ExpressionNode> orderByAdvice = model.getOrderByAdvice();
-                        final int orderByAdviceSize = orderByAdvice.size();
-                        if (orderByAdviceSize > 0 && orderByAdviceSize < 3) {
-                            guardAgainstDotsInOrderByAdvice(model);
-                            // todo: when order by coincides with keyColumn and there is index we can incorporate
-                            //    ordering in the code that returns rows from index rather than having an
-                            //    "overhead" order by implementation, which would be trying to oder already ordered symbols
-                            if (Chars.equals(orderByAdvice.getQuick(0).token, intrinsicModel.keyColumn)) {
-                                queryMeta.setTimestampIndex(-1);
-                                // A second ORDER BY term is honoured only when it asks for the direction the page
-                                // frames already arrive in. On this branch the first advice term is the key column,
-                                // so SqlOptimiser leaves isForceBackwardScan() false and the frames ascend; an index
-                                // cursor, however, is re-opened per frame, so a backward walk produces one descending
-                                // run PER FRAME inside an ascending frame sequence.
-                                orderByKeyColumn = orderByAdviceSize == 1
-                                        || (Chars.equals(orderByAdvice.getQuick(1).token, model.getTimestamp().token)
-                                        && getOrderByDirectionOrDefault(model, 1) == IQueryModel.ORDER_DIRECTION_ASCENDING);
-                            }
-                        }
-                    }
-                    boolean orderByTimestamp = false;
-                    // we can use skip sorting by timestamp if we:
-                    // - query index with a single value or
-                    // - query index with multiple values but use table order with forward scan (heap row cursor factory doesn't support backward scan)
-                    // it doesn't matter if we hit one or more partitions
-                    if (!orderByKeyColumn && isOrderByDesignatedTimestampOnly(model)) {
-                        int orderByDirection = getOrderByDirectionOrDefault(model, 0);
-                        if (nKeyValues == 1 || (nKeyValues > 1 && orderByDirection == IQueryModel.ORDER_DIRECTION_ASCENDING)) {
-                            orderByTimestamp = true;
-
-                            if (orderByDirection == IQueryModel.ORDER_DIRECTION_DESCENDING) {
-                                indexDirection = IndexReader.DIR_BACKWARD;
-                            }
-                        } else if (nKeyExcludedValues > 0 && orderByDirection == IQueryModel.ORDER_DIRECTION_ASCENDING) {
-                            orderByTimestamp = true;
-                        }
-                    }
-
-                    if (nKeyExcludedValues == 0) {
-                        lastTableQueryUsedAccessPath = true;
-                        markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
-                        Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
-                        if (filter != null && filter.isConstant()) {
-                            try {
-                                if (!filter.getBool(null)) {
-                                    Misc.free(dfcFactory);
-                                    return new EmptyTableRecordCursorFactory(queryMeta);
-                                }
-                            } finally {
-                                filter = Misc.free(filter);
-                            }
-                        }
-
-                        if (nKeyValues == 1) {
-                            final RowCursorFactory rcf;
-                            Function symbolFunc = intrinsicModel.keyValueFuncs.get(0);
-                            try {
-                                if (!SqlHints.hasNoCoveringHint(model) && !model.isUpdate() && executionContext.isCoveringIndexEnabled()) {
-                                    int keyReaderColIdx = columnIndexes.getQuick(keyColumnIndex);
-                                    int[] coveringMapping = buildCoveringIndexMapping(
-                                            reader, keyReaderColIdx, columnIndexes, queryMeta
-                                    );
-                                    if (coveringMapping != null) {
-                                        // A NULL key over a partition that carries a column top has no
-                                        // posting, so no sidecar entry to decode. Whether any partition
-                                        // carries one is runtime state (_cv changes without a
-                                        // metadata-version bump, so a cached plan cannot rely on what we
-                                        // see here), but whether the key CAN be null is a property of the
-                                        // SQL: a literal null resolves to VALUE_IS_NULL right here, and a
-                                        // runtime constant is unknown until it is bound. Build the plain
-                                        // plan for those two and let the factory choose per open.
-                                        final PartitionFrameCursorFactory sharedDfc = dfcFactory;
-                                        final Function sharedKeyFunc = symbolFunc;
-                                        RecordCursorFactory backup = null;
-                                        if (isBackupNeeded(sharedKeyFunc, model)) {
-                                            backup = buildSingleSymbolIndexScan(
-                                                    configuration, queryMeta, sharedDfc, keyColumnIndex,
-                                                    sharedKeyFunc, indexDirection,
-                                                    orderByKeyColumn || orderByTimestamp, columnIndexes,
-                                                    columnSizeShifts, supportsRandomAccess);
-                                            // The backup owns them now; clear the references the outer
-                                            // catch and the finally would otherwise free a second time.
-                                            dfcFactory = null;
-                                            symbolFunc = null;
-                                        }
-                                        CoveringIndexRecordCursorFactory coveringFactory;
-                                        try {
-                                            coveringFactory = new CoveringIndexRecordCursorFactory(
-                                                    queryMeta,
-                                                    sharedDfc,
-                                                    keyReaderColIdx,
-                                                    sharedKeyFunc,
-                                                    columnIndexes,
-                                                    coveringMapping,
-                                                    null,
-                                                    false,
-                                                    null,
-                                                    null,
-                                                    backup,
-                                                    backup == null && canKeyBeNull(sharedKeyFunc)
-                                            );
-                                        } catch (Throwable th) {
-                                            Misc.free(backup);
-                                            throw th;
-                                        }
-                                        // coveringFactory now owns dfcFactory and symbolFunc -- or, when a
-                                        // backup exists, owns the backup which owns them. Either way clear
-                                        // our references so the outer catch and finally do not double-free.
-                                        dfcFactory = null;
-                                        symbolFunc = null;
-                                        if (filter != null) {
-                                            return wrapCoveringWithFilter(coveringFactory, filter, intrinsicModel.filter, queryMeta, model, executionContext);
-                                        }
-                                        return coveringFactory;
-                                    }
-                                }
-
-                                if (filter == null) {
-                                    rcf = new DeferredSymbolIndexRowCursorFactory(
-                                            keyColumnIndex,
-                                            symbolFunc,
-                                            indexDirection
-                                    );
-                                } else {
-                                    rcf = new DeferredSymbolIndexFilteredRowCursorFactory(
-                                            keyColumnIndex,
-                                            symbolFunc,
-                                            filter,
-                                            indexDirection
-                                    );
-                                }
-
-                                if (filter == null) {
-                                    // This special case factory can later be disassembled to framing and index
-                                    // cursors in SAMPLE BY processing
-                                    RecordCursorFactory result = new DeferredSingleSymbolFilterPageFrameRecordCursorFactory(
-                                            configuration,
-                                            keyColumnIndex,
-                                            symbolFunc,
-                                            rcf,
-                                            queryMeta,
-                                            dfcFactory,
-                                            orderByKeyColumn || orderByTimestamp,
-                                            columnIndexes,
-                                            columnSizeShifts,
-                                            supportsRandomAccess
-                                    );
-                                    symbolFunc = null;
-                                    return result;
-                                }
-                                symbolFunc = null;
-                                return new PageFrameRecordCursorFactory(
-                                        configuration,
-                                        queryMeta,
-                                        dfcFactory,
-                                        rcf,
-                                        orderByKeyColumn || orderByTimestamp,
-                                        filter,
-                                        false,
-                                        columnIndexes,
-                                        columnSizeShifts,
-                                        supportsRandomAccess,
-                                        false
-                                );
-                            } finally {
-                                Misc.free(symbolFunc);
-                            }
-                        }
-
-                        // Check if covering index can serve IN-list queries
-                        if (!orderByKeyColumn && !SqlHints.hasNoCoveringHint(model) && !model.isUpdate() && executionContext.isCoveringIndexEnabled()) {
-                            int keyReaderColIdx = columnIndexes.getQuick(keyColumnIndex);
-                            int[] coveringMapping = buildCoveringIndexMapping(
-                                    reader, keyReaderColIdx, columnIndexes, queryMeta
+                            return new FilterOnSubQueryRecordCursorFactory(
+                                    configuration,
+                                    queryMeta,
+                                    dfcFactory,
+                                    rcf,
+                                    keyColumnIndex,
+                                    filter,
+                                    func,
+                                    columnIndexes,
+                                    columnSizeShifts
                             );
-                            if (coveringMapping != null) {
-                                // See the single-key site above. Any element of the list that is a
-                                // literal null, or whose value is not known until it is bound, can
-                                // make this scan ask for the NULL key.
-                                final PartitionFrameCursorFactory sharedDfc = dfcFactory;
-                                RecordCursorFactory backup = null;
-                                if (isBackupNeededForList(intrinsicModel.keyValueFuncs, model)) {
-                                    backup = new FilterOnValuesRecordCursorFactory(
-                                            configuration,
-                                            queryMeta,
-                                            sharedDfc,
-                                            intrinsicModel.keyValueFuncs,
-                                            keyColumnIndex,
-                                            null, // the filter stays with the wrapper above us
-                                            model.getOrderByAdviceMnemonic(),
-                                            orderByKeyColumn,
-                                            orderByTimestamp,
-                                            getOrderByDirectionOrDefault(model, 0),
-                                            indexDirection,
-                                            columnIndexes,
-                                            columnSizeShifts
-                                    );
-                                    // The backup owns it now; clear the reference the outer catch
-                                    // would otherwise free a second time.
-                                    dfcFactory = null;
+                        }
+                        assert nKeyValues > 0 || nKeyExcludedValues > 0;
+
+                        boolean orderByKeyColumn = false;
+                        int indexDirection = IndexReader.DIR_FORWARD;
+                        // Skip the order-by-key-column shortcut when an outer time-series join
+                        // needs the master in timestamp order. Honoring the order-by advice would
+                        // strip the timestamp index and let a sym-ordered cursor feed a SPLICE/ASOF
+                        // /LT/WINDOW merge that assumes ts order.
+                        if (intervalHitsOnlyOnePartition && !executionContext.isTimestampRequired()) {
+                            final ObjList<ExpressionNode> orderByAdvice = model.getOrderByAdvice();
+                            final int orderByAdviceSize = orderByAdvice.size();
+                            if (orderByAdviceSize > 0 && orderByAdviceSize < 3) {
+                                guardAgainstDotsInOrderByAdvice(model);
+                                // todo: when order by coincides with keyColumn and there is index we can incorporate
+                                //    ordering in the code that returns rows from index rather than having an
+                                //    "overhead" order by implementation, which would be trying to oder already ordered symbols
+                                if (Chars.equals(orderByAdvice.getQuick(0).token, intrinsicModel.keyColumn)) {
+                                    queryMeta.setTimestampIndex(-1);
+                                    // A second ORDER BY term is honoured only when it asks for the direction the page
+                                    // frames already arrive in. On this branch the first advice term is the key column,
+                                    // so SqlOptimiser leaves isForceBackwardScan() false and the frames ascend; an index
+                                    // cursor, however, is re-opened per frame, so a backward walk produces one descending
+                                    // run PER FRAME inside an ascending frame sequence.
+                                    orderByKeyColumn = orderByAdviceSize == 1
+                                            || (Chars.equals(orderByAdvice.getQuick(1).token, model.getTimestamp().token)
+                                            && getOrderByDirectionOrDefault(model, 1) == IQueryModel.ORDER_DIRECTION_ASCENDING);
                                 }
-                                CoveringIndexRecordCursorFactory coveringFactory;
-                                try {
-                                    coveringFactory = new CoveringIndexRecordCursorFactory(
-                                            queryMeta,
-                                            sharedDfc,
-                                            keyReaderColIdx,
-                                            null,
-                                            columnIndexes,
-                                            coveringMapping,
-                                            intrinsicModel.keyValueFuncs,
-                                            false,
-                                            null,
-                                            null,
-                                            backup,
-                                            backup == null && canAnyKeyBeNull(intrinsicModel.keyValueFuncs)
-                                    );
-                                } catch (Throwable th) {
-                                    Misc.free(backup);
-                                    throw th;
+                            }
+                        }
+                        boolean orderByTimestamp = false;
+                        // we can use skip sorting by timestamp if we:
+                        // - query index with a single value or
+                        // - query index with multiple values but use table order with forward scan (heap row cursor factory doesn't support backward scan)
+                        // it doesn't matter if we hit one or more partitions
+                        if (!orderByKeyColumn && isOrderByDesignatedTimestampOnly(model)) {
+                            int orderByDirection = getOrderByDirectionOrDefault(model, 0);
+                            if (nKeyValues == 1 || (nKeyValues > 1 && orderByDirection == IQueryModel.ORDER_DIRECTION_ASCENDING)) {
+                                orderByTimestamp = true;
+
+                                if (orderByDirection == IQueryModel.ORDER_DIRECTION_DESCENDING) {
+                                    indexDirection = IndexReader.DIR_BACKWARD;
                                 }
-                                // coveringFactory now owns dfcFactory -- or the backup that owns it;
-                                // clear our reference so the outer catch does not double-free it.
-                                dfcFactory = null;
-                                if (filter != null) {
-                                    return wrapCoveringWithFilter(coveringFactory, filter, intrinsicModel.filter, queryMeta, model, executionContext);
-                                }
-                                return coveringFactory;
+                            } else if (nKeyExcludedValues > 0 && orderByDirection == IQueryModel.ORDER_DIRECTION_ASCENDING) {
+                                orderByTimestamp = true;
                             }
                         }
 
-                        if (orderByKeyColumn) {
-                            queryMeta.setTimestampIndex(-1);
-                        }
-
-                        return new FilterOnValuesRecordCursorFactory(
-                                configuration,
-                                queryMeta,
-                                dfcFactory,
-                                intrinsicModel.keyValueFuncs,
-                                keyColumnIndex,
-                                filter,
-                                model.getOrderByAdviceMnemonic(),
-                                orderByKeyColumn,
-                                orderByTimestamp,
-                                getOrderByDirectionOrDefault(model, 0),
-                                indexDirection,
-                                columnIndexes,
-                                columnSizeShifts
-                        );
-                    } else if (nKeyExcludedValues > 0) {
-                        if (reader.getSymbolMapReader(columnIndexes.getQuick(keyColumnIndex)).getSymbolCount() < configuration.getMaxSymbolNotEqualsCount()) {
+                        if (nKeyExcludedValues == 0) {
                             lastTableQueryUsedAccessPath = true;
                             markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
                             Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
@@ -19497,11 +19284,193 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                 }
                             }
 
-                            return new FilterOnExcludedValuesRecordCursorFactory(
+                            if (nKeyValues == 1) {
+                                final RowCursorFactory rcf;
+                                Function symbolFunc = intrinsicModel.keyValueFuncs.get(0);
+                                try {
+                                    if (!SqlHints.hasNoCoveringHint(model) && !model.isUpdate() && executionContext.isCoveringIndexEnabled()) {
+                                        int keyReaderColIdx = columnIndexes.getQuick(keyColumnIndex);
+                                        int[] coveringMapping = buildCoveringIndexMapping(
+                                                reader, keyReaderColIdx, columnIndexes, queryMeta
+                                        );
+                                        if (coveringMapping != null) {
+                                            // A NULL key over a partition that carries a column top has no
+                                            // posting, so no sidecar entry to decode. Whether any partition
+                                            // carries one is runtime state (_cv changes without a
+                                            // metadata-version bump, so a cached plan cannot rely on what we
+                                            // see here), but whether the key CAN be null is a property of the
+                                            // SQL: a literal null resolves to VALUE_IS_NULL right here, and a
+                                            // runtime constant is unknown until it is bound. Build the plain
+                                            // plan for those two and let the factory choose per open.
+                                            final PartitionFrameCursorFactory sharedDfc = dfcFactory;
+                                            final Function sharedKeyFunc = symbolFunc;
+                                            RecordCursorFactory backup = null;
+                                            if (isBackupNeeded(sharedKeyFunc, model)) {
+                                                backup = buildSingleSymbolIndexScan(
+                                                        configuration, queryMeta, sharedDfc, keyColumnIndex,
+                                                        sharedKeyFunc, indexDirection,
+                                                        orderByKeyColumn || orderByTimestamp, columnIndexes,
+                                                        columnSizeShifts, supportsRandomAccess);
+                                                // The backup owns them now; clear the references the outer
+                                                // catch and the finally would otherwise free a second time.
+                                                dfcFactory = null;
+                                                symbolFunc = null;
+                                            }
+                                            CoveringIndexRecordCursorFactory coveringFactory;
+                                            try {
+                                                coveringFactory = new CoveringIndexRecordCursorFactory(
+                                                        queryMeta,
+                                                        sharedDfc,
+                                                        keyReaderColIdx,
+                                                        sharedKeyFunc,
+                                                        columnIndexes,
+                                                        coveringMapping,
+                                                        null,
+                                                        false,
+                                                        null,
+                                                        null,
+                                                        backup,
+                                                        backup == null && canKeyBeNull(sharedKeyFunc)
+                                                );
+                                            } catch (Throwable th) {
+                                                Misc.free(backup);
+                                                throw th;
+                                            }
+                                            // coveringFactory now owns dfcFactory and symbolFunc -- or, when a
+                                            // backup exists, owns the backup which owns them. Either way clear
+                                            // our references so the outer catch and finally do not double-free.
+                                            dfcFactory = null;
+                                            symbolFunc = null;
+                                            if (filter != null) {
+                                                return wrapCoveringWithFilter(coveringFactory, filter, intrinsicModel.filter, queryMeta, model, executionContext);
+                                            }
+                                            return coveringFactory;
+                                        }
+                                    }
+
+                                    if (filter == null) {
+                                        rcf = new DeferredSymbolIndexRowCursorFactory(
+                                                keyColumnIndex,
+                                                symbolFunc,
+                                                indexDirection
+                                        );
+                                    } else {
+                                        rcf = new DeferredSymbolIndexFilteredRowCursorFactory(
+                                                keyColumnIndex,
+                                                symbolFunc,
+                                                filter,
+                                                indexDirection
+                                        );
+                                    }
+
+                                    if (filter == null) {
+                                        // This special case factory can later be disassembled to framing and index
+                                        // cursors in SAMPLE BY processing
+                                        RecordCursorFactory result = new DeferredSingleSymbolFilterPageFrameRecordCursorFactory(
+                                                configuration,
+                                                keyColumnIndex,
+                                                symbolFunc,
+                                                rcf,
+                                                queryMeta,
+                                                dfcFactory,
+                                                orderByKeyColumn || orderByTimestamp,
+                                                columnIndexes,
+                                                columnSizeShifts,
+                                                supportsRandomAccess
+                                        );
+                                        symbolFunc = null;
+                                        return result;
+                                    }
+                                    symbolFunc = null;
+                                    return new PageFrameRecordCursorFactory(
+                                            configuration,
+                                            queryMeta,
+                                            dfcFactory,
+                                            rcf,
+                                            orderByKeyColumn || orderByTimestamp,
+                                            filter,
+                                            false,
+                                            columnIndexes,
+                                            columnSizeShifts,
+                                            supportsRandomAccess,
+                                            false
+                                    );
+                                } finally {
+                                    Misc.free(symbolFunc);
+                                }
+                            }
+
+                            // Check if covering index can serve IN-list queries
+                            if (!orderByKeyColumn && !SqlHints.hasNoCoveringHint(model) && !model.isUpdate() && executionContext.isCoveringIndexEnabled()) {
+                                int keyReaderColIdx = columnIndexes.getQuick(keyColumnIndex);
+                                int[] coveringMapping = buildCoveringIndexMapping(
+                                        reader, keyReaderColIdx, columnIndexes, queryMeta
+                                );
+                                if (coveringMapping != null) {
+                                    // See the single-key site above. Any element of the list that is a
+                                    // literal null, or whose value is not known until it is bound, can
+                                    // make this scan ask for the NULL key.
+                                    final PartitionFrameCursorFactory sharedDfc = dfcFactory;
+                                    RecordCursorFactory backup = null;
+                                    if (isBackupNeededForList(intrinsicModel.keyValueFuncs, model)) {
+                                        backup = new FilterOnValuesRecordCursorFactory(
+                                                configuration,
+                                                queryMeta,
+                                                sharedDfc,
+                                                intrinsicModel.keyValueFuncs,
+                                                keyColumnIndex,
+                                                null, // the filter stays with the wrapper above us
+                                                model.getOrderByAdviceMnemonic(),
+                                                orderByKeyColumn,
+                                                orderByTimestamp,
+                                                getOrderByDirectionOrDefault(model, 0),
+                                                indexDirection,
+                                                columnIndexes,
+                                                columnSizeShifts
+                                        );
+                                        // The backup owns it now; clear the reference the outer catch
+                                        // would otherwise free a second time.
+                                        dfcFactory = null;
+                                    }
+                                    CoveringIndexRecordCursorFactory coveringFactory;
+                                    try {
+                                        coveringFactory = new CoveringIndexRecordCursorFactory(
+                                                queryMeta,
+                                                sharedDfc,
+                                                keyReaderColIdx,
+                                                null,
+                                                columnIndexes,
+                                                coveringMapping,
+                                                intrinsicModel.keyValueFuncs,
+                                                false,
+                                                null,
+                                                null,
+                                                backup,
+                                                backup == null && canAnyKeyBeNull(intrinsicModel.keyValueFuncs)
+                                        );
+                                    } catch (Throwable th) {
+                                        Misc.free(backup);
+                                        throw th;
+                                    }
+                                    // coveringFactory now owns dfcFactory -- or the backup that owns it;
+                                    // clear our reference so the outer catch does not double-free it.
+                                    dfcFactory = null;
+                                    if (filter != null) {
+                                        return wrapCoveringWithFilter(coveringFactory, filter, intrinsicModel.filter, queryMeta, model, executionContext);
+                                    }
+                                    return coveringFactory;
+                                }
+                            }
+
+                            if (orderByKeyColumn) {
+                                queryMeta.setTimestampIndex(-1);
+                            }
+
+                            return new FilterOnValuesRecordCursorFactory(
                                     configuration,
                                     queryMeta,
                                     dfcFactory,
-                                    intrinsicModel.keyExcludedValueFuncs,
+                                    intrinsicModel.keyValueFuncs,
                                     keyColumnIndex,
                                     filter,
                                     model.getOrderByAdviceMnemonic(),
@@ -19510,165 +19479,196 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     getOrderByDirectionOrDefault(model, 0),
                                     indexDirection,
                                     columnIndexes,
-                                    columnSizeShifts,
-                                    configuration.getMaxSymbolNotEqualsCount()
+                                    columnSizeShifts
                             );
-                        } else if (intrinsicModel.keyExcludedNodes.size() > 0) {
-                            // restore filter
-                            ExpressionNode root = intrinsicModel.keyExcludedNodes.getQuick(0);
+                        } else if (nKeyExcludedValues > 0) {
+                            if (reader.getSymbolMapReader(columnIndexes.getQuick(keyColumnIndex)).getSymbolCount() < configuration.getMaxSymbolNotEqualsCount()) {
+                                lastTableQueryUsedAccessPath = true;
+                                markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
+                                Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
+                                if (filter != null && filter.isConstant()) {
+                                    try {
+                                        if (!filter.getBool(null)) {
+                                            Misc.free(dfcFactory);
+                                            return new EmptyTableRecordCursorFactory(queryMeta);
+                                        }
+                                    } finally {
+                                        filter = Misc.free(filter);
+                                    }
+                                }
 
-                            for (int i = 1, n = intrinsicModel.keyExcludedNodes.size(); i < n; i++) {
-                                ExpressionNode expression = intrinsicModel.keyExcludedNodes.getQuick(i);
+                                return new FilterOnExcludedValuesRecordCursorFactory(
+                                        configuration,
+                                        queryMeta,
+                                        dfcFactory,
+                                        intrinsicModel.keyExcludedValueFuncs,
+                                        keyColumnIndex,
+                                        filter,
+                                        model.getOrderByAdviceMnemonic(),
+                                        orderByKeyColumn,
+                                        orderByTimestamp,
+                                        getOrderByDirectionOrDefault(model, 0),
+                                        indexDirection,
+                                        columnIndexes,
+                                        columnSizeShifts,
+                                        configuration.getMaxSymbolNotEqualsCount()
+                                );
+                            } else if (intrinsicModel.keyExcludedNodes.size() > 0) {
+                                // restore filter
+                                ExpressionNode root = intrinsicModel.keyExcludedNodes.getQuick(0);
 
-                                OperatorExpression andOp = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence()).getOperatorDefinition("and");
-                                ExpressionNode newRoot = expressionNodePool.next().of(OPERATION, andOp.operator.token, andOp.precedence, 0);
-                                newRoot.paramCount = 2;
-                                newRoot.lhs = expression;
-                                newRoot.rhs = root;
+                                for (int i = 1, n = intrinsicModel.keyExcludedNodes.size(); i < n; i++) {
+                                    ExpressionNode expression = intrinsicModel.keyExcludedNodes.getQuick(i);
 
-                                root = newRoot;
-                            }
+                                    OperatorExpression andOp = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence()).getOperatorDefinition("and");
+                                    ExpressionNode newRoot = expressionNodePool.next().of(OPERATION, andOp.operator.token, andOp.precedence, 0);
+                                    newRoot.paramCount = 2;
+                                    newRoot.lhs = expression;
+                                    newRoot.rhs = root;
 
-                            if (intrinsicModel.filter == null) {
-                                intrinsicModel.filter = root;
-                            } else {
-                                OperatorExpression andOp = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence()).getOperatorDefinition("and");
-                                ExpressionNode filter = expressionNodePool.next().of(OPERATION, andOp.operator.token, andOp.precedence, 0);
-                                filter.paramCount = 2;
-                                filter.lhs = intrinsicModel.filter;
-                                filter.rhs = root;
-                                intrinsicModel.filter = filter;
+                                    root = newRoot;
+                                }
+
+                                if (intrinsicModel.filter == null) {
+                                    intrinsicModel.filter = root;
+                                } else {
+                                    OperatorExpression andOp = OperatorExpression.chooseRegistry(configuration.getCairoSqlLegacyOperatorPrecedence()).getOperatorDefinition("and");
+                                    ExpressionNode filter = expressionNodePool.next().of(OPERATION, andOp.operator.token, andOp.precedence, 0);
+                                    filter.paramCount = 2;
+                                    filter.lhs = intrinsicModel.filter;
+                                    filter.rhs = root;
+                                    intrinsicModel.filter = filter;
+                                }
                             }
                         }
                     }
-                }
 
-                // Index fast path for a positive LIKE/ILIKE/regex on an indexed static-symbol column.
-                // Fires only when no discrete key column ('='/'IN') was lifted (so this does not compete
-                // with the keyColumn branch above), the feature is enabled, not opted out, and not an UPDATE.
-                // no_index(t) is the documented escape hatch that forces a full scan, so it suppresses this
-                // route as well; every other index decision in this file consults it too.
-                //
-                // A live view base SELECT is excluded for the same reason WhereClauseParser suppresses
-                // indexed-symbol key extraction for one: the incremental refresh drives the compiled plan
-                // itself, and it only knows the plain filter-over-full-scan shape. The adaptive factory
-                // breaks that plan twice over - LiveViewCompiledPlan reaches its scan delegate's leaf,
-                // whose partition frames come from a NonOwningPartitionFrameCursorFactory rather than a
-                // full scan, so the O3 replay's getCursorInTimestampRange() rejects it; and the residual
-                // filter the WAL-segment path applies is the factory's PreparedSymbolPatternFilter, whose
-                // matched-key set only the factory's own prepare() builds. Both faults land after CREATE,
-                // at refresh, where they exhaust the flush retry budget and invalidate the view.
-                if (intrinsicModel.keyColumn == null
-                        && intrinsicModel.filter != null
-                        && intrinsicModel.keySubQuery == null
-                        && model != horizonJoinSlaveModel
-                        && configuration.isSymbolPatternIndexEnabled()
-                        && !SqlHints.hasNoSymbolPatternIndexHint(model)
-                        && !SqlHints.hasNoIndexHint(model)
-                        && !model.isUpdate()
-                        && !executionContext.isLiveViewCompile()) {
-                    final ExpressionNode preSymbolPatternFilter = intrinsicModel.filter;
-                    final RecordCursorFactory f;
-                    try {
-                        f = tryGenerateSymbolPatternIndex(
-                                model, executionContext, intrinsicModel, reader, queryMeta, dfcFactory,
-                                columnIndexes, columnSizeShifts
-                        );
-                    } catch (Throwable th) {
-                        // tryGenerateSymbolPatternIndex frees dfcFactory EXACTLY ONCE on any throw; null the
-                        // caller's reference so the outer catch (Misc.free(dfcFactory)) cannot re-free it.
-                        dfcFactory = null;
-                        throw th;
+                    // Index fast path for a positive LIKE/ILIKE/regex on an indexed static-symbol column.
+                    // Fires only when no discrete key column ('='/'IN') was lifted (so this does not compete
+                    // with the keyColumn branch above), the feature is enabled, not opted out, and not an UPDATE.
+                    // no_index(t) is the documented escape hatch that forces a full scan, so it suppresses this
+                    // route as well; every other index decision in this file consults it too.
+                    //
+                    // A live view base SELECT is excluded for the same reason WhereClauseParser suppresses
+                    // indexed-symbol key extraction for one: the incremental refresh drives the compiled plan
+                    // itself, and it only knows the plain filter-over-full-scan shape. The adaptive factory
+                    // breaks that plan twice over - LiveViewCompiledPlan reaches its scan delegate's leaf,
+                    // whose partition frames come from a NonOwningPartitionFrameCursorFactory rather than a
+                    // full scan, so the O3 replay's getCursorInTimestampRange() rejects it; and the residual
+                    // filter the WAL-segment path applies is the factory's PreparedSymbolPatternFilter, whose
+                    // matched-key set only the factory's own prepare() builds. Both faults land after CREATE,
+                    // at refresh, where they exhaust the flush retry budget and invalidate the view.
+                    if (intrinsicModel.keyColumn == null
+                            && intrinsicModel.filter != null
+                            && intrinsicModel.keySubQuery == null
+                            && model != horizonJoinSlaveModel
+                            && configuration.isSymbolPatternIndexEnabled()
+                            && !SqlHints.hasNoSymbolPatternIndexHint(model)
+                            && !SqlHints.hasNoIndexHint(model)
+                            && !model.isUpdate()
+                            && !executionContext.isLiveViewCompile()) {
+                        final ExpressionNode preSymbolPatternFilter = intrinsicModel.filter;
+                        final RecordCursorFactory f;
+                        try {
+                            f = tryGenerateSymbolPatternIndex(
+                                    model, executionContext, intrinsicModel, reader, queryMeta, dfcFactory,
+                                    columnIndexes, columnSizeShifts
+                            );
+                        } catch (Throwable th) {
+                            // tryGenerateSymbolPatternIndex frees dfcFactory EXACTLY ONCE on any throw; null the
+                            // caller's reference so the outer catch (Misc.free(dfcFactory)) cannot re-free it.
+                            dfcFactory = null;
+                            throw th;
+                        }
+                        if (f != null) {
+                            lastTableQueryUsedAccessPath = true;
+                            markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, preSymbolPatternFilter);
+                            dfcFactory = null; // ownership transferred to f
+                            return f;
+                        }
                     }
-                    if (f != null) {
-                        lastTableQueryUsedAccessPath = true;
-                        markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, preSymbolPatternFilter);
-                        dfcFactory = null; // ownership transferred to f
-                        return f;
-                    }
+
+                    // Removed: the SortedSymbolIndex fast path for "ORDER BY sym" and
+                    // "ORDER BY sym, ts" over an interval that floored to one calendar partition. It
+                    // compiled to SortedSymbolIndexRecordCursorFactory, which claimed
+                    // followedOrderByAdvice() unconditionally, so generateOrderBy() planned no
+                    // corrective Sort above it.
+                    //
+                    // What it got wrong: the row cursor walked the sorted symbol key list INSIDE one
+                    // page frame and restarted at key 0 for the next frame, while
+                    // PageFrameRecordCursorImpl drives page frames in the outer loop. The output was a
+                    // concatenation of per-frame symbol-ordered runs - k1,k2,k1,k2 - not a globally
+                    // ordered result, and with a LIMIT on top it returned the wrong ROWS rather than
+                    // merely the wrong order.
+                    //
+                    // Any of these cuts one partition into several page frames, and none of them is
+                    // visible to the compiler: the page-frame row limit
+                    // (min(cairo.sql.page.frame.max.rows, max(min.rows, rows / workers)), stock max
+                    // 1,000,000), a column top left by ALTER TABLE ADD COLUMN, one frame per parquet
+                    // row group (cairo.partition.encoder.parquet.row.group.size, stock 100,000), an O3
+                    // partition split, and the pieces of a composite partition.
+                    //
+                    // No compile-time predicate is sound. The gate was intervalHitsOnlyOnePartition, a
+                    // calendar-floor test (RuntimeIntervalModel.allIntervalsHitOnePartition): one
+                    // calendar day can hold several physical partitions, and the frame count is a
+                    // RUNTIME property of the data while the claim is consumed at COMPILE time and the
+                    // plan is cached - a table at 999,000 rows compiles to "one frame" and is wrong
+                    // after the next commit.
+                    //
+                    // The same reasoning withdrew two neighbouring claims. FilterOnValues and
+                    // FilterOnExcludedValues no longer claim the advice for the key-column case: their
+                    // SequentialRowCursorFactory restarts its per-key drain on every frame the same
+                    // way. The single-key scan no longer claims "ORDER BY key, ts DESC", which asked
+                    // for a backward index walk inside frames that still arrive in ascending order;
+                    // "ORDER BY key" alone stays sound because the key column is constant across the
+                    // result, and "ORDER BY key, ts ASC" stays sound because a forward index walk
+                    // inside ascending frames is globally ascending. The orderByTimestamp claim also
+                    // survives: it forces HeapRowCursorFactory, which emits the smallest row id first
+                    // within a frame, frames arrive in timestamp order, and the descending form is
+                    // admitted only for a single key value.
+                    //
+                    // The branch also carried the only guardAgainstDotsInOrderByAdvice() call on the
+                    // intrinsicModel.keyColumn == null path, so a table-prefixed order-by advice now
+                    // compiles to scan plus sort here instead of raising "cannot use table-prefixed
+                    // names in order by"; the surviving call guards the keyColumn != null path.
+                    //
+                    // Two designs can bring the optimisation back:
+                    // (a) key-major traversal in a dedicated cursor: for each sorted symbol key walk
+                    //     every page frame, instead of for each frame walk every key. Frames are
+                    //     enumerated once into PageFrameAddressCache and revisited through
+                    //     PageFrameMemoryPool.navigateTo(); the index cursor bounds come from
+                    //     PageFrame.getIndexRowLo() / getIndexRowHi(), which already carry the
+                    //     composite piece shift. Such a cursor must pin ParquetDecodeHint.SCATTERED,
+                    //     as LatestByLightRecordCursorFactory does, or the parquet decode cache
+                    //     thrashes at four buffers.
+                    // (b) decide per open rather than at compile time: build the fast factory and a
+                    //     sorted backup, and choose when the cursor opens and the frame geometry is
+                    //     knowable. CoveringIndexRecordCursorFactory already works this way - it asks
+                    //     ScannedColumnTopProbe.hasAnyColumnTop() inside getCursor() and delegates to
+                    //     its backup factory - precisely because the answer changes after compilation.
+
+                    final RowCursorFactory rowFactory = new PageFrameRowCursorFactory(model.isForceBackwardScan() ? ORDER_DESC : ORDER_ASC);
+
+                    markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
+                    model.setWhereClause(intrinsicModel.filter);
+                    return new PageFrameRecordCursorFactory(
+                            configuration,
+                            queryMeta,
+                            dfcFactory,
+                            rowFactory,
+                            false,
+                            null,
+                            true,
+                            columnIndexes,
+                            columnSizeShifts,
+                            supportsRandomAccess,
+                            false
+                    );
+                } catch (Throwable e) {
+                    Misc.free(dfcFactory);
+                    throw e;
                 }
-
-                // Removed: the SortedSymbolIndex fast path for "ORDER BY sym" and
-                // "ORDER BY sym, ts" over an interval that floored to one calendar partition. It
-                // compiled to SortedSymbolIndexRecordCursorFactory, which claimed
-                // followedOrderByAdvice() unconditionally, so generateOrderBy() planned no
-                // corrective Sort above it.
-                //
-                // What it got wrong: the row cursor walked the sorted symbol key list INSIDE one
-                // page frame and restarted at key 0 for the next frame, while
-                // PageFrameRecordCursorImpl drives page frames in the outer loop. The output was a
-                // concatenation of per-frame symbol-ordered runs - k1,k2,k1,k2 - not a globally
-                // ordered result, and with a LIMIT on top it returned the wrong ROWS rather than
-                // merely the wrong order.
-                //
-                // Any of these cuts one partition into several page frames, and none of them is
-                // visible to the compiler: the page-frame row limit
-                // (min(cairo.sql.page.frame.max.rows, max(min.rows, rows / workers)), stock max
-                // 1,000,000), a column top left by ALTER TABLE ADD COLUMN, one frame per parquet
-                // row group (cairo.partition.encoder.parquet.row.group.size, stock 100,000), an O3
-                // partition split, and the pieces of a composite partition.
-                //
-                // No compile-time predicate is sound. The gate was intervalHitsOnlyOnePartition, a
-                // calendar-floor test (RuntimeIntervalModel.allIntervalsHitOnePartition): one
-                // calendar day can hold several physical partitions, and the frame count is a
-                // RUNTIME property of the data while the claim is consumed at COMPILE time and the
-                // plan is cached - a table at 999,000 rows compiles to "one frame" and is wrong
-                // after the next commit.
-                //
-                // The same reasoning withdrew two neighbouring claims. FilterOnValues and
-                // FilterOnExcludedValues no longer claim the advice for the key-column case: their
-                // SequentialRowCursorFactory restarts its per-key drain on every frame the same
-                // way. The single-key scan no longer claims "ORDER BY key, ts DESC", which asked
-                // for a backward index walk inside frames that still arrive in ascending order;
-                // "ORDER BY key" alone stays sound because the key column is constant across the
-                // result, and "ORDER BY key, ts ASC" stays sound because a forward index walk
-                // inside ascending frames is globally ascending. The orderByTimestamp claim also
-                // survives: it forces HeapRowCursorFactory, which emits the smallest row id first
-                // within a frame, frames arrive in timestamp order, and the descending form is
-                // admitted only for a single key value.
-                //
-                // The branch also carried the only guardAgainstDotsInOrderByAdvice() call on the
-                // intrinsicModel.keyColumn == null path, so a table-prefixed order-by advice now
-                // compiles to scan plus sort here instead of raising "cannot use table-prefixed
-                // names in order by"; the surviving call guards the keyColumn != null path.
-                //
-                // Two designs can bring the optimisation back:
-                // (a) key-major traversal in a dedicated cursor: for each sorted symbol key walk
-                //     every page frame, instead of for each frame walk every key. Frames are
-                //     enumerated once into PageFrameAddressCache and revisited through
-                //     PageFrameMemoryPool.navigateTo(); the index cursor bounds come from
-                //     PageFrame.getIndexRowLo() / getIndexRowHi(), which already carry the
-                //     composite piece shift. Such a cursor must pin ParquetDecodeHint.SCATTERED,
-                //     as LatestByLightRecordCursorFactory does, or the parquet decode cache
-                //     thrashes at four buffers.
-                // (b) decide per open rather than at compile time: build the fast factory and a
-                //     sorted backup, and choose when the cursor opens and the frame geometry is
-                //     knowable. CoveringIndexRecordCursorFactory already works this way - it asks
-                //     ScannedColumnTopProbe.hasAnyColumnTop() inside getCursor() and delegates to
-                //     its backup factory - precisely because the answer changes after compilation.
-
-                final RowCursorFactory rowFactory = new PageFrameRowCursorFactory(model.isForceBackwardScan() ? ORDER_DESC : ORDER_ASC);
-
-                markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
-                model.setWhereClause(intrinsicModel.filter);
-                return new PageFrameRecordCursorFactory(
-                        configuration,
-                        queryMeta,
-                        dfcFactory,
-                        rowFactory,
-                        false,
-                        null,
-                        true,
-                        columnIndexes,
-                        columnSizeShifts,
-                        supportsRandomAccess,
-                        false
-                );
-            } catch (Throwable e) {
-                Misc.free(dfcFactory);
-                throw e;
             }
-        }
         } catch (Throwable th) {
             Misc.free(outerLatestByLowerBoundDynamic, th);
             throw th;

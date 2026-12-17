@@ -184,8 +184,8 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
             switch (operation) {
                 case IntervalOperation.UNION ->
                         isLowerBounded = hasAccumulated ? (isLowerBounded && entryConstrainsLowerBound) : entryConstrainsLowerBound;
-                case IntervalOperation.INTERSECT, IntervalOperation.INTERSECT_BETWEEN, IntervalOperation.INTERSECT_INTERVALS ->
-                        isLowerBounded |= entryConstrainsLowerBound;
+                case IntervalOperation.INTERSECT, IntervalOperation.INTERSECT_BETWEEN,
+                     IntervalOperation.INTERSECT_INTERVALS -> isLowerBounded |= entryConstrainsLowerBound;
                 default -> {
                     // SUBTRACT, SUBTRACT_BETWEEN, SUBTRACT_INTERVALS cannot constrain the lower bound
                     // above LONG_NULL on their own and preserve any lower bound already established.
