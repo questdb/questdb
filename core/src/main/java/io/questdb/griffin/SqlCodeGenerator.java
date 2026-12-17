@@ -649,10 +649,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private final ListColumnFilter listColumnFilterA = new ListColumnFilter();
     private final ListColumnFilter listColumnFilterB = new ListColumnFilter();
     private final MarkoutHorizonContext markoutHorizonContext = new MarkoutHorizonContext();
-    private final IntHashSet outerLatestByBlockedUntypedBinds = new IntHashSet();
-    private final ObjList<ExpressionNode> outerLatestByCandidateConjuncts = new ObjList<>();
-    private final IntHashSet outerLatestByCandidateUntypedBinds = new IntHashSet();
-    private final ObjList<ExpressionNode> outerLatestByNonTsConjuncts = new ObjList<>();
     private final ObjStack<IQueryModel> outerLatestByQueryModelStack = new ObjStack<>();
     private final IntList outerLatestBySavedUntypedBinds = new IntList();
     // the compiler's scratch path, which the optimiser uses too, see generateShowQuery()
@@ -748,6 +744,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private ExpressionNode latestByOuterFilter;
     private IQueryModel latestByOuterFilterModel;
     private IQueryModel latestByOuterFilterTarget;
+    private IntHashSet outerLatestByBlockedUntypedBinds = new IntHashSet();
+    private ObjList<ExpressionNode> outerLatestByCandidateConjuncts = new ObjList<>();
+    private IntHashSet outerLatestByCandidateUntypedBinds = new IntHashSet();
+    private long outerLatestByModelVisits;
+    private ObjList<ExpressionNode> outerLatestByNonTsConjuncts = new ObjList<>();
+    private ObjHashSet<IQueryModel> outerLatestByVisitedModels = new ObjHashSet<>();
     // While generateJoins() generates an operand that SPLICE JOIN or the single-threaded HORIZON JOIN reads by row
     // id: the model whose ORDER BY produces that operand's rows. generateOrderBy() keeps its sort when the rows
     // already arrive in order but only the sort can give them random access.
@@ -934,12 +936,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         latestByOuterFilter = null;
         latestByOuterFilterModel = null;
         latestByOuterFilterTarget = null;
-        outerLatestByBlockedUntypedBinds.clear();
-        outerLatestByCandidateConjuncts.clear();
-        outerLatestByCandidateUntypedBinds.clear();
-        outerLatestByNonTsConjuncts.clear();
-        outerLatestByQueryModelStack.clear();
-        outerLatestBySavedUntypedBinds.clear();
+        resetOuterLatestByScratch();
         for (int i = 0, n = whereClauseParsers.size(); i < n; i++) {
             whereClauseParsers.getQuick(i).clear();
         }
@@ -1310,6 +1307,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
     public ListColumnFilter getIndexColumnFilter() {
         return listColumnFilterA;
+    }
+
+    @TestOnly
+    public long getOuterLatestByModelVisitsForTesting() {
+        return outerLatestByModelVisits;
     }
 
     public RecordComparatorCompiler getRecordComparatorCompiler() {
@@ -2727,12 +2729,40 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    private static IntHashSet resetIntHashSet(IntHashSet set) {
+        if (set.size() > SCAN_FILTER_SCRATCH_MAX_CAPACITY) {
+            return new IntHashSet();
+        }
+        if (set.size() > 0) {
+            set.clear();
+        }
+        return set;
+    }
+
     private static void resetIntList(IntList list) {
         if (list.capacity() > SCAN_FILTER_SCRATCH_MAX_CAPACITY) {
             list.restoreInitialCapacity();
         } else {
             list.clear();
         }
+    }
+
+    private static <T> ObjHashSet<T> resetObjHashSet(ObjHashSet<T> set) {
+        if (set.size() > SCAN_FILTER_SCRATCH_MAX_CAPACITY) {
+            return new ObjHashSet<>();
+        }
+        if (set.size() > 0) {
+            set.clear();
+        }
+        return set;
+    }
+
+    private static <T> ObjList<T> resetObjList(ObjList<T> list) {
+        if (list.size() > SCAN_FILTER_SCRATCH_MAX_CAPACITY) {
+            return new ObjList<>();
+        }
+        list.clear();
+        return list;
     }
 
     private static void resetObjStack(ObjStack<?> stack) {
@@ -13345,15 +13375,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private @Nullable ExpressionNode buildOuterLatestByTimestampFilter(
             ExpressionNode outerWhere,
             IQueryModel outerModel,
-            @Nullable ExpressionNode innerWhere,
+            IQueryModel innerModel,
             CharSequence tableTsName,
             @Nullable BindVariableService bindVariableService
     ) {
         sqlNodeStack.clear();
-        outerLatestByCandidateConjuncts.clear();
-        outerLatestByNonTsConjuncts.clear();
-        outerLatestByCandidateUntypedBinds.clear();
-        outerLatestByBlockedUntypedBinds.clear();
+        resetOuterLatestByScratch();
         sqlNodeStack.push(outerWhere);
         ExpressionNode combined = null;
         try {
@@ -13368,11 +13395,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
                     continue;
                 }
-                if (!isOuterLatestByTimestampConjunct(node, outerModel, tableTsName)) {
-                    outerLatestByNonTsConjuncts.add(node);
-                    continue;
-                }
-                if (collectCandidateConjunctUntypedBinds(node, bindVariableService)) {
+                if (isOuterLatestByTimestampConjunct(node, outerModel, tableTsName, bindVariableService)) {
                     outerLatestByCandidateConjuncts.add(node);
                 } else {
                     outerLatestByNonTsConjuncts.add(node);
@@ -13383,17 +13406,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 return null;
             }
 
-            if (outerLatestByCandidateUntypedBinds.size() > 0) {
-                for (int i = 0, n = outerLatestByNonTsConjuncts.size(); i < n; i++) {
-                    collectBlockedUntypedBindsInExpr(outerLatestByNonTsConjuncts.getQuick(i));
-                }
-                if (outerModel.getSelectModelType() == IQueryModel.SELECT_MODEL_VIRTUAL) {
-                    final ObjList<QueryColumn> outerCols = outerModel.getColumns();
-                    for (int i = 0, n = outerCols.size(); i < n; i++) {
-                        collectBlockedUntypedBindsInExpr(outerCols.getQuick(i).getAst());
-                    }
-                }
-                collectBlockedUntypedBindsInExpr(innerWhere);
+            if (outerLatestByCandidateUntypedBinds.size() > outerLatestByBlockedUntypedBinds.size()) {
+                collectBlockedUntypedBinds(outerModel, innerModel);
             }
 
             for (int i = 0, n = outerLatestByCandidateConjuncts.size(); i < n; i++) {
@@ -13418,20 +13432,31 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         } finally {
             sqlNodeStack.clear();
             sqlNodeStack2.clear();
-            outerLatestByQueryModelStack.clear();
-            outerLatestByCandidateConjuncts.clear();
-            outerLatestByNonTsConjuncts.clear();
+            resetOuterLatestByTraversalScratch();
         }
         return combined;
     }
 
-    private void collectBlockedUntypedBindsInExpr(@Nullable ExpressionNode root) {
-        if (root == null) {
-            return;
-        }
+    private void collectBlockedUntypedBinds(IQueryModel outerModel, IQueryModel innerModel) {
         sqlNodeStack2.clear();
         outerLatestByQueryModelStack.clear();
-        sqlNodeStack2.push(root);
+        for (int i = 0, n = outerLatestByNonTsConjuncts.size(); i < n; i++) {
+            pushOuterLatestByExpr(outerLatestByNonTsConjuncts.getQuick(i));
+        }
+        if (outerModel.getSelectModelType() == IQueryModel.SELECT_MODEL_VIRTUAL) {
+            pushOuterLatestByColumns(outerModel.getBottomUpColumns());
+            pushOuterLatestByColumns(outerModel.getTopDownColumns());
+        }
+        pushOuterLatestByExpr(outerModel.getPostJoinWhereClause());
+        pushOuterLatestByExpr(outerModel.getLimitLo());
+        pushOuterLatestByExpr(outerModel.getLimitHi());
+        pushOuterLatestByExpr(outerModel.getConstWhereClause());
+        pushOuterLatestByExpr(outerModel.getConditionalScanFilter());
+        pushOuterLatestByExpr(innerModel.getWhereClause());
+        pushOuterLatestByExpr(innerModel.getPostJoinWhereClause());
+        pushOuterLatestByExpr(innerModel.getConstWhereClause());
+        pushOuterLatestByExpr(innerModel.getConditionalScanFilter());
+
         while (true) {
             while (!sqlNodeStack2.isEmpty()) {
                 final ExpressionNode n = sqlNodeStack2.pop();
@@ -13439,89 +13464,30 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     final int bindIdx = parseIndexedBindIndex(n.token);
                     if (bindIdx >= 0 && outerLatestByCandidateUntypedBinds.contains(bindIdx)) {
                         outerLatestByBlockedUntypedBinds.add(bindIdx);
+                        if (outerLatestByBlockedUntypedBinds.size() == outerLatestByCandidateUntypedBinds.size()) {
+                            return;
+                        }
                     }
-                } else if (n.type == QUERY && n.queryModel != null) {
-                    outerLatestByQueryModelStack.push(n.queryModel);
+                } else if (n.queryModel != null) {
+                    pushOuterLatestByQueryModel(n.queryModel);
                 }
+                pushOuterLatestByWindowExpr(n.windowExpression);
                 if (n.paramCount < 3) {
-                    if (n.rhs != null) {
-                        sqlNodeStack2.push(n.rhs);
-                    }
-                    if (n.lhs != null) {
-                        sqlNodeStack2.push(n.lhs);
-                    }
+                    pushOuterLatestByExpr(n.rhs);
+                    pushOuterLatestByExpr(n.lhs);
                 } else {
                     for (int i = 0, sz = n.args.size(); i < sz; i++) {
-                        sqlNodeStack2.push(n.args.getQuick(i));
+                        pushOuterLatestByExpr(n.args.getQuick(i));
                     }
                 }
             }
             if (outerLatestByQueryModelStack.size() == 0) {
-                break;
+                return;
             }
             final IQueryModel qm = outerLatestByQueryModelStack.pop();
-            if (qm.getWhereClause() != null) {
-                sqlNodeStack2.push(qm.getWhereClause());
-            }
-            if (qm.getPostJoinWhereClause() != null) {
-                sqlNodeStack2.push(qm.getPostJoinWhereClause());
-            }
-            if (qm.getLimitLo() != null) {
-                sqlNodeStack2.push(qm.getLimitLo());
-            }
-            if (qm.getLimitHi() != null) {
-                sqlNodeStack2.push(qm.getLimitHi());
-            }
-            final ObjList<QueryColumn> cols = qm.getColumns();
-            for (int i = 0, n = cols.size(); i < n; i++) {
-                sqlNodeStack2.push(cols.getQuick(i).getAst());
-            }
-            final ObjList<IQueryModel> joins = qm.getJoinModels();
-            for (int i = 1, n = joins.size(); i < n; i++) {
-                outerLatestByQueryModelStack.push(joins.getQuick(i));
-            }
-            if (qm.getNestedModel() != null) {
-                outerLatestByQueryModelStack.push(qm.getNestedModel());
-            }
-            if (qm.getUnionModel() != null) {
-                outerLatestByQueryModelStack.push(qm.getUnionModel());
-            }
+            outerLatestByModelVisits++;
+            pushOuterLatestByModelExpressions(qm);
         }
-    }
-
-    private boolean collectCandidateConjunctUntypedBinds(
-            ExpressionNode conjunct,
-            @Nullable BindVariableService bindVariableService
-    ) {
-        sqlNodeStack2.clear();
-        sqlNodeStack2.push(conjunct);
-        boolean isValid = true;
-        while (!sqlNodeStack2.isEmpty()) {
-            final ExpressionNode n = sqlNodeStack2.pop();
-            if (n.type == BIND_VARIABLE) {
-                final int bindIdx = parseIndexedBindIndex(n.token);
-                if (bindIdx == -2) {
-                    isValid = false;
-                } else if (bindIdx >= 0 && isUntypedIndexedBind(bindVariableService, bindIdx)) {
-                    if (!outerLatestByCandidateUntypedBinds.add(bindIdx)) {
-                        outerLatestByBlockedUntypedBinds.add(bindIdx);
-                    }
-                }
-            }
-            if (n.paramCount < 3) {
-                if (n.rhs != null) {
-                    sqlNodeStack2.push(n.rhs);
-                }
-                if (n.lhs != null) {
-                    sqlNodeStack2.push(n.lhs);
-                }
-            } else {
-                for (int i = 0, sz = n.args.size(); i < sz; i++) {
-                    sqlNodeStack2.push(n.args.getQuick(i));
-                }
-            }
-        }
-        return isValid;
     }
 
     private boolean containsBlockedUntypedBind(ExpressionNode conjunct) {
@@ -13555,23 +13521,37 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     private boolean isOuterLatestByTimestampConjunct(
             ExpressionNode conjunct,
             IQueryModel outerModel,
-            CharSequence tableTsName
+            CharSequence tableTsName,
+            @Nullable BindVariableService bindVariableService
     ) {
         boolean hasTimestampLiteral = false;
         sqlNodeStack2.clear();
+        outerLatestBySavedUntypedBinds.clear();
         sqlNodeStack2.push(conjunct);
         while (!sqlNodeStack2.isEmpty()) {
             final ExpressionNode n = sqlNodeStack2.pop();
             if (n.type == QUERY) {
                 sqlNodeStack2.clear();
+                outerLatestBySavedUntypedBinds.clear();
                 return false;
             }
             if (n.type == LITERAL) {
                 if (!mapsToTableTimestamp(n.token, outerModel, tableTsName)) {
                     sqlNodeStack2.clear();
+                    outerLatestBySavedUntypedBinds.clear();
                     return false;
                 }
                 hasTimestampLiteral = true;
+            } else if (n.type == BIND_VARIABLE) {
+                final int bindIdx = parseIndexedBindIndex(n.token);
+                if (bindIdx == -2) {
+                    sqlNodeStack2.clear();
+                    outerLatestBySavedUntypedBinds.clear();
+                    return false;
+                }
+                if (bindIdx >= 0 && isUntypedIndexedBind(bindVariableService, bindIdx)) {
+                    outerLatestBySavedUntypedBinds.add(bindIdx);
+                }
             }
             if (n.paramCount < 3) {
                 if (n.rhs != null) {
@@ -13586,7 +13566,135 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
             }
         }
-        return hasTimestampLiteral;
+        if (!hasTimestampLiteral) {
+            outerLatestBySavedUntypedBinds.clear();
+            return false;
+        }
+        for (int i = 0, n = outerLatestBySavedUntypedBinds.size(); i < n; i++) {
+            final int bindIdx = outerLatestBySavedUntypedBinds.getQuick(i);
+            if (!outerLatestByCandidateUntypedBinds.add(bindIdx)) {
+                outerLatestByBlockedUntypedBinds.add(bindIdx);
+            }
+        }
+        outerLatestBySavedUntypedBinds.clear();
+        return true;
+    }
+
+    private void pushOuterLatestByColumns(ObjList<QueryColumn> columns) {
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            final QueryColumn col = columns.getQuick(i);
+            pushOuterLatestByExpr(col.getAst());
+            if (col instanceof WindowExpression window) {
+                pushOuterLatestByWindowExpr(window);
+            }
+        }
+    }
+
+    private void pushOuterLatestByExpr(@Nullable ExpressionNode node) {
+        if (node != null) {
+            sqlNodeStack2.push(node);
+        }
+    }
+
+    private void pushOuterLatestByExprList(@Nullable ObjList<ExpressionNode> nodes) {
+        if (nodes != null) {
+            for (int i = 0, n = nodes.size(); i < n; i++) {
+                pushOuterLatestByExpr(nodes.getQuick(i));
+            }
+        }
+    }
+
+    private void pushOuterLatestByModelExpressions(IQueryModel qm) {
+        pushOuterLatestByExpr(qm.getWhereClause());
+        pushOuterLatestByExpr(qm.getPostJoinWhereClause());
+        pushOuterLatestByExpr(qm.getConstWhereClause());
+        pushOuterLatestByExpr(qm.getOuterJoinExpressionClause());
+        pushOuterLatestByExpr(qm.getConditionalScanFilter());
+        pushOuterLatestByExpr(qm.getJoinCriteria());
+        pushOuterLatestByExpr(qm.getLimitLo());
+        pushOuterLatestByExpr(qm.getLimitHi());
+        pushOuterLatestByExpr(qm.getLimitAdviceLo());
+        pushOuterLatestByExpr(qm.getLimitAdviceHi());
+        pushOuterLatestByExpr(qm.getTableNameExpr());
+        pushOuterLatestByExpr(qm.getSampleBy());
+        pushOuterLatestByExpr(qm.getSampleByFrom());
+        pushOuterLatestByExpr(qm.getSampleByTo());
+        pushOuterLatestByExpr(qm.getSampleByOffset());
+        pushOuterLatestByExpr(qm.getSampleByTimezoneName());
+        pushOuterLatestByExpr(qm.getSubsample());
+        pushOuterLatestByExpr(qm.getFillFrom());
+        pushOuterLatestByExpr(qm.getFillTo());
+        pushOuterLatestByExpr(qm.getFillStride());
+        pushOuterLatestByExpr(qm.getFillOffset());
+        pushOuterLatestByExpr(qm.getFillTimezoneName());
+        pushOuterLatestByExpr(qm.getAsOfJoinTolerance());
+        pushOuterLatestByExpr(qm.getLateralCountCoalesceGuard());
+        pushOuterLatestByExprList(qm.getUnnestExpressions());
+        pushOuterLatestByExprList(qm.getSampleByFill());
+        pushOuterLatestByExprList(qm.getFillValues());
+        pushOuterLatestByExprList(qm.getGroupBy());
+        pushOuterLatestByExprList(qm.getOrderBy());
+        pushOuterLatestByExprList(qm.getJoinColumns());
+        pushOuterLatestByExprList(qm.getLatestBy());
+        pushOuterLatestByExprList(qm.getExpressionModels());
+        pushOuterLatestByColumns(qm.getBottomUpColumns());
+        pushOuterLatestByColumns(qm.getTopDownColumns());
+
+        final WindowJoinContext windowJoin = qm.getWindowJoinContext();
+        pushOuterLatestByExpr(windowJoin.getLoExpr());
+        pushOuterLatestByExpr(windowJoin.getHiExpr());
+
+        final HorizonJoinContext horizonJoin = qm.getHorizonJoinContext();
+        pushOuterLatestByExpr(horizonJoin.getRangeFrom());
+        pushOuterLatestByExpr(horizonJoin.getRangeTo());
+        pushOuterLatestByExpr(horizonJoin.getRangeStep());
+        pushOuterLatestByExprList(horizonJoin.getListOffsets());
+        pushOuterLatestByColumns(horizonJoin.getGroupingColumns());
+
+        final ObjList<IQueryModel> joins = qm.getJoinModels();
+        for (int i = 1, n = joins.size(); i < n; i++) {
+            pushOuterLatestByQueryModel(joins.getQuick(i));
+        }
+        pushOuterLatestByQueryModel(qm.getNestedModel());
+        pushOuterLatestByQueryModel(qm.getUnionModel());
+    }
+
+    private void pushOuterLatestByQueryModel(@Nullable IQueryModel model) {
+        if (model instanceof QueryModelWrapper wrapper) {
+            model = wrapper.getDelegate();
+        }
+        if (model != null && outerLatestByVisitedModels.add(model)) {
+            outerLatestByQueryModelStack.push(model);
+        }
+    }
+
+    private void pushOuterLatestByWindowExpr(@Nullable WindowExpression window) {
+        if (window != null) {
+            pushOuterLatestByExprList(window.getPartitionBy());
+            pushOuterLatestByExprList(window.getOrderBy());
+            pushOuterLatestByExpr(window.getRowsLoExpr());
+            pushOuterLatestByExpr(window.getRowsHiExpr());
+            pushOuterLatestByExpr(window.getAnchorExpression());
+            pushOuterLatestByExpr(window.getPendingSubsample());
+        }
+    }
+
+    private void resetOuterLatestByBindSets() {
+        outerLatestByBlockedUntypedBinds = resetIntHashSet(outerLatestByBlockedUntypedBinds);
+        outerLatestByCandidateUntypedBinds = resetIntHashSet(outerLatestByCandidateUntypedBinds);
+    }
+
+    private void resetOuterLatestByScratch() {
+        resetOuterLatestByBindSets();
+        resetOuterLatestByTraversalScratch();
+    }
+
+    private void resetOuterLatestByTraversalScratch() {
+        outerLatestByCandidateConjuncts = resetObjList(outerLatestByCandidateConjuncts);
+        outerLatestByNonTsConjuncts = resetObjList(outerLatestByNonTsConjuncts);
+        resetObjStack(outerLatestByQueryModelStack);
+        resetIntList(outerLatestBySavedUntypedBinds);
+        outerLatestByVisitedModels = resetObjHashSet(outerLatestByVisitedModels);
     }
 
     private void rewriteOuterLatestByTimestampLiterals(ExpressionNode root, CharSequence tableTsName) {
@@ -19119,7 +19227,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 final ExpressionNode outerTsFilter = buildOuterLatestByTimestampFilter(
                         outerLatestByFilter,
                         outerLatestByFilterModel,
-                        model.getWhereClause(),
+                        model,
                         tableTsName,
                         bvs
                 );
@@ -19194,12 +19302,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     outerLatestBySavedUntypedBinds
                             );
                         }
-                        outerLatestBySavedUntypedBinds.clear();
+                        resetIntList(outerLatestBySavedUntypedBinds);
                     }
                 }
             } finally {
-                outerLatestByCandidateUntypedBinds.clear();
-                outerLatestByBlockedUntypedBinds.clear();
+                resetOuterLatestByBindSets();
             }
         }
 
