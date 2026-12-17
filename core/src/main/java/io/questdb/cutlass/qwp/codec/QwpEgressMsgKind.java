@@ -217,13 +217,16 @@ public final class QwpEgressMsgKind {
      * <p>
      * {@code RESULT_END}, {@code EXEC_DONE} and {@code QUERY_ERROR} then end
      * with {@code service_account:varint_len+utf8}, after the trailers of the
-     * other flags: the account the connection runs as after the query, empty
-     * for its principal. {@code ASSUME SERVICE ACCOUNT} and
-     * {@code EXIT SERVICE ACCOUNT} change it, and so does the server, which
-     * switches back to the principal when the principal can no longer assume
-     * the account. A client sends the account with its next query, on whatever
-     * connection that runs, so the account holds across connections,
-     * reconnects and failover. A {@code QUERY_ERROR} that the server sends
+     * other flags: the account the query ran as, empty for its principal.
+     * {@code ASSUME SERVICE ACCOUNT} and {@code EXIT SERVICE ACCOUNT} change
+     * it, and so does the server, which switches back to the principal when
+     * the principal can no longer assume the account. A security context that
+     * drops the account by itself while the query runs, as QuestDB
+     * Enterprise's does when the node switches role, does not change it: the
+     * next query names the account again, and the server checks it again. A
+     * client sends the account with its next query, on whatever connection
+     * that runs, so the account holds across connections, reconnects and
+     * failover. A {@code QUERY_ERROR} that the server sends
      * without having read the request's flags (see
      * {@link #QUERY_FLAG_ERROR_POSITION}) carries no trailer: the request
      * changed nothing.

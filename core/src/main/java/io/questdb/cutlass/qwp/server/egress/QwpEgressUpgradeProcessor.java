@@ -144,10 +144,10 @@ import org.jetbrains.annotations.TestOnly;
  * {@code QUERY_FLAG_SERVICE_ACCOUNT}, as an /exec request does with its
  * {@code qdbServiceAccount} cookie; a request that names none runs as the
  * account the connection opened as. Its {@code RESULT_END}, {@code EXEC_DONE}
- * and {@code QUERY_ERROR} then report the account the connection runs as
- * afterwards, which {@code ASSUME SERVICE ACCOUNT}, {@code EXIT SERVICE ACCOUNT}
- * and a grant the principal loses change. A client that sends that account
- * with its next query keeps it across all of its connections.
+ * and {@code QUERY_ERROR} then report the account the query ran as, which
+ * {@code ASSUME SERVICE ACCOUNT}, {@code EXIT SERVICE ACCOUNT} and a grant the
+ * principal loses change. A client that sends that account with its next query
+ * keeps it across all of its connections.
  * <p>
  * The QWP version negotiated at the upgrade decides the column types a result
  * can carry: version 3 adds INTERVAL and NULL columns, while a version 1
@@ -1155,7 +1155,7 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      */
     private static int serviceAccountTrailerSize(QwpEgressProcessorState state) {
         return state.isServiceAccountRequested()
-                ? QwpEgressFrameWriter.serviceAccountSize(state.getAssumedServiceAccount())
+                ? QwpEgressFrameWriter.serviceAccountSize(state.getQueryServiceAccount())
                 : 0;
     }
 
@@ -1193,15 +1193,16 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
 
     /**
      * Writes the {@code service_account} trailer when the current request set
-     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}: the account the
-     * connection runs as now that the query has ended, empty for its principal.
-     * Takes {@link #serviceAccountTrailerSize} bytes.
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT}: the account the query
+     * ran as, empty for its principal, see
+     * {@link QwpEgressProcessorState#getQueryServiceAccount()}. Takes
+     * {@link #serviceAccountTrailerSize} bytes.
      *
      * @return address just past what was written
      */
     private static long writeServiceAccountIfRequested(long p, QwpEgressProcessorState state) {
         return state.isServiceAccountRequested()
-                ? QwpEgressFrameWriter.writeServiceAccount(p, state.getAssumedServiceAccount())
+                ? QwpEgressFrameWriter.writeServiceAccount(p, state.getQueryServiceAccount())
                 : p;
     }
 
@@ -1754,6 +1755,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
                             // EXEC_DONE carrying the op type + rows affected. Non-SELECTs are never
                             // cached: they mutate state and can't be reused as plans.
                             if (!isStreamingType(type, cq)) {
+                                // ASSUME and EXIT SERVICE ACCOUNT switch the account as they compile. Record the
+                                // account the statement left now, before it executes: a security context that
+                                // drops the account by itself meanwhile, as Enterprise's does on a role switch,
+                                // does not change the account the request ran as.
+                                state.recordQueryServiceAccount();
                                 try {
                                     // Keep the request's owner across stale-plan retries, as on the streaming path.
                                     if (!state.isSqlExecutionOwnerStarted()) {
@@ -2059,7 +2065,9 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
      * principal may no longer assume it, or it no longer exists or is disabled,
      * the request fails with a {@code QUERY_ERROR}, and the connection runs as
      * its principal, which the error's trailer reports. The error points nowhere
-     * in the SQL text: the account comes from the request or the upgrade.
+     * in the SQL text: the account comes from the request or the upgrade. Either
+     * way, the request records the account it runs as, which its trailer reports,
+     * see {@link QwpEgressProcessorState#recordQueryServiceAccount()}.
      *
      * @return false when the request failed, and its {@code QUERY_ERROR} went out
      */
@@ -2079,9 +2087,11 @@ public class QwpEgressUpgradeProcessor implements HttpRequestProcessor, QuietClo
             } else {
                 exitAssumedServiceAccount(securityContext);
             }
+            state.recordQueryServiceAccount();
             return true;
         } catch (CairoException e) {
             exitAssumedServiceAccount(securityContext);
+            state.recordQueryServiceAccount();
             LOG.info().$("Egress service account refused [fd=").$(context.getFd())
                     .$(", requestId=").$(requestId)
                     .$(", serviceAccount=").$safe(serviceAccount)

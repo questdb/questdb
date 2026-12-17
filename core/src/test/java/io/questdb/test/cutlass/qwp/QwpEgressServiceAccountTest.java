@@ -65,24 +65,28 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * {@code QUERY_FLAG_SERVICE_ACCOUNT} through the pinned java-questdb-client:
  * every query the client sends on a version 3 connection names the service
  * account it runs as, the server runs the query as that account, and the
- * account the connection runs as afterwards reaches the client with the
- * query's last frame. The open-source edition has no service accounts, so a
- * security context that assumes them the way Enterprise does stands in, and
- * the open-source default refuses every account. questdb-enterprise checks the
- * same against its access control, with {@code ASSUME SERVICE ACCOUNT} and
- * {@code EXIT SERVICE ACCOUNT}, and with the {@code qdbServiceAccount} cookie
- * that makes a browser's connection open as a service account. The wire tests
- * at the end pin the frames.
+ * account the query ran as reaches the client with the query's last frame.
+ * The open-source edition has no service accounts, so a security context that
+ * assumes them the way Enterprise does stands in, and the open-source default
+ * refuses every account. questdb-enterprise checks the same against its access
+ * control, with {@code ASSUME SERVICE ACCOUNT} and {@code EXIT SERVICE ACCOUNT},
+ * with the {@code qdbServiceAccount} cookie that makes a browser's connection
+ * open as a service account, and across a role switch. The wire tests at the
+ * end pin the frames.
  */
 public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
     // the service accounts the principal may assume; tests revoke them while the server runs
     private static final Set<String> ASSUMABLE = ConcurrentHashMap.newKeySet();
     private static final String PRINCIPAL = "admin";
+    // counts the role switches of the node, each of which makes every security context forget the account it
+    // assumed, as Enterprise's does
+    private static final AtomicInteger ROLE_SWITCHES = new AtomicInteger();
     private static final String WHO = "SELECT current_user() u, session_user() s FROM long_sequence(1)";
     // the service account each HTTP connection opens as, as the qdbServiceAccount cookie of a browser's
     // upgrade makes it in Enterprise; null opens it as the principal
@@ -128,6 +132,34 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
                 Assert.assertEquals(Arrays.asList("sa", "sa", "sa"), rows.values);
                 Assert.assertEquals("sa", client.getServiceAccount());
                 Assert.assertEquals("sa", rows.accountAtEnd);
+            }
+        });
+    }
+
+    @Test
+    public void testAccountHoldsWhenTheContextDropsItWhileTheQueryRuns() throws Exception {
+        // Enterprise's security context forgets the account it assumed when the
+        // node switches role. The query that runs meanwhile reports the account
+        // it ran as, so the client keeps naming it, and the next query assumes
+        // it again.
+        assertMemoryLeak(() -> {
+            try (TestServerMain ignored = startWithServiceAccounts();
+                 // the server waits for the client's credit after each one-row batch, so
+                 // the switch at the first batch lands while the query streams
+                 QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT
+                         + ";max_batch_rows=1;initial_credit=1;failover=off;")) {
+                client.connect();
+                client.setServiceAccount("sa");
+                final int roleSwitches = ROLE_SWITCHES.get();
+                final Rows rows = new Rows(client);
+                rows.atFirstBatch = ROLE_SWITCHES::incrementAndGet;
+                client.execute("SELECT current_user() u FROM long_sequence(3)", rows);
+                Assert.assertNull(rows.error, rows.error);
+                Assert.assertEquals(roleSwitches + 1, ROLE_SWITCHES.get());
+                Assert.assertEquals(Arrays.asList("sa", "sa", "sa"), rows.values);
+                Assert.assertEquals("sa", rows.accountAtEnd);
+                Assert.assertEquals("sa", client.getServiceAccount());
+                Assert.assertEquals(Arrays.asList("sa", PRINCIPAL), who(client));
             }
         });
     }
@@ -307,8 +339,8 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
     public void testWireTrailers() throws Exception {
         // The service_account trailer ends RESULT_END, EXEC_DONE and QUERY_ERROR,
         // behind the trailers of the other flags: the UTF-8 length of the
-        // account the connection runs as after the query, as a varint, and its
-        // UTF-8 bytes, none for the principal.
+        // account the query ran as, as a varint, and its UTF-8 bytes, none for
+        // the principal.
         final String account = "s\u00e9rvice \u20ac\uD834\uDD1E";
         final long flags = QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT | QwpEgressMsgKind.QUERY_FLAG_ERROR_POSITION
                 | QwpEgressMsgKind.QUERY_FLAG_COUNT_ROWS;
@@ -440,6 +472,8 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
         final List<String> values = new ArrayList<>();
         private final QwpQueryClient client;
         String accountAtEnd = "<none>";
+        // runs once, when the first batch arrives
+        Runnable atFirstBatch;
         String error;
         int errorPosition = QwpEgressMsgKind.NO_ERROR_POSITION;
         byte errorStatus;
@@ -456,6 +490,11 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
                 for (int col = 0; col < batch.getColumnCount(); col++) {
                     values.add(batch.getString(col, row));
                 }
+            }
+            final Runnable action = atFirstBatch;
+            if (action != null) {
+                atFirstBatch = null;
+                action.run();
             }
         }
 
@@ -496,11 +535,15 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
      * the accounts of {@link #ASSUMABLE}, which the tests change while it runs,
      * so it refuses an account it may no longer assume. It starts as
      * {@code assumed}, as Enterprise's does once the qdbServiceAccount cookie of
-     * the request has run.
+     * the request has run, and forgets the account when the node switches role,
+     * see {@link #ROLE_SWITCHES}, as Enterprise's connection gets a new context
+     * then.
      */
     private static final class ServiceAccountSecurityContext extends AllowAllSecurityContext {
         private final String principal;
         private String assumed;
+        // the role switches the context has seen
+        private int roleSwitches = ROLE_SWITCHES.get();
 
         ServiceAccountSecurityContext(String principal, String assumed) {
             super(false, principal);
@@ -514,6 +557,7 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
                 throw CairoException.authorization().put("User cannot assume service account [user=").put(principal)
                         .put(", service account=").put(serviceAccountName).put(']');
             }
+            roleSwitches = ROLE_SWITCHES.get();
             assumed = Chars.toString(serviceAccountName);
         }
 
@@ -528,6 +572,11 @@ public class QwpEgressServiceAccountTest extends AbstractBootstrapTest {
 
         @Override
         public CharSequence getPrincipal() {
+            final int switches = ROLE_SWITCHES.get();
+            if (roleSwitches != switches) {
+                roleSwitches = switches;
+                assumed = null;
+            }
             return assumed != null ? assumed : principal;
         }
 

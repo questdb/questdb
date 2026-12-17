@@ -119,6 +119,9 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     // cookie of its upgrade assumed; empty when it opened as its principal. Set
     // by of(), cleared by clear().
     private final StringSink openingServiceAccount = new StringSink();
+    // The service account the current request runs as, once recordQueryServiceAccount()
+    // has taken it from the security context; see getQueryServiceAccount().
+    private final StringSink queryServiceAccount = new StringSink();
     // Receives the rows calculateSize() counts past the end of a row window.
     private final RecordCursor.Counter rowCounter = new RecordCursor.Counter();
     /**
@@ -165,6 +168,8 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     // Whether the current query's filter is JIT-compiled, for QUERY_FLAG_STATS.
     // Kept and cleared with the per-query details below.
     private boolean isQueryJitCompiled;
+    // Whether the current request has recorded queryServiceAccount.
+    private boolean isQueryServiceAccountRecorded;
     // True while a page-frame stream reads its frames backward; see beginStreamingPageFrame.
     private boolean isStreamingPageFrameBackward;
     // Effective per-batch row cap for this connection: the minimum of the
@@ -879,15 +884,6 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
     }
 
     /**
-     * The service account the connection runs as, which the trailer of
-     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} reports; null when it
-     * runs as its principal. Valid between {@link #of} and {@link #clear()}.
-     */
-    public @Nullable CharSequence getAssumedServiceAccount() {
-        return securityContext.getAssumedServiceAccount();
-    }
-
-    /**
      * The read-ahead of a backward page-frame stream, bound to the frame
      * {@link #advanceToPageFrame} returned last.
      */
@@ -1008,6 +1004,17 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
      */
     public long getQueryRowCount() {
         return queryRowCount;
+    }
+
+    /**
+     * The service account the current request runs as, which the trailer of
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} reports; null or empty
+     * for the principal. It is the one {@link #recordQueryServiceAccount} took
+     * last, and until the request records one, the one the connection runs as.
+     * Valid between {@link #of} and {@link #clear()}.
+     */
+    public @Nullable CharSequence getQueryServiceAccount() {
+        return isQueryServiceAccountRecorded ? queryServiceAccount : securityContext.getAssumedServiceAccount();
     }
 
     public int getRecvBufferLen() {
@@ -1322,6 +1329,23 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         sqlExecutionOwner.publish(query, containsSecret);
     }
 
+    /**
+     * Records the service account the security context runs as now as the one
+     * the current request runs as, see {@link #getQueryServiceAccount}. The
+     * processor records it once the request's
+     * {@link QwpEgressMsgKind#QUERY_FLAG_SERVICE_ACCOUNT} has run, and again
+     * once its statement, such as {@code ASSUME SERVICE ACCOUNT}, may have
+     * changed it. A security context can drop the account by itself while the
+     * query runs, as QuestDB Enterprise's does when the node switches role: the
+     * trailer still reports the account the query ran as, so the client keeps
+     * naming it, and the next query assumes it again.
+     */
+    public void recordQueryServiceAccount() {
+        queryServiceAccount.clear();
+        queryServiceAccount.put(securityContext.getAssumedServiceAccount());
+        isQueryServiceAccountRecorded = true;
+    }
+
     public void resumeSqlExecutionOwner() {
         if (queryClientWaitStartNanos != -1) {
             queryClientWaitNanos += nanosecondClock.getTicks() - queryClientWaitStartNanos;
@@ -1508,6 +1532,8 @@ public class QwpEgressProcessorState implements QuietCloseable, ConnectionAware 
         queryClientWaitNanos = 0;
         queryClientWaitStartNanos = -1;
         isQueryJitCompiled = false;
+        isQueryServiceAccountRecorded = false;
+        queryServiceAccount.clear();
         queryRowCount = -1;
         rowWindowAppended = 0;
         rowWindowRemaining = Long.MAX_VALUE;

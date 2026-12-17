@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cutlass.qwp.codec.QwpEgressFrameWriter;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.cutlass.qwp.protocol.QwpParseException;
 import io.questdb.cutlass.qwp.protocol.QwpVarint;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressProcessorState;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressUpgradeProcessor;
@@ -342,7 +343,8 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
                                             | (isDesignatedTimestampRequested ? QwpEgressMsgKind.QUERY_FLAG_DESIGNATED_TIMESTAMP : 0),
                                     Long.MAX_VALUE
                             );
-                            Assert.assertEquals(account, state.getAssumedServiceAccount());
+                            // nothing recorded: the account the connection runs as
+                            Assert.assertEquals(account, state.getQueryServiceAccount());
                             state.setQueryDesignatedTimestamp(3);
 
                             final long qwpStart = buf + QwpEgressFrameWriter.WS_HEADER_RESERVATION;
@@ -407,6 +409,48 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
                         Assert.assertEquals(name + " byte " + i, expected[i], Unsafe.getByte(buf + 1 + i));
                     }
                 }
+            } finally {
+                Unsafe.free(buf, bufSize, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    /**
+     * The {@code service_account} trailer reports the account the request
+     * recorded it runs as, not the one its security context runs as when the
+     * trailer goes out: a context can drop the account by itself while the
+     * query runs, as Enterprise's does when the node switches role. The next
+     * request reports the account the connection runs as until it records its
+     * own.
+     */
+    @Test
+    public void testServiceAccountTrailerReportsTheAccountTheQueryRanAs() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[] assumed = {"sa"};
+            final int bufSize = 64;
+            final long buf = Unsafe.malloc(bufSize, MemoryTag.NATIVE_DEFAULT);
+            try (QwpEgressProcessorState state = new QwpEgressProcessorState(configuration, clock)) {
+                state.of(-1, new AllowAllSecurityContext() {
+                    @Override
+                    public CharSequence getAssumedServiceAccount() {
+                        return assumed[0];
+                    }
+                });
+                state.beginQuery();
+                state.setQueryDetails(QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT, Long.MAX_VALUE);
+                state.recordQueryServiceAccount();
+                // the context drops the account while the query runs
+                assumed[0] = null;
+                Assert.assertEquals("sa", writeResultEndServiceAccount(state, buf));
+
+                state.beginQuery();
+                state.setQueryDetails(QwpEgressMsgKind.QUERY_FLAG_SERVICE_ACCOUNT, Long.MAX_VALUE);
+                Assert.assertEquals("", writeResultEndServiceAccount(state, buf));
+                assumed[0] = "sb";
+                Assert.assertEquals("sb", writeResultEndServiceAccount(state, buf));
+                state.recordQueryServiceAccount();
+                assumed[0] = "sc";
+                Assert.assertEquals("sb", writeResultEndServiceAccount(state, buf));
             } finally {
                 Unsafe.free(buf, bufSize, MemoryTag.NATIVE_DEFAULT);
             }
@@ -524,6 +568,25 @@ public class QwpEgressProcessorStateQueryDetailsTest extends AbstractCairoTest {
         Assert.assertEquals(0, state.getQueryClientWaitNanos());
         Assert.assertEquals(-1, state.getQueryRowCount());
         Assert.assertEquals(Long.MAX_VALUE, state.getRowWindowRemaining());
+    }
+
+    // Writes the RESULT_END of a request whose only trailer is service_account into
+    // buf, and returns the account the trailer reports.
+    private static String writeResultEndServiceAccount(QwpEgressProcessorState state, long buf) throws QwpParseException {
+        final long qwpStart = buf + QwpEgressFrameWriter.WS_HEADER_RESERVATION;
+        final long bodyStart = QwpEgressFrameWriter.writeMessageHeader(qwpStart, QwpConstants.VERSION, (byte) 0, 0, 0);
+        final long bodyEnd = QwpEgressUpgradeProcessor.writeResultEndBody(bodyStart, state, 7, 1, 2);
+        // msg_kind, request_id, then final_seq and total_rows of a byte each
+        long p = bodyStart + 1 + 8 + 1 + 1;
+        final QwpVarint.DecodeResult length = new QwpVarint.DecodeResult();
+        QwpVarint.decode(p, bodyEnd, length);
+        p += length.bytesRead;
+        Assert.assertEquals("bytes after service_account", bodyEnd, p + length.value);
+        final byte[] utf8 = new byte[(int) length.value];
+        for (int i = 0; i < utf8.length; i++) {
+            utf8[i] = Unsafe.getByte(p + i);
+        }
+        return new String(utf8, StandardCharsets.UTF_8);
     }
 
     /**
