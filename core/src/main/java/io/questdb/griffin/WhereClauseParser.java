@@ -759,17 +759,15 @@ public final class WhereClauseParser implements Mutable {
     }
 
     private static long parseTokenAsTimestamp(TimestampDriver timestampDriver, ExpressionNode lo) throws SqlException {
-        try {
-            if (!isNullKeyword(lo.token)) {
-                return timestampDriver.parseQuotedLiteral(lo.token);
-            }
+        if (isNullKeyword(lo.token)) {
             return Numbers.LONG_NULL;
-        } catch (NumericException e1) {
-            try {
-                return Numbers.parseLong(lo.token);
-            } catch (NumericException ignore) {
-                throw SqlException.invalidDate(lo.position);
-            }
+        }
+        try {
+            return Chars.isQuoted(lo.token)
+                    ? timestampDriver.parseQuotedLiteral(lo.token)
+                    : Numbers.parseLong(lo.token);
+        } catch (NumericException ignore) {
+            throw SqlException.invalidDate(lo.position);
         }
     }
 
@@ -1205,11 +1203,23 @@ public final class WhereClauseParser implements Mutable {
                     if (timestampOnly && isUnquotedNonLongConstant(b)) {
                         return false;
                     }
-                    model.intersectTimestamp(b.token, 1, b.token.length() - 1, b.position);
+                    if (Chars.isQuoted(b.token)) {
+                        model.intersectTimestamp(b.token, 1, b.token.length() - 1, b.position);
+                    } else {
+                        try {
+                            final long ts = Numbers.parseLong(b.token);
+                            model.intersectIntervals(ts, ts);
+                        } catch (NumericException e) {
+                            throw SqlException.$(b.position, "invalid timestamp");
+                        }
+                    }
                     node.intrinsicValue = IntrinsicModel.TRUE;
                     return true;
                 }
                 Function func = parseTimestampBoundFunction(functionParser, b, m, executionContext);
+                if (func == null) {
+                    return false;
+                }
                 try {
                     if (!checkTimestampBoundFunction(m, executionContext, func, b.position)) {
                         final Function ownedFunc = func;
@@ -1506,10 +1516,23 @@ public final class WhereClauseParser implements Mutable {
                         if (timestampOnly && isUnquotedNonLongConstant(inArg)) {
                             return false;
                         }
-                        if (!isNegated) {
-                            model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position);
+                        if (Chars.isQuoted(inArg.token)) {
+                            if (!isNegated) {
+                                model.intersectIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position);
+                            } else {
+                                model.subtractIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position);
+                            }
                         } else {
-                            model.subtractIntervals(inArg.token, 1, inArg.token.length() - 1, inArg.position);
+                            try {
+                                final long ts = Numbers.parseLong(inArg.token);
+                                if (!isNegated) {
+                                    model.intersectIntervals(ts, ts);
+                                } else {
+                                    model.subtractIntervals(ts, ts);
+                                }
+                            } catch (NumericException e) {
+                                throw SqlException.$(inArg.position, "Invalid date: ").put(inArg.token);
+                            }
                         }
                     }
                     in.intrinsicValue = IntrinsicModel.TRUE;
@@ -1517,6 +1540,9 @@ public final class WhereClauseParser implements Mutable {
                 } else if (isFunc(inArg)) {
                     // Single value ts in $1 - treat string literal as an interval, not single Timestamp point
                     Function func = parseTimestampBoundFunction(functionParser, inArg, metadata, executionContext);
+                    if (func == null) {
+                        return false;
+                    }
                     try {
                         if (checkFunctionCanBeStrInterval(executionContext, func)) {
                             if (func.isConstant()) {
@@ -1619,7 +1645,7 @@ public final class WhereClauseParser implements Mutable {
                         for (int i = 0; i < n; i++) {
                             ExpressionNode inListItem = in.args.getQuick(i);
                             if (inListItem.type != ExpressionNode.CONSTANT) {
-                                if (inListItem.type != ExpressionNode.FUNCTION) {
+                                if (inListItem.type != ExpressionNode.FUNCTION || containsSubQuery(inListItem)) {
                                     return false;
                                 }
                                 final Function func = functionParser.parseFunction(inListItem, metadata, executionContext);
@@ -1694,6 +1720,9 @@ public final class WhereClauseParser implements Mutable {
                             }
                         } else if (isFunc(inListItem)) {
                             final Function func = parseTimestampBoundFunction(functionParser, inListItem, metadata, executionContext);
+                            if (func == null) {
+                                return false;
+                            }
                             boolean kept = false;
                             try {
                                 if (func.isConstant()
@@ -2336,6 +2365,9 @@ public final class WhereClauseParser implements Mutable {
                     }
                 } else if (isFunc(item) && !referencesTimestamp(item)) {
                     final Function bound = parseTimestampBoundFunction(functionParser, item, metadata, executionContext);
+                    if (bound == null) {
+                        return false;
+                    }
                     try {
                         if (!bound.isConstant()) {
                             return false;
@@ -2475,11 +2507,23 @@ public final class WhereClauseParser implements Mutable {
                     if (timestampOnly && isUnquotedNonLongConstant(b)) {
                         return false;
                     }
-                    model.subtractIntervals(b.token, 1, b.token.length() - 1, b.position);
+                    if (Chars.isQuoted(b.token)) {
+                        model.subtractIntervals(b.token, 1, b.token.length() - 1, b.position);
+                    } else {
+                        try {
+                            final long ts = Numbers.parseLong(b.token);
+                            model.subtractIntervals(ts, ts);
+                        } catch (NumericException e) {
+                            throw SqlException.$(b.position, "Invalid date: ").put(b.token);
+                        }
+                    }
                     node.intrinsicValue = IntrinsicModel.TRUE;
                     return true;
                 }
                 Function func = parseTimestampBoundFunction(functionParser, b, m, executionContext);
+                if (func == null) {
+                    return false;
+                }
                 try {
                     if (!checkTimestampBoundFunction(m, executionContext, func, b.position)) {
                         final Function ownedFunc = func;
@@ -2855,6 +2899,9 @@ public final class WhereClauseParser implements Mutable {
             return true;
         } else if (isFunc(compareWithNode)) {
             Function func = parseTimestampBoundFunction(functionParser, compareWithNode, metadata, executionContext);
+            if (func == null) {
+                return false;
+            }
             try {
                 if (!checkTimestampBoundFunction(metadata, executionContext, func, compareWithNode.position)) {
                     final Function ownedFunc = func;
@@ -2966,6 +3013,9 @@ public final class WhereClauseParser implements Mutable {
             return true;
         } else if (isFunc(compareWithNode)) {
             Function func = parseTimestampBoundFunction(functionParser, compareWithNode, metadata, executionContext);
+            if (func == null) {
+                return false;
+            }
             try {
                 if (!checkTimestampBoundFunction(metadata, executionContext, func, compareWithNode.position)) {
                     final Function ownedFunc = func;
@@ -3473,7 +3523,7 @@ public final class WhereClauseParser implements Mutable {
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) {
-        if (operandNode == null || operandNode.type == ExpressionNode.LITERAL || !referencesTimestamp(operandNode)) {
+        if (operandNode == null || operandNode.type == ExpressionNode.LITERAL || !referencesTimestamp(operandNode) || containsSubQuery(operandNode)) {
             return null;
         }
         final Function head;
@@ -3499,6 +3549,74 @@ public final class WhereClauseParser implements Mutable {
             return null;
         }
         return head;
+    }
+
+    private boolean containsSubQuery(@Nullable ExpressionNode node) {
+        if (node == null) {
+            return false;
+        }
+        if (node.type == ExpressionNode.QUERY || node.queryModel != null) {
+            return true;
+        }
+        if (node.lhs == null && node.rhs == null && node.args.size() == 0) {
+            return false;
+        }
+        ExpressionNode cur = node;
+        try {
+            while (cur != null) {
+                if (cur.type == ExpressionNode.QUERY || cur.queryModel != null) {
+                    return true;
+                }
+                ExpressionNode next = null;
+                final ObjList<ExpressionNode> args = cur.args;
+                final int argCount = args.size();
+                if (argCount > 0) {
+                    for (int i = argCount - 1; i >= 0; i--) {
+                        final ExpressionNode arg = args.getQuick(i);
+                        if (arg == null) {
+                            continue;
+                        }
+                        if (arg.type == ExpressionNode.QUERY || arg.queryModel != null) {
+                            return true;
+                        }
+                        if (arg.lhs != null || arg.rhs != null || arg.args.size() > 0) {
+                            if (next != null) {
+                                nodeSearchStack.push(next);
+                            }
+                            next = arg;
+                        }
+                    }
+                }
+                final ExpressionNode rhs = cur.rhs;
+                if (rhs != null) {
+                    if (rhs.type == ExpressionNode.QUERY || rhs.queryModel != null) {
+                        return true;
+                    }
+                    if (rhs.lhs != null || rhs.rhs != null || rhs.args.size() > 0) {
+                        if (next != null) {
+                            nodeSearchStack.push(next);
+                        }
+                        next = rhs;
+                    }
+                }
+                final ExpressionNode lhs = cur.lhs;
+                if (lhs != null) {
+                    if (lhs.type == ExpressionNode.QUERY || lhs.queryModel != null) {
+                        return true;
+                    }
+                    if (lhs.lhs != null || lhs.rhs != null || lhs.args.size() > 0) {
+                        if (next != null) {
+                            nodeSearchStack.push(next);
+                        }
+                        next = lhs;
+                    }
+                }
+                cur = next != null ? next : nodeSearchStack.pop();
+            }
+            return false;
+        } finally {
+            clearNodeSearchStack();
+        }
     }
 
     private Function createKeyValueBindVariable(
@@ -4038,6 +4156,10 @@ public final class WhereClauseParser implements Mutable {
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) throws SqlException {
+        if (containsSubQuery(node)) {
+            isConstFunction = false;
+            return null;
+        }
         try (Function func = functionParser.parseFunction(node, metadata, executionContext)) {
             if (!func.isConstant()) {
                 isConstFunction = false;
@@ -4176,17 +4298,17 @@ public final class WhereClauseParser implements Mutable {
             boolean isLo
     ) throws NumericException {
         long ts;
-        try {
-            // Timestamp string
-            ts = timestampDriver.parseQuotedLiteral(node.token);
-        } catch (NumericException e) {
+        if (Chars.isQuoted(node.token)) {
             try {
-                // Timestamp epoch (long)
-                ts = Numbers.parseLong(node.token);
-            } catch (NumericException e2) {
+                // Timestamp string
+                ts = timestampDriver.parseQuotedLiteral(node.token);
+            } catch (NumericException e) {
                 // Timestamp format
                 ts = timestampDriver.parseAnyFormat(node.token, 1, node.token.length() - 1);
             }
+        } else {
+            // Timestamp epoch (long)
+            ts = Numbers.parseLong(node.token);
         }
         if (!equalsTo) {
             ts += isLo ? 1 : -1;
@@ -4194,12 +4316,15 @@ public final class WhereClauseParser implements Mutable {
         return ts;
     }
 
-    private Function parseTimestampBoundFunction(
+    private @Nullable Function parseTimestampBoundFunction(
             FunctionParser functionParser,
             ExpressionNode boundNode,
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) throws SqlException {
+        if (containsSubQuery(boundNode)) {
+            return null;
+        }
         return isScanFilterCopy
                 ? functionParser.parseFunctionTrackNonThrowing(boundNode, metadata, executionContext)
                 : functionParser.parseFunction(boundNode, metadata, executionContext);
@@ -4927,6 +5052,9 @@ public final class WhereClauseParser implements Mutable {
                 return BOUND_FAIL;
             }
             final Function bound = parseTimestampBoundFunction(functionParser, boundNode, metadata, executionContext);
+            if (bound == null) {
+                return BOUND_FAIL;
+            }
             boolean isRetained = false;
             try {
                 if (isTimestamp) {
@@ -5045,6 +5173,9 @@ public final class WhereClauseParser implements Mutable {
             return false;
         } else if (isFunc(node)) {
             final Function func = parseTimestampBoundFunction(functionParser, node, metadata, executionContext);
+            if (func == null) {
+                return false;
+            }
             boolean isRetained = false;
             Throwable failure = null;
             try {

@@ -3941,6 +3941,185 @@ public class WhereClauseParserTest extends AbstractCairoTest {
                     intervalToString(model)
             );
         }
+
+        // Case 3: EXACT nested scan-filter-copy AND narrows the enclosing AND interval cleanly
+        // and collapses the filter to null.
+        queryModel.clear();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            ExpressionNode expr = compiler.testParseExpression(
+                    "(timestamp in '2024-01-15' and (timestamp >= '2024-01-15T10:00:00.000000Z' and timestamp <= '2024-01-15T12:00:00.000000Z')) or timestamp in '2024-01-16'",
+                    queryModel
+            );
+            expr.lhs.rhs.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_DIRECT;
+            IntrinsicModel model = e.extract(
+                    column -> column,
+                    expr,
+                    m,
+                    null,
+                    m.getTimestampIndex(),
+                    functionParser,
+                    m,
+                    sqlExecutionContext,
+                    false,
+                    r,
+                    false,
+                    expressionNodePool
+            );
+            Assert.assertTrue(model.hasIntervalFilters());
+            assertFilter(model, null);
+            TestUtils.assertEquals(
+                    replaceTimestampSuffix("[{lo=2024-01-15T10:00:00.000000Z, hi=2024-01-15T12:00:00.000000Z},{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z}]"),
+                    intervalToString(model)
+            );
+        }
+
+        // Case 4: EXACT nested scan-filter-copy AND disjoint with enclosing AND collapses that OR branch to empty.
+        queryModel.clear();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            ExpressionNode expr = compiler.testParseExpression(
+                    "(timestamp in '2024-01-15' and (timestamp >= '2024-01-17T00:00:00.000000Z' and timestamp <= '2024-01-17T12:00:00.000000Z')) or timestamp in '2024-01-16'",
+                    queryModel
+            );
+            expr.lhs.rhs.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_DIRECT;
+            IntrinsicModel model = e.extract(
+                    column -> column,
+                    expr,
+                    m,
+                    null,
+                    m.getTimestampIndex(),
+                    functionParser,
+                    m,
+                    sqlExecutionContext,
+                    false,
+                    r,
+                    false,
+                    expressionNodePool
+            );
+            Assert.assertTrue(model.hasIntervalFilters());
+            assertFilter(model, null);
+            TestUtils.assertEquals(
+                    replaceTimestampSuffix("[{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z}]"),
+                    intervalToString(model)
+            );
+        }
+
+        // Case 5: SUPERSET nested scan-filter-copy AND narrows the enclosing AND interval while keeping residual filter.
+        queryModel.clear();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            ExpressionNode expr = compiler.testParseExpression(
+                    "(timestamp in '2024-01-15' and (timestamp >= '2024-01-15T10:00:00.000000Z' and sym = 'A')) or timestamp in '2024-01-16'",
+                    queryModel
+            );
+            expr.lhs.rhs.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_DIRECT;
+            IntrinsicModel model = e.extract(
+                    column -> column,
+                    expr,
+                    m,
+                    null,
+                    m.getTimestampIndex(),
+                    functionParser,
+                    m,
+                    sqlExecutionContext,
+                    false,
+                    r,
+                    false,
+                    expressionNodePool
+            );
+            Assert.assertTrue(model.hasIntervalFilters());
+            Assert.assertNotNull("residual filter must stay for SUPERSET nested AND", model.filter);
+            TestUtils.assertEquals(
+                    replaceTimestampSuffix("[{lo=2024-01-15T10:00:00.000000Z, hi=2024-01-15T23:59:59.999999Z},{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z}]"),
+                    intervalToString(model)
+            );
+        }
+
+        // Case 6: SUPERSET nested scan-filter-copy AND disjoint with enclosing AND collapses that OR branch to empty.
+        queryModel.clear();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            ExpressionNode expr = compiler.testParseExpression(
+                    "(timestamp in '2024-01-15' and (timestamp >= '2024-01-17T00:00:00.000000Z' and sym = 'A')) or timestamp in '2024-01-16'",
+                    queryModel
+            );
+            expr.lhs.rhs.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_DIRECT;
+            IntrinsicModel model = e.extract(
+                    column -> column,
+                    expr,
+                    m,
+                    null,
+                    m.getTimestampIndex(),
+                    functionParser,
+                    m,
+                    sqlExecutionContext,
+                    false,
+                    r,
+                    false,
+                    expressionNodePool
+            );
+            Assert.assertTrue(model.hasIntervalFilters());
+            TestUtils.assertEquals(
+                    replaceTimestampSuffix("[{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z}]"),
+                    intervalToString(model)
+            );
+        }
+
+        // Case 7: EMPTY_EXACT nested scan-filter-copy AND empties the enclosing AND branch and collapses filter.
+        queryModel.clear();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            ExpressionNode expr = compiler.testParseExpression(
+                    "(timestamp in '2024-01-15' and (timestamp = '2024-01-15T10:00:00.000000Z' and timestamp = '2024-01-15T12:00:00.000000Z')) or timestamp in '2024-01-16'",
+                    queryModel
+            );
+            expr.lhs.rhs.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_DIRECT;
+            IntrinsicModel model = e.extract(
+                    column -> column,
+                    expr,
+                    m,
+                    null,
+                    m.getTimestampIndex(),
+                    functionParser,
+                    m,
+                    sqlExecutionContext,
+                    false,
+                    r,
+                    false,
+                    expressionNodePool
+            );
+            Assert.assertTrue(model.hasIntervalFilters());
+            assertFilter(model, null);
+            TestUtils.assertEquals(
+                    replaceTimestampSuffix("[{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z}]"),
+                    intervalToString(model)
+            );
+        }
+
+        // Case 8: EMPTY_INEXACT nested scan-filter-copy AND empties the enclosing AND branch cleanly.
+        queryModel.clear();
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            ExpressionNode expr = compiler.testParseExpression(
+                    "(timestamp in '2024-01-15' and (timestamp = '2024-01-15T10:00:00.000000Z' and timestamp = '2024-01-15T12:00:00.000000Z' and sym = 'A')) or timestamp in '2024-01-16'",
+                    queryModel
+            );
+            expr.lhs.rhs.scanFilterCopyKind = ExpressionNode.SCAN_FILTER_COPY_DIRECT;
+            IntrinsicModel model = e.extract(
+                    column -> column,
+                    expr,
+                    m,
+                    null,
+                    m.getTimestampIndex(),
+                    functionParser,
+                    m,
+                    sqlExecutionContext,
+                    false,
+                    r,
+                    false,
+                    expressionNodePool
+            );
+            Assert.assertTrue(model.hasIntervalFilters());
+            TestUtils.assertEquals(
+                    replaceTimestampSuffix("[{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z}]"),
+                    intervalToString(model)
+            );
+        }
     }
 
     @Test
