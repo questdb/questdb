@@ -95,6 +95,9 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     // Rows older than the buffered ones may pass the filter.
     private boolean hasOlderRows;
     private boolean isOpen;
+    // The join read the cursor, see isRead(); until then the cursor has no size, as before it read its frames, even
+    // once hasRows() read them.
+    private boolean isRead;
     // The sequence dispatches the frames older than the buffered rows, newest first, for the LIMIT to read one by one.
     private boolean isStreamingOlderFrames;
     // The task of the older frame whose rows the cursor returns; it stays held until the LIMIT reads older rows.
@@ -222,6 +225,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
 
     @Override
     public boolean hasNext() {
+        isRead = true;
         if (olderFrameRowPos != olderFrameRowEnd) {
             return returnOlderFrameRow();
         }
@@ -246,6 +250,14 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
     }
 
     @Override
+    public boolean hasRows() {
+        assert frameIndex == -1 : "the LIMIT asks for the master rows before the join reads them";
+        fetchAllFrames();
+        // the frames hold no row older than the buffered ones when they buffered none
+        return rowLo < rowHi;
+    }
+
+    @Override
     public boolean isFanOutCountReached() {
         return fanOut != null && rowCount >= rowLimit;
     }
@@ -257,7 +269,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
 
     @Override
     public boolean isRead() {
-        return frameIndex != -1;
+        return isRead;
     }
 
     @Override
@@ -385,7 +397,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
 
     @Override
     public long size() {
-        if (frameIndex == -1 || olderFrameIndex > -1) {
+        if (!isRead || olderFrameIndex > -1) {
             return -1;
         }
         return rowHi - rowLo;
@@ -723,6 +735,7 @@ class AsyncFilteredNegativeLimitRecordCursor implements AbstractAsyncFilteredRec
      */
     void of(PageFrameSequence<?> frameSequence, long rowLimit, DirectLongList negativeLimitRows, @Nullable AsyncFilterFanOut fanOut) {
         this.isOpen = true;
+        isRead = false;
         this.frameSequence = frameSequence;
         this.frameLimit = -1;
         this.rows = negativeLimitRows;

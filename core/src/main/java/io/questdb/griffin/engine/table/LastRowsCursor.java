@@ -43,6 +43,12 @@ interface LastRowsCursor extends RecordCursor {
     boolean hasOlderRows();
 
     /**
+     * False when the scan holds no row in this execution. Reads the last rows of the scan as the join's first read
+     * would, which the join then reads from where this read left them, and leaves {@link #isRead()} to the join.
+     */
+    boolean hasRows();
+
+    /**
      * True when the cursor counted the rows UNNEST returns above the scan for each master row, see
      * {@link AsyncFilterFanOut}, and stopped once they reached its row limit, leaving any older rows unread while
      * {@link #hasOlderRows()} says there are none.

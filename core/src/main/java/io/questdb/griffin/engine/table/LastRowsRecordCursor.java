@@ -109,6 +109,12 @@ class LastRowsRecordCursor extends AbstractPageFrameRecordCursor implements Last
     }
 
     @Override
+    public boolean hasRows() {
+        fetchFrames(1);
+        return fetchedRowCount() > 0;
+    }
+
+    @Override
     public boolean isFanOutCountReached() {
         return false;
     }

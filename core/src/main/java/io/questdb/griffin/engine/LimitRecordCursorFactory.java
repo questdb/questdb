@@ -368,6 +368,9 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public void skipRows(Counter skipCounter, long maxRowsAfterSkip) {
             ensureReadyToConsume();
+            if (baseSize == 0) {
+                return;
+            }
             long rowsToSkip = skipCounter.get();
             long excessCount = Math.max(0, rowsToSkip - remaining);
             rowsToSkip -= excessCount;
@@ -393,7 +396,8 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         @Override
         public void toTop() {
             ensureBoundsResolved();
-            if (!isBaseAtFirstRow) {
+            // An empty base has no row to rewind to, and stays unread when the LIMIT did not need to read it.
+            if (!isBaseAtFirstRow && baseSize != 0) {
                 base.toTop();
                 counter.set(baseRowsToSkip);
                 // Unconditional call: even with baseRowsToSkip == 0, this pushes
@@ -441,13 +445,19 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                 if (masterSuffixRows == null && lastRowCount > -1) {
                     base.expectLastRows(lastRowCount);
                 }
-                // If baseSize was cheap to get, bounds would already have been sorted out in of().
-                // Now it's time to use the heavy-handed approach to getting baseSize.
-                calculateBaseSize();
-                assert masterSuffixRows == null || baseSize == 0 || baseSize >= lastRowCount || !masterSuffixRows.isFanOutCountReached()
-                        : "the join returned fewer rows than the fan-out count of its last master rows";
-                if (masterSuffixRows != null && baseSize < lastRowCount && masterSuffixRows.hasOlderRows(lastRowCount)) {
-                    readOlderMasterRows();
+                if (masterSuffixRows != null && (base.isKnownEmpty() || !masterSuffixRows.hasRows())) {
+                    // Each row of the join belongs to a master row, so the join is left unread, its slave included,
+                    // when its master holds no row.
+                    baseSize = 0;
+                } else {
+                    // If baseSize was cheap to get, bounds would already have been sorted out in of().
+                    // Now it's time to use the heavy-handed approach to getting baseSize.
+                    calculateBaseSize();
+                    assert masterSuffixRows == null || baseSize == 0 || baseSize >= lastRowCount || !masterSuffixRows.isFanOutCountReached()
+                            : "the join returned fewer rows than the fan-out count of its last master rows";
+                    if (masterSuffixRows != null && baseSize < lastRowCount && masterSuffixRows.hasOlderRows(lastRowCount)) {
+                        readOlderMasterRows();
+                    }
                 }
                 // If both LIMIT args were non-negative, we would have resolved the bounds without
                 // needing to know baseSize. Since we're here, one of the args must be negative.

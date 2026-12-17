@@ -55,6 +55,15 @@ public final class MasterSuffixRows {
     }
 
     /**
+     * False when the master cursor holds no row in this execution, so the join, each of whose rows belongs to a master
+     * row, emits none. Reads the last master rows as the join's first read would, without counting as the join's
+     * read, see {@link #hasOlderRows}.
+     */
+    public boolean hasRows() {
+        return lastRows == null || !lastRows.isOpen() || lastRows.hasRows();
+    }
+
+    /**
      * True when the master cursor counted the rows UNNEST returns for its master rows and stopped once they reached the
      * rows the LIMIT keeps, so that it reads no older master rows; see
      * {@link AsyncFilteredNegativeLimitRecordCursor#isFanOutCountReached()}.

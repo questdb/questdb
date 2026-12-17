@@ -1989,6 +1989,48 @@ public class LimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNegativeLimitOverJoinOfEmptyMasterReadsNoSlaveRows() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE s AS (SELECT (500 + x)::INT k FROM long_sequence(100))");
+            // the slave filter counts the slave rows the join reads: no master row passes the master filter, so
+            // nothing reads one; once the oldest partition holds a master row, the same queries read the slave once
+            final String s = "(SELECT k FROM s WHERE test_latched_counter()) s";
+            final String[] joins = {
+                    "SELECT m.i, s.k FROM m JOIN " + s + " ON m.i = s.k WHERE m.i > 500 LIMIT -3",
+                    "SELECT m.i, s.k FROM m JOIN " + s + " ON m.i = s.k WHERE m.i > 500 LIMIT -3, -1",
+            };
+            final String[] joinedRows = {
+                    """
+                    i\tk
+                    550\t550
+                    """,
+                    "i\tk\n",
+            };
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+                final RecordCursorFactory[] factories = new RecordCursorFactory[joins.length];
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    for (int i = 0; i < joins.length; i++) {
+                        assertQuery(joins[i]).noLeakCheck().noRandomAccess().expectSize().fullFatJoins(isFullFat).returns("i\tk\n");
+                        assertReadsNoCountedRows(joins[i], isFullFat);
+                        factories[i] = compileWithFullFatJoins(compiler, joins[i], isFullFat);
+                        assertSlaveRowReads(factories[i], 0, "i\tk\n");
+                    }
+                    execute("INSERT INTO m VALUES (550, '1970-01-01T00:30')");
+                    for (int i = 0; i < joins.length; i++) {
+                        assertSlaveRowReads(factories[i], 100, joinedRows[i]);
+                        assertQuery(joins[i]).noLeakCheck().noRandomAccess().expectSize().fullFatJoins(isFullFat).returns(joinedRows[i]);
+                    }
+                } finally {
+                    Misc.free(factories);
+                }
+                execute("DROP TABLE m");
+            }
+        });
+    }
+
+    @Test
     public void testNegativeLimitOverJoinOfEmptyTableReadsNoMasterRows() throws Exception {
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 16);
         assertMemoryLeak(() -> {
@@ -2013,12 +2055,12 @@ public class LimitTest extends AbstractCairoTest {
                 for (String join : joins) {
                     final String lastRow = join + " LIMIT -1";
                     assertQuery(lastRow).noLeakCheck().noRandomAccess().expectSize().fullFatJoins(isFullFat).returns(noRows);
-                    assertReadsNoMasterRows(lastRow, isFullFat);
-                    assertReadsNoMasterRows(join, isFullFat);
-                    assertReadsNoMasterRows(join + " LIMIT 1, 3", isFullFat);
+                    assertReadsNoCountedRows(lastRow, isFullFat);
+                    assertReadsNoCountedRows(join, isFullFat);
+                    assertReadsNoCountedRows(join + " LIMIT 1, 3", isFullFat);
                 }
                 assertQuery(crossJoin).noLeakCheck().noRandomAccess().expectSize().returns(noRows);
-                assertReadsNoMasterRows(crossJoin, isFullFat);
+                assertReadsNoCountedRows(crossJoin, isFullFat);
 
                 try (
                         SqlCompiler compiler = engine.getSqlCompiler();
@@ -4041,7 +4083,7 @@ public class LimitTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertReadsNoMasterRows(String query, boolean isFullFat) throws SqlException {
+    private static void assertReadsNoCountedRows(String query, boolean isFullFat) throws SqlException {
         TestLatchedCounterFunctionFactory.reset(null);
         final RecordCursor.Counter counter = new RecordCursor.Counter();
         try (
@@ -4074,6 +4116,16 @@ public class LimitTest extends AbstractCairoTest {
                 cursor.getRecord();
             }
         }
+        Assert.assertEquals(expectedReads, TestLatchedCounterFunctionFactory.getCount());
+    }
+
+    private static void assertSlaveRowReads(RecordCursorFactory factory, int expectedReads, String expectedRows) throws SqlException {
+        TestLatchedCounterFunctionFactory.reset(null);
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            sink.clear();
+            CursorPrinter.println(cursor, factory.getMetadata(), sink);
+        }
+        TestUtils.assertEquals(expectedRows, sink);
         Assert.assertEquals(expectedReads, TestLatchedCounterFunctionFactory.getCount());
     }
 
