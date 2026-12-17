@@ -1262,6 +1262,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     @TestOnly
+    public int getMaxWhereClauseParserModelsPoolCapacityForTesting() {
+        return codeGenerator.getMaxWhereClauseParserModelsPoolCapacityForTesting();
+    }
+
+    @TestOnly
     public int getWhereClauseParserPoolSizeForTesting() {
         return codeGenerator.getWhereClauseParserPoolSizeForTesting();
     }

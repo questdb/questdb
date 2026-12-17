@@ -72,6 +72,48 @@ public class WhereClauseParserPoolBoundTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testLargeOrDoesNotGrowModelsPool() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('2024-01-01'), ('2024-01-02'), ('2024-01-03')");
+
+            final int branchCount = 2_000;
+            final StringBuilder staticOr = new StringBuilder("SELECT ts FROM t WHERE ts = 0");
+            final StringBuilder dynamicOr = new StringBuilder("SELECT ts FROM t WHERE ts = $1");
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, 0L);
+            for (int i = 1; i < branchCount; i++) {
+                staticOr.append(" OR ts = ").append(i * 1_000_000L);
+                dynamicOr.append(" OR ts = $").append(i + 1);
+                bindVariableService.setTimestamp(i, i * 1_000_000L);
+            }
+
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                compileAndFree(compiler, staticOr.toString());
+                final int staticModelsCap = compiler.getMaxWhereClauseParserModelsPoolCapacityForTesting();
+                Assert.assertTrue(
+                        "large static OR must not grow WhereClauseParser.models proportionally to branch count, was " + staticModelsCap,
+                        staticModelsCap <= 16
+                );
+
+                compileAndFree(compiler, dynamicOr.toString());
+                final int dynamicModelsCap = compiler.getMaxWhereClauseParserModelsPoolCapacityForTesting();
+                Assert.assertTrue(
+                        "large dynamic OR must not grow WhereClauseParser.models proportionally to branch count, was " + dynamicModelsCap,
+                        dynamicModelsCap <= 16
+                );
+
+                compileAndFree(compiler, "SELECT ts FROM t");
+                final int retainedModelsCap = compiler.getMaxWhereClauseParserModelsPoolCapacityForTesting();
+                Assert.assertTrue(
+                        "models pool must remain small after compiling a follow-up query, was " + retainedModelsCap,
+                        retainedModelsCap <= 16
+                );
+            }
+        });
+    }
+
     private static String buildDeeplyNestedQuery() {
         // Each level nests one scalar subquery inside the previous level's WHERE clause, so the
         // generator re-enters generate() once per level and the parser pool grows accordingly.

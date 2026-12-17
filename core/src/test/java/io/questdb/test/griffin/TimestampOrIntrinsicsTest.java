@@ -1,0 +1,1866 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin;
+
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.test.TestTimestampDriftFactory;
+import io.questdb.std.Numbers;
+import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.str.StringSink;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
+import org.junit.Before;
+import org.junit.Test;
+
+/**
+ * End-to-end, regression, and fuzz tests for general recursive {@code AND}/{@code OR}
+ * designated-timestamp intrinsics and composable {@code IntervalExpr} runtime evaluation.
+ */
+public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
+    private static final long DRIFT_STEP_MICROS = Micros.HOUR_MICROS;
+
+    @Override
+    @Before
+    public void setUp() {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        super.setUp();
+        TestTimestampDriftFactory.OPENS.set(0);
+        TestTimestampDriftFactory.STEP.set(DRIFT_STEP_MICROS);
+    }
+
+    @Test
+    public void testAndOffsetMonthInsideOrMatchesTopLevelAndDateadd() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY MONTH");
+            execute("""
+                    INSERT INTO t VALUES
+                        (1, '2023-10-31T13:00:00.000000Z'),
+                        (2, '2023-11-05T12:59:59.999999Z'),
+                        (3, '2023-11-05T13:00:00.000000Z'),
+                        (4, '2023-11-05T13:00:00.000001Z'),
+                        (5, '2023-11-30T13:00:00.000000Z'),
+                        (6, '2023-12-05T13:00:00.000001Z'),
+                        (7, '2024-01-28T13:00:00.000000Z'),
+                        (8, '2024-01-31T13:00:00.000000Z')
+                    """);
+
+            assertSqlCursors(
+                    "SELECT v, dateadd('M', 1, ts) x FROM t WHERE dateadd('M', 1, ts) > '2023-12-05T13:00:00'",
+                    "SELECT v, x FROM (SELECT v, dateadd('M', 1, ts) x FROM t) WHERE x > '2023-12-05T13:00:00'"
+            );
+            assertSqlCursors(
+                    "SELECT v, dateadd('M', 1, ts) x FROM t WHERE dateadd('M', 1, ts) > '2023-12-05T13:00:00' OR dateadd('M', 1, ts) < '2023-12-01'",
+                    "SELECT v, x FROM (SELECT v, dateadd('M', 1, ts) x FROM t) WHERE x > '2023-12-05T13:00:00' OR x < '2023-12-01'"
+            );
+            assertSqlCursors(
+                    "SELECT v, ts FROM t WHERE dateadd('M', -1, ts) > '2023-12-05T13:00:00'",
+                    "SELECT v, ts FROM t WHERE and_offset(ts > '2023-12-05T13:00:00', 'M', 1)"
+            );
+            assertSqlCursors(
+                    "SELECT v, ts FROM t WHERE dateadd('M', -1, ts) > '2023-12-05T13:00:00' OR ts < '2023-11-01'",
+                    "SELECT v, ts FROM t WHERE and_offset(ts > '2023-12-05T13:00:00', 'M', 1) OR ts < '2023-11-01'"
+            );
+            assertQuery("SELECT v, ts FROM t WHERE and_offset(ts > '2023-12-05T13:00:00', 'M', 1) OR ts < '2023-11-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t", "filter:")
+                    .returns("""
+                            v\tts
+                            1\t2023-10-31T13:00:00.000000Z
+                            7\t2024-01-28T13:00:00.000000Z
+                            8\t2024-01-31T13:00:00.000000Z
+                            """);
+            // Hand-written negative offset parses '-1' as unary minus and is rejected consistently
+            // both at top level and inside OR (and_offset is an internal pseudo-function).
+            assertException(
+                    "SELECT v, ts FROM t WHERE and_offset(ts > '2023-12-05T13:00:00', 'M', -1)",
+                    26,
+                    "unknown function name: and_offset(BOOLEAN,CHAR,INT)"
+            );
+            assertException(
+                    "SELECT v, ts FROM t WHERE and_offset(ts > '2023-12-05T13:00:00', 'M', -1) OR ts < '2023-11-01'",
+                    26,
+                    "unknown function name: and_offset(BOOLEAN,CHAR,INT)"
+            );
+        });
+    }
+
+    @Test
+    public void testAndOffsetOverOrSubtree() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+            // Fixed-unit injective dateadd pushed down via and_offset over OR -> exact interval scan, no filter
+            assertQuery("""
+                    SELECT shifted, sym, v
+                    FROM (SELECT dateadd('h', 2, ts) AS shifted, sym, v FROM t)
+                    WHERE shifted IN '2024-01-01' OR shifted IN '2024-01-05'
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            shifted\tsym\tv
+                            2024-01-01T02:00:00.000000Z\tA\t1
+                            2024-01-01T14:00:00.000000Z\tB\t2
+                            2024-01-05T02:00:00.000000Z\tA\t9
+                            2024-01-05T14:00:00.000000Z\tB\t10
+                            """);
+
+            // Calendar non-injective 'M' dateadd over OR -> widened pruning + rebuilt residual matches oracle
+            assertMatchesOracle(
+                    "SELECT shifted, sym, v FROM (SELECT dateadd('M', 1, ts) AS shifted, sym, v FROM t) WHERE shifted IN '2024-02-01' OR shifted IN '2024-02-05'",
+                    "SELECT shifted, sym, v FROM (SELECT dateadd('M', 1, ts) AS shifted, sym, v FROM t) WHERE (shifted IN '2024-02-01' OR shifted IN '2024-02-05') OR false"
+            );
+
+            // Range + BETWEEN inside and_offset over OR
+            assertMatchesOracle(
+                    "SELECT shifted, v FROM (SELECT dateadd('h', -1, ts) AS shifted, v FROM t) WHERE (shifted >= '2024-01-01T10:00:00Z' AND shifted <= '2024-01-02T23:00:00Z') OR shifted BETWEEN '2024-01-05T00:00:00Z' AND '2024-01-06T23:00:00Z'",
+                    "SELECT shifted, v FROM (SELECT dateadd('h', -1, ts) AS shifted, v FROM t) WHERE ((shifted >= '2024-01-01T10:00:00Z' AND shifted <= '2024-01-02T23:00:00Z') OR shifted BETWEEN '2024-01-05T00:00:00Z' AND '2024-01-06T23:00:00Z') OR false"
+            );
+        });
+    }
+
+    @Test
+    public void testBoundaryExtremesAndPre1970() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE extreme_ts (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR");
+            execute("""
+                    INSERT INTO extreme_ts VALUES
+                        (1, '1970-01-01T00:00:00.000000Z'),
+                        (2, '1970-01-01T00:00:00.000001Z'),
+                        (3, '2024-01-01T00:00:00.000000Z')
+                    """);
+
+            assertMatchesOracleOn("extreme_ts", "ts < '1970-01-01' OR ts >= '2024-01-01'");
+            assertMatchesOracleOn("extreme_ts", "ts = '1960-01-01T00:00:00.000000Z' OR ts = '1970-01-01T00:00:00.000000Z'");
+            assertMatchesOracleOn("extreme_ts", "ts > 9223372036854775807 OR ts = '1970-01-01T00:00:00.000000Z'");
+            assertMatchesOracleOn("extreme_ts", "ts <= 9223372036854775807 OR ts = '2024-01-01T00:00:00.000000Z'");
+            assertMatchesOracleOn("extreme_ts", "ts = 0 OR ts < 0");
+        });
+    }
+
+    @Test
+    public void testCachedPlanReuseAcrossBindChangesLimitCancellationAndErrors() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+            execute("CREATE TABLE two_rows (ts TIMESTAMP)");
+            execute("INSERT INTO two_rows VALUES ('2024-01-01T00:00:00.000000Z'), ('2024-01-02T00:00:00.000000Z')");
+
+            final String sql = "SELECT v, ts FROM t WHERE (ts >= $1 AND ts <= $2) OR (ts >= $3 AND ts <= $4)";
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z"));
+            bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp("2024-01-01T23:59:59.999999Z"));
+            bindVariableService.setTimestamp(2, MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z"));
+            bindVariableService.setTimestamp(3, MicrosFormatUtils.parseTimestamp("2024-01-05T23:59:59.999999Z"));
+
+            try (RecordCursorFactory factory = select(sql)) {
+                // Execution 1: full read
+                assertCursorCount(factory, 4);
+
+                // Execution 2: early close (simulating LIMIT 1)
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                }
+
+                // Execution 3: tripped circuit breaker during OrExpr evaluation
+                // Override statefulThrowExceptionIfTrippedNoThrottle because QueryProgress.getCursor
+                // replaces the circuit breaker's cancelledFlag with a fresh AtomicBoolean on register.
+                final AtomicBooleanCircuitBreaker trippingCb = new AtomicBooleanCircuitBreaker(engine) {
+                    @Override
+                    public void statefulThrowExceptionIfTrippedNoThrottle() {
+                        throw CairoException.queryCancelled(-1);
+                    }
+                };
+                final SqlExecutionContextImpl cancelCtx = new SqlExecutionContextImpl(engine, 1);
+                cancelCtx.with(sqlExecutionContext.getSecurityContext(), bindVariableService, null, -1, trippingCb);
+                try {
+                    try (RecordCursor ignored = factory.getCursor(cancelCtx)) {
+                        Assert.fail("expected cancellation");
+                    }
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.isInterruption());
+                }
+
+                // Execution 4: reuse after cancellation with different bind values (NULL on first branch)
+                bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+                bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp("2024-01-01T23:59:59.999999Z"));
+                bindVariableService.setTimestamp(2, MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z"));
+                bindVariableService.setTimestamp(3, MicrosFormatUtils.parseTimestamp("2024-01-04T23:59:59.999999Z"));
+                assertCursorCount(factory, 4);
+            }
+
+            // Cached plan reuse with changing now() across executions
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z"));
+            try (RecordCursorFactory factory = select("SELECT v, ts FROM t WHERE ts = now() OR ts IN '$today'")) {
+                assertCursorCount(factory, 2);
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z"));
+                assertCursorCount(factory, 2);
+            }
+
+            // Cached plan reuse after multi-row scalar subquery error
+            execute("CREATE TABLE sub_b (b TIMESTAMP)");
+            execute("INSERT INTO sub_b VALUES ('2024-01-01T00:00:00.000000Z'), ('2024-01-02T00:00:00.000000Z')");
+            try (RecordCursorFactory factory = select("SELECT v, ts FROM t WHERE ts = (SELECT b FROM sub_b) OR ts IN '2024-01-05'")) {
+                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                    Assert.fail("expected multi-row subquery error");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "more than one row");
+                }
+                execute("TRUNCATE TABLE sub_b");
+                execute("INSERT INTO sub_b VALUES ('2024-01-01T00:00:00.000000Z')");
+                assertCursorCount(factory, 3);
+            }
+        });
+    }
+
+    @Test
+    public void testDeepChainsAndAlternatingDepthCap() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+
+            // >150-term flat OR chain (iterative flattening uses recursion depth 1)
+            final StringSink orWhere = new StringSink();
+            for (int i = 0; i < 160; i++) {
+                if (i > 0) {
+                    orWhere.put(" OR ");
+                }
+                if (i == 0) {
+                    orWhere.put("ts = '2024-01-01T00:00:00.000000Z'");
+                } else if (i == 159) {
+                    orWhere.put("ts = '2024-01-06T12:00:00.000000Z'");
+                } else {
+                    long micros = MicrosFormatUtils.parseTimestamp("2025-01-01T00:00:00.000000Z") + i * 1_000_000L;
+                    orWhere.put("ts = ").put(micros);
+                }
+            }
+            assertQuery("SELECT v, ts FROM t WHERE " + orWhere)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            12\t2024-01-06T12:00:00.000000Z
+                            """);
+
+            // >150-term flat AND chain inside an OR branch
+            final StringSink andBranch = new StringSink();
+            for (int i = 0; i < 160; i++) {
+                if (i > 0) {
+                    andBranch.put(" AND ");
+                }
+                andBranch.put("ts >= '2024-01-01T00:00:00.000000Z'");
+            }
+            andBranch.put(" AND ts <= '2024-01-01T23:59:59.999999Z'");
+            assertMatchesOracleOn("t", "(" + andBranch + ") OR ts IN '2024-01-05'");
+
+            // Deep alternating AND/OR nesting exceeding MAX_OR_TREE_DEPTH (64) falls back cleanly without StackOverflow
+            final StringSink deepAlt = new StringSink();
+            final int depth = 70;
+            for (int i = 0; i < depth; i++) {
+                deepAlt.put('(');
+            }
+            deepAlt.put("ts = '2024-01-01T00:00:00.000000Z'");
+            for (int i = 0; i < depth; i++) {
+                if ((i & 1) == 0) {
+                    deepAlt.put(" OR ts = '2024-01-02T00:00:00.000000Z')");
+                } else {
+                    deepAlt.put(" AND ts >= '2024-01-01T00:00:00.000000Z')");
+                }
+            }
+            assertMatchesOracleOn("t", deepAlt.toString());
+        });
+    }
+
+    @Test
+    public void testDynamicBoundsAndComposableExpressions() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z"));
+            bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z"));
+            bindVariableService.setTimestamp(2, MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z"));
+            bindVariableService.setTimestamp(3, MicrosFormatUtils.parseTimestamp("2024-01-06T00:00:00.000000Z"));
+
+            // (ts >= $1 AND ts <= $2) OR (ts >= $3 AND ts <= $4)
+            assertQuery("SELECT v, ts FROM t WHERE (ts >= $1 AND ts <= $2) OR (ts >= $3 AND ts <= $4)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-01T12:00:00.000000Z
+                            3\t2024-01-02T00:00:00.000000Z
+                            9\t2024-01-05T00:00:00.000000Z
+                            10\t2024-01-05T12:00:00.000000Z
+                            11\t2024-01-06T00:00:00.000000Z
+                            """);
+
+            // Outer dynamic AND + dynamic OR: ts >= $1 AND (ts <= $2 OR ts >= $3)
+            assertMatchesOracleOn("t", "ts >= $1 AND (ts <= $2 OR ts >= $3)");
+
+            // Dynamic BETWEEN OR BETWEEN
+            assertMatchesOracleOn("t", "ts BETWEEN $1 AND $2 OR ts BETWEEN $3 AND $4");
+
+            // Dynamic runtime monotonic bound inside OR
+            assertQuery("SELECT v, ts FROM t WHERE to_timezone(ts, '+02:00') >= $3 OR ts IN '2024-01-01'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-01T12:00:00.000000Z
+                            9\t2024-01-05T00:00:00.000000Z
+                            10\t2024-01-05T12:00:00.000000Z
+                            11\t2024-01-06T00:00:00.000000Z
+                            12\t2024-01-06T12:00:00.000000Z
+                            """);
+
+            // Multi-value ts IN (v1, v2) combined with outer dynamic AND
+            assertMatchesOracleOn("t", "ts >= $1 AND ts IN ($2, '2024-01-05T00:00:00.000000Z')");
+        });
+    }
+
+    @Test
+    public void testEmptyBranchesAndIssue8115() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+
+            // Empty first branch (#8115)
+            assertQuery("SELECT v, ts FROM t WHERE (ts > '2024-01-05' AND ts < '2024-01-04') OR ts IN '2024-01-02'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T00:00:00.000000Z
+                            4\t2024-01-02T12:00:00.000000Z
+                            """);
+
+            // Empty middle branch
+            assertMatchesOracleOn("t", "ts IN '2024-01-01' OR (ts > '2024-01-05' AND ts < '2024-01-04') OR ts IN '2024-01-06'");
+
+            // Empty last branch
+            assertMatchesOracleOn("t", "ts IN '2024-01-03' OR (ts > '2024-01-05' AND ts < '2024-01-04')");
+
+            // All branches empty
+            assertQuery("SELECT v, ts FROM t WHERE (ts > '2024-01-05' AND ts < '2024-01-04') OR (ts > '2024-01-09' AND ts < '2024-01-08')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("v\tts\n");
+
+            // Empty branch containing an invalid column must still fail with Invalid column
+            assertExceptionNoLeakCheck(
+                    "SELECT v, ts FROM t WHERE (ts > '2024-01-05' AND ts < '2024-01-04' AND nonexistent_col = 1) OR ts IN '2024-01-02'",
+                    71,
+                    "Invalid column: nonexistent_col",
+                    sqlExecutionContext
+            );
+            assertExceptionNoLeakCheck(
+                    "SELECT v, ts FROM t WHERE (ts > '2024-01-05' AND ts < '2024-01-04' AND nonexistent_col = 1) OR (ts > '2024-01-09' AND ts < '2024-01-08')",
+                    71,
+                    "Invalid column: nonexistent_col",
+                    sqlExecutionContext
+            );
+        });
+    }
+
+    @Test
+    public void testExplainTextAndJsonPlans() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+
+            // Exact OR drops filter completely
+            assertQuery("SELECT v, ts FROM t WHERE ts BETWEEN '2024-01-01' AND '2024-01-02' OR ts BETWEEN '2024-01-05' AND '2024-01-06'")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            PageFrame
+                                Row forward scan
+                                Interval forward scan on: t
+                                  intervals: [("2024-01-01T00:00:00.000000Z","2024-01-02T00:00:00.000000Z"),("2024-01-05T00:00:00.000000Z","2024-01-06T00:00:00.000000Z")]
+                            """);
+
+            // Mixed OR prunes with interval scan AND keeps full OR as residual filter
+            assertQuery("SELECT v, ts FROM t WHERE (ts IN '2024-01-01' AND sym = 'A') OR (ts IN '2024-01-05' AND sym = 'B')")
+                    .noLeakCheck()
+                    .assertsPlanContaining(
+                            "Interval forward scan on: t",
+                            "filter:"
+                    );
+
+            // EXPLAIN (FORMAT JSON) renders cleanly for exact OR
+            assertQuery("EXPLAIN (FORMAT JSON) SELECT v, ts FROM t WHERE ts < '2024-01-02' OR ts > '2024-01-05'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            QUERY PLAN
+                            [
+                              {
+                                "Plan": {
+                                    "Node Type": "PageFrame",
+                                    "Plans": [
+                                    {
+                                        "Node Type": "Row forward scan"
+                                    },
+                                    {
+                                        "Node Type": "Interval forward scan",
+                                        "on": "t",
+                                        "intervals": "[("MIN","2024-01-01T23:59:59.999999Z"),("2024-01-05T00:00:00.000001Z","MAX")]"
+                                    } ]
+                                }
+                              }
+                            ]
+                            """);
+
+            // Full-domain exact tautology drops filter and uses Frame forward scan (not Interval forward scan)
+            assertQuery("SELECT v, ts FROM t WHERE ts < '2024-01-03' OR ts >= '2024-01-03'")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: t
+                            """);
+
+            // Full-domain pruning-only OR keeps residual and uses Frame forward scan
+            assertQuery("SELECT v, ts FROM t WHERE (ts < '2024-01-03' AND sym = 'A') OR ts >= '2024-01-03'")
+                    .noLeakCheck()
+                    .assertsPlanContaining(
+                            "Frame forward scan on: t",
+                            "filter:"
+                    );
+        });
+    }
+
+    @Test
+    public void testFuzzRandomAndOrTreesAgainstFullScanOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+            final long seed = 0x2026_0001L;
+            final Rnd rnd = new Rnd(seed, seed ^ 0x9E3779B97F4A7C15L);
+            final String[] dates = {
+                    "2024-01-01T00:00:00.000000Z",
+                    "2024-01-01T12:00:00.000000Z",
+                    "2024-01-02T00:00:00.000000Z",
+                    "2024-01-03T00:00:00.000000Z",
+                    "2024-01-04T12:00:00.000000Z",
+                    "2024-01-05T00:00:00.000000Z",
+                    "2024-01-06T12:00:00.000000Z"
+            };
+            final String[] days = {
+                    "2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-06"
+            };
+
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp(dates[1]));
+            bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp(dates[4]));
+            bindVariableService.setTimestamp(2, Numbers.LONG_NULL);
+
+            for (int iter = 0; iter < 150; iter++) {
+                final String expr = generateRandomExpr(rnd, dates, days, 0);
+                try {
+                    assertMatchesOracleOn("t", expr);
+                } catch (Throwable th) {
+                    throw new AssertionError("Fuzz mismatch at seed=" + seed + " iter=" + iter + " expr=" + expr, th);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testInSubqueryRejectedConsistentlyWithNonDesignatedTimestamp() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+            execute("CREATE TABLE sub_empty (x TIMESTAMP)");
+            execute("CREATE TABLE sub_one (x TIMESTAMP)");
+            execute("INSERT INTO sub_one VALUES ('2024-01-03T00:00:00.000000Z')");
+            execute("CREATE TABLE sub_null (x TIMESTAMP)");
+            execute("INSERT INTO sub_null VALUES (NULL)");
+            execute("CREATE TABLE sub_multi (x TIMESTAMP)");
+            execute("""
+                    INSERT INTO sub_multi VALUES
+                        ('2024-01-01T00:00:00.000000Z'),
+                        ('2024-01-03T00:00:00.000000Z'),
+                        ('2024-01-05T00:00:00.000000Z')
+                    """);
+
+            final String[] subTables = {"sub_empty", "sub_one", "sub_null", "sub_multi"};
+            for (String sub : subTables) {
+                final String[] templates = {
+                        "SELECT v FROM t WHERE %s IN (SELECT x FROM " + sub + ")",
+                        "SELECT v FROM t WHERE %s NOT IN (SELECT x FROM " + sub + ")",
+                        "SELECT v FROM t WHERE %s IN ('2024-01-01T00:00:00.000000Z', (SELECT x FROM " + sub + "))",
+                        "SELECT v FROM t WHERE %s IN ((SELECT x FROM " + sub + "), (SELECT x FROM sub_one))",
+                        "SELECT v FROM t WHERE %s NOT IN ('2024-01-01T00:00:00.000000Z', (SELECT x FROM " + sub + "))",
+                        "SELECT v FROM t WHERE %s >= '2024-01-01' AND %s IN (SELECT x FROM " + sub + ")",
+                        "SELECT v FROM t WHERE %s IN (SELECT x FROM " + sub + ") OR %s IN '2024-01-05'",
+                        "SELECT v FROM t WHERE (%s IN ('2024-01-01T00:00:00.000000Z', (SELECT x FROM " + sub + ")) AND v > 0) OR %s IN '2024-01-05'"
+                };
+                for (String template : templates) {
+                    final String dtsSql = template.replace("%s", "ts");
+                    final String ntsSql = template.replace("%s", "nts");
+                    final int ntsPos = ntsSql.indexOf("SELECT", ntsSql.indexOf("WHERE"));
+                    final int dtsPos = dtsSql.indexOf("SELECT", dtsSql.indexOf("WHERE"));
+                    assertQuery(ntsSql).noLeakCheck().fails(ntsPos, "cannot compare TIMESTAMP with type CURSOR");
+                    assertQuery(dtsSql).noLeakCheck().fails(dtsPos, "cannot compare TIMESTAMP with type CURSOR");
+                }
+            }
+
+            // Runtime-constant multi-value IN lists with outer ranges and inside OR still extract and match oracle.
+            final long t1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final long t3 = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
+            final long t5 = MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z");
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t1);
+            bindVariableService.setTimestamp(1, t5);
+            assertQuery("SELECT v, ts FROM t WHERE ts >= '2024-01-02' AND ts IN ($1, $2)")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts >= '2024-01-02' AND ts IN ($1, $2)",
+                    "SELECT v, ts FROM t WHERE nts >= '2024-01-02' AND nts IN ($1, $2)",
+                    new long[][]{{t1, t5}, {Numbers.LONG_NULL, t5}, {t3, Numbers.LONG_NULL}, {Numbers.LONG_NULL, Numbers.LONG_NULL}}
+            );
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts IN ($1, $2) OR ts = '2024-01-06T00:00:00.000000Z'",
+                    "SELECT v, ts FROM t WHERE nts IN ($1, $2) OR nts = '2024-01-06T00:00:00.000000Z'",
+                    new long[][]{{t1, t3}, {Numbers.LONG_NULL, t5}, {Numbers.LONG_NULL, Numbers.LONG_NULL}}
+            );
+        });
+    }
+
+    @Test
+    public void testIndexedSymbolAndCoveringIndexAndWindowJoin() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE idx_t (sym SYMBOL CAPACITY 16 INDEX, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO idx_t VALUES
+                        ('A', 1, '2024-01-01T00:00:00.000000Z'),
+                        ('B', 2, '2024-01-01T12:00:00.000000Z'),
+                        ('A', 3, '2024-01-02T00:00:00.000000Z'),
+                        ('B', 4, '2024-01-03T00:00:00.000000Z'),
+                        ('A', 5, '2024-01-05T00:00:00.000000Z'),
+                        ('B', 6, '2024-01-05T12:00:00.000000Z')
+                    """);
+
+            // Outer indexed symbol AND (OR timestamp) combines symbol index with OR interval scan
+            assertQuery("SELECT sym, v, ts FROM idx_t WHERE sym = 'A' AND (ts IN '2024-01-01' OR ts IN '2024-01-05')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: idx_t")
+                    .returns("""
+                            sym\tv\tts
+                            A\t1\t2024-01-01T00:00:00.000000Z
+                            A\t5\t2024-01-05T00:00:00.000000Z
+                            """);
+
+            // Covering index (count on indexed symbol + OR timestamp)
+            assertMatchesOracle(
+                    "SELECT count() FROM idx_t WHERE sym = 'A' AND (ts IN '2024-01-01' OR ts IN '2024-01-05')",
+                    "SELECT count() FROM idx_t WHERE (sym = 'A' AND (ts IN '2024-01-01' OR ts IN '2024-01-05')) OR false"
+            );
+
+            // Indexed symbol INSIDE OR must NOT be hoisted to top-level keyColumn
+            assertQuery("SELECT sym, v, ts FROM idx_t WHERE (ts IN '2024-01-01' AND sym = 'A') OR (ts IN '2024-01-05' AND sym = 'B')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: idx_t")
+                    .returns("""
+                            sym\tv\tts
+                            A\t1\t2024-01-01T00:00:00.000000Z
+                            B\t6\t2024-01-05T12:00:00.000000Z
+                            """);
+
+            // WINDOW JOIN master -> slave pushdown with static OR intervals on master
+            execute("CREATE TABLE slave_t (sym SYMBOL, px DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO slave_t VALUES
+                        ('A', 10.0, '2024-01-01T00:00:00.000000Z'),
+                        ('A', 20.0, '2024-01-02T00:00:00.000000Z'),
+                        ('A', 50.0, '2024-01-05T00:00:00.000000Z')
+                    """);
+            assertMatchesOracle(
+                    """
+                            SELECT m.v, sum(s.px) total
+                            FROM (SELECT sym, v, ts FROM idx_t WHERE ts IN '2024-01-01' OR ts IN '2024-01-05') m
+                            WINDOW JOIN slave_t s
+                                ON m.sym = s.sym
+                                RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING
+                            """,
+                    """
+                            SELECT m.v, sum(s.px) total
+                            FROM (SELECT sym, v, ts FROM idx_t WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false) m
+                            WINDOW JOIN slave_t s
+                                ON m.sym = s.sym
+                                RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING
+                            """
+            );
+        });
+    }
+
+    @Test
+    public void testInvalidStringBindVarInAndNotInConsistentAcrossOrAndAnd() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+
+            final long t2 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+            final long t5 = MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z");
+
+            for (String bad : new String[]{"garbage", "2024-01-0[3-4]"}) {
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, t2);
+                bindVariableService.setTimestamp(1, t5);
+                bindVariableService.setStr(4, bad);
+
+                // ts IN $5 alone returns empty set on invalid interval string
+                assertQuery("SELECT v, ts FROM t WHERE ts IN $5")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("v\tts\n");
+
+                // ts IN $5 AND (ts < $1 OR ts > $2) is consistent (empty set)
+                assertQuery("SELECT v, ts FROM t WHERE ts IN $5 AND (ts < $1 OR ts > $2)")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: t")
+                        .returns("v\tts\n");
+
+                // ts NOT IN $5 AND (ts < $1 OR ts > $2) leaves (ts < $1 OR ts > $2) intact
+                assertSqlCursors(
+                        "SELECT v, ts FROM t WHERE ts < $1 OR ts > $2",
+                        "SELECT v, ts FROM t WHERE ts NOT IN $5 AND (ts < $1 OR ts > $2)"
+                );
+
+                // ts = $5 AND (ts < $1 OR ts > $2) returns empty set
+                assertQuery("SELECT v, ts FROM t WHERE ts = $5 AND (ts < $1 OR ts > $2)")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .returns("v\tts\n");
+            }
+        });
+    }
+
+    @Test
+    public void testLargeDynamicInWithOuterAnd() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+
+            final int count = 2_000;
+            final StringBuilder sb = new StringBuilder("SELECT v, ts FROM t WHERE ts IN (");
+            bindVariableService.clear();
+            final long base = MicrosFormatUtils.parseTimestamp("2024-01-10T00:00:00.000000Z");
+            for (int i = 0; i < count; i++) {
+                if (i > 0) {
+                    sb.append(',');
+                }
+                sb.append('$').append(i + 1);
+                bindVariableService.setTimestamp(i, base + i * 1_000_000L);
+            }
+            // Point two bind variables into the table, one before and one after the outer cutoff
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z"));
+            bindVariableService.setTimestamp(count - 1, MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z"));
+            sb.append(") AND ts > '2024-01-02T00:00:00Z'");
+
+            assertQuery(sb.toString())
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            9\t2024-01-05T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testLargeExplicitOrExceeding1024StillUsesIntervalScan() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+
+            final int count = 1_050;
+            final long base = MicrosFormatUtils.parseTimestamp("2024-01-10T00:00:00.000000Z");
+            final StringBuilder staticSql = new StringBuilder("SELECT v, ts FROM t WHERE ts = '2024-01-02T00:00:00Z'");
+            final StringBuilder dynSql = new StringBuilder("SELECT v, ts FROM t WHERE ts = $1");
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z"));
+            for (int i = 1; i < count; i++) {
+                final long ts = base + i * 1_000_000L;
+                staticSql.append(" OR ts = ").append(ts);
+                dynSql.append(" OR ts = $").append(i + 1);
+                bindVariableService.setTimestamp(i, ts);
+            }
+            staticSql.append(" OR ts = '2024-01-06T00:00:00Z'");
+            dynSql.append(" OR ts = $").append(count + 1);
+            bindVariableService.setTimestamp(count, MicrosFormatUtils.parseTimestamp("2024-01-06T00:00:00.000000Z"));
+
+            final String expected = """
+                    v\tts
+                    3\t2024-01-02T00:00:00.000000Z
+                    11\t2024-01-06T00:00:00.000000Z
+                    """;
+
+            assertQuery(staticSql.toString())
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns(expected);
+
+            assertQuery(dynSql.toString())
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testLargeNotInCombinedWithDynamicOr() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+
+            final int count = 2_000;
+            final long base = MicrosFormatUtils.parseTimestamp("2024-01-10T00:00:00.000000Z");
+            final StringBuilder sb = new StringBuilder("SELECT v, ts FROM t WHERE ts NOT IN ('2024-01-01T00:00:00Z','2024-01-06T00:00:00Z'");
+            for (int i = 0; i < count; i++) {
+                sb.append(',').append(base + i * 1_000_000L);
+            }
+            sb.append(") AND (ts < $1 OR ts > $2)");
+
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z"));
+            bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp("2024-01-05T12:00:00.000000Z"));
+
+            assertQuery(sb.toString())
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            2\t2024-01-01T12:00:00.000000Z
+                            12\t2024-01-06T12:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testLargeStaticInOrSingleBindVar() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+
+            final int count = 4_000;
+            final long base = MicrosFormatUtils.parseTimestamp("2024-01-10T00:00:00.000000Z");
+            final StringBuilder sb = new StringBuilder("SELECT v, ts FROM t WHERE ts IN ('2024-01-03T00:00:00Z'");
+            for (int i = 0; i < count; i++) {
+                sb.append(',').append(base + i * 1_000_000L);
+            }
+            sb.append(") OR ts = $1");
+
+            final String sql = sb.toString();
+            // Bind var before static list
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z"));
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            5\t2024-01-03T00:00:00.000000Z
+                            """);
+
+            // Bind var overlapping an existing static entry
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z"));
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            5\t2024-01-03T00:00:00.000000Z
+                            """);
+
+            // Bind var after all static entries
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-06T00:00:00.000000Z"));
+            assertQuery(sql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("""
+                            v\tts
+                            5\t2024-01-03T00:00:00.000000Z
+                            11\t2024-01-06T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testLiveViewWithOrIntervals() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE lv_base (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("""
+                    INSERT INTO lv_base VALUES
+                        ('A', 1, '2024-01-01T00:00:00.000000Z'),
+                        ('B', 2, '2024-01-02T00:00:00.000000Z'),
+                        ('A', 3, '2024-01-05T00:00:00.000000Z'),
+                        ('B', 4, '2024-01-06T00:00:00.000000Z')
+                    """);
+            drainWalQueue();
+
+            execute("""
+                    CREATE LIVE VIEW lv_view FLUSH EVERY 100ms START FROM BEGINNING AS
+                    SELECT ts, sym, v, sum(v) OVER w s FROM lv_base
+                    WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR DAILY '00:00')
+                    """);
+            try (LiveViewRefreshJob refreshJob = new LiveViewRefreshJob(0, engine, 1)) {
+                while (refreshJob.run()) {
+                    // drain initial refresh
+                }
+                // Insert additional rows so both disk and in-memory tiers are exercised
+                execute("""
+                        INSERT INTO lv_base VALUES
+                            ('A', 5, '2024-01-07T00:00:00.000000Z'),
+                            ('B', 6, '2024-01-08T00:00:00.000000Z')
+                        """);
+                drainWalQueue();
+                while (refreshJob.run()) {
+                    // drain incremental refresh
+                }
+            }
+
+            assertMatchesOracleOn("lv_view", "ts IN '2024-01-01' OR ts IN '2024-01-07'");
+            assertMatchesOracleOn("lv_view", "(ts >= '2024-01-01' AND ts <= '2024-01-02') OR (ts >= '2024-01-07' AND sym = 'A')");
+        });
+    }
+
+    @Test
+    public void testMaxIntervalsAfterMergeAppliesToTickExpansionNotExplicitOr() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_INCREMENTAL_MERGE_THRESHOLD, 2);
+        setProperty(PropertyKey.CAIRO_SQL_INTERVAL_MAX_INTERVALS_AFTER_MERGE, 3);
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+
+            // Explicit static OR branches are not capped by max.intervals.after.merge (which bounds tick expansion)
+            assertQuery("SELECT v, ts FROM t WHERE ts = '2024-01-01T00:00:00Z' OR ts = '2024-01-02T00:00:00Z' OR ts = '2024-01-03T00:00:00Z' OR ts = '2024-01-04T00:00:00Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            3\t2024-01-02T00:00:00.000000Z
+                            5\t2024-01-03T00:00:00.000000Z
+                            7\t2024-01-04T00:00:00.000000Z
+                            """);
+
+            // Explicit dynamic OR branches are likewise not capped by max.intervals.after.merge
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z"));
+            bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z"));
+            bindVariableService.setTimestamp(2, MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z"));
+            bindVariableService.setTimestamp(3, MicrosFormatUtils.parseTimestamp("2024-01-04T00:00:00.000000Z"));
+            assertQuery("SELECT v, ts FROM t WHERE ts = $1 OR ts = $2 OR ts = $3 OR ts = $4")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            3\t2024-01-02T00:00:00.000000Z
+                            5\t2024-01-03T00:00:00.000000Z
+                            7\t2024-01-04T00:00:00.000000Z
+                            """);
+
+            // Tick expression expansion inside OR still enforces max.intervals.after.merge
+            assertException(
+                    "SELECT v, ts FROM t WHERE ts IN '2024-01-[01,03,05,07]' OR ts = '2024-01-09T00:00:00Z'",
+                    32,
+                    "Bracket expansion produces too many intervals (max 3)"
+            );
+        });
+    }
+
+    @Test
+    public void testMonotonicWrappersInsideOrAndMonotonicMultiIn() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+
+            // Exact monotonic wrappers inside OR
+            assertQuery("SELECT v, ts FROM t WHERE date_trunc('day', ts) = '2024-01-01' OR date_trunc('day', ts) = '2024-01-05'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-01T12:00:00.000000Z
+                            9\t2024-01-05T00:00:00.000000Z
+                            10\t2024-01-05T12:00:00.000000Z
+                            """);
+
+            assertMatchesOracleOn("t", "to_timezone(ts, '+02:00') >= '2024-01-05T12:00:00Z' OR to_timezone(ts, '+02:00') < '2024-01-01T14:00:00Z'");
+            assertMatchesOracleOn("t", "to_utc(ts, '+02:00') IN '2024-01-01' OR to_utc(ts, '+02:00') IN '2024-01-05'");
+            assertMatchesOracleOn("t", "to_timezone(ts, 'America/New_York') IN '2024-01-01' OR to_timezone(ts, 'America/New_York') IN '2024-01-05'");
+            assertMatchesOracleOn("t", "dateadd('h', 3, ts) IN '2024-01-01' OR dateadd('M', 1, ts) IN '2024-02-05'");
+            assertMatchesOracleOn("t", "(ts + 3600000000L) < '2024-01-02' OR (ts - 3600000000L) > '2024-01-05'");
+            assertMatchesOracleOn("t", "timestamp_floor('d', ts) = '2024-01-02' OR timestamp_ceil('d', ts) = '2024-01-06'");
+            assertMatchesOracleOn("t", "year(ts) = 2023 OR ts IN '2024-01-06'");
+            assertMatchesOracleOn("t", "ts::timestamp_ns < '2024-01-02T00:00:00.000000000Z' OR ts::timestamp_ns >= '2024-01-06T00:00:00.000000000Z'");
+
+            // Multi-interval static tick string on monotonic IN
+            assertQuery("SELECT v, ts FROM t WHERE to_timezone(ts, '+02:00') IN '2024-01-01;1d;2d;3'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-01T12:00:00.000000Z
+                            5\t2024-01-03T00:00:00.000000Z
+                            6\t2024-01-03T12:00:00.000000Z
+                            9\t2024-01-05T00:00:00.000000Z
+                            10\t2024-01-05T12:00:00.000000Z
+                            """);
+
+            // Multi-value constant list on monotonic IN
+            assertQuery("SELECT v, ts FROM t WHERE date_trunc('day', ts) IN ('2024-01-01', '2024-01-05')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-01T12:00:00.000000Z
+                            9\t2024-01-05T00:00:00.000000Z
+                            10\t2024-01-05T12:00:00.000000Z
+                            """);
+
+            assertMatchesOracleOn("t", "year(ts) IN (2023, 2024)");
+            assertMatchesOracleOn("t", "to_timezone(ts, '+02:00') IN ('2024-01-01T02:00:00.000000Z', '2024-01-05T02:00:00.000000Z')");
+
+            // Date-variable tick string on wrapped monotonic function MUST decline (#8640)
+            // so cached plan does not freeze $today at compile time!
+            setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z"));
+            try (RecordCursorFactory factory = select("SELECT v, ts FROM t WHERE to_timezone(ts, '+02:00') IN '$today'")) {
+                assertCursorCount(factory, 2);
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z"));
+                assertCursorCount(factory, 2);
+                setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-20T00:00:00.000000Z"));
+                assertCursorCount(factory, 0);
+            }
+
+            // Negated monotonic predicates stay residual (never unsoundly inverted)
+            assertQuery("SELECT v, ts FROM t WHERE to_timezone(ts, '+02:00') != '2024-01-01T02:00:00.000000Z' OR ts IN '2024-01-05'")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Frame forward scan on: t");
+            assertMatchesOracleOn("t", "to_timezone(ts, '+02:00') != '2024-01-01T02:00:00.000000Z' OR ts IN '2024-01-05'");
+        });
+    }
+
+    @Test
+    public void testNegatedRuntimeBoundsAndRuntimeIntervalsInsideOr() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+
+            final long t0 = MicrosFormatUtils.parseTimestamp("2023-12-31T00:00:00.000000Z");
+            final long t1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final long t2 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+            final long t3 = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
+            final long t4 = MicrosFormatUtils.parseTimestamp("2024-01-04T00:00:00.000000Z");
+            final long t5 = MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z");
+            final long t6 = MicrosFormatUtils.parseTimestamp("2024-01-06T12:00:00.000000Z");
+            final long tNull = Numbers.LONG_NULL;
+
+            // 1. ts != $1 OR ts > $2 across many reused bind combinations (including NULLs and Long.MAX_VALUE)
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t3);
+            bindVariableService.setTimestamp(1, t4);
+            assertQuery("SELECT v, ts FROM t WHERE ts != $1 OR ts > $2")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts != $1 OR ts > $2",
+                    "SELECT v, ts FROM t WHERE nts != $1 OR nts > $2",
+                    new long[][]{
+                            {t3, t4},
+                            {t4, t2},
+                            {t3, t3},
+                            {t1, t6},
+                            {tNull, t3},
+                            {t3, tNull},
+                            {tNull, tNull},
+                            {t3, Long.MAX_VALUE},
+                            {Long.MAX_VALUE, tNull},
+                            {t0, t0}
+                    }
+            );
+
+            // 2. (ts != $1 OR ts != $2) AND ts <= $3
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t2);
+            bindVariableService.setTimestamp(1, t2);
+            bindVariableService.setTimestamp(2, t4);
+            assertQuery("SELECT v, ts FROM t WHERE (ts != $1 OR ts != $2) AND ts <= $3")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE (ts != $1 OR ts != $2) AND ts <= $3",
+                    "SELECT v, ts FROM t WHERE (nts != $1 OR nts != $2) AND nts <= $3",
+                    new long[][]{
+                            {t2, t2, t4},
+                            {t2, t3, t4},
+                            {t5, t5, t3},
+                            {tNull, t2, t4},
+                            {t2, tNull, t4},
+                            {tNull, tNull, t4},
+                            {t2, t2, tNull},
+                            {tNull, tNull, tNull},
+                            {t1, t1, t1}
+                    }
+            );
+
+            // 3. NOT BETWEEN $1 AND $2 inside OR (normal, reversed $1 > $2, equal, NULLs)
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t2);
+            bindVariableService.setTimestamp(1, t4);
+            bindVariableService.setTimestamp(2, t3);
+            assertQuery("SELECT v, ts FROM t WHERE ts NOT BETWEEN $1 AND $2 OR ts = $3")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts NOT BETWEEN $1 AND $2 OR ts = $3",
+                    "SELECT v, ts FROM t WHERE nts NOT BETWEEN $1 AND $2 OR nts = $3",
+                    new long[][]{
+                            {t2, t4, t3},
+                            {t4, t2, t3},
+                            {t3, t3, t3},
+                            {t1, t6, tNull},
+                            {tNull, t4, t2},
+                            {t2, tNull, t2},
+                            {tNull, tNull, tNull},
+                            {tNull, tNull, t5}
+                    }
+            );
+
+            // 4. Semi-dynamic NOT BETWEEN + mixed non-timestamp branch + != inside nested AND/OR
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t2);
+            bindVariableService.setTimestamp(1, t5);
+            assertQuery("SELECT v, ts FROM t WHERE (ts NOT BETWEEN $1 AND '2024-01-04T00:00:00.000000Z' AND v > 2) OR ts != $2")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE (ts NOT BETWEEN $1 AND '2024-01-04T00:00:00.000000Z' AND v > 2) OR ts != $2",
+                    "SELECT v, ts FROM t WHERE (nts NOT BETWEEN $1 AND '2024-01-04T00:00:00.000000Z' AND v > 2) OR nts != $2",
+                    new long[][]{
+                            {t2, t5},
+                            {t6, t2},
+                            {tNull, t5},
+                            {t2, tNull},
+                            {tNull, tNull}
+                    }
+            );
+
+            // 5. Single-arg NOT IN ($1) with TIMESTAMP bind variable inside OR
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t3);
+            bindVariableService.setTimestamp(1, t3);
+            assertQuery("SELECT v, ts FROM t WHERE ts NOT IN ($1) OR ts = $2")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts NOT IN ($1) OR ts = $2",
+                    "SELECT v, ts FROM t WHERE nts NOT IN ($1) OR nts = $2",
+                    new long[][]{{t3, t3}, {t3, t4}, {tNull, t2}, {t3, tNull}, {tNull, tNull}}
+            );
+
+            // 6. != and NOT BETWEEN with now() inside OR across changing current time
+            final String notEqNowSql = "SELECT v, ts FROM t WHERE ts != now() OR ts > $1";
+            final String notEqNowOracle = "SELECT v, ts FROM t WHERE nts != now() OR nts > $1";
+            final String notBetweenNowSql = "SELECT v, ts FROM t WHERE ts NOT BETWEEN now() AND $1 OR ts = $2";
+            final String notBetweenNowOracle = "SELECT v, ts FROM t WHERE nts NOT BETWEEN now() AND $1 OR nts = $2";
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t4);
+            bindVariableService.setTimestamp(1, t3);
+            setCurrentMicros(t2);
+            assertQuery(notEqNowSql).noLeakCheck().assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(notBetweenNowSql).noLeakCheck().assertsPlanContaining("Interval forward scan on: t");
+            try (
+                    RecordCursorFactory f1 = select(notEqNowSql);
+                    RecordCursorFactory o1 = select(notEqNowOracle);
+                    RecordCursorFactory f2 = select(notBetweenNowSql);
+                    RecordCursorFactory o2 = select(notBetweenNowOracle)
+            ) {
+                final long[] nows = {t1, t3, t5};
+                final long[][] binds = {{t4, t3}, {t2, t3}, {tNull, t3}, {t4, tNull}, {tNull, tNull}};
+                for (long nowTs : nows) {
+                    setCurrentMicros(nowTs);
+                    for (long[] pair : binds) {
+                        bindVariableService.setTimestamp(0, pair[0]);
+                        bindVariableService.setTimestamp(1, pair[1]);
+                        assertCompiledFactoriesEqual(o1, f1);
+                        assertCompiledFactoriesEqual(o2, f2);
+                    }
+                }
+            }
+
+            // 7. IN and NOT IN with runtime STRING interval bind variable inside OR (IntervalExpr lines 388-408)
+            final String inStrSql = "SELECT v, ts FROM t WHERE ts IN $1 OR ts = $2";
+            final String inStrOracle = "SELECT v, ts FROM t WHERE nts IN $1 OR nts = $2";
+            final String notInStrSql = "SELECT v, ts FROM t WHERE ts NOT IN $1 OR ts = $2";
+            final String notInStrOracle = "SELECT v, ts FROM t WHERE nts NOT IN $1 OR nts = $2";
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "2024-01-02");
+            bindVariableService.setTimestamp(1, t5);
+            assertQuery(inStrSql).noLeakCheck().assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(notInStrSql).noLeakCheck().assertsPlanContaining("Interval forward scan on: t");
+            try (
+                    RecordCursorFactory fIn = select(inStrSql);
+                    RecordCursorFactory oIn = select(inStrOracle);
+                    RecordCursorFactory fNotIn = select(notInStrSql);
+                    RecordCursorFactory oNotIn = select(notInStrOracle)
+            ) {
+                final String[] strIntervals = {"2024-01-02", "2024-01-01;2d", "2024-01-01#Tue", null};
+                final long[] rhsValues = {t5, t2, tNull};
+                for (String s : strIntervals) {
+                    for (long rhs : rhsValues) {
+                        bindVariableService.setStr(0, s);
+                        bindVariableService.setTimestamp(1, rhs);
+                        assertCompiledFactoriesEqual(oIn, fIn);
+                        assertCompiledFactoriesEqual(oNotIn, fNotIn);
+                    }
+                }
+                // Invalid interval string in RuntimeIntervalModel.tryParseInterval: empty for IN, full domain for NOT IN
+                bindVariableService.setStr(0, "not-a-date");
+                bindVariableService.setTimestamp(1, t5);
+                assertCursorCount(fIn, 1);
+                assertCursorCount(fNotIn, 12);
+                bindVariableService.setTimestamp(1, tNull);
+                assertCursorCount(fIn, 0);
+                assertCursorCount(fNotIn, 12);
+            }
+
+            // 8. IN and NOT IN with runtime INTERVAL function inside OR (IntervalExpr lines 390-396)
+            final String inIvSql = "SELECT v, ts FROM t WHERE ts IN interval($1, $2) OR ts = $3";
+            final String inIvOracle = "SELECT v, ts FROM t WHERE nts IN interval($1, $2) OR nts = $3";
+            final String notInIvSql = "SELECT v, ts FROM t WHERE ts NOT IN interval($1, $2) OR ts = $3";
+            final String notInIvOracle = "SELECT v, ts FROM t WHERE nts NOT IN interval($1, $2) OR nts = $3";
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t2);
+            bindVariableService.setTimestamp(1, t4);
+            bindVariableService.setTimestamp(2, t6);
+            assertQuery(inIvSql).noLeakCheck().assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(notInIvSql).noLeakCheck().assertsPlanContaining("Interval forward scan on: t");
+            assertFactoryMatchesNonDesignatedOracle(
+                    inIvSql,
+                    inIvOracle,
+                    new long[][]{{t2, t4, t6}, {t3, t3, tNull}, {tNull, tNull, t1}, {tNull, tNull, tNull}}
+            );
+            assertFactoryMatchesNonDesignatedOracle(
+                    notInIvSql,
+                    notInIvOracle,
+                    new long[][]{{t2, t4, t6}, {t3, t3, t3}, {t1, t6, tNull}, {tNull, tNull, t1}, {tNull, tNull, tNull}}
+            );
+
+            // 9. CompiledTickExpression IN / NOT IN ('$today') inside OR across changing current time
+            setCurrentMicros(t2);
+            final String notInTodaySql = "SELECT v, ts FROM t WHERE ts NOT IN '$today' OR ts = '2024-01-02T00:00:00.000000Z'";
+            final String notInTodayOracle = "SELECT v, ts FROM t WHERE nts NOT IN '$today' OR nts = '2024-01-02T00:00:00.000000Z'";
+            assertQuery(notInTodaySql).noLeakCheck().assertsPlanContaining("Interval forward scan on: t");
+            try (
+                    RecordCursorFactory f = select(notInTodaySql);
+                    RecordCursorFactory o = select(notInTodayOracle)
+            ) {
+                for (long nowTs : new long[]{t1, t2, t5}) {
+                    setCurrentMicros(nowTs);
+                    assertCompiledFactoriesEqual(o, f);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNullLiteralConsistencyInsideOr() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+
+            // Comparisons with NULL inside OR are empty (exact) -> other branch still prunes!
+            assertQuery("SELECT v, ts FROM t WHERE ts = NULL OR ts IN '2024-01-02'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T00:00:00.000000Z
+                            4\t2024-01-02T12:00:00.000000Z
+                            """);
+
+            assertMatchesOracleOn("t", "ts < NULL OR ts IN '2024-01-02'");
+            assertMatchesOracleOn("t", "ts <= NULL OR ts IN '2024-01-02'");
+            assertMatchesOracleOn("t", "ts > NULL OR ts IN '2024-01-02'");
+            assertMatchesOracleOn("t", "ts >= NULL OR ts IN '2024-01-02'");
+            assertMatchesOracleOn("t", "ts BETWEEN NULL AND '2024-01-05' OR ts IN '2024-01-02'");
+            assertMatchesOracleOn("t", "ts BETWEEN '2024-01-01' AND NULL OR ts IN '2024-01-02'");
+            assertMatchesOracleOn("t", "ts IN (NULL) OR ts IN '2024-01-02'");
+            assertMatchesOracleOn("t", "ts IN ('2024-01-02T00:00:00.000000Z', NULL) OR ts IN '2024-01-05'");
+            assertMatchesOracleOn("t", "to_timezone(ts, '+02:00') = NULL OR ts IN '2024-01-02'");
+
+            // != NULL, NOT BETWEEN NULL (and cast(NULL as timestamp)), NOT IN (..., NULL) match all non-null timestamps -> decline safely
+            assertMatchesOracleOn("t", "ts != NULL OR ts IN '2024-01-02'");
+            assertMatchesOracleOn("t", "ts NOT BETWEEN NULL AND '2024-01-05' OR ts IN '2024-01-02'");
+            assertMatchesOracleOn("t", "ts NOT BETWEEN cast(NULL as timestamp) AND '2024-01-05' OR ts IN '2024-01-02'");
+            assertMatchesOracleOn("t", "ts NOT IN ('2024-01-02T00:00:00.000000Z', NULL) OR ts IN '2024-01-05'");
+        });
+    }
+
+    @Test
+    public void testScalarSubqueriesSharingRollbackDriftAndJoinCopy() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+            execute("CREATE TABLE b (ts TIMESTAMP)");
+            execute("INSERT INTO b VALUES ('2024-01-05T00:00:00.000000Z')");
+            execute("CREATE TABLE empty_b (ts TIMESTAMP)");
+            execute("CREATE TABLE non_ts_b (s STRING)");
+            execute("INSERT INTO non_ts_b VALUES ('hello')");
+
+            // 1. Stable scalar subquery in pruning-only mixed OR: shared ScalarTimestampBoundHolder
+            // ensures single evaluation even under simulated concurrent commit drift!
+            final String driftMixedSql = """
+                    SELECT v, ts FROM t
+                    WHERE (ts >= (SELECT test_timestamp_drift(max(ts)) FROM b) AND sym = 'A')
+                       OR (ts IN '2024-01-01' AND sym = 'B')
+                    """;
+            final String driftOracleSql = """
+                    SELECT v, ts FROM t
+                    WHERE (ts >= '2024-01-05T00:00:00.000000Z' AND sym = 'A')
+                       OR (ts IN '2024-01-01' AND sym = 'B')
+                    """;
+            assertQuery(driftMixedSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t", "scalar_subquery_bound");
+
+            // Verify exact result matches frozen first-evaluation oracle AND opens subquery exactly once
+            try (
+                    RecordCursorFactory oracle = select(driftOracleSql);
+                    RecordCursorFactory factory = select(driftMixedSql)
+            ) {
+                TestTimestampDriftFactory.OPENS.set(0);
+                try (
+                        RecordCursor expected = oracle.getCursor(sqlExecutionContext);
+                        RecordCursor actual = factory.getCursor(sqlExecutionContext)
+                ) {
+                    TestUtils.assertEquals(expected, oracle.getMetadata(), actual, factory.getMetadata(), false);
+                }
+                Assert.assertEquals("subquery must be opened exactly once per execution", 1, TestTimestampDriftFactory.OPENS.get());
+            }
+
+            // 2. Unstable scalar subquery (rnd_timestamp) in pruning-only OR safely declines
+            assertQuery("""
+                    SELECT v, ts FROM t
+                    WHERE (ts >= (SELECT rnd_timestamp(to_timestamp('2024-01-01', 'yyyy-MM-dd'), to_timestamp('2024-01-06', 'yyyy-MM-dd'), 0) FROM long_sequence(1)) AND sym = 'A')
+                       OR (ts IN '2024-01-01' AND sym = 'B')
+                    """)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Frame forward scan on: t");
+
+            // 3. Empty scalar subquery in exact OR is empty-set identity under union
+            assertQuery("SELECT v, ts FROM t WHERE ts = (SELECT ts FROM empty_b) OR ts IN '2024-01-05'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            9\t2024-01-05T00:00:00.000000Z
+                            10\t2024-01-05T12:00:00.000000Z
+                            """);
+
+            // 4. Rollback on failed OR clears attached ScalarTimestampBoundHolder so residual runs cleanly
+            assertQuery("""
+                    SELECT v, ts FROM t
+                    WHERE (ts >= (SELECT max(ts) FROM b) AND sym = 'A')
+                       OR (ts = ts + v)
+                    """)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Frame forward scan on: t");
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE (ts >= (SELECT max(ts) FROM b) AND sym = 'A') OR (ts = ts + v)",
+                    "SELECT v, ts FROM t WHERE ((ts >= (SELECT max(ts) FROM b) AND sym = 'A') OR (ts = ts + v)) OR false"
+            );
+
+            // 5. Empty branch after shared subquery inside AND branch rolls back holder cleanly
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE (ts >= (SELECT max(ts) FROM b) AND ts > '2024-01-09' AND ts < '2024-01-08' AND sym = 'A') OR (ts IN '2024-01-01' AND sym = 'B')",
+                    "SELECT v, ts FROM t WHERE ((ts >= (SELECT max(ts) FROM b) AND ts > '2024-01-09' AND ts < '2024-01-08' AND sym = 'A') OR (ts IN '2024-01-01' AND sym = 'B')) OR false"
+            );
+
+            // 6. Copied join filter (isScanFilterCopy): scalar subquery inside OR in join filter stays safe
+            execute("CREATE TABLE j_rhs (sym SYMBOL, k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO j_rhs VALUES ('A', 100, '2024-01-01T00:00:00.000000Z'), ('A', 200, '2024-01-05T00:00:00.000000Z')");
+            assertMatchesOracle(
+                    """
+                            SELECT l.v, r.k
+                            FROM t l
+                            JOIN j_rhs r ON l.sym = r.sym AND l.ts = r.ts
+                            WHERE l.ts = (SELECT max(ts) FROM b) OR l.ts IN '2024-01-01'
+                            """,
+                    """
+                            SELECT l.v, r.k
+                            FROM t l
+                            JOIN j_rhs r ON l.sym = r.sym AND l.ts = r.ts
+                            WHERE (l.ts = (SELECT max(ts) FROM b) OR l.ts IN '2024-01-01') OR false
+                            """
+            );
+
+            // 7. Deep nested speculative subqueries (> MAX_SPECULATIVE_SCALAR_BOUND_DEPTH = 4) stay bounded and exact
+            final String deepSub = """
+                    SELECT v, ts FROM t WHERE ts >= (
+                        SELECT max(ts) FROM t WHERE ts >= (
+                            SELECT max(ts) FROM t WHERE ts >= (
+                                SELECT max(ts) FROM t WHERE ts >= (
+                                    SELECT max(ts) FROM t WHERE ts >= (
+                                        SELECT max(ts) FROM b
+                                    ) OR ts IN '2024-01-06'
+                                ) OR ts IN '2024-01-06'
+                            ) OR ts IN '2024-01-06'
+                        ) OR ts IN '2024-01-06'
+                    ) OR ts IN '2024-01-01'
+                    """;
+            assertMatchesOracle(deepSub, "SELECT v, ts FROM t WHERE ts IN '2024-01-01' OR ts = '2024-01-06T12:00:00.000000Z'");
+        });
+    }
+
+    @Test
+    public void testSharedScalarBoundSurvivesCollapseAndExplainAndReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+            execute("CREATE TABLE sub (x TIMESTAMP)");
+            execute("INSERT INTO sub VALUES ('2024-01-03T00:00:00.000000Z')");
+
+            // 1. Exact B1 reproducer and all conjunct permutations: execution, EXPLAIN, and cached reuse
+            final String[] b1Queries = {
+                    """
+                    SELECT v FROM t
+                    WHERE ts >= '2024-01-05'
+                      AND (ts <= (SELECT x FROM sub) OR (v > 9 AND ts = (SELECT x FROM sub)))
+                      AND ts < '2024-01-02'
+                    """,
+                    """
+                    SELECT v FROM t
+                    WHERE ts < '2024-01-02'
+                      AND (ts <= (SELECT x FROM sub) OR (v > 9 AND ts = (SELECT x FROM sub)))
+                      AND ts >= '2024-01-05'
+                    """,
+                    """
+                    SELECT v FROM t
+                    WHERE (ts <= (SELECT x FROM sub) OR (v > 9 AND ts = (SELECT x FROM sub)))
+                      AND ts >= '2024-01-05'
+                      AND ts < '2024-01-02'
+                    """,
+                    // 2. Two kept ORs where the second OR yields BRANCH_EMPTY_INEXACT (intersectEmptyIntervalsOnly)
+                    """
+                    SELECT v FROM t
+                    WHERE (ts <= (SELECT x FROM sub) OR (v > 9 AND ts = (SELECT x FROM sub)))
+                      AND ((ts >= '2024-01-05' AND ts < '2024-01-02' AND v > 0)
+                           OR (ts >= '2024-01-06' AND ts < '2024-01-01' AND v < 0))
+                    """,
+                    """
+                    SELECT v FROM t
+                    WHERE ((ts >= '2024-01-05' AND ts < '2024-01-02' AND v > 0)
+                           OR (ts >= '2024-01-06' AND ts < '2024-01-01' AND v < 0))
+                      AND (ts <= (SELECT x FROM sub) OR (v > 9 AND ts = (SELECT x FROM sub)))
+                    """,
+                    // 3. Kept OR with shared bound followed by a non-exact OR whose union is disjoint from an outer range
+                    """
+                    SELECT v FROM t
+                    WHERE ts >= '2024-01-05'
+                      AND (ts <= (SELECT x FROM sub) OR (v > 9 AND ts = (SELECT x FROM sub)))
+                      AND ((ts < '2024-01-02' AND v > 0) OR (ts < '2024-01-03' AND v < 0))
+                    """,
+                    // 4. Top-level monotonic predicate with shared scalar subquery bound + contradictory static range
+                    """
+                    SELECT v FROM t
+                    WHERE ts >= '2024-01-05'
+                      AND dateadd('h', 1, ts) >= (SELECT x FROM sub)
+                      AND ts < '2024-01-02'
+                    """,
+                    """
+                    SELECT v FROM t
+                    WHERE dateadd('h', 1, ts) >= (SELECT x FROM sub)
+                      AND ts >= '2024-01-05'
+                      AND ts < '2024-01-02'
+                    """,
+                    // 5. and_offset with already-empty model and inner shared scalar subquery bound
+                    """
+                    SELECT shifted, v FROM (SELECT dateadd('h', 1, ts) AS shifted, v FROM t)
+                    WHERE shifted >= '2024-01-05'
+                      AND shifted < '2024-01-02'
+                      AND (shifted <= (SELECT x FROM sub) OR (v > 9 AND shifted = (SELECT x FROM sub)))
+                    """
+            };
+
+            for (String sql : b1Queries) {
+                final boolean hasShifted = sql.contains("SELECT shifted, v");
+                final String expectedHeader = hasShifted ? "shifted\tv\n" : "v\n";
+                if (hasShifted) {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .timestamp("shifted")
+                            .returns(expectedHeader);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Empty table", "Frame forward scan on: sub");
+                } else {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .returns(expectedHeader);
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Interval forward scan on: t");
+                }
+                // Re-execute the same compiled factory twice (including after mutating sub)
+                try (RecordCursorFactory factory = select(sql)) {
+                    assertCursorCount(factory, 0);
+                    execute("TRUNCATE TABLE sub");
+                    execute("INSERT INTO sub VALUES ('2024-01-04T00:00:00.000000Z')");
+                    assertCursorCount(factory, 0);
+                }
+            }
+
+            // 6. Full-domain OR collapse with a shared scalar subquery bound: execution, EXPLAIN, and reuse
+            final String fullDomainOrSql = """
+                    SELECT v, ts FROM t
+                    WHERE (ts <= (SELECT x FROM sub) AND v > 9)
+                       OR ts >= '1970-01-01'
+                       OR ts < '1970-01-01'
+                    """;
+            final String fullDomainOrOracle = """
+                    SELECT v, ts FROM t
+                    WHERE (nts <= (SELECT x FROM sub) AND v > 9)
+                       OR nts >= '1970-01-01'
+                       OR nts < '1970-01-01'
+                    """;
+            assertMatchesOracle(fullDomainOrSql, fullDomainOrOracle);
+            assertQuery(fullDomainOrSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Frame forward scan on: t");
+            try (
+                    RecordCursorFactory actual = select(fullDomainOrSql);
+                    RecordCursorFactory oracle = select(fullDomainOrOracle)
+            ) {
+                assertCompiledFactoriesEqual(oracle, actual);
+                execute("TRUNCATE TABLE sub");
+                execute("INSERT INTO sub VALUES ('2024-01-06T00:00:00.000000Z')");
+                assertCompiledFactoriesEqual(oracle, actual);
+            }
+
+            // Full-domain OR collapse combined with an outer timestamp constraint
+            final String fullDomainOuterSql = """
+                    SELECT v, ts FROM t
+                    WHERE ((ts <= (SELECT x FROM sub) AND v > 9)
+                           OR ts >= '1970-01-01'
+                           OR ts < '1970-01-01')
+                      AND ts >= '2024-01-04'
+                    """;
+            final String fullDomainOuterOracle = """
+                    SELECT v, ts FROM t
+                    WHERE ((nts <= (SELECT x FROM sub) AND v > 9)
+                           OR nts >= '1970-01-01'
+                           OR nts < '1970-01-01')
+                      AND nts >= '2024-01-04'
+                    """;
+            assertMatchesOracle(fullDomainOuterSql, fullDomainOuterOracle);
+            assertQuery(fullDomainOuterSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+
+            // 7. Scalar subquery inside OR whose own WHERE contains an OR and an indexed SYMBOL filter
+            execute("CREATE TABLE idx_sub (sym SYMBOL CAPACITY 16 INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO idx_sub VALUES
+                        ('X', '2024-01-02T00:00:00.000000Z'),
+                        ('Y', '2024-01-03T00:00:00.000000Z'),
+                        ('X', '2024-01-04T00:00:00.000000Z'),
+                        ('Y', '2024-01-05T00:00:00.000000Z')
+                    """);
+            final String nestedSubSql = """
+                    SELECT v, ts FROM t
+                    WHERE (ts >= (SELECT max(ts) FROM idx_sub WHERE sym = 'X' AND (ts IN '2024-01-02' OR ts IN '2024-01-04')) AND sym = 'A')
+                       OR (ts IN '2024-01-01' AND sym = 'B')
+                    """;
+            final String nestedSubOracle = """
+                    SELECT v, ts FROM t
+                    WHERE (nts >= (SELECT max(ts) FROM idx_sub WHERE sym = 'X' AND (ts IN '2024-01-02' OR ts IN '2024-01-04')) AND sym = 'A')
+                       OR (nts IN '2024-01-01' AND sym = 'B')
+                    """;
+            assertMatchesOracle(nestedSubSql, nestedSubOracle);
+            assertQuery(nestedSubSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t", "scalar_subquery_bound");
+
+            // 8. Short-circuiting AndExpr over nested AndExpr carrying a shared scalar-subquery bound
+            final long t1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final long t2 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+            final String shortCircuitNestedAndSql = """
+                    SELECT v, ts FROM t
+                    WHERE ts >= $1
+                      AND ((ts <= (SELECT max(x) FROM sub) AND ts >= $2)
+                           OR (v > 9 AND ts = (SELECT max(x) FROM sub)))
+                    """;
+            final String shortCircuitNestedAndOracle = """
+                    SELECT v, ts FROM t
+                    WHERE nts >= $1
+                      AND ((nts <= (SELECT max(x) FROM sub) AND nts >= $2)
+                           OR (v > 9 AND nts = (SELECT max(x) FROM sub)))
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+            bindVariableService.setTimestamp(1, t2);
+            assertQuery(shortCircuitNestedAndSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t", "scalar_subquery_bound");
+            assertFactoryMatchesNonDesignatedOracle(
+                    shortCircuitNestedAndSql,
+                    shortCircuitNestedAndOracle,
+                    new long[][]{{Numbers.LONG_NULL, t2}, {t1, t2}, {Numbers.LONG_NULL, Numbers.LONG_NULL}, {t2, t1}}
+            );
+
+            // 9. BETWEEN with scalar subquery bounds inside kept OR (both endpoints shared, plus declined second endpoint)
+            final String betweenSubOrSql = """
+                    SELECT v, ts FROM t
+                    WHERE (ts BETWEEN (SELECT min(x) FROM sub) AND (SELECT max(x) FROM sub) AND sym = 'A')
+                       OR (ts IN '2024-01-01' AND sym = 'B')
+                    """;
+            final String betweenSubOrOracle = """
+                    SELECT v, ts FROM t
+                    WHERE (nts BETWEEN (SELECT min(x) FROM sub) AND (SELECT max(x) FROM sub) AND sym = 'A')
+                       OR (nts IN '2024-01-01' AND sym = 'B')
+                    """;
+            assertMatchesOracle(betweenSubOrSql, betweenSubOrOracle);
+            assertQuery(betweenSubOrSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t", "scalar_subquery_bound");
+
+            final String betweenDeclinedSecondSql = """
+                    SELECT v, ts FROM t
+                    WHERE (ts BETWEEN (SELECT min(x) FROM sub) AND ts + 1 AND sym = 'A')
+                       OR (ts IN '2024-01-01' AND sym = 'B')
+                    """;
+            final String betweenDeclinedSecondOracle = """
+                    SELECT v, ts FROM t
+                    WHERE (nts BETWEEN (SELECT min(x) FROM sub) AND nts + 1 AND sym = 'A')
+                       OR (nts IN '2024-01-01' AND sym = 'B')
+                    """;
+            assertMatchesOracle(betweenDeclinedSecondSql, betweenDeclinedSecondOracle);
+        });
+    }
+
+    @Test
+    public void testSqlShapesAndNotRewriteAndOuterAndCombinations() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTable("t", "DAY", "TIMESTAMP");
+
+            // Ranges: <, <=, >, >=, BETWEEN, NOT BETWEEN
+            assertMatchesOracleOn("t", "ts < '2024-01-02' OR ts > '2024-01-05'");
+            assertMatchesOracleOn("t", "ts <= '2024-01-01T12:00:00Z' OR ts >= '2024-01-06T00:00:00Z'");
+            assertMatchesOracleOn("t", "ts BETWEEN '2024-01-01' AND '2024-01-02' OR ts BETWEEN '2024-01-05' AND '2024-01-06'");
+            assertMatchesOracleOn("t", "ts NOT BETWEEN '2024-01-02' AND '2024-01-05' OR ts = '2024-01-03T12:00:00Z'");
+
+            // =, !=, IN, NOT IN
+            assertMatchesOracleOn("t", "ts != '2024-01-03T00:00:00Z' OR ts = '2024-01-03T00:00:00Z'");
+            assertMatchesOracleOn("t", "ts NOT IN ('2024-01-02T00:00:00Z', '2024-01-05T00:00:00Z') OR ts = '2024-01-02T00:00:00Z'");
+            assertMatchesOracleOn("t", "ts IN ('2024-01-01T00:00:00Z', '2024-01-03T00:00:00Z') OR ts IN ('2024-01-05T00:00:00Z', '2024-01-06T12:00:00Z')");
+
+            // Nested (A AND (B OR C)) OR (D AND E)
+            assertMatchesOracleOn("t", "(ts >= '2024-01-01' AND (ts <= '2024-01-01T12:00:00Z' OR ts = '2024-01-03T00:00:00Z')) OR (ts >= '2024-01-05T12:00:00Z' AND ts <= '2024-01-06T00:00:00Z')");
+
+            // NOT (ts >= a AND ts <= b) pushed inward by SqlOptimiser into ts < a OR ts > b -> exact interval scan
+            assertQuery("SELECT v, ts FROM t WHERE NOT (ts >= '2024-01-02T00:00:00Z' AND ts <= '2024-01-05T12:00:00Z')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            1\t2024-01-01T00:00:00.000000Z
+                            2\t2024-01-01T12:00:00.000000Z
+                            11\t2024-01-06T00:00:00.000000Z
+                            12\t2024-01-06T12:00:00.000000Z
+                            """);
+
+            // Mixed non-timestamp branches -> interval pruning + residual filter
+            assertMatchesOracleOn("t", "(ts IN '2024-01-01' AND sym = 'A') OR (ts IN '2024-01-05' AND sym = 'B')");
+
+            // Partially unconstrained OR bails out cleanly
+            assertQuery("SELECT v, ts FROM t WHERE ts IN '2024-01-01' OR sym = 'B'")
+                    .noLeakCheck()
+                    .assertsPlanContaining("Frame forward scan on: t");
+            assertMatchesOracleOn("t", "ts IN '2024-01-01' OR sym = 'B'");
+
+            // Outer AND before OR, after OR, and multiple AND-ed ORs
+            assertMatchesOracleOn("t", "ts >= '2024-01-02' AND (ts IN '2024-01-01' OR ts IN '2024-01-03' OR ts IN '2024-01-05')");
+            assertMatchesOracleOn("t", "(ts IN '2024-01-01' OR ts IN '2024-01-03' OR ts IN '2024-01-05') AND ts <= '2024-01-03T00:00:00Z'");
+            assertMatchesOracleOn("t", "(ts IN '2024-01-01' OR ts IN '2024-01-03' OR ts IN '2024-01-05') AND (ts >= '2024-01-02' OR ts = '2024-01-01T12:00:00Z')");
+
+            // Multi-value ts IN (a, b) combined with outer timestamp filter
+            assertQuery("SELECT v, ts FROM t WHERE ts >= '2024-01-02' AND ts IN ('2024-01-01T00:00:00Z', '2024-01-03T00:00:00Z', '2024-01-05T12:00:00Z')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            v\tts
+                            5\t2024-01-03T00:00:00.000000Z
+                            10\t2024-01-05T12:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
+    public void testSplitCompositeAndParquetPartitions() throws Exception {
+        assertMemoryLeak(() -> {
+            // 1. Composite partition (O3 merge-append enabled)
+            execute("CREATE TABLE comp_t (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO comp_t SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, x::INT, to_timestamp('2024-01-01T00:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 60000000L FROM long_sequence(10)");
+            execute("INSERT INTO comp_t SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, (100 + x)::INT, to_timestamp('2024-01-02T00:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 60000000L FROM long_sequence(600)");
+            execute("INSERT INTO comp_t VALUES ('A', 301, '2024-01-05T00:00:00.000000Z')");
+            drainWalQueue();
+            execute("INSERT INTO comp_t SELECT 'A', (9000 + x)::INT, to_timestamp('2024-01-02T05:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 1000000L FROM long_sequence(50)");
+            drainWalQueue();
+            assertMatchesOracleOn("comp_t", "ts IN '2024-01-01' OR (ts >= '2024-01-02T04:55:00Z' AND ts <= '2024-01-02T05:10:00Z') OR ts IN '2024-01-05'");
+            assertMatchesOracle(
+                    "SELECT v, ts FROM comp_t WHERE ts IN '2024-01-02' OR ts IN '2024-01-05' ORDER BY ts DESC",
+                    "SELECT v, ts FROM comp_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR false ORDER BY ts DESC"
+            );
+
+            // 2. Split partitions + Parquet partitions
+            node1.setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+            node1.getConfigurationOverrides().setProperty(PropertyKey.CAIRO_O3_PARTITION_SPLIT_MIN_SIZE, 1);
+            execute("CREATE TABLE stor_t (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO stor_t SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, x::INT, to_timestamp('2024-01-01T00:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 60000000L FROM long_sequence(10)");
+            execute("INSERT INTO stor_t SELECT CASE WHEN x % 2 = 0 THEN 'A' ELSE 'B' END, (100 + x)::INT, to_timestamp('2024-01-02T00:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 60000000L FROM long_sequence(600)");
+            execute("INSERT INTO stor_t VALUES ('A', 301, '2024-01-05T00:00:00.000000Z'), ('B', 302, '2024-01-06T12:00:00.000000Z')");
+            drainWalQueue();
+            // O3 insert into day 2 near the tail (prefix > 2 * (suffix + o3)) forces a real partition split
+            execute("INSERT INTO stor_t SELECT 'A', (9000 + x)::INT, to_timestamp('2024-01-02T09:00:00Z', 'yyyy-MM-ddTHH:mm:ssZ') + x * 1000000L FROM long_sequence(10)");
+            drainWalQueue();
+            try (TableReader reader = getReader("stor_t")) {
+                Assert.assertTrue("expected split partition", reader.getPartitionCount() > 4);
+            }
+            execute("ALTER TABLE stor_t CONVERT PARTITION TO PARQUET WHERE ts >= '2024-01-01' AND ts < '2024-01-04'");
+            drainWalQueue();
+
+            assertMatchesOracleOn("stor_t", "ts IN '2024-01-01' OR ts IN '2024-01-02' OR ts IN '2024-01-05'");
+            assertMatchesOracleOn("stor_t", "(ts >= '2024-01-02T08:55:00Z' AND ts <= '2024-01-02T09:10:00Z') OR (ts IN '2024-01-06' AND sym = 'B')");
+            assertMatchesOracle(
+                    "SELECT count() FROM stor_t WHERE ts IN '2024-01-02' OR ts IN '2024-01-05'",
+                    "SELECT count() FROM stor_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR false"
+            );
+            assertMatchesOracle(
+                    "SELECT v, ts FROM stor_t WHERE ts IN '2024-01-02' OR ts IN '2024-01-05' ORDER BY ts DESC",
+                    "SELECT v, ts FROM stor_t WHERE (ts IN '2024-01-02' OR ts IN '2024-01-05') OR false ORDER BY ts DESC"
+            );
+        });
+    }
+
+    @Test
+    public void testStorageFormatsPartitionModesPrecisionsAndOperators() throws Exception {
+        assertMemoryLeak(() -> {
+            // Partition modes: NONE, HOUR, DAY, MONTH and both TIMESTAMP (micros) and TIMESTAMP_NS (nanos)
+            final String[] partModes = {"NONE", "HOUR", "DAY", "MONTH"};
+            final String[] tsTypes = {"TIMESTAMP", "TIMESTAMP_NS"};
+            for (String part : partModes) {
+                for (String tsType : tsTypes) {
+                    final String tbl = "tbl_" + part + "_" + tsType;
+                    createStandardTable(tbl, part, tsType);
+                    assertMatchesOracleOn(tbl, "(ts >= '2024-01-01T12:00:00Z' AND ts <= '2024-01-02T12:00:00Z') OR ts IN '2024-01-05'");
+                    // Forward, backward (ORDER BY ts DESC), LIMIT, negative LIMIT, count(*), LATEST ON, SAMPLE BY
+                    assertMatchesOracle(
+                            "SELECT v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' ORDER BY ts DESC",
+                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false ORDER BY ts DESC"
+                    );
+                    assertMatchesOracle(
+                            "SELECT v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' LIMIT 2",
+                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false LIMIT 2"
+                    );
+                    assertMatchesOracle(
+                            "SELECT v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' LIMIT -2",
+                            "SELECT v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false LIMIT -2"
+                    );
+                    assertMatchesOracle(
+                            "SELECT count() FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05'",
+                            "SELECT count() FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false"
+                    );
+                    assertMatchesOracle(
+                            "SELECT sym, v, ts FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' LATEST ON ts PARTITION BY sym",
+                            "SELECT sym, v, ts FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false LATEST ON ts PARTITION BY sym"
+                    );
+                    assertMatchesOracle(
+                            "SELECT ts, sum(v) FROM " + tbl + " WHERE ts IN '2024-01-01' OR ts IN '2024-01-05' SAMPLE BY 1d",
+                            "SELECT ts, sum(v) FROM " + tbl + " WHERE (ts IN '2024-01-01' OR ts IN '2024-01-05') OR false SAMPLE BY 1d"
+                    );
+                }
+            }
+        });
+    }
+
+    private static String generateRandomExpr(Rnd rnd, String[] dates, String[] days, int depth) {
+        if (depth >= 3 || (depth > 0 && rnd.nextInt(10) < 4)) {
+            return generateRandomLeaf(rnd, dates, days);
+        }
+        final boolean isOr = rnd.nextBoolean();
+        final int branches = 2 + rnd.nextInt(2);
+        final StringSink sb = new StringSink();
+        sb.put('(');
+        for (int i = 0; i < branches; i++) {
+            if (i > 0) {
+                sb.put(isOr ? " OR " : " AND ");
+            }
+            sb.put(generateRandomExpr(rnd, dates, days, depth + 1));
+        }
+        sb.put(')');
+        return sb.toString();
+    }
+
+    private static String generateRandomLeaf(Rnd rnd, String[] dates, String[] days) {
+        final String d1 = dates[rnd.nextInt(dates.length)];
+        final String d2 = dates[rnd.nextInt(dates.length)];
+        final String day = days[rnd.nextInt(days.length)];
+        return switch (rnd.nextInt(15)) {
+            case 0 -> "ts = '" + d1 + "'";
+            case 1 -> "ts != '" + d1 + "'";
+            case 2 -> "ts < '" + d1 + "'";
+            case 3 -> "ts <= '" + d1 + "'";
+            case 4 -> "ts > '" + d1 + "'";
+            case 5 -> "ts >= '" + d1 + "'";
+            case 6 -> "ts BETWEEN '" + d1 + "' AND '" + d2 + "'";
+            case 7 -> "ts NOT BETWEEN '" + d1 + "' AND '" + d2 + "'";
+            case 8 -> "ts IN '" + day + "'";
+            case 9 -> "ts IN ('" + d1 + "', '" + d2 + "')";
+            case 10 -> "ts NOT IN ('" + d1 + "', '" + d2 + "')";
+            case 11 -> "sym = '" + (rnd.nextBoolean() ? "A" : "B") + "'";
+            case 12 -> "ts >= $" + (1 + rnd.nextInt(3));
+            case 13 -> "date_trunc('day', ts) = '" + day + "'";
+            default -> "to_timezone(ts, '+02:00') >= '" + d1 + "'";
+        };
+    }
+
+    private void assertCompiledFactoriesEqual(RecordCursorFactory oracle, RecordCursorFactory actual) throws SqlException {
+        try (
+                RecordCursor expected = oracle.getCursor(sqlExecutionContext);
+                RecordCursor got = actual.getCursor(sqlExecutionContext)
+        ) {
+            TestUtils.assertEquals(expected, oracle.getMetadata(), got, actual.getMetadata(), false);
+        }
+    }
+
+    private void assertCursorCount(RecordCursorFactory factory, int expectedRows) throws SqlException {
+        int count = 0;
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            while (cursor.hasNext()) {
+                cursor.getRecord();
+                count++;
+            }
+        }
+        Assert.assertEquals(expectedRows, count);
+    }
+
+    private void assertFactoryMatchesNonDesignatedOracle(
+            String actualSql,
+            String oracleSql,
+            long[][] bindCombinations
+    ) throws Exception {
+        bindVariableService.clear();
+        for (int i = 0; i < bindCombinations[0].length; i++) {
+            bindVariableService.setTimestamp(i, bindCombinations[0][i]);
+        }
+        try (
+                RecordCursorFactory actual = select(actualSql);
+                RecordCursorFactory oracle = select(oracleSql)
+        ) {
+            for (long[] combo : bindCombinations) {
+                for (int i = 0; i < combo.length; i++) {
+                    bindVariableService.setTimestamp(i, combo[i]);
+                }
+                assertCompiledFactoriesEqual(oracle, actual);
+            }
+        }
+    }
+
+    private void assertMatchesOracle(String actualSql, String oracleSql) throws Exception {
+        assertSqlCursors(oracleSql, actualSql);
+    }
+
+    private void assertMatchesOracleOn(String tableName, String whereExpr) throws Exception {
+        final String actualSql = "SELECT v, ts FROM " + tableName + " WHERE " + whereExpr;
+        final String oracleSql = "SELECT v, ts FROM " + tableName + " WHERE (" + whereExpr + ") OR false";
+        assertSqlCursors(oracleSql, actualSql);
+    }
+
+    private void createStandardTable(String name, String partitionBy, String tsType) throws SqlException {
+        execute("CREATE TABLE " + name + " (sym SYMBOL, v INT, ts " + tsType + ") TIMESTAMP(ts) PARTITION BY " + partitionBy);
+        execute("INSERT INTO " + name + " VALUES " +
+                "('A', 1, '2024-01-01T00:00:00.000000Z')," +
+                "('B', 2, '2024-01-01T12:00:00.000000Z')," +
+                "('A', 3, '2024-01-02T00:00:00.000000Z')," +
+                "('B', 4, '2024-01-02T12:00:00.000000Z')," +
+                "('A', 5, '2024-01-03T00:00:00.000000Z')," +
+                "('B', 6, '2024-01-03T12:00:00.000000Z')," +
+                "('A', 7, '2024-01-04T00:00:00.000000Z')," +
+                "('B', 8, '2024-01-04T12:00:00.000000Z')," +
+                "('A', 9, '2024-01-05T00:00:00.000000Z')," +
+                "('B', 10, '2024-01-05T12:00:00.000000Z')," +
+                "('A', 11, '2024-01-06T00:00:00.000000Z')," +
+                "('B', 12, '2024-01-06T12:00:00.000000Z')");
+    }
+
+    private void createStandardTableWithNonDesignatedColumn(String name) throws SqlException {
+        execute("CREATE TABLE " + name + " (sym SYMBOL, v INT, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+        execute("""
+                INSERT INTO\s""" + name + """
+                 VALUES
+                    ('A', 1, '2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:00.000000Z'),
+                    ('B', 2, '2024-01-01T12:00:00.000000Z', '2024-01-01T12:00:00.000000Z'),
+                    ('A', 3, '2024-01-02T00:00:00.000000Z', '2024-01-02T00:00:00.000000Z'),
+                    ('B', 4, '2024-01-02T12:00:00.000000Z', '2024-01-02T12:00:00.000000Z'),
+                    ('A', 5, '2024-01-03T00:00:00.000000Z', '2024-01-03T00:00:00.000000Z'),
+                    ('B', 6, '2024-01-03T12:00:00.000000Z', '2024-01-03T12:00:00.000000Z'),
+                    ('A', 7, '2024-01-04T00:00:00.000000Z', '2024-01-04T00:00:00.000000Z'),
+                    ('B', 8, '2024-01-04T12:00:00.000000Z', '2024-01-04T12:00:00.000000Z'),
+                    ('A', 9, '2024-01-05T00:00:00.000000Z', '2024-01-05T00:00:00.000000Z'),
+                    ('B', 10, '2024-01-05T12:00:00.000000Z', '2024-01-05T12:00:00.000000Z'),
+                    ('A', 11, '2024-01-06T00:00:00.000000Z', '2024-01-06T00:00:00.000000Z'),
+                    ('B', 12, '2024-01-06T12:00:00.000000Z', '2024-01-06T12:00:00.000000Z')
+                """);
+    }
+}

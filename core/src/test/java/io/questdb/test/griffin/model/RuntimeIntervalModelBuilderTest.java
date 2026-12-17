@@ -1194,6 +1194,91 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         }
     }
 
+    @Test
+    public void testComposableBuilderStaticFoldingAndOwnershipCleanup() throws Exception {
+        // Static-with-static stays pure static
+        final RuntimeIntervalModelBuilder a = newBuilder();
+        a.intersect(10, 20);
+        final RuntimeIntervalModelBuilder b = newBuilder();
+        b.intersect(30, 40);
+        a.unionBuilder(b, 0);
+        Assert.assertTrue(a.isStatic());
+        try (RuntimeIntrinsicIntervalModel model = a.build()) {
+            Assert.assertTrue(model.isStatic());
+            final LongList intervals = model.calculateIntervals(null);
+            Assert.assertEquals(4, intervals.size());
+            Assert.assertEquals(10, intervals.getQuick(0));
+            Assert.assertEquals(20, intervals.getQuick(1));
+            Assert.assertEquals(30, intervals.getQuick(2));
+            Assert.assertEquals(40, intervals.getQuick(3));
+        }
+        a.clear();
+
+        // Empty branch is union identity (fixes #8115)
+        final RuntimeIntervalModelBuilder empty = newBuilder();
+        empty.intersectEmpty();
+        final RuntimeIntervalModelBuilder nonEmpty = newBuilder();
+        nonEmpty.intersect(100, 200);
+        empty.unionBuilder(nonEmpty, 0);
+        Assert.assertFalse(empty.isEmptySet());
+        Assert.assertTrue(empty.isStatic());
+        try (RuntimeIntrinsicIntervalModel model = empty.build()) {
+            final LongList intervals = model.calculateIntervals(null);
+            Assert.assertEquals(2, intervals.size());
+            Assert.assertEquals(100, intervals.getQuick(0));
+            Assert.assertEquals(200, intervals.getQuick(1));
+        }
+        empty.clear();
+
+        // Full-domain collapse frees dynamic child functions best-effort without double-close
+        final RuntimeIntervalModelBuilder dyn = newBuilder();
+        final CloseCountingFunction dynFn = new CloseCountingFunction();
+        dyn.intersectRuntimeTimestamp(dynFn, 0);
+        final RuntimeIntervalModelBuilder full = newBuilder();
+        full.intersect(Long.MIN_VALUE, 50);
+        full.union(51, Long.MAX_VALUE);
+        Assert.assertTrue(full.isFullDomain());
+        dyn.unionBuilder(full, 0);
+        Assert.assertTrue(dyn.isStatic());
+        Assert.assertTrue(dyn.isFullDomain());
+        Assert.assertEquals(1, dynFn.closeCount);
+        dyn.clear();
+        Assert.assertEquals(1, dynFn.closeCount);
+
+        // Disjoint static collapse inside dynamic AND frees dynamic child functions once
+        final RuntimeIntervalModelBuilder d1 = newBuilder();
+        final CloseCountingFunction fn1 = new CloseCountingFunction();
+        d1.intersect(10, 20);
+        d1.intersectRuntimeTimestamp(fn1, 0);
+        final RuntimeIntervalModelBuilder d2 = newBuilder();
+        final CloseCountingFunction fn2 = new CloseCountingFunction();
+        d2.intersect(30, 40);
+        d2.intersectRuntimeTimestamp(fn2, 0);
+        d1.intersectBuilder(d2);
+        Assert.assertTrue(d1.isEmptySet());
+        Assert.assertEquals(1, fn1.closeCount);
+        Assert.assertEquals(1, fn2.closeCount);
+        d1.clear();
+        d2.clear();
+        Assert.assertEquals(1, fn1.closeCount);
+        Assert.assertEquals(1, fn2.closeCount);
+
+        // Unbuilt dynamic IntervalExpr is freed by clear() (rollback path)
+        final RuntimeIntervalModelBuilder r1 = newBuilder();
+        final CloseCountingFunction rf1 = new CloseCountingFunction();
+        r1.intersectRuntimeTimestamp(rf1, 0);
+        final RuntimeIntervalModelBuilder r2 = newBuilder();
+        final CloseCountingFunction rf2 = new CloseCountingFunction();
+        r2.intersectRuntimeTimestamp(rf2, 0);
+        r1.unionBuilder(r2, 0);
+        Assert.assertFalse(r1.isStatic());
+        Assert.assertEquals(0, rf1.closeCount);
+        Assert.assertEquals(0, rf2.closeCount);
+        r1.clear();
+        Assert.assertEquals(1, rf1.closeCount);
+        Assert.assertEquals(1, rf2.closeCount);
+    }
+
     private static void assertBuildFailure(BuildFailingBuilder builder, BuildFailureStage stage) {
         builder.failAt = stage;
         try {

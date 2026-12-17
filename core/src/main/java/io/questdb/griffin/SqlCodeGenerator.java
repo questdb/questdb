@@ -1329,6 +1329,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     @TestOnly
+    public int getMaxWhereClauseParserModelsPoolCapacityForTesting() {
+        int max = 0;
+        for (int i = 0, n = whereClauseParsers.size(); i < n; i++) {
+            max = Math.max(max, whereClauseParsers.getQuick(i).getModelsPoolCapacityForTesting());
+        }
+        return max;
+    }
+
+    @TestOnly
     public int getWhereClauseParserPoolSizeForTesting() {
         return whereClauseParsers.size();
     }

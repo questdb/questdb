@@ -32,7 +32,9 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
@@ -42,8 +44,10 @@ import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.griffin.model.RuntimeIntervalModel;
 import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
+import io.questdb.griffin.model.ScalarTimestampBoundHolder;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -534,6 +538,254 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testIntervalExprAndShortCircuitStillInitializesSharedBoundHolder() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table bound_tbl as (select 5000::timestamp ts from long_sequence(1))");
+            try (var factory = select("select ts from bound_tbl")) {
+                final ScalarTimestampBoundHolder holder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
+                final ScalarSubQueryTimestampFunction ssf = new ScalarSubQueryTimestampFunction(
+                        new CursorFunction(factory),
+                        0
+                );
+                ssf.setPublishHolder(holder);
+
+                // Left side of AND is dynamic `ts = $1`, right side is `(ts >= ssf OR ts = 9000)`
+                final RuntimeIntervalModelBuilder left = new RuntimeIntervalModelBuilder();
+                left.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+                left.intersectRuntimeTimestamp(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), 0);
+
+                final RuntimeIntervalModelBuilder rightBranch1 = new RuntimeIntervalModelBuilder();
+                rightBranch1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+                rightBranch1.intersect(ssf, Long.MAX_VALUE, (short) 0, 0);
+
+                final RuntimeIntervalModelBuilder rightBranch2 = new RuntimeIntervalModelBuilder();
+                rightBranch2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+                rightBranch2.intersect(9_000L, 9_000L);
+
+                rightBranch1.unionBuilder(rightBranch2, 0);
+                left.intersectBuilder(rightBranch1);
+
+                try (RuntimeIntrinsicIntervalModel model = left.build()) {
+                    left.clear();
+                    // Bind $1 = NULL so left side of AND evaluates to empty!
+                    bindVariableService.clear();
+                    bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+                    final LongList result = model.calculateIntervals(sqlExecutionContext);
+                    Assert.assertEquals(0, result.size());
+                    // Even though AND short-circuited, the shared holder MUST be published!
+                    Assert.assertTrue(holder.isPublished());
+                    Assert.assertEquals(5_000L, holder.value());
+
+                    // Re-run with a matching bind value to verify reuse and republishing
+                    bindVariableService.setTimestamp(0, 6_000L);
+                    final LongList result2 = model.calculateIntervals(sqlExecutionContext);
+                    assertIntervals(result2, 6_000L, 6_000L);
+                    Assert.assertTrue(holder.isPublished());
+                    Assert.assertEquals(5_000L, holder.value());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testIntervalExprComposableAndOrDynamicReuseAndCleanup() throws Exception {
+        assertMemoryLeak(() -> {
+            // (ts >= $1 AND ts <= $2) OR (ts >= $3 AND ts <= $4)
+            final RuntimeIntervalModelBuilder b1 = new RuntimeIntervalModelBuilder();
+            b1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            final CursorCloseTrackingFunction f1 = new CursorCloseTrackingFunction(0);
+            final CursorCloseTrackingFunction f2 = new CursorCloseTrackingFunction(1);
+            b1.intersect(f1, Long.MAX_VALUE, (short) 0, 0);
+            b1.intersect(Long.MIN_VALUE, f2, (short) 0, 0);
+
+            final RuntimeIntervalModelBuilder b2 = new RuntimeIntervalModelBuilder();
+            b2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            final CursorCloseTrackingFunction f3 = new CursorCloseTrackingFunction(2);
+            final CursorCloseTrackingFunction f4 = new CursorCloseTrackingFunction(3);
+            b2.intersect(f3, Long.MAX_VALUE, (short) 0, 0);
+            b2.intersect(Long.MIN_VALUE, f4, (short) 0, 0);
+
+            b1.unionBuilder(b2, 0);
+
+            try (RuntimeIntrinsicIntervalModel model = b1.build()) {
+                b1.clear();
+                Assert.assertFalse(model.isStatic());
+                Assert.assertTrue(model.isNonDeterministic());
+                Assert.assertTrue(model.isStableWithinExecution());
+
+                // Run 1: two disjoint ranges
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, 100L);
+                bindVariableService.setTimestamp(1, 200L);
+                bindVariableService.setTimestamp(2, 500L);
+                bindVariableService.setTimestamp(3, 600L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100L, 200L, 500L, 600L);
+                Assert.assertEquals(1, f1.cursorClosedCount);
+                Assert.assertEquals(1, f2.cursorClosedCount);
+                Assert.assertEquals(1, f3.cursorClosedCount);
+                Assert.assertEquals(1, f4.cursorClosedCount);
+
+                // Run 2: overlapping ranges coalesce, in reverse order
+                bindVariableService.setTimestamp(0, 400L);
+                bindVariableService.setTimestamp(1, 700L);
+                bindVariableService.setTimestamp(2, 100L);
+                bindVariableService.setTimestamp(3, 450L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100L, 700L);
+
+                // Run 3: first branch empty (lo > hi), second branch survives (#8115)
+                bindVariableService.setTimestamp(0, 900L);
+                bindVariableService.setTimestamp(1, 800L);
+                bindVariableService.setTimestamp(2, 50L);
+                bindVariableService.setTimestamp(3, 60L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 50L, 60L);
+
+                // Run 4: NULL bound in first branch, second branch survives
+                bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+                bindVariableService.setTimestamp(1, 800L);
+                bindVariableService.setTimestamp(2, 10L);
+                bindVariableService.setTimestamp(3, 20L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 10L, 20L);
+
+                // toPlan() renders intervals cleanly
+                final TextPlanSink sink = new TextPlanSink();
+                sink.of(null, sqlExecutionContext);
+                model.toPlan(sink);
+                TestUtils.assertEquals(
+                        "[(\"1970-01-01T00:00:00.000010Z\",\"1970-01-01T00:00:00.000020Z\")]",
+                        sink.getSink()
+                );
+            }
+            Assert.assertEquals(1, f1.closeCount);
+            Assert.assertEquals(1, f2.closeCount);
+            Assert.assertEquals(1, f3.closeCount);
+            Assert.assertEquals(1, f4.closeCount);
+        });
+    }
+
+    @Test
+    public void testIntervalExprDeterminismStabilityAndReuseAfterError() throws Exception {
+        assertMemoryLeak(() -> {
+            final RuntimeIntervalModelBuilder b1 = new RuntimeIntervalModelBuilder();
+            b1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            b1.intersectRuntimeTimestamp(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), 0);
+
+            final RuntimeIntervalModelBuilder b2 = new RuntimeIntervalModelBuilder();
+            b2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            b2.intersectRuntimeTimestamp(new IndexedParameterLinkFunction(1, ColumnType.TIMESTAMP, 0), 0);
+
+            final RuntimeIntervalModelBuilder b3 = new RuntimeIntervalModelBuilder();
+            b3.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            b3.intersectRuntimeTimestamp(new StabilityFunction(false), 0);
+
+            b1.unionBuilder(b2, 17);
+            b1.unionBuilder(b3, 17);
+
+            try (RuntimeIntrinsicIntervalModel model = b1.build()) {
+                b1.clear();
+                Assert.assertTrue(model.isNonDeterministic());
+                Assert.assertFalse(model.isStableWithinExecution());
+
+                // 3 disjoint points sort and union cleanly
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, 200L);
+                bindVariableService.setTimestamp(1, 100L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 0L, 0L, 100L, 100L, 200L, 200L);
+
+                // Overlapping / duplicate values coalesce cleanly on reuse
+                bindVariableService.setTimestamp(0, 0L);
+                bindVariableService.setTimestamp(1, 200L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 0L, 0L, 200L, 200L);
+            }
+        });
+    }
+
+    @Test
+    public void testIntervalExprOuterAndWithDynamicOr() throws Exception {
+        assertMemoryLeak(() -> {
+            // ts >= $1 AND (ts <= $2 OR ts >= $3)
+            final RuntimeIntervalModelBuilder outer = new RuntimeIntervalModelBuilder();
+            outer.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            outer.intersect(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), Long.MAX_VALUE, (short) 0, 0);
+
+            final RuntimeIntervalModelBuilder orLeft = new RuntimeIntervalModelBuilder();
+            orLeft.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            orLeft.intersect(Long.MIN_VALUE, new IndexedParameterLinkFunction(1, ColumnType.TIMESTAMP, 0), (short) 0, 0);
+
+            final RuntimeIntervalModelBuilder orRight = new RuntimeIntervalModelBuilder();
+            orRight.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            orRight.intersect(new IndexedParameterLinkFunction(2, ColumnType.TIMESTAMP, 0), Long.MAX_VALUE, (short) 0, 0);
+
+            orLeft.unionBuilder(orRight, 0);
+            outer.intersectBuilder(orLeft);
+
+            try (RuntimeIntrinsicIntervalModel model = outer.build()) {
+                outer.clear();
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, 100L);
+                bindVariableService.setTimestamp(1, 200L);
+                bindVariableService.setTimestamp(2, 500L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100L, 200L, 500L, Long.MAX_VALUE);
+
+                // When $2 < $1, only [$3, MAX] survives
+                bindVariableService.setTimestamp(0, 300L);
+                bindVariableService.setTimestamp(1, 200L);
+                bindVariableService.setTimestamp(2, 500L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 500L, Long.MAX_VALUE);
+            }
+        });
+    }
+
+    @Test
+    public void testOrExprFastMergeWithLargeStaticAndDynamicBranches() throws Exception {
+        assertMemoryLeak(() -> {
+            final int staticCount = 5_000;
+            final RuntimeIntervalModelBuilder orAcc = new RuntimeIntervalModelBuilder();
+            orAcc.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+
+            final RuntimeIntervalModelBuilder branch = new RuntimeIntervalModelBuilder();
+            branch.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            for (int i = 0; i < staticCount; i++) {
+                branch.clear();
+                final long ts = (staticCount - i) * 10L;
+                branch.intersect(ts, ts);
+                orAcc.appendOrBranch(branch, 0);
+            }
+            branch.clear();
+            branch.intersectRuntimeTimestamp(new IndexedParameterLinkFunction(0, ColumnType.TIMESTAMP, 0), 0);
+            orAcc.appendOrBranch(branch, 0);
+            orAcc.finishOrUnion();
+
+            try (RuntimeIntrinsicIntervalModel model = orAcc.build()) {
+                orAcc.clear();
+                bindVariableService.clear();
+
+                // Bind var before all static intervals
+                bindVariableService.setTimestamp(0, 5L);
+                LongList out = model.calculateIntervals(sqlExecutionContext);
+                Assert.assertEquals((staticCount + 1) * 2, out.size());
+                Assert.assertEquals(5L, out.getQuick(0));
+                Assert.assertEquals(5L, out.getQuick(1));
+                Assert.assertEquals(10L, out.getQuick(2));
+                Assert.assertEquals(staticCount * 10L, out.getLast());
+
+                // Bind var equal to an existing static interval (coalesced)
+                bindVariableService.setTimestamp(0, 25_000L);
+                out = model.calculateIntervals(sqlExecutionContext);
+                Assert.assertEquals(staticCount * 2, out.size());
+                Assert.assertEquals(10L, out.getQuick(0));
+                Assert.assertEquals(staticCount * 10L, out.getLast());
+
+                // Bind var strictly after all static intervals (O(1) unionInPlace fast path)
+                bindVariableService.setTimestamp(0, (staticCount + 5) * 10L);
+                out = model.calculateIntervals(sqlExecutionContext);
+                Assert.assertEquals((staticCount + 1) * 2, out.size());
+                Assert.assertEquals(10L, out.getQuick(0));
+                Assert.assertEquals((staticCount + 5) * 10L, out.getLast());
+            }
+        });
+    }
+
     private static void assertIntervals(LongList actual, long... expectedLoHiPairs) {
         Assert.assertEquals("interval count", expectedLoHiPairs.length, actual.size());
         for (int i = 0; i < expectedLoHiPairs.length; i++) {
@@ -783,6 +1035,25 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
+        }
+    }
+
+    private static class CursorCloseTrackingFunction extends IndexedParameterLinkFunction {
+        private int closeCount;
+        private int cursorClosedCount;
+
+        private CursorCloseTrackingFunction(int index) {
+            super(index, ColumnType.TIMESTAMP, 0);
+        }
+
+        @Override
+        public void close() {
+            closeCount++;
+        }
+
+        @Override
+        public void cursorClosed() {
+            cursorClosedCount++;
         }
     }
 

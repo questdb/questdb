@@ -53,6 +53,10 @@ public class IntrinsicModel implements Mutable {
     public ObjList<ExpressionNode> keyExcludedNodes = new ObjList<>();
     public IQueryModel keySubQuery;
 
+    public void appendOrBranch(IntrinsicModel branchModel, int position) {
+        runtimeIntervalBuilder.appendOrBranch(branchModel.runtimeIntervalBuilder, position);
+    }
+
     public RuntimeIntrinsicIntervalModel buildIntervalModel() {
         return runtimeIntervalBuilder.build();
     }
@@ -89,17 +93,25 @@ public class IntrinsicModel implements Mutable {
         runtimeIntervalBuilder.freeAndClear();
     }
 
-    public boolean hasIntervalFilters() {
-        return runtimeIntervalBuilder.hasIntervalFilters();
+    public void finishOrUnion() {
+        runtimeIntervalBuilder.finishOrUnion();
     }
 
-    public boolean isBetweenBoundaryFunctionConsumed() {
-        return runtimeIntervalBuilder.isBetweenBoundaryFunctionConsumed();
+    public int getStaticIntervalCount() {
+        return runtimeIntervalBuilder.getStaticIntervalCount();
+    }
+
+    public boolean hasIntervalFilters() {
+        return runtimeIntervalBuilder.hasIntervalFilters();
     }
 
     public void intersectEmpty() {
         runtimeIntervalBuilder.intersectEmpty();
         intrinsicValue = FALSE;
+    }
+
+    public void intersectEmptyIntervalsOnly() {
+        runtimeIntervalBuilder.intersectEmpty();
     }
 
     public void intersectIntervals(long lo, long hi) {
@@ -127,6 +139,10 @@ public class IntrinsicModel implements Mutable {
         }
     }
 
+    public void intersectModel(IntrinsicModel other) {
+        runtimeIntervalBuilder.intersectBuilder(other.runtimeIntervalBuilder);
+    }
+
     public void intersectMonotonicTimestamp(TimestampMonotonicInverter inverter) {
         runtimeIntervalBuilder.intersectMonotonicTimestamp(inverter);
         if (runtimeIntervalBuilder.isEmptySet()) {
@@ -148,11 +164,34 @@ public class IntrinsicModel implements Mutable {
         }
     }
 
+    public void intersectStaticIntervals(LongList sortedDisjointIntervals) {
+        runtimeIntervalBuilder.intersectStaticIntervals(sortedDisjointIntervals);
+        if (runtimeIntervalBuilder.isEmptySet()) {
+            intrinsicValue = FALSE;
+        }
+    }
+
     public void intersectTimestamp(CharSequence seq, int lo, int lim, int position) throws SqlException {
         runtimeIntervalBuilder.intersectTimestamp(seq, lo, lim, position);
         if (runtimeIntervalBuilder.isEmptySet()) {
             intrinsicValue = FALSE;
         }
+    }
+
+    public boolean isBetweenBoundaryFunctionConsumed() {
+        return runtimeIntervalBuilder.isBetweenBoundaryFunctionConsumed();
+    }
+
+    public boolean isEmptyIntervalSet() {
+        return runtimeIntervalBuilder.isEmptySet();
+    }
+
+    public boolean isFullDomainIntervalSet() {
+        return runtimeIntervalBuilder.isFullDomain();
+    }
+
+    public boolean isStaticIntervalModel() {
+        return runtimeIntervalBuilder.isStatic();
     }
 
     public void mergeIntervalModel(RuntimeIntervalModel model, long loOffset, long hiOffset) {
@@ -277,6 +316,10 @@ public class IntrinsicModel implements Mutable {
 
     public void unionRuntimeTimestamp(Function function, int functionPosition) {
         runtimeIntervalBuilder.unionRuntimeTimestamp(function, functionPosition);
+    }
+
+    RuntimeIntervalModelBuilder getRuntimeIntervalBuilder() {
+        return runtimeIntervalBuilder;
     }
 
     static {

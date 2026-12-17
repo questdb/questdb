@@ -3852,13 +3852,15 @@ public class WhereClauseParserTest extends AbstractCairoTest {
 
     @Test
     public void testTimestampEqualsOrWithNonTimestampCastRollback() throws Exception {
-        // The OR's lhs (timestamp = 'value') is extractable, but the rhs has a
-        // function that returns DATE, not TIMESTAMP. The structural check in
-        // isOrOfTimestampIn() lets the recursion start; the type check fires
-        // only after lhs has already accumulated an interval and a TRUE
-        // intrinsicValue mark. tryExtractOrTimestampIntrinsics must roll the
-        // partial state back so the OR survives intact as the model filter.
-        IntrinsicModel m = modelOf("timestamp = '2018-01-01' or (-339289)::DATE = timestamp");
+        // (-339289)::DATE = timestamp is now extracted as a valid DATE->TIMESTAMP constant in OR.
+        IntrinsicModel mDate = modelOf("timestamp = '2018-01-01' or (-339289)::DATE = timestamp");
+        Assert.assertTrue(mDate.hasIntervalFilters());
+        assertFilter(mDate, null);
+
+        // Partial OR rollback: lhs is extractable, rhs references timestamp (passing the pre-check)
+        // but compares against a non-constant column expression so extraction declines mid-OR.
+        // The partial state must roll back cleanly so the OR survives intact as the model filter.
+        IntrinsicModel m = modelOf("timestamp = '2018-01-01' or timestamp = timestamp + bidSize");
         Assert.assertFalse(m.hasIntervalFilters());
         Assert.assertNotNull("filter must survive partial OR rollback", m.filter);
         Assert.assertEquals(IntrinsicModel.UNDEFINED, m.filter.intrinsicValue);
@@ -4418,15 +4420,23 @@ public class WhereClauseParserTest extends AbstractCairoTest {
     @Test
     public void testTwoBetweenIntervalsWithOr() throws Exception {
         IntrinsicModel m = modelOf("timestamp between '2014-01-01T12:30:00.000Z' and '2014-01-02T12:30:00.000Z' or timestamp between '2014-02-01T12:30:00.000Z' and '2014-02-02T12:30:00.000Z'");
-        Assert.assertFalse(m.hasIntervalFilters());
-        assertFilter(m, "'2014-02-02T12:30:00.000Z' '2014-02-01T12:30:00.000Z' timestamp between '2014-01-02T12:30:00.000Z' '2014-01-01T12:30:00.000Z' timestamp between or");
+        Assert.assertTrue(m.hasIntervalFilters());
+        assertFilter(m, null);
+        TestUtils.assertEquals(
+                replaceTimestampSuffix("[{lo=2014-01-01T12:30:00.000000Z, hi=2014-01-02T12:30:00.000000Z},{lo=2014-02-01T12:30:00.000000Z, hi=2014-02-02T12:30:00.000000Z}]"),
+                intervalToString(m)
+        );
     }
 
     @Test
     public void testTwoBetweenIntervalsWithOrVarchar() throws Exception {
         IntrinsicModel m = modelOf("timestamp between '2014-01-01T12:30:00.000Z'::varchar and '2014-01-02T12:30:00.000Z'::varchar or timestamp between '2014-02-01T12:30:00.000Z'::varchar and '2014-02-02T12:30:00.000Z'::varchar");
-        Assert.assertFalse(m.hasIntervalFilters());
-        assertFilter(m, "varchar '2014-02-02T12:30:00.000Z' cast varchar '2014-02-01T12:30:00.000Z' cast timestamp between varchar '2014-01-02T12:30:00.000Z' cast varchar '2014-01-01T12:30:00.000Z' cast timestamp between or");
+        Assert.assertTrue(m.hasIntervalFilters());
+        assertFilter(m, null);
+        TestUtils.assertEquals(
+                replaceTimestampSuffix("[{lo=2014-01-01T12:30:00.000000Z, hi=2014-01-02T12:30:00.000000Z},{lo=2014-02-01T12:30:00.000000Z, hi=2014-02-02T12:30:00.000000Z}]"),
+                intervalToString(m)
+        );
     }
 
     @Test
@@ -4521,10 +4531,13 @@ public class WhereClauseParserTest extends AbstractCairoTest {
 
     @Test
     public void testTwoIntervalsWithOrVarchar() throws Exception {
-        // Varchar cast prevents intrinsic extraction (requires constant values)
         IntrinsicModel m = modelOf("timestamp in ('2014-01-01T12:30:00.000Z'::varchar, '2014-01-02T12:30:00.000Z'::varchar) or timestamp in ('2014-02-01T12:30:00.000Z'::varchar, '2014-02-02T12:30:00.000Z'::varchar)");
-        Assert.assertFalse(m.hasIntervalFilters());
-        assertFilter(m, "varchar '2014-02-02T12:30:00.000Z' cast varchar '2014-02-01T12:30:00.000Z' cast timestamp in varchar '2014-01-02T12:30:00.000Z' cast varchar '2014-01-01T12:30:00.000Z' cast timestamp in or");
+        Assert.assertTrue(m.hasIntervalFilters());
+        assertFilter(m, null);
+        TestUtils.assertEquals(
+                replaceTimestampSuffix("[{lo=2014-01-01T12:30:00.000000Z, hi=2014-01-01T12:30:00.000000Z},{lo=2014-01-02T12:30:00.000000Z, hi=2014-01-02T12:30:00.000000Z},{lo=2014-02-01T12:30:00.000000Z, hi=2014-02-01T12:30:00.000000Z},{lo=2014-02-02T12:30:00.000000Z, hi=2014-02-02T12:30:00.000000Z}]"),
+                intervalToString(m)
+        );
     }
 
     @Test
@@ -4646,20 +4659,18 @@ public class WhereClauseParserTest extends AbstractCairoTest {
             assertQuery("select * from " + tableName + " where\n" +
                     "ts = '2024-02-29' or ts <= '2024-03-01'")
                     .noLeakCheck()
-                    .assertsPlan("Async JIT Filter workers: 1\n" +
-                            "  filter: (2024-02-29T00:00:00.000000Z=ts or 2024-03-01T00:00:00.000000Z>=ts)\n" +
-                            "    PageFrame\n" +
-                            "        Row forward scan\n" +
-                            "        Frame forward scan on: " + tableName + "\n");
+                    .assertsPlan("PageFrame\n" +
+                            "    Row forward scan\n" +
+                            "    Interval forward scan on: " + tableName + "\n" +
+                            "      intervals: " + replaceTimestampSuffix("[(\"MIN\",\"2024-03-01T00:00:00.000000Z\")]") + "\n");
 
             assertQuery("select * from " + tableName + " where\n" +
                     "(ts = '2024-02-29'::varchar or ts <= '2024-03-01'::varchar) or ts = '2024-05-01'::varchar")
                     .noLeakCheck()
-                    .assertsPlan("Async Filter workers: 1\n" +
-                            "  filter: ((2024-02-29T00:00:00.000000Z=ts or 2024-03-01T00:00:00.000000Z>=ts) or 2024-05-01T00:00:00.000000Z=ts)\n" +
-                            "    PageFrame\n" +
-                            "        Row forward scan\n" +
-                            "        Frame forward scan on: " + tableName + "\n");
+                    .assertsPlan("PageFrame\n" +
+                            "    Row forward scan\n" +
+                            "    Interval forward scan on: " + tableName + "\n" +
+                            "      intervals: " + replaceTimestampSuffix("[(\"MIN\",\"2024-03-01T00:00:00.000000Z\"),(\"2024-05-01T00:00:00.000000Z\",\"2024-05-01T00:00:00.000000Z\")]") + "\n");
         });
     }
 
