@@ -834,6 +834,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private int httpNetConnectionSndBuf;
     private long httpNetConnectionTimeout;
     private int httpRecvBufferSize;
+    private long httpRecvTimeSliceMillis;
     private short integerDefaultColumnType;
     private int jsonQueryConnectionCheckFrequency;
     private int lineDefaultTimestampColumnType;
@@ -1607,6 +1608,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.httpNetConnectionRcvBuf = getIntSize(properties, env, PropertyKey.HTTP_NET_CONNECTION_RCVBUF, httpNetConnectionRcvBuf);
             this.httpRecvBufferSize = getIntSize(properties, env, PropertyKey.HTTP_RECEIVE_BUFFER_SIZE, 2 * Numbers.SIZE_1MB);
             this.httpRecvBufferSize = getIntSize(properties, env, PropertyKey.HTTP_RECV_BUFFER_SIZE, httpRecvBufferSize);
+            this.httpRecvTimeSliceMillis = getMillis(properties, env, PropertyKey.HTTP_RECV_TIME_SLICE, HttpServerConfiguration.DEFAULT_RECV_TIME_SLICE_MILLIS);
             this.httpRecvMaxBufferSize = getLongSize(properties, env, PropertyKey.LINE_HTTP_MAX_RECV_BUFFER_SIZE, Numbers.SIZE_1GB);
 
             this.dateAdapterPoolCapacity = getInt(properties, env, PropertyKey.HTTP_TEXT_DATE_ADAPTER_POOL_CAPACITY, 16);
@@ -7412,6 +7414,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getRecvBufferSize() {
             return httpRecvBufferSize;
+        }
+
+        @Override
+        public long getRecvTimeSliceMillis() {
+            return httpRecvTimeSliceMillis;
         }
 
         @Override
