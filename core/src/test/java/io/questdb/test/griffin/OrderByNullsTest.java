@@ -350,6 +350,55 @@ public class OrderByNullsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testQueryShapes() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            final String last = "SELECT id FROM t ORDER BY v NULLS LAST, id";
+            assertIds("SELECT id FROM (SELECT * FROM t ORDER BY v NULLS LAST, id)", 3, 1, 4, 2, 5);
+            assertIds("WITH q AS (" + last + ") SELECT id FROM q", 3, 1, 4, 2, 5);
+            assertRows("SELECT v, id FROM t ORDER BY 1 DESC NULLS FIRST, 2", "v\tid\nnull\t2\nnull\t5\n30\t4\n20\t1\n10\t3\n");
+            assertRows("SELECT id, v x FROM t ORDER BY x NULLS LAST, id", "id\tx\n3\t10\n1\t20\n4\t30\n2\tnull\n5\tnull\n");
+            assertIds("SELECT id FROM t ORDER BY v + 1 NULLS LAST, id", 3, 1, 4, 2, 5);
+            assertIds("SELECT id FROM t ORDER BY s::STRING::SYMBOL NULLS LAST, id", 3, 1, 4, 2, 5);
+            assertRows("SELECT DISTINCT v FROM t ORDER BY v NULLS LAST", "v\n10\n20\n30\nnull\n");
+            assertRows(
+                    "SELECT v FROM t UNION SELECT 40 v FROM long_sequence(1) ORDER BY v NULLS LAST",
+                    "v\n10\n20\n30\n40\nnull\n"
+            );
+            assertRows(
+                    "SELECT v FROM t EXCEPT SELECT 10 v FROM long_sequence(1) ORDER BY v NULLS LAST",
+                    "v\n20\n30\nnull\n"
+            );
+            assertRows(
+                    "SELECT v FROM t INTERSECT SELECT v FROM t WHERE id != 3 ORDER BY v NULLS LAST",
+                    "v\n20\n30\nnull\n"
+            );
+            assertRows(
+                    "SELECT id k, sum(v) sv FROM t ORDER BY sv NULLS LAST, k LIMIT 4",
+                    "k\tsv\n3\t10\n1\t20\n4\t30\n2\tnull\n"
+            );
+            assertRows(
+                    "SELECT ts, sum(v) sv FROM t SAMPLE BY 1d ORDER BY sv NULLS LAST, ts",
+                    """
+                            ts\tsv
+                            2024-01-03T00:00:00.000000Z\t10
+                            2024-01-01T00:00:00.000000Z\t20
+                            2024-01-04T00:00:00.000000Z\t30
+                            2024-01-02T00:00:00.000000Z\tnull
+                            2024-01-05T00:00:00.000000Z\tnull
+                            """
+            );
+            assertIds("SELECT id FROM t LATEST ON ts PARTITION BY s ORDER BY v NULLS LAST", 3, 1, 4, 5);
+            assertRows(
+                    "SELECT a.id FROM t a LEFT JOIN t b ON b.id = a.id + 2 ORDER BY b.v DESC NULLS FIRST, a.id",
+                    ids(3, 4, 5, 2, 1)
+            );
+            execute("CREATE TABLE c AS (SELECT id FROM t ORDER BY v NULLS LAST, id)");
+            assertIds("SELECT id FROM c", 3, 1, 4, 2, 5);
+        });
+    }
+
+    @Test
     public void testRangeWindow() throws Exception {
         // A RANGE window needs the rows in the order of its own ORDER BY, which a DESC NULLS LAST on the designated
         // timestamp gives and a DESC NULLS FIRST does not.
@@ -545,6 +594,14 @@ public class OrderByNullsTest extends AbstractCairoTest {
         assertIds(query + " LIMIT 3", Arrays.copyOfRange(ids, 0, 3));
         assertIds(query + " LIMIT -2", Arrays.copyOfRange(ids, 3, 5));
         assertIds(query + " LIMIT 1, 4", Arrays.copyOfRange(ids, 1, 4));
+    }
+
+    private void assertRows(String query, String expected) throws Exception {
+        try {
+            assertQuery(query).noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary().returns(expected);
+        } catch (AssertionError e) {
+            throw new AssertionError(query, e);
+        }
     }
 
     private void assertSamePlan(String query, String plainQuery) throws Exception {
