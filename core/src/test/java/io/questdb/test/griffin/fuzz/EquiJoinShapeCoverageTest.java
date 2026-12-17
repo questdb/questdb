@@ -53,7 +53,8 @@ import java.util.regex.Pattern;
  * generator draws exactly what it drew before the band existed, and under the equi-join focus,
  * every query comes from the equi-join bands that are on. Pins the swap focus too: with it on, every
  * star whose first join is INNER reads two bare tables, and with it off, a seed draws what it drew
- * before the focus existed. And pins
+ * before the focus existed. Pins the WHERE conjuncts of such a first join that the operator's first
+ * stage runs as its right row filter, and those that stay after them. And pins
  * {@link EquiJoinClause#unwrapLimitForm(String)} and {@link EquiJoinClause#closing(String, int)},
  * through which this test and {@link EquiJoinStarShapeCoverageTest} read a query of a LIMIT form
  * and the parentheses of any query.
@@ -64,6 +65,11 @@ import java.util.regex.Pattern;
 public class EquiJoinShapeCoverageTest {
     private static final int CORPUS_SIZE = 4_000;
     private static final int GENERATOR_DRAWS = 20_000;
+    // Queries of the corpus that pins the conjuncts of a swap-prone first join's WHERE: a third of the
+    // star's INNER first joins are swap-prone, a fourth of those compare the two inputs in the WHERE,
+    // a few of those comparisons read the left input's key of the join alone, and a third of them a
+    // random condition follows, so CORPUS_SIZE queries hold a few of the rarest shape.
+    private static final int RIGHT_ROW_FILTER_CORPUS_SIZE = 4 * CORPUS_SIZE;
 
     @Test
     public void testBandIsCarvedFromSimpleWithoutExtraDraws() {
@@ -475,6 +481,62 @@ public class EquiJoinShapeCoverageTest {
     }
 
     @Test
+    public void testCorpusCoversRightRowFilters() {
+        // A swap-prone first join of a star, an INNER join of two bare tables, whose WHERE leads with
+        // a comparison of its input with the left input's key of the join, a column that the key pairs
+        // with a column of its input of the same name and type: the serial plan moves it into Hash
+        // Join Light, and the operator's first stage runs it as its right row filter, once per row of
+        // its input that a swapped execution streams. Such a comparison comes alone, before another
+        // comparison of the two inputs, which stays and runs over the pairs, and before a random
+        // condition, which stays in a filter over the joins.
+        final ObjList<FuzzTable> tables = new ObjList<>();
+        tables.add(table("t0"));
+        tables.add(table("t1"));
+        final Pattern firstJoin = Pattern.compile("^SELECT .*? FROM [^ (]+ l JOIN [^ (]+ r ON ([lr]\\.\\w+ = [lr]\\.\\w+(?: AND [lr]\\.\\w+ = [lr]\\.\\w+)*)(?= (?:LEFT )?JOIN | WHERE | ORDER BY | LIMIT |$)");
+        final Rnd rnd = new Rnd(0x5eed, 0x2e0f);
+        int alone = 0;
+        int beforeKept = 0;
+        int beforeRandom = 0;
+        for (int i = 0; i < RIGHT_ROW_FILTER_CORPUS_SIZE; i++) {
+            final String sql = EquiJoinClause.unwrapLimitForm(EquiJoinClause.generate(rnd, tables.getQuick(0), tables.getQuick(1), tables, null, false).sql());
+            final Matcher matcher = firstJoin.matcher(sql);
+            if (!matcher.find()) {
+                continue;
+            }
+            final String key = matcher.group(1);
+            final int where = indexAtDepthZero(sql, " WHERE ", matcher.end(1));
+            if (where < 0) {
+                continue;
+            }
+            // The leading conjuncts of the WHERE, whose first ones come from the first join.
+            final ObjList<String> conjuncts = new ObjList<>();
+            for (int open = where + 7; open < sql.length() && sql.charAt(open) == '(' && conjuncts.size() < 2; ) {
+                final int close = EquiJoinClause.closing(sql, open);
+                conjuncts.add(sql.substring(open + 1, close));
+                open = close + 1;
+                if (sql.startsWith(" AND ", open)) {
+                    open += 5;
+                }
+            }
+            if (conjuncts.size() == 0 || !isOnLeftKeyAlone(conjuncts.getQuick(0), key)) {
+                continue;
+            }
+            final String next = conjuncts.size() > 1 ? conjuncts.getQuick(1) : null;
+            if ("rnd_int(0, 9, 0) >= 0".equals(next)) {
+                beforeRandom++;
+            } else if (next != null && sides(next) == 2) {
+                beforeKept += isOnLeftKeyAlone(next, key) ? 0 : 1;
+            } else {
+                alone++;
+            }
+        }
+        final String counts = "alone " + alone + ", before a kept comparison " + beforeKept + ", before a random condition " + beforeRandom;
+        Assert.assertTrue(counts, alone > 0);
+        Assert.assertTrue(counts, beforeKept > 0);
+        Assert.assertTrue(counts, beforeRandom > 0);
+    }
+
+    @Test
     public void testFaultFunctionReachesEverySite() {
         // A fault query carries test_fault() at the head of its WHERE clause, in a join's ON
         // residual, which a LEFT join runs for each pair on the workers, or in the WHERE clause of a
@@ -874,6 +936,22 @@ public class EquiJoinShapeCoverageTest {
             }
         }
         return -1;
+    }
+
+    // True when the comparison of the two inputs reads, of the left input, only columns that the key
+    // pairs with a column of the right input of the same name, and so of the same type.
+    private static boolean isOnLeftKeyAlone(String comparison, String key) {
+        if (sides(comparison) != 2) {
+            return false;
+        }
+        final Matcher column = Pattern.compile("\\bl\\.(\\w+)").matcher(comparison);
+        while (column.find()) {
+            final String name = column.group(1);
+            if (!key.contains("l." + name + " = r." + name) && !key.contains("r." + name + " = l." + name)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // True when the left input is a projection with a WHERE clause of its own.

@@ -87,7 +87,10 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
     // keys hold one row or several, and under a residual; a backward probe scan; the swapped
     // orientation, which hashes d1 and probes t; two deferred stages, which the consumer walks
     // odometer-style; an enumerated stage ahead of deferred ones; a swapped stack, whose later stage
-    // reads its key off the first stage's matches; and an INNER join over an empty build.
+    // reads its key off the first stage's matches; an INNER join over an empty build; and the swapped
+    // orientation under a WHERE conjunct of t and d1's key, which the first stage checks once per
+    // probe row and which leaves its chains to the consumer, alone and before a conjunct that stays,
+    // which the pairs run.
     private static final String[] SHAPES = {
             "SELECT t.v, u1.w FROM t LEFT JOIN u1 ON t.k = u1.k",
             "SELECT t.v, d1.w FROM t LEFT JOIN d1 ON t.k = d1.k",
@@ -104,6 +107,8 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
             "SELECT t.v, d1.w, d2.w2 FROM t JOIN d1 ON t.k = d1.k LEFT JOIN d2 ON t.lk = d2.lk WHERE d2.w2 > t.v",
             "SELECT d1.w, t.v, d3.w3 FROM d1 JOIN t ON d1.k = t.k LEFT JOIN d3 ON d1.s = d3.s",
             "SELECT t.v, e.w FROM t JOIN (SELECT * FROM d1 WHERE w < 0) e ON t.k = e.k",
+            "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE d1.k + 20 < t.v",
+            "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE d1.k + 20 < t.v AND t.v + d1.w > 0",
     };
 
     @Override
@@ -273,6 +278,23 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
                     Assert.assertEquals(posLimitSql, expectedPosLimit, printRows(cursor, factory.getMetadata(), Integer.MAX_VALUE));
                 }
             }
+
+            // 7. Swapped 2-table join whose WHERE moves whole into its first stage, which checks it
+            //    once per row of t and hands the row's chain on: stage 0 is non-enumerated and skips
+            //    copy.
+            assertCountOnlyPayloadCopy(
+                    "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE t.v > d1.k",
+                    new boolean[]{false},
+                    new boolean[]{true}
+            );
+
+            // 8. The same with a conjunct that stays, which runs over each pair: stage 0 is
+            //    enumerated and copies.
+            assertCountOnlyPayloadCopy(
+                    "SELECT d1.w, t.v FROM d1 JOIN t ON d1.k = t.k WHERE t.v > d1.k AND t.v + d1.w > 0",
+                    new boolean[]{true},
+                    new boolean[]{true}
+            );
         });
     }
 
@@ -399,8 +421,10 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
                 Assert.assertTrue(sql, counts[1] > 0);
                 // Every shape that walks its pairs on the workers, with more pairs than rows, leaves
                 // continuations, which some counts met before they were joined; a stage whose build
-                // ran its whole residual walks none.
-                final boolean isEnumerated = !sql.equals(PUSHED) && (sql.contains("%") || sql.contains("d2.w2 > t.v") || sql.contains("d3 ON d1.s"));
+                // ran its whole residual walks none, and neither does a swapped stage whose WHERE
+                // conjunct of the probe row alone it checks once per probe row.
+                final boolean isEnumerated = !sql.equals(PUSHED)
+                        && (sql.contains("%") || sql.contains("d2.w2 > t.v") || sql.contains("d3 ON d1.s") || sql.contains("t.v + d1.w"));
                 Assert.assertEquals(sql, isEnumerated, counts[2] > 0);
             }
         });
@@ -865,7 +889,8 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
                     // The fused GROUP BY takes count(*) over one join without a residual or a post-join
                     // filter, or with a residual of the build alone, which it runs on the build, while
                     // it is on.
-                    Assert.assertEquals(count, isFusedGroupBy && isSingleJoin(sql) && (!sql.contains("%") || sql.equals(PUSHED)), isFused);
+                    final boolean hasJoinFilter = sql.contains("%") || sql.contains("d1.k + 20 < t.v");
+                    Assert.assertEquals(count, isFusedGroupBy && isSingleJoin(sql) && (!hasJoinFilter || sql.equals(PUSHED)), isFused);
                     if (!isFused) {
                         assertCountStar(sql);
                     }

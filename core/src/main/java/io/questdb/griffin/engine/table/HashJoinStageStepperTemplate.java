@@ -119,12 +119,15 @@ final class HashJoinStageStepperTemplate extends HashJoinStageStepper {
         if (isEnumerated) {
             return enumerate(slot, stage, s);
         }
+        // A filter of the probe row alone, a swapped execution's right row filter, decides at the
+        // lookup, once per probe row whose key has a match, whether the row goes on with its matches,
+        // as it would without the filter, or with none of them.
         if (slot.isCountOnly) {
             // Count-only mode never reads a non-enumerated stage's payload, so look up the
             // chain head directly without touching rowHeap or positioning the payload reader.
             final FrozenHashJoinBuild.Probe probe = find(s);
             final long head = probe.chainHead();
-            if (head == 0) {
+            if (head == 0 || !isProbeRowJoined(slot, stage, s)) {
                 if (isOuter) {
                     return emit(slot, stage);
                 }
@@ -135,11 +138,11 @@ final class HashJoinStageStepperTemplate extends HashJoinStageStepper {
         final long entry;
         if (s.isBuildUnique) {
             // A build of one row per key positions its payload on the lookup itself.
-            entry = findSingle(s) ? s.reader.locator() : NO_MATCH;
+            entry = findSingle(s) && isProbeRowJoined(slot, stage, s) ? s.reader.locator() : NO_MATCH;
         } else {
             final FrozenHashJoinBuild.Probe probe = find(s);
             final long head = probe.chainHead();
-            if (head == 0) {
+            if (head == 0 || !isProbeRowJoined(slot, stage, s)) {
                 entry = NO_MATCH;
             } else {
                 // The first match's locator serves a key of one row; a key of several rows hands
@@ -186,13 +189,13 @@ final class HashJoinStageStepperTemplate extends HashJoinStageStepper {
 
     // Walks the key's matches in chain order and hands on each pair that passes the stage's filters,
     // and, for a LEFT join's probe row whose pairs all fail the ON residual or that has no match, the
-    // row without a match, if it passes the post-join filter. A residual that reads the master row
-    // alone runs once, before the walk, which it skips when it fails.
+    // row without a match, if it passes the post-join filter. A filter of the probe row alone runs
+    // once, before the walk, which it skips when it fails.
     private boolean enumerate(AsyncHashJoinAtom.Slot slot, int stage, AsyncHashJoinAtom.StageProbe s) {
         boolean isMatched = false;
         if (s.isBuildUnique) {
             // The lookup positions the payload reader on the key's one row, if it finds one.
-            if (findSingle(s) && isMasterRowJoined(slot, stage, s)) {
+            if (findSingle(s) && isProbeRowJoined(slot, stage, s)) {
                 if (isInterrupted(slot)) {
                     return false;
                 }
@@ -204,7 +207,7 @@ final class HashJoinStageStepperTemplate extends HashJoinStageStepper {
             }
         } else {
             final FrozenHashJoinBuild.Probe probe = find(s);
-            if (probe.hasNext() && isMasterRowJoined(slot, stage, s)) {
+            if (probe.hasNext() && isProbeRowJoined(slot, stage, s)) {
                 while (probe.hasNext()) {
                     if (isInterrupted(slot)) {
                         return false;
@@ -255,17 +258,19 @@ final class HashJoinStageStepperTemplate extends HashJoinStageStepper {
         return --slot.pairsUntilCheck == 0 && slot.isInterrupted();
     }
 
-    // Runs the stage's residual that reads the master row alone, the probe row and the earlier stages'
-    // current matches, over the master row of a key with a match, as the serial join runs it, with
-    // the stage's columns NULL, and returns whether it holds; true for a stage without one. The pairs
-    // then run no residual: each holds the master row's value.
-    private boolean isMasterRowJoined(AsyncHashJoinAtom.Slot slot, int stage, AsyncHashJoinAtom.StageProbe s) {
-        final Function masterOnFilter = s.masterOnFilter;
-        if (masterOnFilter == null) {
+    // Runs the stage's filter of the probe row alone over the probe row of a key with a match, as the
+    // serial join runs it, with the stage's columns NULL, and returns whether it holds; true for a
+    // stage without one. It is a LEFT join's residual that reads the master row alone, the probe row
+    // and the earlier stages' current matches, whose stage walks its matches, or the right row filter
+    // of a swapped execution's first stage, which reads the probe row alone; the pairs then run
+    // neither: each holds the probe row's value.
+    private boolean isProbeRowJoined(AsyncHashJoinAtom.Slot slot, int stage, AsyncHashJoinAtom.StageProbe s) {
+        final Function probeRowFilter = s.probeRowFilter;
+        if (probeRowFilter == null) {
             return true;
         }
         slot.record.setHasMatch(stage, false);
-        return masterOnFilter.getBool(slot.record);
+        return probeRowFilter.getBool(slot.record);
     }
 
     // Runs the stage's filters over the pair of the probe row and the match the payload reader is

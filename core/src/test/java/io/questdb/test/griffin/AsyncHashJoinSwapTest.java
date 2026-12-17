@@ -42,8 +42,12 @@ import io.questdb.griffin.HashJoinKeyLayout;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
+import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
+import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinSpec;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
@@ -52,8 +56,12 @@ import io.questdb.griffin.engine.table.HashJoinStageSpec;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -63,6 +71,8 @@ import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
@@ -79,6 +89,11 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
  */
 public class AsyncHashJoinSwapTest extends AbstractCairoTest {
     private static final String INPUT_SWAP = "inputSwap: when the left input is smaller";
+    // A WHERE conjunct over o and a, see createRightRowFilterTables(), that reads a and o's join key
+    // alone of o, which the serial plan moves into Hash Join Light, rewritten onto a's key, and the
+    // parallel join's first stage runs as its right row filter. test_timestamp_counter() counts its
+    // calls.
+    private static final String RIGHT_ROW_CONDITION = "test_timestamp_counter(a.ts) > o.x::TIMESTAMP";
 
     @Override
     @Before
@@ -174,6 +189,51 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                 execute("TRUNCATE TABLE l");
                 assertExecution(factory, join, sql, false);
                 Assert.assertEquals("", rows(result(factory, sqlExecutionContext)));
+            }
+        });
+    }
+
+    @Test
+    public void testCachedFactoryRebindsRightRowFilter() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createRightRowFilterTables();
+            final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE " + RIGHT_ROW_CONDITION;
+            final String countSql = "SELECT count(*) FROM o JOIN a ON o.x = a.x WHERE " + RIGHT_ROW_CONDITION;
+            try (
+                    RecordCursorFactory factory = select(sql);
+                    RecordCursorFactory countFactory = select(countSql)
+            ) {
+                // Each execution runs the form of the WHERE conjunct that its orientation needs: the
+                // copy on a's key once per row of a that it streams, and the conjunct as written per
+                // pair once it streams o.
+                assertCachedExecution(factory, sql, true, 3);
+                assertCount(countFactory, countSql, 6, true, 3, 1);
+                // o grows past a, so the join streams o, in o's order, and runs the conjunct per pair:
+                // o rows 1 to 3 meet a10 and a11, o row 4 meets a12, and the new rows meet none.
+                execute("INSERT INTO o VALUES (5, 9), (6, 9), (7, 9)");
+                assertCachedExecution(factory, sql, false, 7);
+                assertCount(countFactory, countSql, 6, false, 7, 0);
+                execute("TRUNCATE TABLE o");
+                execute("INSERT INTO o VALUES (1, 1), (2, 1), (3, 1), (4, 2)");
+                assertCachedExecution(factory, sql, true, 3);
+                // The swapped stage indexes its chain lengths once per count.
+                assertCount(countFactory, countSql, 6, true, 3, 2);
+                // An empty a reports no size to swap by, and an INNER join over an empty build
+                // returns no row and runs no condition.
+                execute("TRUNCATE TABLE a");
+                assertCachedExecution(factory, sql, false, 0);
+                Assert.assertEquals("", rows(result(factory, sqlExecutionContext)));
+                assertCount(countFactory, countSql, 0, false, 0, 0);
+                execute("DROP TABLE a");
+                for (RecordCursorFactory dropped : new RecordCursorFactory[]{factory, countFactory}) {
+                    try (RecordCursor ignore = dropped.getCursor(sqlExecutionContext)) {
+                        Assert.fail("expected the scan of a to fail");
+                    } catch (CairoException | SqlException e) {
+                        TestUtils.assertContains(e.getMessage(), "table does not exist [table=a]");
+                    }
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                }
             }
         });
     }
@@ -359,6 +419,31 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             assertOrdinaryPlan("SELECT lb.k, rb.k FROM lb JOIN rb ON lb.b = rb.b", sqlExecutionContext);
             assertOrdinaryPlan("SELECT lb.k, rb.k FROM lb JOIN rb ON lb.k = rb.k AND lb.a = rb.a", sqlExecutionContext);
             TestUtils.assertContains(assertExecution("SELECT lb.k, rb.k FROM lb JOIN rb ON lb.k = rb.k", true), INPUT_SWAP);
+        });
+    }
+
+    @Test
+    public void testMovedWhereKeepsBackwardLeftOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables(9, 30, 2);
+            // The serial plan moves l.k <= r.w, which reads l's join key alone of l, into Hash Join
+            // Light, which answers a parent's question about its order as l does: l followed the
+            // advice to scan backward, which fixes the order, so the join streams l backward. So does
+            // the parallel join, whose first stage runs the conjunct, and whose post-join filter, none,
+            // answers for it in no parent's stead.
+            final String moved = "SELECT * FROM (SELECT * FROM l ORDER BY ts DESC) l JOIN r ON r.k = l.k WHERE l.k <= r.w";
+            final String movedPlan = assertParallelHashJoin(moved, sqlExecutionContext);
+            TestUtils.assertContains(movedPlan, "rightRowFilter: r.w>=r.k");
+            Assert.assertFalse(movedPlan, movedPlan.contains("postJoinFilter"));
+            Assert.assertFalse(movedPlan, movedPlan.contains(INPUT_SWAP));
+            // A conjunct that stays runs in a filter over the serial join and in the parallel join's
+            // post-join filter, each of which answers false without asking the join: the order stays
+            // open, and both plans swap.
+            final String kept = moved + " AND l.v + r.w > 0";
+            final String keptPlan = assertParallelHashJoin(kept, sqlExecutionContext);
+            TestUtils.assertContains(keptPlan, "rightRowFilter: r.w>=r.k");
+            TestUtils.assertContains(keptPlan, "postJoinFilter: 0<l.v+r.w");
+            TestUtils.assertContains(keptPlan, INPUT_SWAP);
         });
     }
 
@@ -573,6 +658,582 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRightRowFilterBindVariables() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createRightRowFilterTables();
+            final String where = "test_timestamp_counter(a.ts) > (o.x + $1)::TIMESTAMP";
+            final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE " + where;
+            final String countSql = "SELECT count(*) FROM o JOIN a ON o.x = a.x WHERE " + where;
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            // One compiled query serves each value. a.ts > o.x + $1, in microseconds, holds for a10
+            // and a11 at 0; for a11 alone at 9, 10 not being above 1 + 9; for a10, a11 and a12 at
+            // -20; and for no row at NULL. Each execution checks it once per row of a whose key o
+            // holds, a10, a11 and a12.
+            final int[] values = {0, 9, -20, Numbers.INT_NULL};
+            final String[] expectedRows = {
+                    "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n",
+                    "id\tid1\n1\t11\n2\t11\n3\t11\n",
+                    "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n4\t12\n",
+                    "id\tid1\n",
+            };
+            final long[] counts = {6, 3, 7, 0};
+            try (
+                    RecordCursorFactory factory = select(sql);
+                    RecordCursorFactory countFactory = select(countSql)
+            ) {
+                TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: a.x+$0::int::timestamp<test_timestamp_counter");
+                for (int i = 0; i < values.length; i++) {
+                    bindVariableService.setInt(0, values[i]);
+                    final String label = sql + ", $1 = " + values[i];
+                    Assert.assertEquals(label, ordinary(sql, sqlExecutionContext), result(factory, sqlExecutionContext));
+                    assertSortedRows(sql, expectedRows[i]);
+                    assertEvaluations(factory, label, true, 3);
+                    assertCount(countFactory, countSql + ", $1 = " + values[i], counts[i], true, 3, i + 1);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRightRowFilterCompileFailures() throws Exception {
+        // test_throwing_filter() throws only in dev mode.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createRightRowFilterTables();
+            // The moved conjuncts compile in both forms, each with a worker's copy: each construction of
+            // test_throwing_filter() in turn fails the compile and releases what the compile
+            // constructed before it.
+            final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE (test_throwing_filter() OR a.p < o.x) AND " + RIGHT_ROW_CONDITION;
+            final String expected = ordinary(sql, sqlExecutionContext);
+            int failures = 0;
+            for (int call = 1; ; call++) {
+                TestThrowingFilterFunctionFactory.reset(call);
+                try (RecordCursorFactory factory = select(sql)) {
+                    TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: ");
+                    Assert.assertEquals(expected, result(factory, sqlExecutionContext));
+                    break;
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "test_throwing_filter: configured to throw on call " + call);
+                    Assert.assertEquals(call, TestThrowingFilterFunctionFactory.CONSTRUCT_COUNT.get());
+                    Assert.assertEquals(call - 1, TestThrowingFilterFunctionFactory.CLOSE_COUNT.get());
+                    failures++;
+                } finally {
+                    TestThrowingFilterFunctionFactory.reset(-1);
+                }
+            }
+            // The rewritten form and its worker's copy, the form as written and its worker's copy.
+            Assert.assertEquals(2 + 2 * sqlExecutionContext.getSharedQueryWorkerCount(), failures);
+            // A native memory limit just above what the process holds fails the compile at each of its
+            // allocations in turn, those of the inputs that the join takes once it compiled its right
+            // row filter included; every failure releases what the compile took, as assertMemoryLeak
+            // checks, and the first limit that admits the compile plans the join.
+            final String plain = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE a.p >= o.x";
+            final String expectedPlain = ordinary(plain, sqlExecutionContext);
+            int oomFailures = 0;
+            for (long extra = 0; ; extra += 64) {
+                RecordCursorFactory factory = null;
+                try {
+                    Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + extra);
+                    factory = select(plain);
+                } catch (CairoException e) {
+                    Assert.assertTrue(e.getMessage(), e.isOutOfMemory());
+                    oomFailures++;
+                    continue;
+                } finally {
+                    Unsafe.setRssMemLimit(0);
+                }
+                try {
+                    TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: a.p>=a.x");
+                    Assert.assertEquals(expectedPlain, result(factory, sqlExecutionContext));
+                } finally {
+                    factory.close();
+                }
+                break;
+            }
+            Assert.assertTrue(oomFailures > 0);
+            // A conjunct that fails to compile fails the query once the conjunct before it moved, at
+            // its own position, as the ordinary plan does.
+            final String invalid = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE a.p >= o.x AND abs(a.p, o.x) > 0";
+            final int position = invalid.indexOf("abs(");
+            sqlExecutionContext.setParallelHashJoinEnabled(false);
+            assertExceptionNoLeakCheck(invalid, position, "there is no matching function `abs` with the argument types: (INT, INT)");
+            sqlExecutionContext.setParallelHashJoinEnabled(true);
+            assertExceptionNoLeakCheck(invalid, position, "there is no matching function `abs` with the argument types: (INT, INT)");
+            // The tables still serve the join.
+            try (RecordCursorFactory factory = select(plain)) {
+                Assert.assertEquals(expectedPlain, result(factory, sqlExecutionContext));
+            }
+        });
+    }
+
+    @Test
+    public void testRightRowFilterErrors() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, x INT)");
+            execute("CREATE TABLE a (id INT, x INT, p INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2)");
+            execute("INSERT INTO a VALUES (10, 1, 1), (11, 2, 2), (13, 3, 10)");
+            // a13's p * 1000 does not fit DECIMAL(4,0), but o lacks its key, 3, so neither plan runs
+            // the condition on it: the query returns a10 and a11, each with its one match.
+            final String where = "(a.p * 1000)::DECIMAL(4,0) > o.x::DECIMAL(4,0)";
+            final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE " + where;
+            final String countSql = "SELECT count(*) FROM o JOIN a ON o.x = a.x WHERE " + where;
+            TestUtils.assertContains(assertParallelHashJoin(sql, sqlExecutionContext), "rightRowFilter: a.x::DECIMAL(4,0)<a.p*1000::DECIMAL(4,0)");
+            assertSortedRows(sql, "id\tid1\n1\t10\n2\t11\n");
+            assertSwapped(sql);
+            assertParallelHashJoin(countSql, sqlExecutionContext);
+            assertRows(countSql, "count\n2\n");
+            assertSwapped(countSql);
+            // a14 meets o row 1, so both plans run the condition on it, and fail with the cast's error,
+            // the rows and the count alike.
+            execute("INSERT INTO a VALUES (14, 1, 10)");
+            for (String failing : new String[]{sql, countSql}) {
+                final String error = error(failing, true, sqlExecutionContext);
+                Assert.assertEquals(failing, error(failing, false, sqlExecutionContext), error);
+                TestUtils.assertContains(error, "inconvertible value: 10000 [INT -> DECIMAL(4,0)]");
+                Assert.assertEquals(0, engine.getBusyReaderCount());
+            }
+            // The tables still serve the join.
+            final String fitting = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE (a.p * 100)::DECIMAL(4,0) > o.x::DECIMAL(4,0)";
+            TestUtils.assertContains(assertParallelHashJoin(fitting, sqlExecutionContext), "rightRowFilter: ");
+            assertSortedRows(fitting, "id\tid1\n1\t10\n1\t14\n2\t11\n");
+        });
+    }
+
+    @Test
+    public void testRightRowFilterInMaterializedView() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "true");
+        setProperty(PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createTables(9, 30, 2);
+            execute("CREATE TABLE lw (k INT, v LONG, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL");
+            execute("CREATE TABLE rw (w LONG, k INT, rts TIMESTAMP) TIMESTAMP(rts) PARTITION BY HOUR WAL");
+            execute("INSERT INTO lw SELECT k, v, s, ts FROM l");
+            execute("INSERT INTO rw SELECT w, k, rts FROM r");
+            drainWalQueue();
+            final String view = "SELECT lw.ts, sum(rw.w) sw, count() c FROM lw JOIN rw ON lw.k = rw.k WHERE rw.w > lw.k SAMPLE BY 1h";
+            TestUtils.assertContains(assertParallelHashJoin(view, sqlExecutionContext), "rightRowFilter: rw.k<rw.w");
+            execute("CREATE MATERIALIZED VIEW mv WITH BASE lw AS (" + view + ") PARTITION BY DAY");
+            drainWalAndMatViewQueues();
+            final StringSink actual = new StringSink();
+            printSql("SELECT * FROM mv ORDER BY ts", actual);
+            final StringSink expected = new StringSink();
+            sqlExecutionContext.setParallelHashJoinEnabled(false);
+            try {
+                printSql("SELECT * FROM (" + view + ") ORDER BY ts", expected);
+            } finally {
+                sqlExecutionContext.setParallelHashJoinEnabled(true);
+            }
+            Assert.assertTrue(expected.length() > "ts\tsw\tc\n".length());
+            TestUtils.assertEquals(expected, actual);
+        });
+    }
+
+    @Test
+    public void testRightRowFilterInSqlContexts() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createRightRowFilterTables();
+            execute("CREATE TABLE b (id INT, x INT)");
+            execute("INSERT INTO b VALUES (100, 1), (101, 2), (102, 1)");
+            final String join = "o JOIN a ON o.x = a.x WHERE " + RIGHT_ROW_CONDITION;
+            final String q1 = "SELECT o.id, a.id FROM " + join;
+            final String q4 = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE test_timestamp_counter(a.ts) > (o.x + 9)::TIMESTAMP";
+            // Each query compares with the ordinary plan, in order.
+            for (String sql : new String[]{
+                    "SELECT * FROM (" + q1 + ")",
+                    "WITH j AS (" + q1 + ") SELECT * FROM j",
+                    q1 + " ORDER BY o.id",
+                    q1 + " LIMIT 3",
+                    q1 + " LIMIT -2",
+                    q1 + " UNION ALL SELECT id, x FROM b",
+                    q1 + " UNION SELECT id, x FROM b",
+                    // The join as the slave of an INNER join, and as the master of a CROSS join.
+                    "SELECT b.id, j.oid, j.aid FROM b JOIN (SELECT o.id oid, o.x ox, a.id aid FROM " + join + ") j ON b.x = j.ox",
+                    "SELECT * FROM (" + q1 + ") j CROSS JOIN b",
+            }) {
+                TestUtils.assertContains(assertParallelHashJoin(sql, sqlExecutionContext), "rightRowFilter: a.x::timestamp<test_timestamp_counter");
+            }
+            // Two joins under EXCEPT and INTERSECT, as DuckDB returns them.
+            final String except = "SELECT * FROM (" + q1 + " EXCEPT " + q4 + ") ORDER BY 1, 2";
+            assertParallelHashJoin(except, sqlExecutionContext);
+            assertSortedRows(except, "id\tid1\n1\t10\n2\t10\n3\t10\n");
+            final String intersect = "SELECT * FROM (" + q1 + " INTERSECT " + q4 + ") ORDER BY 1, 2";
+            assertParallelHashJoin(intersect, sqlExecutionContext);
+            assertSortedRows(intersect, "id\tid1\n1\t11\n2\t11\n3\t11\n");
+            // Contexts whose join swaps, and runs the condition once per row of a with a match.
+            for (String sql : new String[]{
+                    "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND " + RIGHT_ROW_CONDITION + ") l",
+                    "SELECT o.id, a.id, row_number() OVER () rn FROM " + join,
+                    "SELECT o.id, a.id, row_number() OVER (PARTITION BY o.x ORDER BY a.id) rn FROM " + join,
+                    // Stacks, whose first stage walks its matches for the later stage's keys, and
+                    // checks the condition once per row of a before the walk.
+                    "SELECT o.id, a.id, b.id FROM o JOIN a ON o.x = a.x JOIN b ON o.x = b.x WHERE " + RIGHT_ROW_CONDITION,
+                    "SELECT o.id, a.id, b.id FROM o JOIN a ON o.x = a.x LEFT JOIN b ON o.x = b.x WHERE " + RIGHT_ROW_CONDITION,
+            }) {
+                final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
+                TestUtils.assertContains(plan, "rightRowFilter: ");
+                TestUtils.assertContains(plan, INPUT_SWAP);
+                assertEvaluations(sql, true, 3);
+            }
+            // The lateral join's rows and the stack's, as DuckDB returns them: Q1's rows, and each of
+            // them with b rows 100 and 102.
+            assertSortedRows("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND " + RIGHT_ROW_CONDITION + ") l",
+                    "id\taid\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n");
+            assertRows("SELECT * FROM (SELECT o.id, a.id, b.id FROM o JOIN a ON o.x = a.x JOIN b ON o.x = b.x WHERE " + RIGHT_ROW_CONDITION + ") ORDER BY 1, 2, 3", """
+                    id\tid1\tid2
+                    1\t10\t100
+                    1\t10\t102
+                    1\t11\t100
+                    1\t11\t102
+                    2\t10\t100
+                    2\t10\t102
+                    2\t11\t100
+                    2\t11\t102
+                    3\t10\t100
+                    3\t10\t102
+                    3\t11\t100
+                    3\t11\t102
+                    """);
+            // A conjunct that stays and that the workers cannot run, a random one, runs in a filter
+            // over the join, and a runtime constant in a gate over it: the first stage still runs the
+            // moved conjunct.
+            final String random = q1 + " AND rnd_int(0, 9, 0) >= 0";
+            final String randomPlan = assertParallelHashJoin(random, sqlExecutionContext);
+            TestUtils.assertContains(randomPlan, "Filter filter: rnd_int(0,9,0)>=0");
+            TestUtils.assertContains(randomPlan, "rightRowFilter: a.x::timestamp<test_timestamp_counter");
+            Assert.assertFalse(randomPlan, randomPlan.contains("postJoinFilter"));
+            assertEvaluations(random, true, 3);
+            final String constant = q1 + " AND now() > '2000-01-01'";
+            TestUtils.assertContains(assertParallelHashJoin(constant, sqlExecutionContext), "rightRowFilter: a.x::timestamp<test_timestamp_counter");
+            assertEvaluations(constant, true, 3);
+            // A keyed GROUP BY fixes the join's order: both plans run the condition per pair.
+            final String groupBy = "SELECT a.x, count(*) FROM " + join + " GROUP BY a.x ORDER BY 1";
+            assertParallelHashJoin(groupBy, sqlExecutionContext);
+            assertRows(groupBy, "x\tcount\n1\t6\n");
+            assertEvaluations(groupBy, false, 7);
+            sqlExecutionContext.setParallelHashJoinEnabled(false);
+            try {
+                Assert.assertEquals(7, evaluationsOf(groupBy));
+            } finally {
+                sqlExecutionContext.setParallelHashJoinEnabled(true);
+            }
+            // A moved conjunct that the workers cannot run, a cast to SYMBOL, keeps the ordinary
+            // plan, whose Hash Join Light runs it once per row of a with a match.
+            final String symbol = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x"
+                    + " WHERE a.p::SYMBOL = (test_timestamp_counter(a.ts)::LONG + o.x - a.ts::LONG + a.p - o.x)::SYMBOL";
+            assertOrdinaryPlan(symbol, sqlExecutionContext);
+            TestUtils.assertContains(ordinaryPlan(symbol, sqlExecutionContext), "Hash Join Light");
+            assertSortedRows(symbol, "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n4\t12\n");
+            Assert.assertEquals(3, evaluationsOf(symbol));
+            // Frames of two or three rows, and a task cap of one tuple per probe row.
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 1);
+            sqlExecutionContext.changePageFrameSizes(2, 3);
+            assertParallelHashJoin(q1, sqlExecutionContext);
+            assertEvaluations(q1, true, 3);
+            assertCount("SELECT count(*) FROM " + join, 6, true, 3, 1);
+        });
+    }
+
+    @Test
+    public void testRightRowFilterInitializesBoundFormAlone() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (k INT, v LONG)");
+            execute("CREATE TABLE a (k INT, v LONG, s VARCHAR)");
+            execute("INSERT INTO o VALUES (1, 1), (1, 2), (2, 3), (3, 4)");
+            execute("INSERT INTO a VALUES (1, 0, 'x1'), (1, 5, 'y'), (2, 1, 'x'), (2, 9, 'z'), (4, 1, 'x'), (4, 2, 'x'), (5, 0, 'z')");
+            final AtomicInteger inits = new AtomicInteger();
+            final AtomicInteger toTops = new AtomicInteger();
+            final AtomicInteger closes = new AtomicInteger();
+            // The functions take the callback when they compile.
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public void onCursorClosed() {
+                    closes.incrementAndGet();
+                }
+
+                @Override
+                public void onInit() {
+                    inits.incrementAndGet();
+                }
+
+                @Override
+                public void onToTop() {
+                    toTops.incrementAndGet();
+                }
+            });
+            // The regex is not thread safe, so each worker compiles a copy of each form of the moved
+            // conjunct, the copy on a's key and the conjunct as written, and each holds one
+            // test_latched_counter(): an execution that initializes, rewinds and closes the form that
+            // its orientation runs, and that form alone, counts as many as there are copies of one.
+            final String sql = "SELECT o.v, a.v FROM o JOIN a ON o.k = a.k WHERE (test_latched_counter() AND a.s ~ 'x') OR a.v < o.k";
+            final int copies = 1 + sqlExecutionContext.getSharedQueryWorkerCount();
+            try (RecordCursorFactory factory = select(sql)) {
+                TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: ");
+                assertBoundFormCounts(factory, sql, true, copies, inits, toTops, closes);
+                execute("INSERT INTO o VALUES (7, 5), (7, 6), (7, 7), (7, 8)");
+                assertBoundFormCounts(factory, sql, false, copies, inits, toTops, closes);
+                execute("INSERT INTO a VALUES (8, 1, 'x'), (8, 2, 'x')");
+                assertBoundFormCounts(factory, sql, true, copies, inits, toTops, closes);
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
+    public void testRightRowFilterKeyTypes() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<String[]> types = new ObjList<>();
+            for (String[] type : AsyncHashJoinTest.KEY_TYPES) {
+                types.add(new String[]{type[0], type[1], type[2]});
+            }
+            types.add(new String[]{"DECIMAL(2,0)", "'1'", "'2'"});
+            types.add(new String[]{"DECIMAL(4,0)", "'1'", "'2'"});
+            types.add(new String[]{"DECIMAL(38,2)", "'1.1'", "'2.2'"});
+            types.add(new String[]{"DECIMAL(76,2)", "'1.1'", "'2.2'"});
+            types.add(new String[]{"GEOHASH(2c)", "'u3'", "'u4'"});
+            types.add(new String[]{"GEOHASH(12c)", "'u33dc0cpu0zz'", "'u33dc0cpu0zy'"});
+            for (int i = 0, n = types.size(); i < n; i++) {
+                final String[] type = types.getQuick(i);
+                // A key of one type whose equal values are the same, NULL included, moves the
+                // condition onto a's key; FLOAT and DOUBLE, whose keys match by their bits, do not.
+                final boolean isMoved = !type[0].equals("FLOAT") && !type[0].equals("DOUBLE");
+                // These types hold no NULL, which the rows of NULL keys then leave out.
+                final boolean hasNull = !type[0].equals("BOOLEAN") && !type[0].equals("BYTE") && !type[0].equals("SHORT") && !type[0].equals("CHAR");
+                assertKeyTypeRows(type[0], type[0], type[1], type[2], isMoved, hasNull);
+            }
+            // Keys of two types never move the condition: a TIMESTAMP key against a TIMESTAMP_NS one,
+            // where + 1 adds a microsecond to the first and a nanosecond to the second, and a SYMBOL key
+            // against a VARCHAR one.
+            assertKeyTypeRows("TIMESTAMP", "TIMESTAMP_NS", "'2024-01-01T00:00:00.000001'", "'1969-12-31T23:59:59.999999'", false, true);
+            assertKeyTypeRows("SYMBOL", "VARCHAR", "'a'", "'b'", false, true);
+        });
+    }
+
+    @Test
+    public void testRightRowFilterOverParquet() throws Exception {
+        assertMemoryLeak(() -> {
+            // o, the left input, holds keys 0 to 4; pa, the right input, 30 rows over three hourly
+            // partitions, the first two of them Parquet.
+            execute("CREATE TABLE o AS (SELECT (x - 1)::INT k, x id, ('v' || (x - 1))::VARCHAR vk FROM long_sequence(5))");
+            execute("CREATE TABLE big AS (SELECT x id, ('v' || (x % 7))::VARCHAR vk FROM long_sequence(40))");
+            execute("""
+                    CREATE TABLE pa AS (
+                        SELECT x w, (x % 7)::INT k, x % 4 v, ('v' || (x % 7))::VARCHAR vk,
+                            timestamp_sequence('2024-01-01', 360_000_000) ts
+                        FROM long_sequence(30)
+                    ) TIMESTAMP(ts) PARTITION BY HOUR
+                    """);
+            execute("ALTER TABLE pa CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-01T02'");
+            for (boolean isCopy : new boolean[]{true, false}) {
+                useSteppers(isCopy);
+                try {
+                    // The moved conjunct reads a column of pa and its key, which a swapped probe task
+                    // decodes first in a Parquet frame of pa, with the key's.
+                    final String sql = "SELECT o.id, pa.w FROM o JOIN pa ON o.k = pa.k WHERE pa.v >= o.k";
+                    final String countSql = "SELECT count(*) FROM o JOIN pa ON o.k = pa.k WHERE pa.v >= o.k";
+                    TestUtils.assertContains(assertParallelHashJoin(sql, sqlExecutionContext), "rightRowFilter: pa.v>=pa.k");
+                    assertSwapped(sql);
+                    assertParallelHashJoin(countSql, sqlExecutionContext);
+                    final long rowCount = ordinaryRowCount(sql, sqlExecutionContext);
+                    try (RecordCursorFactory factory = select(sql)) {
+                        final AsyncHashJoinRecordCursorFactory join = find(factory);
+                        Assert.assertNotNull(sql, join);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            // A count before any row reads no probe row.
+                            final RecordCursor.Counter counter = new RecordCursor.Counter();
+                            cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                            Assert.assertEquals(rowCount, counter.get());
+                            final AsyncHashJoinAtom atom = join.getAtom();
+                            Assert.assertTrue(atom.isSwapped());
+                            final IntHashSet taskColumns = atom.getProbeTaskColumns();
+                            Assert.assertNotNull(taskColumns);
+                            // pa's key and v.
+                            Assert.assertEquals(2, taskColumns.size());
+                            final long parquetFrames = atom.getParquetProbeFrameCount();
+                            Assert.assertTrue(parquetFrames > 0);
+                            // A count's Parquet frames decode the columns that its tasks read alone.
+                            Assert.assertEquals(parquetFrames, atom.getLateMaterializedParquetFrameCount());
+                            Assert.assertEquals(parquetFrames * taskColumns.size(), atom.getDecodedProbeColumnCount());
+                        }
+                    }
+                    Assert.assertEquals(isCopy, findStepperClass(sql).isHidden());
+                    // A larger left input streams; the condition as written reads the left input's
+                    // VARCHAR key, which its native frames hold, and a fixed-size column of pa's payload.
+                    final String varcharKey = "SELECT big.id, pa.w FROM big JOIN pa ON big.vk = pa.vk WHERE pa.w > length(big.vk) * 4";
+                    final String varcharPlan = assertParallelHashJoin(varcharKey, sqlExecutionContext);
+                    TestUtils.assertContains(varcharPlan, "Async Hash Join");
+                    TestUtils.assertContains(varcharPlan, "rightRowFilter: length(pa.vk)*4<pa.w");
+                    try (RecordCursorFactory factory = select(varcharKey)) {
+                        final AsyncHashJoinRecordCursorFactory join = find(factory);
+                        Assert.assertNotNull(varcharKey, join);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertFalse(join.getAtom().isSwapped());
+                        }
+                    }
+                } finally {
+                    restoreSteppers();
+                }
+            }
+            // A column that pa adds once it holds rows reads NULL in the rows before, which the moved
+            // conjunct reads too.
+            execute("ALTER TABLE pa ADD COLUMN nv LONG");
+            execute("INSERT INTO pa SELECT 100 + x, (x % 7)::INT, x % 4, ('v' || (x % 7))::VARCHAR, timestamp_sequence('2024-01-01T03', 360_000_000), x % 5 FROM long_sequence(20)");
+            for (String sql : new String[]{
+                    "SELECT o.id, pa.w, pa.nv FROM o JOIN pa ON o.k = pa.k WHERE pa.nv >= o.k",
+                    "SELECT count(*) FROM o JOIN pa ON o.k = pa.k WHERE pa.nv >= o.k",
+                    "SELECT o.id, pa.w, pa.nv FROM o JOIN pa ON o.k = pa.k WHERE coalesce(pa.nv, -1) < o.k",
+            }) {
+                TestUtils.assertContains(assertParallelHashJoin(sql, sqlExecutionContext), "rightRowFilter: ");
+                assertSwapped(sql);
+            }
+        });
+    }
+
+    @Test
+    public void testRightRowFilterRunsOncePerStreamedRow() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createRightRowFilterTables();
+            // The serial plan moves the condition, which reads a and o's key, into Hash Join Light,
+            // rewritten onto a's key, which hashes o, the smaller input, and checks it once per row of
+            // a whose key o holds, a10, a11 and a12, rather than once per pair, seven. So does the
+            // first stage of the parallel join, which hands the chains of the rows that pass it on as
+            // a stage without a WHERE does: a count reads their lengths.
+            final String q1 = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE " + RIGHT_ROW_CONDITION;
+            final String q1Plan = assertParallelHashJoin(q1, sqlExecutionContext);
+            TestUtils.assertContains(q1Plan, "rightRowFilter: a.x::timestamp<test_timestamp_counter");
+            Assert.assertFalse(q1Plan, q1Plan.contains("postJoinFilter"));
+            assertSortedRows(q1, "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n");
+            assertEvaluations(q1, true, 3);
+            assertCount("SELECT count(*) FROM o JOIN a ON o.x = a.x WHERE " + RIGHT_ROW_CONDITION, 6, true, 3, 1);
+            // A conjunct that stays runs over each pair of a row that passes the moved one, after it:
+            // the stage walks its matches.
+            final String q3 = q1 + " AND a.id + o.id > 0";
+            final String q3Plan = assertParallelHashJoin(q3, sqlExecutionContext);
+            TestUtils.assertContains(q3Plan, "rightRowFilter: a.x::timestamp<test_timestamp_counter");
+            TestUtils.assertContains(q3Plan, "postJoinFilter: 0<a.id+o.id");
+            assertSortedRows(q3, "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n");
+            assertEvaluations(q3, true, 3);
+            assertCount("SELECT count(*) FROM o JOIN a ON o.x = a.x WHERE " + RIGHT_ROW_CONDITION + " AND a.id + o.id > 0", 6, true, 3, 0);
+            // Only the conjuncts before the first that stays move, so that one that stays may guard
+            // the later ones: nothing moves here, and both plans run the condition per pair.
+            final String second = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE a.id + o.id > 0 AND " + RIGHT_ROW_CONDITION;
+            final String secondPlan = assertParallelHashJoin(second, sqlExecutionContext);
+            Assert.assertFalse(secondPlan, secondPlan.contains("rightRowFilter"));
+            assertEvaluations(second, true, 7);
+            // Two leading conjuncts move, and run in their order: a.p >= o.x holds for a10 and a11,
+            // which pass the first one, and the first fails a12 before the second runs.
+            final String both = q1 + " AND a.p >= o.x";
+            final String bothPlan = assertParallelHashJoin(both, sqlExecutionContext);
+            TestUtils.assertContains(bothPlan, "rightRowFilter: (a.x::timestamp<test_timestamp_counter and a.p>=a.x)");
+            Assert.assertFalse(bothPlan, bothPlan.contains("postJoinFilter"));
+            assertSortedRows(both, "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n");
+            assertEvaluations(both, true, 3);
+            // A conjunct of a and o's key whose value changes however often it runs for a row, a
+            // random one, stays in both plans, and with it every conjunct after it.
+            final String random = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE rnd_int(0, 9, 0) * 0 + a.p >= o.x AND " + RIGHT_ROW_CONDITION;
+            final String randomPlan = assertParallelHashJoin(random, sqlExecutionContext);
+            Assert.assertFalse(randomPlan, randomPlan.contains("rightRowFilter"));
+            Assert.assertFalse(ordinaryPlan(random, sqlExecutionContext), ordinaryPlan(random, sqlExecutionContext).contains("filter: a."));
+            assertSortedRows(random, "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n");
+            assertEvaluations(random, true, 7);
+            // A build of one row per key, which positions its payload on the lookup: a12 fails the
+            // condition, so o2 row 4 joins nothing.
+            execute("CREATE TABLE o2 (id INT, x INT)");
+            execute("INSERT INTO o2 VALUES (1, 1), (4, 2)");
+            final String unique = "SELECT o2.id, a.id FROM o2 JOIN a ON o2.x = a.x WHERE test_timestamp_counter(a.ts) > o2.x::TIMESTAMP";
+            assertParallelHashJoin(unique, sqlExecutionContext);
+            assertSortedRows(unique, "id\tid1\n1\t10\n1\t11\n");
+            assertEvaluations(unique, true, 3);
+            // The same build under a conjunct that stays, whose stage walks its match.
+            final String uniqueKept = unique + " AND a.id + o2.id > 0";
+            TestUtils.assertContains(assertParallelHashJoin(uniqueKept, sqlExecutionContext), "postJoinFilter: 0<a.id+o2.id");
+            assertSortedRows(uniqueKept, "id\tid1\n1\t10\n1\t11\n");
+            assertEvaluations(uniqueKept, true, 3);
+            // A NULL key matches a NULL key: a16 meets o row 5 and fails the condition, which runs on
+            // it once.
+            execute("INSERT INTO o VALUES (5, NULL)");
+            execute("INSERT INTO a VALUES (16, NULL, 20::TIMESTAMP, 6)");
+            assertParallelHashJoin(q1, sqlExecutionContext);
+            assertSortedRows(q1, "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n");
+            assertEvaluations(q1, true, 4);
+        });
+    }
+
+    @Test
+    public void testRightRowFilterUnderMemoryLimit() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            createRightRowFilterTables();
+            for (String sql : new String[]{
+                    "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE " + RIGHT_ROW_CONDITION,
+                    "SELECT count(*) FROM o JOIN a ON o.x = a.x WHERE " + RIGHT_ROW_CONDITION,
+            }) {
+                final String expected = ordinary(sql, sqlExecutionContext);
+                try (RecordCursorFactory factory = select(sql)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(sql, join);
+                    TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: ");
+                    // Limits from a few bytes up fail the swapped query at every allocation in turn,
+                    // each failure leaving no slot and no reader behind, and the first limit that
+                    // admits the query reads its rows.
+                    final int failures = assertMemoryLimitSweep(
+                            expected,
+                            limit -> setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit),
+                            () -> result(factory, sqlExecutionContext),
+                            null,
+                            () -> {
+                                Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                                Assert.assertEquals(0, engine.getBusyReaderCount());
+                            }
+                    );
+                    Assert.assertTrue(failures > 0);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertTrue(join.getAtom().isSwapped());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testRightRowFilterUnderTimeSeriesOperators() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables(9, 30, 2);
+            execute("CREATE TABLE q AS (SELECT ('s' || (x % 3))::SYMBOL s, x qv, timestamp_sequence('2024-01-01', 450_000_000) qts FROM long_sequence(20)) TIMESTAMP(qts) PARTITION BY DAY");
+            // SAMPLE BY and an ASOF join read the join in l's timestamp order, which they fix by asking
+            // the join for its scan direction: neither plan swaps, and the parallel join runs the moved
+            // conjunct as written, per pair. LATEST ON over the join asks it nothing, and both plans
+            // swap: the first stage runs the conjunct once per row of r.
+            for (String sql : new String[]{
+                    "SELECT l.ts, sum(r.w) sw FROM l JOIN r ON l.k = r.k WHERE r.w > l.k SAMPLE BY 1h",
+                    "SELECT l.ts, l.v, r.w, q.qv FROM l JOIN r ON l.k = r.k ASOF JOIN q ON (s) WHERE r.w > l.k",
+                    "SELECT j.ts, j.v, j.w, q.qv FROM (SELECT l.ts, l.s, l.v, r.w FROM l JOIN r ON l.k = r.k WHERE r.w > l.k) j ASOF JOIN q ON (s)",
+                    "SELECT * FROM (SELECT l.ts, l.s, r.w FROM l JOIN r ON l.k = r.k WHERE r.w > l.k) LATEST ON ts PARTITION BY s",
+            }) {
+                final boolean isSwapped = sql.contains("LATEST ON");
+                final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
+                TestUtils.assertContains(plan, "rightRowFilter: r.k<r.w");
+                Assert.assertEquals(plan, isSwapped, plan.contains(INPUT_SWAP));
+                try (RecordCursorFactory factory = select(sql)) {
+                    final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, sqlExecutionContext);
+                    Assert.assertEquals(sql, 1, joins.size());
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(sql, cursor.hasNext());
+                        Assert.assertEquals(sql, isSwapped, joins.getQuick(0).getAtom().isSwapped());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSerialSizeMatchesRecordCursorSize() throws Exception {
         assertMemoryLeak(() -> {
             createTables(5, 30, 3);
@@ -725,6 +1386,107 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
         });
     }
 
+    // An execution of the factory and the conjunct that a WHERE moved into its first stage, which
+    // binds the form of the conjunct that the execution's orientation runs: the execution initializes,
+    // rewinds and closes the copies of that form alone, the owner's and each worker's, and each holds
+    // one test_latched_counter(); a rewind rewinds the owner's alone. Compares the rows with the
+    // ordinary plan's.
+    private static void assertBoundFormCounts(
+            RecordCursorFactory factory,
+            String sql,
+            boolean isSwapped,
+            int copies,
+            AtomicInteger inits,
+            AtomicInteger toTops,
+            AtomicInteger closes
+    ) throws SqlException {
+        final AsyncHashJoinRecordCursorFactory join = find(factory);
+        Assert.assertNotNull(sql, join);
+        inits.set(0);
+        toTops.set(0);
+        closes.set(0);
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            Assert.assertEquals(sql, isSwapped, join.getAtom().isSwapped());
+            Assert.assertEquals(sql, copies, inits.get());
+            cursor.toTop();
+            Assert.assertEquals(sql, 1, toTops.get());
+            //noinspection StatementWithEmptyBody
+            while (cursor.hasNext()) {
+            }
+            cursor.toTop();
+            Assert.assertEquals(sql, 2, toTops.get());
+            //noinspection StatementWithEmptyBody
+            while (cursor.hasNext()) {
+            }
+            Assert.assertEquals(sql, copies, inits.get());
+            Assert.assertEquals(sql, 0, closes.get());
+        }
+        Assert.assertEquals(sql, copies, closes.get());
+        Assert.assertEquals(sql, ordinary(sql, sqlExecutionContext), result(factory, sqlExecutionContext));
+    }
+
+    // Compares an execution of the cached factory with the ordinary plan, then asserts the orientation
+    // that another one took and the calls to test_timestamp_counter() that it made.
+    private static void assertCachedExecution(RecordCursorFactory factory, String sql, boolean isSwapped, long evaluations) throws SqlException {
+        Assert.assertEquals(sql, ordinary(sql, sqlExecutionContext), result(factory, sqlExecutionContext));
+        assertEvaluations(factory, sql, isSwapped, evaluations);
+    }
+
+    // Counts the join's rows through a fresh factory of the SELECT count(*), see
+    // assertCount(RecordCursorFactory, String, long, boolean, long, long).
+    private static void assertCount(String countSql, long count, boolean isSwapped, long evaluations, long chainLengthIndexPasses) throws SqlException {
+        try (RecordCursorFactory factory = select(countSql)) {
+            assertCount(factory, countSql, count, isSwapped, evaluations, chainLengthIndexPasses);
+        }
+    }
+
+    // Counts the join's rows through the factory of a SELECT count(*) over the join, whose cursor
+    // counts them without reading them, and asserts the count, the orientation, the calls to
+    // test_timestamp_counter() and the passes over all of the first stage's executions that indexed
+    // its build's chain lengths: a stage that hands its chains on indexes them once per count, and
+    // one that walks its matches never.
+    private static void assertCount(
+            RecordCursorFactory factory,
+            String countSql,
+            long count,
+            boolean isSwapped,
+            long evaluations,
+            long chainLengthIndexPasses
+    ) throws SqlException {
+        final AsyncHashJoinRecordCursorFactory join = find(factory);
+        Assert.assertNotNull(countSql, join);
+        TestTimestampCounterFactory.COUNTER.set(0);
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            Assert.assertTrue(countSql, cursor.hasNext());
+            Assert.assertEquals(countSql, count, cursor.getRecord().getLong(0));
+            Assert.assertEquals(countSql, isSwapped, join.getAtom().isSwapped());
+            Assert.assertEquals(countSql, chainLengthIndexPasses, join.getAtom().getStage(0).getChainLengthIndexCount());
+        }
+        Assert.assertEquals(countSql, evaluations, TestTimestampCounterFactory.COUNTER.get());
+    }
+
+    // Executes a fresh factory of the query once, see assertEvaluations(RecordCursorFactory, ...).
+    private static void assertEvaluations(String sql, boolean isSwapped, long evaluations) throws SqlException {
+        try (RecordCursorFactory factory = select(sql)) {
+            assertEvaluations(factory, sql, isSwapped, evaluations);
+        }
+    }
+
+    // Executes the factory, which runs one parallel hash join, once, reads every row, and asserts the
+    // orientation that the execution took and the calls to test_timestamp_counter() that it made.
+    private static void assertEvaluations(RecordCursorFactory factory, String sql, boolean isSwapped, long evaluations) throws SqlException {
+        final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, sqlExecutionContext);
+        Assert.assertEquals(sql, 1, joins.size());
+        TestTimestampCounterFactory.COUNTER.set(0);
+        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            //noinspection StatementWithEmptyBody
+            while (cursor.hasNext()) {
+            }
+            Assert.assertEquals(sql, isSwapped, joins.getQuick(0).getAtom().isSwapped());
+        }
+        Assert.assertEquals(sql, evaluations, TestTimestampCounterFactory.COUNTER.get());
+    }
+
     // Compares an execution of the factory with the ordinary plan and checks its orientation.
     private static void assertExecution(RecordCursorFactory factory, AsyncHashJoinRecordCursorFactory join, String sql, boolean isSwapped) throws SqlException {
         Assert.assertEquals(sql, ordinary(sql, sqlExecutionContext), result(factory, sqlExecutionContext));
@@ -748,6 +1510,48 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
         return plan;
     }
 
+    // o and a, with a join key of oType and aType, the given values of each and NULL, and a's second
+    // column k2 of aType, which WHERE a.k2 != o.k compares with o's key, with = and != treating NULL
+    // as a value. Per row of o, the rows of a whose key matches and whose k2 differs from it: a5 and
+    // a6 for v1, a1 for v2 and a2 for NULL, as DuckDB returns them with IS [NOT] DISTINCT FROM, or a5
+    // and a1 for a type that holds no NULL. The join hashes o, the smaller input, and moves the
+    // condition onto a's key when the two keys have one type whose equal values are the same.
+    private static void assertKeyTypeRows(String oType, String aType, String v1, String v2, boolean isMoved, boolean hasNull) throws Exception {
+        final String label = oType + " = " + aType;
+        execute("CREATE TABLE o (id INT, k " + oType + ")");
+        execute("CREATE TABLE a (id INT, k " + aType + ", k2 " + aType + ")");
+        final String o1 = "CAST(" + v1 + " AS " + oType + ")";
+        final String o2 = "CAST(" + v2 + " AS " + oType + ")";
+        final String a1 = "CAST(" + v1 + " AS " + aType + ")";
+        final String a2 = "CAST(" + v2 + " AS " + aType + ")";
+        final String aNull = "CAST(NULL AS " + aType + ")";
+        if (hasNull) {
+            execute("INSERT INTO o VALUES (1, " + o1 + "), (2, " + o2 + "), (3, CAST(NULL AS " + oType + "))");
+            execute("INSERT INTO a VALUES (0, " + a1 + ", " + a1 + "), (5, " + a1 + ", " + a2 + "), (6, " + a1 + ", " + aNull + "), "
+                    + "(1, " + a2 + ", " + a1 + "), (7, " + a2 + ", " + a2 + "), (2, " + aNull + ", " + a1 + "), (8, " + aNull + ", " + aNull + ")");
+        } else {
+            execute("INSERT INTO o VALUES (1, " + o1 + "), (2, " + o2 + ")");
+            execute("INSERT INTO a VALUES (0, " + a1 + ", " + a1 + "), (5, " + a1 + ", " + a2 + "), (1, " + a2 + ", " + a1 + "), (7, " + a2 + ", " + a2 + ")");
+        }
+        final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.k = a.k WHERE a.k2 != o.k";
+        final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
+        Assert.assertEquals(label + '\n' + plan, isMoved, plan.contains("rightRowFilter: "));
+        Assert.assertEquals(label + '\n' + plan, !isMoved, plan.contains("postJoinFilter: "));
+        assertSwapped(sql);
+        if (isMoved) {
+            assertSortedRows(sql, hasNull ? "id\tid1\n1\t5\n1\t6\n2\t1\n3\t2\n" : "id\tid1\n1\t5\n2\t1\n");
+        }
+        execute("DROP TABLE o");
+        execute("DROP TABLE a");
+    }
+
+    // Asserts the query's rows as printed, with a header.
+    private static void assertRows(String sql, String expected) throws SqlException {
+        final StringSink actual = new StringSink();
+        printSql(sql, actual);
+        TestUtils.assertEquals(expected, actual);
+    }
+
     private static void assertSerialSize(String input, long expected, String sql, boolean isLeft) throws SqlException {
         try (RecordCursorFactory factory = select(sql)) {
             final AsyncHashJoinRecordCursorFactory join = find(factory);
@@ -757,6 +1561,63 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             try (PageFrameCursor cursor = hashJoinInput.getFactory().getPageFrameCursor(sqlExecutionContext, hashJoinInput.getOrder())) {
                 Assert.assertEquals(input, expected, hashJoinInput.getSerialSize(cursor));
             }
+        }
+    }
+
+    // Asserts the query's rows ordered by their first two columns, as DuckDB returns them.
+    private static void assertSortedRows(String sql, String expected) throws SqlException {
+        assertRows("SELECT * FROM (" + sql + ") ORDER BY 1, 2", expected);
+    }
+
+    // Asserts that an execution of the query, which runs one parallel hash join, swaps its inputs.
+    private static void assertSwapped(String sql) throws SqlException {
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                //noinspection StatementWithEmptyBody
+                while (cursor.hasNext()) {
+                }
+                Assert.assertTrue(sql, join.getAtom().isSwapped());
+            }
+        }
+    }
+
+    // o, the left input, holds 4 rows, three of key 1 and one of key 2; a, the right input, 6 rows, two
+    // of key 1, one of key 2 and three of key 3, which o lacks. o is the smaller, so an INNER join of
+    // the two hashes o and streams a. a.ts holds 10, 11, 1, 13, 14 and 15 microseconds, so
+    // RIGHT_ROW_CONDITION holds for a10 and a11 and fails for a12, the rows of a whose key o holds.
+    private static void createRightRowFilterTables() throws Exception {
+        execute("CREATE TABLE o (id INT, x INT)");
+        execute("CREATE TABLE a (id INT, x INT, ts TIMESTAMP, p INT)");
+        execute("INSERT INTO o VALUES (1, 1), (2, 1), (3, 1), (4, 2)");
+        execute("""
+                INSERT INTO a VALUES
+                (10, 1, 10::TIMESTAMP, 1), (11, 1, 11::TIMESTAMP, 2), (12, 2, 1::TIMESTAMP, 3),
+                (13, 3, 13::TIMESTAMP, 10), (14, 3, 14::TIMESTAMP, 4), (15, 3, 15::TIMESTAMP, 5)
+                """);
+    }
+
+    // Compiles the query, executes it once, reads every row and returns the calls to
+    // test_timestamp_counter() that the execution made.
+    private static long evaluationsOf(String sql) throws SqlException {
+        try (RecordCursorFactory factory = select(sql)) {
+            TestTimestampCounterFactory.COUNTER.set(0);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                //noinspection StatementWithEmptyBody
+                while (cursor.hasNext()) {
+                }
+            }
+            return TestTimestampCounterFactory.COUNTER.get();
+        }
+    }
+
+    // The class of the stepper that the query's join runs for its first stage.
+    private static Class<?> findStepperClass(String sql) throws SqlException {
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            return join.getStepperClass(0);
         }
     }
 

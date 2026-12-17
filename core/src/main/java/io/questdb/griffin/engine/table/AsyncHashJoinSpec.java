@@ -323,11 +323,12 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
      * The columns of the probe scan's frames that a probe task reads in the given orientation, as
      * opposed to those that only the consumer reads: the columns that the probe input's stolen filter
      * reads, the probe-side key columns of every stage whose keys read the probe scan, and the probe
-     * scan's columns that the stages' ON residuals and post-join filters read off the joined row. In
-     * the query's orientation every stage's keys read the left input's frames; swapped, only the first
-     * stage's keys read the probe scan, the right input's, and the later stages read theirs off the
-     * first stage's payload. A task decodes these columns of a Parquet frame first and the others only
-     * for the frame's rows that the consumer reads; see {@link AsyncHashJoinAtom}.
+     * scan's columns that the stages' ON residuals, post-join filters and right row filters, as
+     * written, read off the joined row. In the query's orientation every stage's keys read the left
+     * input's frames; swapped, only the first stage's keys read the probe scan, the right input's,
+     * and the later stages read theirs off the first stage's payload. A task decodes these columns of
+     * a Parquet frame first and the others only for the frame's rows that the consumer reads; see
+     * {@link AsyncHashJoinAtom}.
      *
      * @return a new set, by frame column, or null when a task reads every column of the frames, or
      * when the planner did not record which columns a filter reads, so that a task decodes whole
@@ -369,15 +370,19 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
                 columns.add(indexes.getQuick(column));
             }
         }
+        // A swapped execution runs the first stage's right row filter rewritten onto the right
+        // input's keys, over the probe row alone: it reads the right input's columns that the filter
+        // as written reads, and the right input's key columns, which the set holds already.
+        assert !isSwapped || isRightRowFilterRead(columns);
         return columns.size() < probeInput.getMetadata().getColumnCount() ? columns : null;
     }
 
     /**
      * The build-scan frame columns of the given stage that probe tasks read in the given
      * orientation, as opposed to the payload columns that only the consumer's output reader reads:
-     * the stage's build columns that the ON residuals and post-join filters of stages from
-     * {@code stage} onward read off the joined row, plus, for a swapped first stage
-     * ({@code isSwapped == true}), the left input's columns that later stages' swap key layouts
+     * the stage's build columns that the ON residuals, post-join filters and right row filters, as
+     * written, of stages from {@code stage} onward read off the joined row, plus, for a swapped first
+     * stage ({@code isSwapped == true}), the left input's columns that later stages' swap key layouts
      * read as their probe keys. Worker and owner probe readers decode these columns of a Parquet
      * build frame alone, while the consumer's output reader decodes every payload column; see
      * {@link HashJoinBuildFrames}.
@@ -436,5 +441,22 @@ public final class AsyncHashJoinSpec implements QuietCloseable {
             }
         }
         return false;
+    }
+
+    // True when the probe task columns of a swapped execution hold every frame column that the first
+    // stage's right row filter, rewritten onto the right input's keys, reads, which the probe frames
+    // of the right input hold; true for a stage without one.
+    private boolean isRightRowFilterRead(IntHashSet probeTaskColumns) {
+        final IntHashSet filterColumns = stages.getQuick(0).getRightRowFilterColumns();
+        if (filterColumns == null) {
+            return true;
+        }
+        for (int i = 0, n = filterColumns.size(); i < n; i++) {
+            final int column = filterColumns.get(i);
+            if (columnSourcesB.getQuick(column) != 0 || !probeTaskColumns.contains(columnIndexesB.getQuick(column))) {
+                return false;
+            }
+        }
+        return true;
     }
 }

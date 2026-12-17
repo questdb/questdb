@@ -112,7 +112,10 @@ import java.util.regex.Pattern;
  * filters the build instead. An INNER join moves its residual into the WHERE clause. The WHERE
  * clause may filter any input, compare two inputs (a post-join filter on the later of their
  * joins), keep a LEFT join's misses alone ({@code r.k IS NULL}, an anti-join), narrow a designated
- * timestamp to an interval, or hold a constant. The inputs never pass through an operator whose
+ * timestamp to an interval, or hold a constant. A comparison of a swap-prone first join's input with
+ * the left input may read the left input's key of the join alone, which the operator's first stage
+ * then runs once per row of its input that a swapped execution streams, and another comparison or a
+ * random condition, which stays after the join, may follow it. The inputs never pass through an operator whose
  * row order varies between executions, so the two plans' results compare row for row.
  * <p>
  * A window function numbers, ranks, counts, sums or reads neighbouring values of the joined rows,
@@ -214,6 +217,9 @@ public final class EquiJoinClause {
     // The share of its table that a narrowed dimension keeps: the rows of its first one to six
     // hours, twelve at most of at least sixty.
     private static final double NARROWED_SHARE = 0.1;
+    // A condition that reads no column and holds for every row, but whose function is random: a filter
+    // over the joins runs it, and no input's scan or worker does.
+    private static final String RANDOM_PREDICATE = "rnd_int(0, 9, 0) >= 0";
     // The WHERE of the LIMIT form that holds no column, see applyLimitForm().
     private static final String RUNTIME_CONSTANT_FILTER_LIMIT_FORM = " WHERE now() > '2000-01-01'";
     // One later join in this many reads its key off an earlier join's input instead of the left
@@ -478,6 +484,19 @@ public final class EquiJoinClause {
                 final int other = j == 0 ? 0 : rnd.nextInt(j + 1);
                 if (other == 0) {
                     conjuncts.add(crossPredicate(rnd, l, LEFT_ALIAS, join.input, join.alias));
+                    if (isSwapProne && j == 0) {
+                        // A conjunct of a swap-prone first join that reads its input and the left
+                        // input's key alone moves into the serial plan's Hash Join Light, and into the
+                        // parallel join's first stage, which a swapped execution runs once per row of
+                        // its input. A conjunct after it stays, with a filter over the pairs, and so
+                        // does a random one, which the workers cannot run.
+                        switch (rnd.nextInt(3)) {
+                            case 0 -> conjuncts.add(crossPredicate(rnd, l, LEFT_ALIAS, join.input, join.alias));
+                            case 1 -> conjuncts.add(RANDOM_PREDICATE);
+                            default -> {
+                            }
+                        }
+                    }
                 } else {
                     final Join earlier = joins.getQuick(other - 1);
                     conjuncts.add(crossPredicate(rnd, earlier.input, earlier.alias, join.input, join.alias));

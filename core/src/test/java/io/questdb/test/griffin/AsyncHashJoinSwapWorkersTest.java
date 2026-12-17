@@ -25,8 +25,12 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.log.Log;
@@ -49,7 +53,9 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
  * sequence, and the right input's frames join on the workers. Every query compares with the ordinary
  * plan, in order. {@link SlotGatedWorkStealingStrategy} holds the owner off until a worker took a
  * slot of the build rounds' atom and of the probe's, so that the checks that every slot is back after
- * a query, a failed one included, count slots that workers really took.
+ * a query, a failed one included, count slots that workers really took. A WHERE conjunct of the right
+ * input and the left input's key runs on the workers once per row of the right input that a swapped
+ * execution streams, as the ordinary plan's Hash Join Light runs it.
  */
 public class AsyncHashJoinSwapWorkersTest extends AbstractCairoTest {
     private static final Log LOG = LogFactory.getLog(AsyncHashJoinSwapWorkersTest.class);
@@ -73,6 +79,16 @@ public class AsyncHashJoinSwapWorkersTest extends AbstractCairoTest {
     @Test
     public void testMemoryLimitsReleaseSlotsOnThreadWorkers() throws Exception {
         assertMemoryLimitsReleaseSlots(WorkerPoolMode.LEGACY);
+    }
+
+    @Test
+    public void testRightRowFilterOnFiberWorkers() throws Exception {
+        assertRightRowFilter(WorkerPoolMode.FIBER_HOST);
+    }
+
+    @Test
+    public void testRightRowFilterOnThreadWorkers() throws Exception {
+        assertRightRowFilter(WorkerPoolMode.LEGACY);
     }
 
     @Test
@@ -113,6 +129,82 @@ public class AsyncHashJoinSwapWorkersTest extends AbstractCairoTest {
                 Assert.assertTrue(failures > 0);
             }
         });
+    }
+
+    // o, the left input, holds 1,000 rows over the keys 0 to 99, ten of each, and a, the right input,
+    // 100,000 rows whose key x % 150 o holds when it is below 100. The WHERE conjunct reads a and o's
+    // key, so the serial plan moves it into Hash Join Light, which hashes o and checks it once per row
+    // of a whose key o holds. So does the parallel join's first stage, on the workers, whether a
+    // conjunct that stays runs over the pairs after it or not: test_latched_counter() counts as many
+    // calls as the rows of a with a match, which plain arithmetic gives. Once o grows past a, the same
+    // factory streams o and runs the conjunct as written per pair, ten per row of a with a match, and
+    // once a grows past o again, it swaps again. The rows and counts compare with the ordinary plan's,
+    // in order.
+    private static void assertRightRowFilter(WorkerPoolMode mode) throws Exception {
+        assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, null, configuration, LOG, (db, context) -> {
+            context.setParallelHashJoinEnabled(true);
+            long matched = 0;
+            for (long x = 1; x <= 100_000; x++) {
+                if (x % 150 < 100) {
+                    matched++;
+                }
+            }
+            final String where = "(test_latched_counter() OR a.v < o.k)";
+            for (String rest : new String[]{"", " AND a.v + o.v > 0"}) {
+                db.execute("CREATE TABLE o AS (SELECT ((x - 1) % 100)::INT k, x v FROM long_sequence(1_000))", context);
+                db.execute("CREATE TABLE a AS (SELECT (x % 150)::INT k, x v FROM long_sequence(100_000))", context);
+                final String sql = "SELECT o.v, a.v FROM o JOIN a ON o.k = a.k WHERE " + where + rest;
+                final String countSql = "SELECT count(*) FROM o JOIN a ON o.k = a.k WHERE " + where + rest;
+                try (
+                        RecordCursorFactory factory = db.select(sql, context);
+                        RecordCursorFactory countFactory = db.select(countSql, context)
+                ) {
+                    TestUtils.assertContains(plan(factory, context), "rightRowFilter: ");
+                    Assert.assertEquals(!rest.isEmpty(), plan(factory, context).contains("postJoinFilter: "));
+                    assertRightRowFilterExecution(factory, sql, context, true, matched);
+                    assertRightRowFilterExecution(countFactory, countSql, context, true, matched);
+                    // 100,000 more rows of o, whose keys a lacks.
+                    db.execute("INSERT INTO o SELECT (1_000 + x)::INT, x FROM long_sequence(100_000)", context);
+                    assertRightRowFilterExecution(factory, sql, context, false, 10 * matched);
+                    assertRightRowFilterExecution(countFactory, countSql, context, false, 10 * matched);
+                    // 10,000 more rows of a, whose keys o lacks.
+                    db.execute("INSERT INTO a SELECT (500 + x % 7)::INT, x FROM long_sequence(10_000)", context);
+                    assertRightRowFilterExecution(factory, sql, context, true, matched);
+                    assertRightRowFilterExecution(countFactory, countSql, context, true, matched);
+                }
+                db.execute("DROP TABLE o", context);
+                db.execute("DROP TABLE a", context);
+            }
+        }));
+    }
+
+    // Executes the factory once, through a factory of count(*) over the join when it is one, compares
+    // its rows, or its count, with the ordinary plan's, and asserts the orientation and the calls to
+    // test_latched_counter() that the execution made.
+    private static void assertRightRowFilterExecution(
+            RecordCursorFactory factory,
+            String sql,
+            SqlExecutionContext context,
+            boolean isSwapped,
+            long evaluations
+    ) throws SqlException {
+        final boolean isCount = sql.startsWith("SELECT count(*)");
+        final long[] expected;
+        context.setParallelHashJoinEnabled(false);
+        try (RecordCursorFactory ordinary = context.getCairoEngine().select(sql, context)) {
+            Assert.assertNull(sql, find(ordinary));
+            expected = isCount ? new long[]{count(ordinary, context)} : readAll(ordinary, context);
+        } finally {
+            context.setParallelHashJoinEnabled(true);
+        }
+        final AsyncHashJoinRecordCursorFactory join = find(factory);
+        Assert.assertNotNull(sql, join);
+        TestLatchedCounterFunctionFactory.reset(null);
+        final long[] actual = isCount ? new long[]{count(factory, context)} : readAll(factory, context);
+        Assert.assertEquals(sql, evaluations, TestLatchedCounterFunctionFactory.getCount());
+        Assert.assertArrayEquals(sql, expected, actual);
+        Assert.assertEquals(sql, isSwapped, join.getAtom().isSwapped());
+        Assert.assertEquals(sql, 0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
     }
 
     private static void assertSwappedRoundsAndProbes(WorkerPoolMode mode) throws Exception {
@@ -167,6 +259,13 @@ public class AsyncHashJoinSwapWorkersTest extends AbstractCairoTest {
         });
     }
 
+    private static long count(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            Assert.assertTrue(cursor.hasNext());
+            return cursor.getRecord().getLong(0);
+        }
+    }
+
     private static void execute(WorkerPoolMode mode, WorkersCode code) throws Exception {
         assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, null, configuration, LOG, (db, context) -> {
             db.execute("""
@@ -195,5 +294,20 @@ public class AsyncHashJoinSwapWorkersTest extends AbstractCairoTest {
             context.changePageFrameSizes(256, 256);
             code.run(db, context);
         }));
+    }
+
+    // The rows of the cursor, in order, folded into a hash of their two LONG values, and their count.
+    private static long[] readAll(RecordCursorFactory factory, SqlExecutionContext context) throws SqlException {
+        long hash = 0;
+        long rows = 0;
+        try (RecordCursor cursor = factory.getCursor(context)) {
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                hash = hash * 31 + record.getLong(0);
+                hash = hash * 31 + record.getLong(1);
+                rows++;
+            }
+        }
+        return new long[]{hash, rows};
     }
 }

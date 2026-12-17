@@ -8957,42 +8957,53 @@ public class LateralJoinTest extends AbstractCairoTest {
     }
 
     // The rewriter equates o.x to a.x and keeps a.id = o.x + 9, which is no plain column equality, as a
-    // condition of the lateral join, which the hash join evaluates on the key of the body that equals o.x.
+    // condition of the lateral join, which the hash join evaluates on the key of the body that equals o.x:
+    // the serial plan's Hash Join Light, and the parallel hash join's first stage, as its right row filter.
     @Test
     public void testLateralWhereKeyAndComputedEquality() throws Exception {
-        // Targets serial HashJoinLight key-condition pushdown, which the parallel hash join would replace.
-        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             createKeyAndComparisonTables();
-            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id = o.x + 9) l ORDER BY 1, 2")
-                    .noLeakCheck()
-                    .withPlanContaining("Hash Join Light", "filter: l.aid=l.__qdb_outer_ref__0_x+9")
-                    .withPlanNotContaining("Filter filter")
-                    .returns("""
-                            id\taid
-                            1\t10
-                            """);
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelHashJoinEnabled(isParallel);
+                assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id = o.x + 9) l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining(
+                                isParallel ? "Async Hash Join" : "Hash Join Light",
+                                (isParallel ? "rightRowFilter: " : "filter: ") + "l.aid=l.__qdb_outer_ref__0_x+9"
+                        )
+                        .withPlanNotContaining("Filter filter")
+                        .returns("""
+                                id\taid
+                                1\t10
+                                """);
+            }
         });
     }
 
     // The rewriter removes the outer-ref join, which a GROUP BY over o would feed, and keeps a.id > o.x as
     // a condition of the lateral join. The hash join evaluates it on the key of the body, which equals o.x,
-    // once per row of a when it hashes o, and the scan of a stays unfiltered.
+    // once per row of a when it hashes o, and the scan of a stays unfiltered: the serial plan's Hash Join
+    // Light, and the parallel hash join's first stage, as its right row filter.
     @Test
     public void testLateralWhereKeyAndCorrelatedComparison() throws Exception {
-        // Targets serial HashJoinLight key-condition pushdown, which the parallel hash join would replace.
-        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             createKeyAndComparisonTables();
-            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id > o.x) l ORDER BY 1, 2")
-                    .noLeakCheck()
-                    .withPlanContaining("Hash Join Light", "filter: l.__qdb_outer_ref__0_x<l.aid", "Frame forward scan on: a")
-                    .withPlanNotContaining("Group By", "Filter filter", "Async JIT Filter")
-                    .returns("""
-                            id\taid
-                            1\t10
-                            3\t11
-                            """);
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelHashJoinEnabled(isParallel);
+                assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id > o.x) l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining(
+                                isParallel ? "Async Hash Join" : "Hash Join Light",
+                                (isParallel ? "rightRowFilter: " : "filter: ") + "l.__qdb_outer_ref__0_x<l.aid",
+                                "Frame forward scan on: a"
+                        )
+                        .withPlanNotContaining("Group By", "Filter filter", "Async JIT Filter")
+                        .returns("""
+                                id\taid
+                                1\t10
+                                3\t11
+                                """);
+            }
         });
     }
 
@@ -9163,22 +9174,26 @@ public class LateralJoinTest extends AbstractCairoTest {
     // testLateralWhereKeyAndCorrelatedComparison(): no scan filter holds it.
     @Test
     public void testLateralWhereKeyAndCorrelatedComparisonJitDisabled() throws Exception {
-        // Targets serial HashJoinLight key-condition pushdown, which the parallel hash join would replace.
-        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             createKeyAndComparisonTables();
             final int callerJitMode = sqlExecutionContext.getJitMode();
             try {
                 sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
-                assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id > o.x) l ORDER BY 1, 2")
-                        .noLeakCheck()
-                        .withPlanContaining("Hash Join Light", "filter: l.__qdb_outer_ref__0_x<l.aid")
-                        .withPlanNotContaining("Filter filter", "Async Filter")
-                        .returns("""
-                                id\taid
-                                1\t10
-                                3\t11
-                                """);
+                for (boolean isParallel : new boolean[]{false, true}) {
+                    sqlExecutionContext.setParallelHashJoinEnabled(isParallel);
+                    assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND a.id > o.x) l ORDER BY 1, 2")
+                            .noLeakCheck()
+                            .withPlanContaining(
+                                    isParallel ? "Async Hash Join" : "Hash Join Light",
+                                    (isParallel ? "rightRowFilter: " : "filter: ") + "l.__qdb_outer_ref__0_x<l.aid"
+                            )
+                            .withPlanNotContaining("Filter filter", "Async Filter")
+                            .returns("""
+                                    id\taid
+                                    1\t10
+                                    3\t11
+                                    """);
+                }
             } finally {
                 sqlExecutionContext.setJitMode(callerJitMode);
             }
@@ -9191,11 +9206,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     // and a.y BETWEEN o.ts + 1 AND o.ts + 10 keep a row 11 (y 7us). On a.ts + 1, 1.001us and
     // 5.001us, each would change. The comparison stays after the lateral join, on the TIMESTAMP outer
     // column: the hash join moves a condition onto the key of the body only when both keys have one
-    // type.
+    // type, the serial plan's Hash Join Light and the parallel hash join's first stage alike, which then
+    // runs it as its post-join filter.
     @Test
     public void testLateralWhereKeyAndCorrelatedComparisonRetypedKey() throws Exception {
-        // Targets serial HashJoinLight key-condition pushdown, which the parallel hash join would replace.
-        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, ts TIMESTAMP)");
             execute("CREATE TABLE a (id INT, ts TIMESTAMP_NS, y TIMESTAMP_NS)");
@@ -9205,25 +9219,29 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (10, '2024-01-01T00:00:00.000001000Z', '2024-01-01T00:00:00.000001500Z'),
                     (11, '2024-01-01T00:00:00.000005000Z', '2024-01-01T00:00:00.000007000Z')
                     """);
-            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.ts = o.ts AND a.y < o.ts + 1) l ORDER BY 1, 2")
-                    .noLeakCheck()
-                    .returns("""
-                            id\taid
-                            1\t10
-                            """);
-            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.ts = o.ts AND a.y BETWEEN o.ts + 1 AND o.ts + 10) l ORDER BY 1, 2")
-                    .noLeakCheck()
-                    .returns("""
-                            id\taid
-                            2\t11
-                            """);
-            assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.ts = o.ts AND a.y > o.ts + 1) l ORDER BY 1, 2")
-                    .noLeakCheck()
-                    .withPlanContaining("Filter filter: o.ts+1<l.y", "Hash Join Light")
-                    .returns("""
-                            id\taid
-                            2\t11
-                            """);
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelHashJoinEnabled(isParallel);
+                assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.ts = o.ts AND a.y < o.ts + 1) l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .returns("""
+                                id\taid
+                                1\t10
+                                """);
+                assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.ts = o.ts AND a.y BETWEEN o.ts + 1 AND o.ts + 10) l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .returns("""
+                                id\taid
+                                2\t11
+                                """);
+                assertQuery("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.ts = o.ts AND a.y > o.ts + 1) l ORDER BY 1, 2")
+                        .noLeakCheck()
+                        .withPlanContaining(isParallel ? "postJoinFilter: o.ts+1<l.y" : "Filter filter: o.ts+1<l.y", isParallel ? "Async Hash Join" : "Hash Join Light")
+                        .withPlanNotContaining("rightRowFilter")
+                        .returns("""
+                                id\taid
+                                2\t11
+                                """);
+            }
         });
     }
 
@@ -9296,10 +9314,10 @@ public class LateralJoinTest extends AbstractCairoTest {
     // a has more rows than o, so the hash join of the lateral join hashes o and evaluates the comparison once
     // per row of a whose x some row of o has: a rows 10, 11 and 12, not once per row of the join, seven. o rows
     // 1, 2 and 3 share x = 1, which a rows 10 and 11 pass (10us and 11us > 1us); a row 12 fails 1us > 2us.
+    // So do the serial plan's Hash Join Light and the parallel hash join's first stage, as its right row
+    // filter.
     @Test
     public void testLateralWhereKeyAndCorrelatedComparisonOncePerInnerRow() throws Exception {
-        // Targets serial HashJoinLight key-condition pushdown, which the parallel hash join would replace.
-        sqlExecutionContext.setParallelHashJoinEnabled(false);
         node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, x INT)");
@@ -9311,18 +9329,26 @@ public class LateralJoinTest extends AbstractCairoTest {
                     (13, 3, 13::TIMESTAMP), (14, 3, 14::TIMESTAMP), (15, 3, 15::TIMESTAMP)
                     """);
             final String sql = "SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND test_timestamp_counter(a.ts) > o.x::TIMESTAMP) l";
-            TestTimestampCounterFactory.COUNTER.set(0);
-            long rows = 0;
-            try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                while (cursor.hasNext()) {
-                    rows++;
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelHashJoinEnabled(isParallel);
+                long rows = 0;
+                try (RecordCursorFactory factory = select(sql)) {
+                    TestTimestampCounterFactory.COUNTER.set(0);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                    }
                 }
+                Assert.assertEquals(6, rows);
+                Assert.assertEquals(3, TestTimestampCounterFactory.COUNTER.get());
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanContaining(
+                                isParallel ? "Async Hash Join" : "Hash Join Light",
+                                (isParallel ? "rightRowFilter: " : "filter: ") + "l.__qdb_outer_ref__0_x::timestamp<test_timestamp_counter"
+                        );
             }
-            Assert.assertEquals(6, rows);
-            Assert.assertEquals(3, TestTimestampCounterFactory.COUNTER.get());
-            assertQuery(sql)
-                    .noLeakCheck()
-                    .assertsPlanContaining("Hash Join Light", "filter: l.__qdb_outer_ref__0_x::timestamp<test_timestamp_counter");
         });
     }
 

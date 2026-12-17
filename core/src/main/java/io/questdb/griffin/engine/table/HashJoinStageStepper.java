@@ -68,17 +68,22 @@ import org.jetbrains.annotations.TestOnly;
  * stages' keys read the left input's columns, which such an execution holds in the first stage's
  * payload, so the first stage's payload reader must sit on each of its matches in turn while the
  * later stages look them up; see {@link #ofKeyColumn(int)}. Each execution decides which stages
- * walk their matches, see {@link #ofEnumerated(boolean)}, since its builds decide what the pairs run:
- * a LEFT join whose build ran its whole ON residual over the build's rows runs none over its pairs,
- * see {@link HashJoinStageSpec#hasPairFilter(boolean)}. The stepper checks the circuit breaker every
- * so many pairs, see {@link AsyncHashJoinAtom.Slot#isInterrupted()}, and unwinds once the execution
- * is cancelled.
+ * walk their matches, see {@link #ofEnumerated(boolean)}, since its builds and its orientation decide
+ * what the pairs run: a LEFT join whose build ran its whole ON residual over the build's rows runs
+ * none over its pairs, and a swapped execution runs the first stage's right row filter once per probe
+ * row; see {@link HashJoinStageSpec#hasPairFilter(boolean, boolean)}. The stepper checks the circuit
+ * breaker every so many pairs, see {@link AsyncHashJoinAtom.Slot#isInterrupted()}, and unwinds once
+ * the execution is cancelled.
  * <p>
  * A LEFT join's residual that reads the master row alone, the probe row and the earlier stages'
  * current matches, see {@link HashJoinStageSpec#isMasterOnlyOnFilter()}, runs once per master row
  * whose key has a match instead, before the walk, as the serial join runs it: the row's pairs then
  * run the post-join filter alone, and a row whose residual fails walks no match and goes on once
- * with {@link #NO_MATCH}.
+ * with {@link #NO_MATCH}. So does a swapped execution's first stage run its right row filter, see
+ * {@link HashJoinStageSpec.RightRowFilter}, which reads the probe row alone: a row that fails it
+ * goes on with no match, and one that passes it goes on with every match, as it would without the
+ * filter. The stepper checks such a filter where the lookup finds the key's match, whether the stage
+ * walks its matches or hands them on, and the filter decides nothing about which it does.
  * <p>
  * The loops over a frame's rows stop at a probe row's boundary once the tuples reach their cap, so
  * that the consumer continues the frame from there; see {@link AsyncHashJoinRecordCursor}.
@@ -129,7 +134,8 @@ abstract class HashJoinStageStepper {
     private static volatile Runnable newInstanceHook;
     // True when the stepper walks the key's matches itself in the open cursor's execution: the
     // stage's pairs, or those of a later stage, run a filter, or the stage is the first one of a
-    // swapped execution, whose later stages read their keys off its matches; see ofEnumerated().
+    // swapped execution, whose later stages read their keys off its matches; see ofEnumerated(). A
+    // filter of the probe row alone runs either way.
     boolean isEnumerated;
     // True for a LEFT join, whose probe rows survive a miss.
     boolean isOuter;

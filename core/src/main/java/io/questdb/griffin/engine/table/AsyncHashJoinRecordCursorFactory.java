@@ -79,9 +79,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  * swaps its inputs, as the serial hash join does, when both report a size and the left one is the
  * smaller: it then hashes the left input and streams the right one, whose rows come in the right
  * input's order, each with its matches newest first, in the order the left input's cursor yields
- * them. The joined rows keep their columns, the left input's first. The sizes are those that the
- * inputs' record cursors would report, see {@link HashJoinInput#getSerialSize}, and every execution
- * of a cached factory decides again, from the sizes of its own open scans.
+ * them, and checks the WHERE conjuncts that the serial plan moves into its Hash Join Light once per
+ * streamed row whose key has a match, as that join checks them; see
+ * {@link HashJoinStageSpec.RightRowFilter}. The joined rows keep their columns, the left input's
+ * first. The sizes are those that the inputs' record cursors would report, see
+ * {@link HashJoinInput#getSerialSize}, and every execution of a cached factory decides again, from
+ * the sizes of its own open scans.
  * <p>
  * A LIMIT that bounds the rows that its query reads of the join gives the join that LIMIT, see
  * {@link #setLimitRows}: the LIMIT of the join's own query, and one that reaches the join through
@@ -189,9 +192,11 @@ public final class AsyncHashJoinRecordCursorFactory extends AbstractRecordCursor
     /**
      * Answers as the left input as compiled answered, as the serial join asks its master, unless a
      * stage runs a post-join filter: the serial plan's filter over a join answers false without
-     * asking the join, and so does this join once it absorbed such a filter. An advice that the left
-     * input followed fixes the join's order, which rules the swap of its inputs out, as it does the
-     * serial join's.
+     * asking the join, and so does this join once it absorbed such a filter. The WHERE conjuncts that
+     * the first stage runs as its right row filter answer nothing, as the serial plan's Hash Join
+     * Light that runs them answers as its master; the post-join filter holds the rest of the WHERE.
+     * An advice that the left input followed fixes the join's order, which rules the swap of its
+     * inputs out, as it does the serial join's.
      */
     @Override
     public boolean followedOrderByAdvice() {

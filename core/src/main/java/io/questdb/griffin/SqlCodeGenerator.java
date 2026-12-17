@@ -6105,6 +6105,85 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     /**
+     * Compiles the leading conjuncts of the WHERE after the first join of a parallel hash join that
+     * may swap its inputs, which the join's ordinary plan moves into its Hash Join Light, see
+     * {@link #moveSlaveConditionsIntoHashJoin}, by the same rule, see
+     * {@link #compileSlaveKeyCondition}, as the first stage's right row filter: rewritten onto the
+     * slave's key columns, which an execution that swaps the inputs checks once per streamed slave
+     * row whose key has a match, and as written, which an execution that keeps the inputs' roles runs
+     * over each pair; see {@link HashJoinStageSpec.RightRowFilter}. Compiles the workers' copies of
+     * both forms when the workers can run them, see
+     * {@link HashJoinStageSpec.RightRowFilter#supportsParallelism()}; the caller keeps the join's
+     * ordinary plan otherwise. Returns null when the WHERE leads with a conjunct that stays. Takes
+     * nothing from the inputs, so it runs before either gives up its filter, and frees what it
+     * compiled when it fails.
+     *
+     * @param conjuncts       the WHERE's AND conjuncts, in the order the WHERE runs them
+     * @param joinMetadata    the joined rows' metadata, the master's columns followed by the slave's
+     * @param slaveKeyColumns the slave key column of each master column, see
+     *                        {@link #collectSlaveKeyColumns}
+     */
+    private @Nullable HashJoinStageSpec.RightRowFilter compileParallelHashJoinRightRowFilter(
+            ObjList<ExpressionNode> conjuncts,
+            RecordMetadata joinMetadata,
+            IntList slaveKeyColumns,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        final int conjunctCount = conjuncts.size();
+        // The rewritten copies of the conjuncts that move, which the workers' copies compile from; it
+        // has room for every conjunct, so that adding one allocates nothing.
+        final ObjList<ExpressionNode> rewrittenConjuncts = new ObjList<>(conjunctCount);
+        // The AND of the rewritten conjuncts that moved so far, and the next one until that AND owns it.
+        Function filter = null;
+        Function condition = null;
+        Function pairFilter = null;
+        HashJoinStageSpec.RightRowFilter rightRowFilter = null;
+        try {
+            for (int i = 0; i < conjunctCount; i++) {
+                final ExpressionNode conjunct = conjuncts.getQuick(i);
+                condition = compileSlaveKeyCondition(conjunct, joinMetadata, slaveKeyColumns, rewrittenConjuncts, executionContext);
+                if (condition == null) {
+                    break;
+                }
+                filter = conjoin(filter, condition, conjunct.position, executionContext);
+                condition = null;
+            }
+            final int movedCount = rewrittenConjuncts.size();
+            if (movedCount == 0) {
+                return null;
+            }
+            ExpressionNode filterExpr = rewrittenConjuncts.getQuick(0);
+            for (int i = 1; i < movedCount; i++) {
+                filterExpr = conjoin(filterExpr, rewrittenConjuncts.getQuick(i));
+            }
+            final ExpressionNode pairFilterExpr = newParallelHashJoinConjunction(conjuncts, 0, movedCount);
+            pairFilter = compileJoinFilter(pairFilterExpr, joinMetadata, executionContext);
+            final IntHashSet filterColumns = new IntHashSet();
+            collectColumnIndexes(sqlNodeStack, joinMetadata, filterExpr, filterColumns);
+            final IntHashSet pairFilterColumns = new IntHashSet();
+            collectColumnIndexes(sqlNodeStack, joinMetadata, pairFilterExpr, pairFilterColumns);
+            // The right row filter owns both forms from here on.
+            rightRowFilter = new HashJoinStageSpec.RightRowFilter(filter, filterColumns, pairFilter, pairFilterColumns, movedCount);
+            filter = null;
+            pairFilter = null;
+            if (rightRowFilter.supportsParallelism()) {
+                final int workerCount = executionContext.getSharedQueryWorkerCount();
+                rightRowFilter.ofWorkerFilters(compileWorkerFiltersConditionally(executionContext, rightRowFilter.getFilter(), workerCount,
+                        filterExpr, joinMetadata));
+                rightRowFilter.ofWorkerPairFilters(compileWorkerFiltersConditionally(executionContext, rightRowFilter.getPairFilter(), workerCount,
+                        pairFilterExpr, joinMetadata));
+            }
+            return rightRowFilter;
+        } catch (Throwable th) {
+            Misc.free(condition, th);
+            Misc.free(filter, th);
+            Misc.free(pairFilter, th);
+            Misc.free(rightRowFilter, th);
+            throw th;
+        }
+    }
+
+    /**
      * Compiles the workers' copies of the filter that a parallel hash join steals from an input that
      * {@link #isParallelHashJoinInput(RecordCursorFactory)} accepts, from the filter's expression and
      * against the columns of its base, or returns null when the input has no filter or its filter is
@@ -11470,6 +11549,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 // the INNER hash join of this slave and its slave key columns, see moveSlaveConditionsIntoHashJoin()
                 HashJoinLightRecordCursorFactory innerHashJoin = null;
                 IntList slaveKeyColumns = null;
+                // the conjuncts of the filter after the join, when the first stage of a parallel hash join runs the
+                // leading ones as its right row filter, see compileParallelHashJoinRightRowFilter(), and how many lead
+                ObjList<ExpressionNode> rightRowConjuncts = null;
+                int rightRowConjunctCount = 0;
                 try {
                     // Skip synthetic horizon offset model - it's handled as part of HORIZON JOIN
                     if (isHorizonOffsetModel(slaveModel)) {
@@ -12997,6 +13080,34 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                     // build through a share of the decode cache, which it outgrows.
                                     parallelHashJoinKeys = null;
                                 }
+                                HashJoinStageSpec.RightRowFilter rightRowFilter = null;
+                                if (parallelHashJoinKeys != null
+                                        && parallelHashJoinSwapKeys != null
+                                        && pendingParallelJoinSpec == null
+                                        && slaveModel.getPostJoinWhereClause() != null) {
+                                    // The ordinary plan moves the leading conjuncts of the filter after
+                                    // the join that read the slave and the master's keys alone into Hash
+                                    // Join Light, which checks them once per slave row when it hashes
+                                    // the master. The first stage runs the same conjuncts as its right
+                                    // row filter, compiled here, before either input gives up its
+                                    // filter. Read the key columns first: a sub-query of the filter
+                                    // compiles with listColumnFilterA and listColumnFilterB.
+                                    final IntList rightKeyColumns = collectSlaveKeyColumns(masterMetadata, slaveMetadata);
+                                    final ObjList<ExpressionNode> conjuncts = new ObjList<>();
+                                    collectAndConjuncts(slaveModel.getPostJoinWhereClause(), conjuncts);
+                                    rightRowFilter = compileParallelHashJoinRightRowFilter(conjuncts, joinMetadata, rightKeyColumns, executionContext);
+                                    if (rightRowFilter != null) {
+                                        if (rightRowFilter.supportsParallelism()) {
+                                            rightRowConjuncts = conjuncts;
+                                            rightRowConjunctCount = rightRowFilter.getConjunctCount();
+                                        } else {
+                                            // A conjunct that the workers cannot run, such as a cast to
+                                            // SYMBOL, keeps the ordinary plan, whose Hash Join Light runs it.
+                                            rightRowFilter = Misc.free(rightRowFilter);
+                                            parallelHashJoinKeys = null;
+                                        }
+                                    }
+                                }
                                 if (parallelHashJoinKeys != null) {
                                     // The parallel hash join steals the inputs' filters, which cannot
                                     // be undone, so it owns both inputs and the ON residual from here
@@ -13034,6 +13145,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                                                 joinType,
                                                 joinFilterToTransfer,
                                                 isMasterOnlyJoinFilter,
+                                                rightRowFilter,
                                                 parallelHashJoinKeys,
                                                 parallelHashJoinSwapKeys,
                                                 executionContext
@@ -13220,6 +13332,12 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 if (innerHashJoin != null) {
                     assert filterExpr != null && master == innerHashJoin;
                     filterExpr = moveSlaveConditionsIntoHashJoin(innerHashJoin, filterExpr, slaveKeyColumns, executionContext);
+                } else if (rightRowConjuncts != null) {
+                    // the first stage of the parallel hash join runs the leading conjuncts, and the rest stay
+                    filterExpr = null;
+                    for (int c = rightRowConjunctCount, m = rightRowConjuncts.size(); c < m; c++) {
+                        filterExpr = conjoin(filterExpr, rightRowConjuncts.getQuick(c));
+                    }
                 }
                 if (filterExpr != null && i > 0) {
                     filterExpr = elideEnforcedPostJoinFilters(filterExpr, downgradedThisJoin, lastNonDowngradedNullingExecPos);
@@ -15655,13 +15773,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
      * <p>
      * An INNER join that may swap its inputs at execution, as its ordinary plan would, compiles its
      * keys in the swapped orientation too, from the swap keys, so that an execution can hash the
-     * master and probe it with the slave's frames.
+     * master and probe it with the slave's frames. Such a join's stage takes the leading conjuncts of
+     * the filter after the join that the ordinary plan moves into its Hash Join Light, as its right
+     * row filter, which the caller compiled; see {@link #compileParallelHashJoinRightRowFilter}.
      * <p>
-     * The method owns both inputs and the ON residual on entry, and frees them on failure; the
-     * join's metadata stays with the caller until the spec adopts it.
+     * The method owns both inputs, the ON residual and the right row filter on entry, and frees them
+     * on failure; the join's metadata stays with the caller until the spec adopts it.
      *
      * @param isMasterOnlyOnFilter true when the ON residual reads the master alone and holds one value
      *                             per master row; see {@link HashJoinStageSpec#isMasterOnlyOnFilter()}
+     * @param rightRowFilter       the right row filter of a join that may swap its inputs; null for
+     *                             none
      * @param swapKeys             the keys with the slave as the probe and the master as the build, for
      *                             a join that may swap its inputs; null for one that never swaps
      */
@@ -15674,15 +15796,18 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             int joinType,
             @Nullable Function onFilter,
             boolean isMasterOnlyOnFilter,
+            @Nullable HashJoinStageSpec.RightRowFilter rightRowFilter,
             HashJoinGroupByKeys keys,
             @Nullable HashJoinGroupByKeys swapKeys,
             SqlExecutionContext executionContext
     ) throws SqlException {
         assert onFilter == null || joinType == IQueryModel.JOIN_LEFT_OUTER;
+        assert rightRowFilter == null || swapKeys != null;
         final int workerCount = executionContext.getSharedQueryWorkerCount();
         RecordCursorFactory masterOwned = master;
         RecordCursorFactory slaveOwned = slave;
         Function onFilterOwned = onFilter;
+        HashJoinStageSpec.RightRowFilter rightRowFilterOwned = rightRowFilter;
         ObjList<Function> masterWorkerFilters = null;
         ObjList<Function> slaveWorkerFilters = null;
         ObjList<Function> workerOnFilters = null;
@@ -15742,12 +15867,17 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 stage.ofBuildOnFilter(buildOnFilter);
                 buildOnFilter = null;
             }
+            if (rightRowFilterOwned != null) {
+                stage.ofRightRowFilter(rightRowFilterOwned);
+                rightRowFilterOwned = null;
+            }
             return new AsyncHashJoinSpec(leftInput, stage, joinMetadata, isLeftOrderByAdviceFollowed, leftScanDirection);
         } catch (Throwable th) {
             Misc.freeObjList(masterWorkerFilters, th);
             Misc.freeObjList(slaveWorkerFilters, th);
             Misc.freeObjList(workerOnFilters, th);
             Misc.free(buildOnFilter, th);
+            Misc.free(rightRowFilterOwned, th);
             Misc.free(onFilterOwned, th);
             Misc.free(masterOwned, th);
             Misc.free(slaveOwned, th);
@@ -21321,6 +21451,33 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return slaveKeyColumns;
     }
 
+    // Returns a conjunct of the filter after an INNER hash join, compiled from its copy that reads slave key columns in
+    // place of the master's, when the conjunct moves into the join, see moveSlaveConditionsIntoHashJoin(), and null
+    // when it stays. A conjunct that no conjunct before it kept after the join moves when it is no scan-filter copy,
+    // reads a column, reads no master column but those that slaveKeyColumns gives a slave key column for, and has one
+    // value per row however often it runs. The copy of a conjunct that moves goes to rewrittenSink, if the caller
+    // gives one, which has room for it.
+    private @Nullable Function compileSlaveKeyCondition(
+            ExpressionNode conjunct,
+            RecordMetadata joinMetadata,
+            IntList slaveKeyColumns,
+            @Nullable ObjList<ExpressionNode> rewrittenSink,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        if (conjunct.scanFilterCopyKind != ExpressionNode.SCAN_FILTER_COPY_NONE || !readsColumn(conjunct)) {
+            return null;
+        }
+        final ExpressionNode rewritten = deepClone(expressionNodePool, conjunct);
+        if (!rewriteMasterKeysOntoSlave(rewritten, joinMetadata, slaveKeyColumns)) {
+            return null;
+        }
+        final Function condition = compileStableJoinCondition(rewritten, joinMetadata, executionContext);
+        if (condition != null && rewrittenSink != null) {
+            rewrittenSink.add(rewritten);
+        }
+        return condition;
+    }
+
     // Compiles the condition, and returns it when it has the same value however often it runs for one row: it reads
     // no random value, nor one that changes during the execution, such as systimestamp(). Checks both stability and
     // !isRandom() defensively so a custom function overriding isStableWithinExecution() cannot bypass the random
@@ -22196,7 +22353,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     // stays, as the filter after the join evaluates a runtime constant once per execution. Returns the rest of the
     // filter, or null when no conjunct stays. The join keeps the function that decided that a conjunct moves, so
     // such a conjunct compiles once; the first one that this check keeps compiles again, in the filter after the
-    // join.
+    // join. The first join of a parallel hash join that may swap its inputs runs the same conjuncts, by the same
+    // rule, as its right row filter; see compileParallelHashJoinRightRowFilter().
     private @Nullable ExpressionNode moveSlaveConditionsIntoHashJoin(
             HashJoinLightRecordCursorFactory hashJoin,
             ExpressionNode filterExpr,
@@ -22215,13 +22373,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 final ExpressionNode conjunct = conjuncts.getQuick(i);
                 // a conjunct after one that stays stays too, see above; leave scan-filter copies
                 // in keptFilterExpr so elideEnforcedPostJoinFilters() and compilePrunedScanFilter() handle them
-                if (keptFilterExpr == null && conjunct.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_NONE) {
-                    final ExpressionNode rewritten = deepClone(expressionNodePool, conjunct);
-                    condition = readsColumn(conjunct) && rewriteMasterKeysOntoSlave(rewritten, joinMetadata, slaveKeyColumns)
-                            ? compileStableJoinCondition(rewritten, joinMetadata, executionContext)
-                            : null;
+                if (keptFilterExpr == null) {
+                    condition = compileSlaveKeyCondition(conjunct, joinMetadata, slaveKeyColumns, null, executionContext);
                     if (condition != null) {
-                        slaveFilter = conjoin(slaveFilter, condition, rewritten.position, executionContext);
+                        slaveFilter = conjoin(slaveFilter, condition, conjunct.position, executionContext);
                         condition = null;
                         continue;
                     }

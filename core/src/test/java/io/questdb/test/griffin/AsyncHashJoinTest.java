@@ -75,8 +75,8 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
 public class AsyncHashJoinTest extends AbstractCairoTest {
     // The key types that HashJoinGroupByKeys stages, each with five values: an INT and a SYMBOL key
     // read their keys straight off the frames, every other type stages its key. There is no LONG128
-    // column type, and UUID covers a 128-bit key.
-    private static final String[][] KEY_TYPES = {
+    // column type, and UUID covers a 128-bit key. AsyncHashJoinSwapTest joins on them too.
+    static final String[][] KEY_TYPES = {
             {"BOOLEAN", "true", "false", "true", "false", "true"},
             {"BYTE", "1", "2", "3", "-4", "127"},
             {"SHORT", "1", "2", "3", "-4", "32767"},

@@ -480,6 +480,72 @@ Alpine 2 9
 Mill 2 2
 Valley 2 9
 
+# An INNER first join whose left table is the smaller, under a WHERE that compares a column of the
+# joined table with the left table's join key: kc_o holds keys 1, 1, 1 and 2, and kc_a keys 1, 1
+# and 2, and three rows of key 3, which kc_o lacks. a.t > o.x holds for kc_a rows 10 and 11 and
+# fails for row 12, the rows whose key kc_o holds.
+statement ok
+CREATE TABLE kc_o (id INT, x INT)
+
+statement ok
+INSERT INTO kc_o VALUES (1, 1), (2, 1), (3, 1), (4, 2)
+
+statement ok
+CREATE TABLE kc_a (id INT, x INT, t INT)
+
+statement ok
+INSERT INTO kc_a VALUES (10, 1, 10), (11, 1, 11), (12, 2, 1), (13, 3, 13), (14, 3, 14), (15, 3, 15)
+
+query II rowsort
+SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x
+----
+1 10
+1 11
+2 10
+2 11
+3 10
+3 11
+
+query I nosort
+SELECT count(*) FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x
+----
+6
+
+# The same comparison before a conjunct over both tables' other columns
+query II rowsort
+SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x AND a.id + o.id > 0
+----
+1 10
+1 11
+2 10
+2 11
+3 10
+3 11
+
+# The rows that pass a.t > o.x but not a.t > o.x + 9, and those that pass both: kc_a row 11 alone
+# passes the second
+query II nosort
+SELECT * FROM (
+    SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x
+    EXCEPT
+    SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x + 9
+) ORDER BY 1, 2
+----
+1 10
+2 10
+3 10
+
+query II nosort
+SELECT * FROM (
+    SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x
+    INTERSECT
+    SELECT o.id, a.id FROM kc_o o JOIN kc_a a ON o.x = a.x WHERE a.t > o.x + 9
+) ORDER BY 1, 2
+----
+1 11
+2 11
+3 11
+
 # ---------------------------------------------------------------------------------------------
 # QuestDB-specific
 # ---------------------------------------------------------------------------------------------

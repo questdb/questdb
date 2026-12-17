@@ -711,6 +711,127 @@ public class AsyncHashJoinPerformancePropertiesTest extends AbstractCairoTest {
 
     // The smallest per-query memory limit, to the byte, that the query returns its rows under, on the
     // given factory, or on a new factory for each limit when it is null; every larger limit fits too.
+    @Test
+    public void testSwappedRightRowFilterCountReadsChainLengths() throws Exception {
+        // f, the left input, holds 1_000 rows of key 1, and d 100_000 rows of key 1, so the join hashes
+        // f and streams d. The WHERE conjunct reads d and f's key, so the first stage checks it once
+        // per row of d, before it hands the row's chain on, and a count reads the chain's length off
+        // the index that one pass over f's rows builds: 99_999 rows of d pass d.w > 1, each with 1_000
+        // matches. The breaker checks follow the frames: one per frame, at most a few more, and one
+        // for the pass over f's 16_000 bytes of rows. A walk of the 10^8 pairs would check the breaker
+        // every 1_000 pairs, the frames' rows, pass the caps, and the breaker then cancels the count.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 2);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE f AS (SELECT 1 k, x v FROM long_sequence(1_000))");
+            execute("CREATE TABLE d AS (SELECT 1 k, x w FROM long_sequence(100_000))");
+            sqlExecutionContext.changePageFrameSizes(1_000, 1_000);
+            final String sql = "SELECT f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > f.k";
+            final int frameCount = 100;
+            final int passCheckCount = 1;
+            try (RecordCursorFactory factory = select(sql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: d.k<d.w");
+                for (int prefix = 0; prefix < 2; prefix++) {
+                    final CountCheckBreaker breaker = new CountCheckBreaker(frameCount + 16, frameCount + passCheckCount + 16);
+                    final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        for (int i = 0; i < prefix; i++) {
+                            Assert.assertTrue(cursor.hasNext());
+                        }
+                        breaker.isArmed = true;
+                        final RecordCursor.Counter counter = new RecordCursor.Counter();
+                        try {
+                            cursor.calculateSize(sqlExecutionContext.getCircuitBreaker(), counter);
+                        } catch (CairoException e) {
+                            throw new AssertionError("the count after " + prefix + " rows failed with " + breaker.stateChecks
+                                    + " state checks and " + breaker.throttledChecks + " time-throttled checks: " + e.getFlyweightMessage(), e);
+                        }
+                        breaker.isArmed = false;
+                        Assert.assertEquals(99_999_000L - prefix, counter.get());
+                        Assert.assertTrue(join.getAtom().isSwapped());
+                        Assert.assertEquals(frameCount, join.getProbeFrameCount());
+                    } finally {
+                        ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+                    }
+                    // One pass per execution.
+                    Assert.assertEquals(prefix + 1, join.getAtom().getStage(0).getChainLengthIndexCount());
+                    final String checks = "after " + prefix + " rows: " + breaker.stateChecks + " state checks, " + breaker.throttledChecks
+                            + " time-throttled checks, " + breaker.passChecks + " of them in the pass";
+                    Assert.assertTrue(checks, breaker.stateChecks.get() <= frameCount + 16);
+                    Assert.assertTrue(checks, breaker.throttledChecks.get() <= frameCount + passCheckCount + 16);
+                    Assert.assertEquals(checks, passCheckCount, breaker.passChecks.get());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSwappedRightRowFilterHandsChainsOn() throws Exception {
+        // A task's cap of one tuple per probe row: a frame of 100 rows holds 100 tuples.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 1);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE f AS (SELECT 1 k, x v FROM long_sequence(10))");
+            execute("CREATE TABLE d AS (SELECT 1 k, x w FROM long_sequence(1_000))");
+            sqlExecutionContext.changePageFrameSizes(100, 100);
+            // d.w > f.k + 500 holds for d's rows 502 to 1_000, each of which meets f's 10 rows. The
+            // swapped first stage checks the moved conjunct once per row of d and hands a passing row's
+            // chain to the consumer in one tuple, so no frame's tuples pass the cap; with a conjunct
+            // that stays, which runs over each pair, the stage walks its matches and writes a tuple per
+            // pair, ten per passing row, and the consumer continues the frames past the cap.
+            final String moved = "SELECT f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > f.k + 500";
+            for (String sql : new String[]{moved, moved + " AND d.w + f.v > 0"}) {
+                final boolean isWalked = sql.contains("f.v > 0");
+                Assert.assertEquals(sql, isWalked, assertParallelHashJoin(sql, sqlExecutionContext).contains("postJoinFilter: "));
+                try (RecordCursorFactory factory = select(sql)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(sql, join);
+                    TestUtils.assertContains(plan(factory, sqlExecutionContext), "rightRowFilter: d.k+500<d.w");
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        long rows = 0;
+                        while (cursor.hasNext()) {
+                            rows++;
+                        }
+                        Assert.assertEquals(sql, 4_990, rows);
+                        Assert.assertTrue(sql, join.getAtom().isSwapped());
+                        Assert.assertEquals(sql, isWalked, join.getAtom().getContinuationCount() > 0);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSwappedRightRowFilterKeepsProbeFrameRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE f AS (SELECT 1 k, x v FROM long_sequence(1_000))");
+            execute("CREATE TABLE d AS (SELECT 1 k, x w FROM long_sequence(100_000))");
+            // A stage that walks its matches lowers the probe's frames to the rows whose pairs fit a
+            // task's cap at the fan-out of its build, 1_000 rows of f per key, down to 1_000 rows a
+            // frame; a stage that hands its chains on writes one tuple per probe row, and lowers
+            // none. The swapped stage that checks the moved conjunct once per row of d hands its
+            // chains on, so its probe frames are those of the join without a WHERE.
+            final int unfiltered = probeFrameCount("SELECT f.v, d.w FROM f JOIN d ON f.k = d.k");
+            Assert.assertEquals(unfiltered, probeFrameCount("SELECT f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > f.k"));
+            Assert.assertTrue(unfiltered < probeFrameCount("SELECT f.v, d.w FROM f JOIN d ON f.k = d.k WHERE d.w > f.k AND d.w + f.v > 0"));
+        });
+    }
+
+    // The probe frames of an execution of the query, whose join swaps its inputs, which reads its first
+    // row; the probe scan cuts every frame before that row.
+    private static int probeFrameCount(String sql) throws Exception {
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(sql, cursor.hasNext());
+                Assert.assertTrue(sql, join.getAtom().isSwapped());
+                return join.getProbeFrameCount();
+            }
+        }
+    }
+
     private static long smallestFittingLimit(String sql, String expected, RecordCursorFactory factory) throws Exception {
         long lo = 0;
         long hi = 256 * 1024 * 1024;

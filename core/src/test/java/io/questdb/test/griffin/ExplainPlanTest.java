@@ -4376,7 +4376,8 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                       joinType: inner
                                       condition: b.i=a.i
                                       inputSwap: when the left input is smaller
-                                      postJoinFilter: (b.i<a.i and a.s1=b.s2)
+                                      rightRowFilter: b.i<b.i
+                                      postJoinFilter: a.s1=b.s2
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: b

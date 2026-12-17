@@ -104,8 +104,15 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
  * to the consumer. A LEFT join's residual that reads the master row alone, the probe row and the
  * earlier stages' matches, see {@link HashJoinStageSpec#isMasterOnlyOnFilter()}, runs once per
  * master row whose key has a match instead, before the stage walks the row's matches, which it then
- * hands on unfiltered, or none of them. The leading conjuncts of a LEFT join's ON residual that read
- * the build alone may filter the build's rows instead, see {@link HashJoinStageSpec.BuildOnFilter}:
+ * hands on unfiltered, or none of them. The first stage's right row filter, the leading conjuncts
+ * of its WHERE that read the right input and the left input's keys alone, see
+ * {@link HashJoinStageSpec.RightRowFilter}, runs over each pair in the query's orientation, and, in
+ * a swapped execution, rewritten onto the right input's keys, once per probe row whose key has a
+ * match, wherever the stage looks the key up: it then decides whether the row's matches go on, all
+ * of them or none, but not whether the stage walks them, so that a stage that has no other filter
+ * and no later stage hands its chains on; each execution binds the slots to the form that its
+ * orientation runs, see {@link #ofOrientation}. The leading conjuncts of a LEFT join's ON residual
+ * that read the build alone may filter the build's rows instead, see {@link HashJoinStageSpec.BuildOnFilter}:
  * an execution whose build ran them runs the rest of the residual over the pairs, none when they
  * make up the whole residual, and any other one the whole residual, so each execution decides, once
  * its builds are done, which stages walk their matches; see {@link #build}. The task stops at a
@@ -434,6 +441,9 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                     failure = cursorClosed(failure, stageSpec.getRemainingOnFilter(-1), stageSpec.getWorkerRemainingOnFilters());
                 }
                 failure = cursorClosed(failure, stageSpec.getPostFilter(-1), stageSpec.getWorkerPostFilters());
+                // The next execution picks its orientation once this one is done, so the form that
+                // this one initialized is the one its orientation runs.
+                failure = cursorClosed(failure, stageSpec.getRightRowFilter(-1, isSwapped), stageSpec.getWorkerRightRowFilters(isSwapped));
             }
         }
         // The filter context releases its filters, and its lists shrink back to their initial
@@ -689,6 +699,9 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                 initFilter(stageSpec.getRemainingOnFilter(-1), stageSpec.getWorkerRemainingOnFilters(), executionContext);
             }
             initFilter(stageSpec.getPostFilter(-1), stageSpec.getWorkerPostFilters(), executionContext);
+            // The form of the right row filter that the execution's orientation runs, see
+            // ofOrientation0(), and that one alone.
+            initFilter(stageSpec.getRightRowFilter(-1, isSwapped), stageSpec.getWorkerRightRowFilters(isSwapped), executionContext);
         }
     }
 
@@ -830,7 +843,8 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
             // A build that ran the leading conjuncts of the ON residual over its rows leaves the pairs
             // the rest of the residual; any other build, the whole residual. Either runs once per master
             // row with a match instead when the residual reads the master row alone. A swapped
-            // execution's first stage is an INNER join's, which has no residual.
+            // execution's first stage is an INNER join's, which has no residual, and whose right row
+            // filter, if any, runs once per probe row with a match rather than over its pairs.
             final boolean isApplied = stage.isBuildOnFilterApplied();
             if (stageSpec.getBuildOnFilter() != null) {
                 for (int i = -1; i < workerCount; i++) {
@@ -841,7 +855,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                     );
                 }
             }
-            if (stageSpec.hasPairFilter(isApplied)) {
+            if (stageSpec.hasPairFilter(isApplied, isSwapped && k == 0)) {
                 lastFilteredStage = k;
             }
             stage.bindProbes();
@@ -1055,9 +1069,11 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
     /**
      * Picks the execution's orientation: in the query's, the first stage hashes the right input's
      * scan and the probe tasks join the left input's frames; swapped, the first stage hashes the left
-     * input's scan and the probe tasks join the right input's frames. Keeps the scan the stage hashes
-     * until {@link #init} hands it to the stage, and hands over the probe scan, which the caller binds
-     * the frame sequence to; nothing here throws.
+     * input's scan and the probe tasks join the right input's frames. Binds every slot to the form of
+     * the first stage's right row filter that the orientation runs, if it has one, which the previous
+     * execution's tasks, all done, no longer read, and which the execution's first task publishes to
+     * the workers. Keeps the scan the stage hashes until {@link #init} hands it to the stage, and
+     * hands over the probe scan, which the caller binds the frame sequence to; nothing here throws.
      *
      * @return the probe scan, which the caller then owns
      */
@@ -1190,8 +1206,9 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
 
     /**
      * Rewinds the owner's filters, as the filters that the join stole or absorbed rewind when their
-     * cursors go back to the top: the probe filter and each stage's ON residual and post-join filter.
-     * The workers' copies stay as they are, as theirs do.
+     * cursors go back to the top: the probe filter and each stage's ON residual, post-join filter and
+     * the form of its right row filter that the execution runs. The workers' copies stay as they are,
+     * as theirs do.
      */
     void toTop() {
         toTop(probeFilterContext.getFilter(-1));
@@ -1202,6 +1219,7 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
                 toTop(stageSpec.getRemainingOnFilter(-1));
             }
             toTop(stageSpec.getPostFilter(-1));
+            toTop(stageSpec.getRightRowFilter(-1, isSwapped));
         }
     }
 
@@ -1567,13 +1585,14 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
     }
 
     // Points the probe side at the orientation: the probe input's scan order and filter, the first
-    // stage's stepper, and the key source of every later stage: the probe record, or, swapped, the
-    // first stage's payload. The payload holds the left input's columns as compiled, and the probe
-    // frames hold them where the left input's column map says. SqlCodeGenerator lets a join swap
-    // only an unfiltered left input, whose frames hold its compiled columns in order, so a later
-    // stage's INT or SYMBOL key reads the same column in both orientations there. The key column
-    // follows the orientation all the same, for a spec over a left input that maps its columns onto
-    // other frame columns, such as AsyncHashJoinStackSwapTest builds by hand.
+    // stage's stepper and the form of its right row filter, and the key source of every later stage:
+    // the probe record, or, swapped, the first stage's payload. The payload holds the left input's
+    // columns as compiled, and the probe frames hold them where the left input's column map says.
+    // SqlCodeGenerator lets a join swap only an unfiltered left input, whose frames hold its
+    // compiled columns in order, so a later stage's INT or SYMBOL key reads the same column in both
+    // orientations there. The key column follows the orientation all the same, for a spec over a
+    // left input that maps its columns onto other frame columns, such as AsyncHashJoinStackSwapTest
+    // builds by hand.
     private void ofOrientation0(boolean isSwapped) {
         this.isSwapped = isSwapped;
         executionStages.setQuick(0, isSwapped ? swapStage : stages.getQuick(0));
@@ -1587,6 +1606,15 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         isProbeDescending = probeInput.getOrder() == ORDER_DESC;
         final HashJoinStageSpec firstSpec = specs.getQuick(0);
         templateStepper = isSwapped ? firstSpec.getSwapTemplateStepper() : firstSpec.getTemplateStepper();
+        if (firstSpec.hasRightRowFilter()) {
+            // Every slot runs the form of the right row filter that the orientation needs: rewritten
+            // onto the right input's keys, once per probe row with a match, when the probe streams the
+            // right input, and as written, over each pair, otherwise.
+            for (int i = -1; i < workerCount; i++) {
+                final Function filter = firstSpec.getRightRowFilter(i, isSwapped);
+                getSlot(i).getStageProbe(0).ofRightRowFilter(isSwapped ? null : filter, isSwapped ? filter : null);
+            }
+        }
         final ObjList<HashJoinStageStepper> copies = stepperCopies;
         stepper = copies != null ? (isSwapped ? swapStepperCopy : copies.getQuick(0)) : null;
         if (swapStage != null) {
@@ -1825,14 +1853,17 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         Record keyRecord;
         // The record whose columns the stage's key reads.
         Record keySource;
-        // The slot's copy of the stage's ON residual, or of the rest of it beyond the build ON filter,
-        // when it reads the master row alone, which runs once per master row with a match; null
-        // otherwise. See HashJoinStageSpec.isMasterOnlyOnFilter().
-        Function masterOnFilter;
-        // The slot's copy of the stage's ON residual, or of the rest of it, which runs over each pair,
-        // and of its post-join filter; null for none.
+        // The slot's copy of the stage's ON residual, or of the rest of it, or of its right row filter
+        // as written in an execution that keeps the inputs' roles, which runs over each pair, and of
+        // its post-join filter; null for none.
         Function onFilter;
         Function postFilter;
+        // The slot's copy of the stage's filter of the probe row alone, which runs once per probe row
+        // whose key has a match: the ON residual, or the rest of it beyond the build ON filter, when
+        // it reads the master row alone, see HashJoinStageSpec.isMasterOnlyOnFilter(), or the right
+        // row filter rewritten onto the right input's keys in a swapped execution, see
+        // HashJoinStageSpec.RightRowFilter; null otherwise.
+        Function probeRowFilter;
         HashJoinPayloadSource.Reader reader;
         FrozenHashJoinBuild.RecordProbe recordProbe;
         SymbolKeyTranslator.View symbolKeyView;
@@ -1852,8 +1883,18 @@ public final class AsyncHashJoinAtom implements StatefulAtom, PerWorkerLockOwner
         // each pair, or, when it reads the master row alone, once per master row with a match.
         void ofFilters(@Nullable Function onFilter, @Nullable Function postFilter, boolean isMasterOnlyOnFilter) {
             this.onFilter = isMasterOnlyOnFilter ? null : onFilter;
-            this.masterOnFilter = isMasterOnlyOnFilter ? onFilter : null;
+            this.probeRowFilter = isMasterOnlyOnFilter ? onFilter : null;
             this.postFilter = postFilter;
+        }
+
+        // Binds the slot's copy of the form of the stage's right row filter that the execution runs:
+        // the conjuncts as written over each pair, or, swapped, the conjuncts rewritten onto the right
+        // input's keys once per probe row with a match; the other form's place holds null. The stage,
+        // an INNER join's, has no ON residual whose place the first form takes.
+        void ofRightRowFilter(@Nullable Function pairFilter, @Nullable Function probeRowFilter) {
+            assert pairFilter == null || probeRowFilter == null;
+            this.onFilter = pairFilter;
+            this.probeRowFilter = probeRowFilter;
         }
     }
 

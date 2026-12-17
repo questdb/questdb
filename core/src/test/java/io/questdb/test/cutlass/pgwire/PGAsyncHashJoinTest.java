@@ -58,13 +58,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Drives the parallel hash join through PG wire with the real pgjdbc driver: named statements whose
- * bind variables sit in a LEFT join's ON residual, in the probe input's WHERE clause and in a
- * post-join filter, and a LIKE pattern over a small build of several frames, whose filter the build's
- * rounds run on the workers, each executed many times with new values, in text and binary transfer, against
- * a server whose connections run the operator and one whose connections run the ordinary plan, and
- * a walking join that the driver fetches seven rows at a time while the query workers join the
- * frames ahead of the one the server's cursor holds. The two servers return the same rows in the
- * same order.
+ * bind variables sit in a LEFT join's ON residual, in the probe input's WHERE clause, in a post-join
+ * filter and in a WHERE conjunct that a swapped join runs once per row it streams, and a LIKE pattern
+ * over a small build of several frames, whose filter the build's rounds run on the workers, each
+ * executed many times with new values, in text and binary transfer, against a server whose
+ * connections run the operator and one whose connections run the ordinary plan, and a walking join
+ * that the driver fetches seven rows at a time while the query workers join the frames ahead of the
+ * one the server's cursor holds. The two servers return the same rows in the same order.
  */
 public class PGAsyncHashJoinTest extends BasePGTest {
     // [lo, hi]: the values each execution binds.
@@ -80,6 +80,11 @@ public class PGAsyncHashJoinTest extends BasePGTest {
             // a bound probe filter, and one with bind variables, which runs over each pair.
             "SELECT f.ts, f.k, f.v, d.w FROM f LEFT JOIN d ON f.k = d.k AND f.v % 3 = 0 WHERE f.v BETWEEN ? AND ?",
             "SELECT f.ts, f.k, f.v, d.w FROM f LEFT JOIN d ON f.k = d.k AND f.v > ? AND f.v < ?",
+            // An INNER join of d, the smaller input, which it hashes, with f: a WHERE conjunct of f and
+            // d's key, which the join runs once per row of f it streams, before a bound one that stays
+            // and runs over the pairs, and one that makes up the whole WHERE.
+            "SELECT d.k, f.v, d.w FROM d JOIN f ON d.k = f.k WHERE f.v > d.k + ? AND f.v + d.w < ?",
+            "SELECT d.k, f.v, d.w FROM d JOIN f ON d.k = f.k WHERE f.v - d.k BETWEEN ? AND ?",
     };
     private static final StackWalker STACK_WALKER = StackWalker.getInstance();
     private static final String STAGE = HashJoinBuildStage.class.getName();

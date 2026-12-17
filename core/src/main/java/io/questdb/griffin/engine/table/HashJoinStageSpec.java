@@ -52,7 +52,7 @@ import org.jetbrains.annotations.Nullable;
  * whose pairs all fail the residual yields one row with NULL build columns, as the serial join's,
  * and the post-join filter runs over that row too. A stage whose pairs run either filter in an
  * execution walks its matches on the workers, and so does every stage before it, whose columns the
- * filters may read; see {@link HashJoinStageStepper} and {@link #hasPairFilter(boolean)}. An
+ * filters may read; see {@link HashJoinStageStepper} and {@link #hasPairFilter(boolean, boolean)}. An
  * execution whose build ran a LEFT join's whole residual over the build's rows, see
  * {@link BuildOnFilter}, leaves the stage's pairs no residual, so that the stage hands its chains on,
  * as a stage without a residual does, unless a filter of its own or of a later stage reads its
@@ -75,6 +75,15 @@ import org.jetbrains.annotations.Nullable;
  * stage's build rather than in the probe scan: the later stage then also holds its keys as they read
  * the first stage's payload, its swap key source layout, whose probe side lays the left input's
  * columns out as the payload does, in the order the left input as compiled lists them.
+ * <p>
+ * Such a first join may also run the leading conjuncts of its post-join WHERE that the serial plan
+ * moves into its Hash Join Light, which read the right input and the left input's keys alone, as its
+ * right row filter, see {@link RightRowFilter}: an execution that swaps the inputs runs them once per
+ * streamed row whose key has a match, wherever the stage looks the key up, and they decide nothing
+ * about whether the stage walks its matches; any other execution runs them over each pair. The
+ * post-join filter then holds the rest of the WHERE, and EXPLAIN prints the conjuncts as
+ * {@code rightRowFilter}, rewritten onto the right input's keys, as the serial plan prints its Hash
+ * Join Light's filter.
  * <p>
  * The stage owns its build input, its filters with their worker copies, and its instances of the
  * shared stepper template, {@link HashJoinStageStepperTemplate}, which probe the stage's build on the
@@ -138,6 +147,10 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
     // The joined row's columns that the post-join filter reads; null while unknown.
     @Nullable
     private IntHashSet postFilterColumns;
+    // The leading conjuncts of the post-join WHERE that the serial plan moves into its Hash Join
+    // Light, in both forms; null without such conjuncts.
+    @Nullable
+    private RightRowFilter rightRowFilter;
     private ObjList<Function> workerOnFilters;
     private ObjList<Function> workerPostFilters;
 
@@ -244,11 +257,14 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
 
     /**
      * Adds to the sink the joined row's columns that the stage's ON residual and post-join filter
-     * read, by their index in the joined rows' metadata, and returns true; returns false, and leaves
-     * the sink in no defined state, when the stage has a filter whose columns the planner did not
-     * record.
+     * read, and those that its right row filter reads as written, by their index in the joined rows'
+     * metadata, and returns true; returns false, and leaves the sink in no defined state, when the
+     * stage has a filter whose columns the planner did not record.
      */
     public boolean addFilterColumns(IntHashSet sink) {
+        if (rightRowFilter != null) {
+            sink.addAll(rightRowFilter.pairFilterColumns);
+        }
         if (onFilter != null) {
             if (onFilterColumns == null) {
                 return false;
@@ -268,6 +284,8 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
     public void close() {
         Throwable failure = Misc.freeBestEffort(null, buildOnFilter);
         buildOnFilter = null;
+        failure = Misc.freeBestEffort(failure, rightRowFilter);
+        rightRowFilter = null;
         failure = Misc.freeObjListBestEffort(failure, workerOnFilters);
         workerOnFilters = null;
         failure = Misc.freeBestEffort(failure, onFilter);
@@ -334,6 +352,36 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
     }
 
     /**
+     * The form of the right row filter that a slot runs in an execution of the given orientation,
+     * picked per slot as {@link #getOnFilter(int)} picks the residual: the conjuncts rewritten onto
+     * the right input's keys, which a swapped execution runs once per probe row whose key has a
+     * match, or the conjuncts as written, which any other execution runs over each pair; null
+     * without a right row filter. See {@link RightRowFilter}.
+     *
+     * @param isSwapped true for an execution that swaps the stage's inputs
+     */
+    @Nullable
+    public Function getRightRowFilter(int slotId, boolean isSwapped) {
+        if (rightRowFilter == null) {
+            return null;
+        }
+        final ObjList<Function> workerFilters = isSwapped ? rightRowFilter.workerFilters : rightRowFilter.workerPairFilters;
+        if (slotId < 0 || workerFilters == null) {
+            return isSwapped ? rightRowFilter.filter : rightRowFilter.pairFilter;
+        }
+        return workerFilters.getQuick(slotId);
+    }
+
+    /**
+     * The joined row's columns that the right row filter reads in the form that a swapped execution
+     * runs, by their index in the joined rows' metadata; null without a right row filter.
+     */
+    @Nullable
+    public IntHashSet getRightRowFilterColumns() {
+        return rightRowFilter != null ? rightRowFilter.filterColumns : null;
+    }
+
+    /**
      * The part of the ON residual that a slot runs over the pairs of an execution whose build ran
      * {@link #getBuildOnFilter()} over its rows: the conjuncts after the leading ones of the build
      * alone, picked per slot as {@link #getOnFilter(int)} picks the residual; null when those
@@ -355,14 +403,20 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
      * rest of the residual, which is null when those conjuncts make up the whole residual. A residual
      * that reads the master row alone, see {@link #isMasterOnlyOnFilter()}, runs once per master row
      * whose key has a match rather than over the pairs, but still makes the workers walk the stage's
-     * matches, since each master row decides between its pairs and one row of NULLs.
+     * matches, since each master row decides between its pairs and one row of NULLs. The right row
+     * filter runs over the pairs of an execution that keeps the inputs' roles; a swapped execution
+     * runs it once per probe row whose key has a match, wherever the stage looks the key up, and it
+     * decides only whether the row's matches go on, all of them or none: the stage then walks them
+     * only when another filter or a later stage reads them. See {@link RightRowFilter}.
      *
      * @param isBuildOnFilterApplied true when the execution's build ran the build ON filter over its
      *                               rows; see {@link HashJoinBuildStage#isBuildOnFilterApplied()}
+     * @param isSwapped              true when the execution swaps the stage's inputs
      */
-    public boolean hasPairFilter(boolean isBuildOnFilterApplied) {
+    public boolean hasPairFilter(boolean isBuildOnFilterApplied, boolean isSwapped) {
         assert !isBuildOnFilterApplied || buildOnFilter != null;
-        if (postFilter != null) {
+        assert !isSwapped || swapKeyLayout != null;
+        if (postFilter != null || (rightRowFilter != null && !isSwapped)) {
             return true;
         }
         return isBuildOnFilterApplied ? buildOnFilter.remainder != null : onFilter != null;
@@ -370,6 +424,14 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
 
     public boolean hasPostFilter() {
         return postFilter != null;
+    }
+
+    /**
+     * True when the stage, the first join of a swap candidate, runs the leading conjuncts of its
+     * post-join WHERE that the serial plan moves into its Hash Join Light; see {@link RightRowFilter}.
+     */
+    public boolean hasRightRowFilter() {
+        return rightRowFilter != null;
     }
 
     /**
@@ -424,6 +486,18 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
     public void ofBuildOnFilter(BuildOnFilter buildOnFilter) {
         assert this.buildOnFilter == null && onFilter != null && isOuter;
         this.buildOnFilter = buildOnFilter;
+    }
+
+    /**
+     * Takes the leading conjuncts of the post-join WHERE that the serial plan moves into its Hash
+     * Join Light, in both forms, with their worker copies, which the planner compiled; see
+     * {@link RightRowFilter}. Only the first join of a swap candidate, an INNER join, takes them. The
+     * stage frees them from here on, with its other filters.
+     */
+    public void ofRightRowFilter(RightRowFilter rightRowFilter) {
+        assert this.rightRowFilter == null && !isOuter && swapKeyLayout != null;
+        assert rightRowFilter.supportsParallelism();
+        this.rightRowFilter = rightRowFilter;
     }
 
     /**
@@ -500,6 +574,11 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
         final RecordMetadata callerMetadata = sink.getMetadata();
         try {
             sink.setMetadata(joinMetadata);
+            // The right row filter's conjuncts rewritten onto the right input's keys, as the serial
+            // plan prints its Hash Join Light's slave filter.
+            if (rightRowFilter != null) {
+                sink.attr("rightRowFilter").val(rightRowFilter.filter);
+            }
             sink.optAttr("onFilter", onFilter);
             sink.optAttr("postJoinFilter", postFilter);
             sink.setMetadata(buildFactory.getMetadata());
@@ -555,6 +634,16 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
         return buildOnFilter != null ? buildOnFilter.workerRemainders : null;
     }
 
+    // Each worker's copy of the form of the right row filter that an execution of the given
+    // orientation runs, see getRightRowFilter(), null when it is thread safe or absent.
+    @Nullable
+    ObjList<Function> getWorkerRightRowFilters(boolean isSwapped) {
+        if (rightRowFilter == null) {
+            return null;
+        }
+        return isSwapped ? rightRowFilter.workerFilters : rightRowFilter.workerPairFilters;
+    }
+
     /**
      * Records whether the stage, the first join of a swap candidate, may still swap its inputs, as
      * EXPLAIN reports; see {@link AsyncHashJoinSpec#isInputSwapPossible()}.
@@ -598,7 +687,7 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
      * residual: a pair passes it exactly when its build row did, and the build kept those rows alone,
      * in its scan's order. The stage then hands its chains on, as a stage without a residual does,
      * unless its post-join filter or a later stage's filter reads its matches, and any other execution
-     * of the same factory walks them; see {@link HashJoinStageSpec#hasPairFilter(boolean)}.
+     * of the same factory walks them; see {@link HashJoinStageSpec#hasPairFilter(boolean, boolean)}.
      * <p>
      * The conjuncts run over every build row, where the serial join runs them over the pairs alone,
      * at most one per probe row for a build of unique keys, so a conjunct that can cost far more on a
@@ -679,6 +768,128 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
         public void ofWorkerRemainders(@Nullable ObjList<Function> workerRemainders) {
             assert this.workerRemainders == null && (workerRemainders == null || remainder != null);
             this.workerRemainders = workerRemainders;
+        }
+    }
+
+    /**
+     * The leading conjuncts of an INNER first join's post-join WHERE that the serial plan moves into
+     * its Hash Join Light, see {@code SqlCodeGenerator.moveSlaveConditionsIntoHashJoin()}: each reads
+     * the join's right input and, of the left input, columns that the join equates with right input
+     * columns of one type whose equal values are the same, its keys, and has one value per row
+     * however often it runs. They come in two forms, compiled against the joined rows' metadata: the
+     * conjuncts rewritten onto the right input's keys, which read the right row alone, and the
+     * conjuncts as written. For each pair that the join matches, the two hold the same value, since
+     * the pair's keys hold identical values.
+     * <p>
+     * The serial join that hashes its left input, its master, reads the right input row by row, and
+     * checks the rewritten form once per such row whose key has a match, before it returns any of
+     * the row's matches, all of them or none; one that hashes its right input runs the form over each
+     * entry of a chain. An execution of the parallel join that swaps its inputs streams the right
+     * input likewise, and checks the rewritten form once per probe row whose key has a match, wherever
+     * the stage looks the key up: the row then goes on with every one of its matches, as it would
+     * without the conjuncts, or with none. The conjuncts decide nothing about how the matches go on,
+     * so the stage hands its chains to the consumer, and a count reads their lengths, unless the rest
+     * of the WHERE or a later stage reads its matches; see
+     * {@link HashJoinStageSpec#hasPairFilter(boolean, boolean)}. Any other execution runs the conjuncts
+     * as written over each pair, as the serial join that hashes its right input runs them over each
+     * chain entry.
+     * <p>
+     * Takes ownership of what it is given, and frees it on close.
+     */
+    public static final class RightRowFilter implements QuietCloseable {
+        // The leading conjuncts of the WHERE that the two forms hold.
+        private final int conjunctCount;
+        // The conjuncts rewritten onto the right input's keys.
+        private final Function filter;
+        // The joined row's columns that the rewritten conjuncts read.
+        private final IntHashSet filterColumns;
+        // The conjuncts as written.
+        private final Function pairFilter;
+        // The joined row's columns that the conjuncts as written read.
+        private final IntHashSet pairFilterColumns;
+        // Each worker's copy of either form; null when it is thread safe.
+        @Nullable
+        private ObjList<Function> workerFilters;
+        @Nullable
+        private ObjList<Function> workerPairFilters;
+
+        /**
+         * @param filter            the conjuncts rewritten onto the right input's keys, which hold one
+         *                          value per row however often they run
+         * @param filterColumns     the joined row's columns that {@code filter} reads
+         * @param pairFilter        the same conjuncts as written
+         * @param pairFilterColumns the joined row's columns that {@code pairFilter} reads
+         * @param conjunctCount     the leading conjuncts of the WHERE that the forms hold
+         */
+        public RightRowFilter(
+                Function filter,
+                IntHashSet filterColumns,
+                Function pairFilter,
+                IntHashSet pairFilterColumns,
+                int conjunctCount
+        ) {
+            assert conjunctCount > 0;
+            this.filter = filter;
+            this.filterColumns = filterColumns;
+            this.pairFilter = pairFilter;
+            this.pairFilterColumns = pairFilterColumns;
+            this.conjunctCount = conjunctCount;
+        }
+
+        @Override
+        public void close() {
+            Throwable failure = Misc.freeObjListBestEffort(null, workerFilters);
+            workerFilters = null;
+            failure = Misc.freeBestEffort(failure, filter);
+            failure = Misc.freeObjListBestEffort(failure, workerPairFilters);
+            workerPairFilters = null;
+            failure = Misc.freeBestEffort(failure, pairFilter);
+            CairoException.rethrowCleanupFailure(failure);
+        }
+
+        /**
+         * The leading conjuncts of the WHERE that the forms hold; the rest of the WHERE goes on to the
+         * filters after them.
+         */
+        public int getConjunctCount() {
+            return conjunctCount;
+        }
+
+        public Function getFilter() {
+            return filter;
+        }
+
+        public Function getPairFilter() {
+            return pairFilter;
+        }
+
+        /**
+         * Takes each worker's copy of the rewritten conjuncts; null when they are thread safe.
+         */
+        public void ofWorkerFilters(@Nullable ObjList<Function> workerFilters) {
+            assert this.workerFilters == null;
+            this.workerFilters = workerFilters;
+        }
+
+        /**
+         * Takes each worker's copy of the conjuncts as written; null when they are thread safe.
+         */
+        public void ofWorkerPairFilters(@Nullable ObjList<Function> workerPairFilters) {
+            assert this.workerPairFilters == null;
+            this.workerPairFilters = workerPairFilters;
+        }
+
+        /**
+         * True when the workers can run both forms, through copies of their own when they are not
+         * thread safe: a parallel hash join's stage then takes them, and otherwise the join keeps its
+         * ordinary plan, whose Hash Join Light runs them on the thread that reads the join.
+         */
+        public boolean supportsParallelism() {
+            // The forms differ only in which column of a key pair they read, of one type, and both
+            // inputs are table scans, so the workers can run either exactly when they can run the
+            // other.
+            assert filter.supportsParallelism() == pairFilter.supportsParallelism();
+            return filter.supportsParallelism() && pairFilter.supportsParallelism();
         }
     }
 }

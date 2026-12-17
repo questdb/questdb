@@ -161,6 +161,15 @@ import java.util.concurrent.locks.LockSupport;
  *       same cheap residual, and {@code FANOUT_1000_LEFT_ONLY_SELECTIVE} and
  *       {@code FANOUT_1000_LEFT_ONLY_ALL} under an ON residual that reads the fact row alone, which 1
  *       in 1,000 of the rows pass, and every row: the join runs it once per fact row with a match.
+ *       {@code KEY_CONDITION_SELECTIVE} joins {@code kco}, 100,000 rows over 100 keys, the smaller
+ *       input, with {@code kca}, 1,000,000 rows over the same keys, under a WHERE that compares a
+ *       column of {@code kca} with {@code kco}'s key and that 1 row of {@code kca} in 1,000 passes:
+ *       the join hashes {@code kco} and checks the condition once per row of {@code kca}, and each
+ *       passing row meets 1,000 rows of {@code kco}. {@code COUNT_KEY_CONDITION_SELECTIVE} and
+ *       {@code COUNT_KEY_CONDITION_ALL} count the rows of that join, and of the join under a
+ *       condition that 999 rows in 1,000 pass, through the cursor's {@code calculateSize()}, and
+ *       {@code KEY_CONDITION_ALL_FANOUT_10} reads the rows of {@code kco10}, 1,000 rows over the same
+ *       keys, joined with {@code kca} under that condition.
  *       {@code FANOUT_MISESTIMATE_LEFT} LEFT joins the fact table's first
  *       {@code probeRows} rows with {@code dneg10}, one row for each of keys 0 to 9, which 1 in 100 fact
  *       rows meet, and 1,991 rows of a key that no fact row has, under the same residual: its 182 rows
@@ -322,7 +331,7 @@ public class ParallelHashJoinBenchmark {
     private static final String SYMBOL_10M_JOIN = "SELECT f.ts, f.sym, d.v FROM fsym f JOIN d1k d ON f.sym = d.sym";
     // fsym's first timestamp, 2024-01-01T00:00:00Z.
     private static final long SYMBOL_10M_START_MICROS = 1_704_067_200_000_000L;
-    private static final String[] TABLES = {"ready", "fact", "fact_pq", "fact_mixed", "d1", "d2", "d3", "d3_pq", "dup", "dup2", "dup5", "dup10", "dup20", "dup50", "dup1000", "dhot", "dreg", "dtiny", "fsym", "d1k", "d50k", "ds", "dn", "dneg10", "dup200s", "d10", "dsym2m", "fsym_shuffled", "d1250k", "d50k_dead", "fewkeys", "fewkeys_probe"};
+    private static final String[] TABLES = {"ready", "fact", "fact_pq", "fact_mixed", "d1", "d2", "d3", "d3_pq", "dup", "dup2", "dup5", "dup10", "dup20", "dup50", "dup1000", "dhot", "dreg", "dtiny", "fsym", "d1k", "d50k", "ds", "dn", "dneg10", "dup200s", "d10", "dsym2m", "fsym_shuffled", "d1250k", "d50k_dead", "fewkeys", "fewkeys_probe", "kco", "kco10", "kca"};
 
     @Param({"HOUR"})
     public String factPartitionBy;
@@ -405,6 +414,7 @@ public class ParallelHashJoinBenchmark {
             "FANOUT_5_RESIDUAL_ALL", "FANOUT_10_RESIDUAL_ALL", "FANOUT_20_RESIDUAL_ALL", "FANOUT_50_RESIDUAL_ALL",
             "FANOUT_50_POST_FILTER_ALL", "FANOUT_50_RESIDUAL_SELECTIVE", "FANOUT_MISESTIMATE",
             "FANOUT_1000_RESIDUAL_ALL", "FANOUT_1000_LEFT_ONLY_SELECTIVE", "FANOUT_1000_LEFT_ONLY_ALL",
+            "KEY_CONDITION_SELECTIVE", "COUNT_KEY_CONDITION_SELECTIVE", "COUNT_KEY_CONDITION_ALL", "KEY_CONDITION_ALL_FANOUT_10",
             "FANOUT_MISESTIMATE_LEFT", "FANOUT_MISESTIMATE_LEFT_WHERE_SOME", "FANOUT_MISESTIMATE_LEFT_WHERE_NONE",
             "FANOUT_200_SMALL_WHERE_NONE",
             "SYMBOL_10M_INTERVAL_D1K", "SYMBOL_10M_INTERVAL_D50K", "SYMBOL_10M_LIMIT_10", "SYMBOL_10M_LIMIT_1001",
@@ -682,6 +692,15 @@ public class ParallelHashJoinBenchmark {
             engine.execute("INSERT INTO fewkeys (sym, ts) SELECT 'pad' || x, '2023-12-01'::TIMESTAMP + x FROM long_sequence(5_000_000)", ctx);
             engine.execute("INSERT INTO fewkeys SELECT 'k' || (x % 100 + 1), x, '2024-01-01'::TIMESTAMP + x * 100_000 FROM long_sequence(5_000_000)", ctx);
             engine.execute("ALTER TABLE fewkeys DROP PARTITION LIST '2023-12-01'", ctx);
+        }
+        if (engine.getTableTokenIfExists("kca") == null) {
+            // kco: 100,000 rows over the keys 0 to 99, 1,000 of each; kco10: 1,000 rows over the same
+            // keys, 10 of each; kca: 1,000,000 rows over the same keys, 10,000 of each, whose d - x,
+            // id % 1,000, passes > 998 for 1 row in 1,000 and > 0 for 999 rows in 1,000.
+            engine.execute("CREATE TABLE kco AS (SELECT id, ((id - 1) % 100)::INT x FROM (SELECT x id FROM long_sequence(100_000)))", ctx);
+            engine.execute("CREATE TABLE kco10 AS (SELECT id, ((id - 1) % 100)::INT x FROM (SELECT x id FROM long_sequence(1_000)))", ctx);
+            engine.execute("CREATE TABLE kca AS (SELECT id, ((id - 1) % 100)::INT x, (id % 1_000)::INT r, "
+                    + "(id % 1_000 + (id - 1) % 100)::INT d FROM (SELECT x id FROM long_sequence(1_000_000)))", ctx);
         }
         if (engine.getTableTokenIfExists("fewkeys_probe") == null) {
             // 5,000,000 rows, one a second, over the 1,000 texts x0 to x999 that fewkeys lacks, but for one
@@ -1270,6 +1289,12 @@ public class ParallelHashJoinBenchmark {
             case "FANOUT_1000_LEFT_ONLY_ALL" ->
                     "SELECT f.id, f.v, x.w FROM fact f LEFT JOIN dup1000 x ON f.k1 = x.k AND f.v >= 0 WHERE f.ts < "
                             + smallProbeBound();
+            // A WHERE over kca and kco's key, which the join checks once per row of kca when it hashes
+            // kco, the smaller input: d - x is id % 1,000.
+            case "KEY_CONDITION_SELECTIVE", "COUNT_KEY_CONDITION_SELECTIVE" ->
+                    "SELECT o.id, a.id FROM kco o JOIN kca a ON o.x = a.x WHERE a.d - o.x > 998";
+            case "COUNT_KEY_CONDITION_ALL" -> "SELECT o.id, a.id FROM kco o JOIN kca a ON o.x = a.x WHERE a.d - o.x > 0";
+            case "KEY_CONDITION_ALL_FANOUT_10" -> "SELECT o.id, a.id FROM kco10 o JOIN kca a ON o.x = a.x WHERE a.d - o.x > 0";
             case "FANOUT_50_POST_FILTER_ALL" ->
                     "SELECT f.id, f.v, x.w FROM fact f JOIN dup50 x ON f.k1 = x.k WHERE x.w + f.v >= 0 AND f.ts < "
                             + probeBound(FAN_OUT_PROBE_ROWS);
