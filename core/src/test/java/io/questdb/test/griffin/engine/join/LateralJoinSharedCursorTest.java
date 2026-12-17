@@ -3633,7 +3633,18 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
             final ArrayColumnTypes aggTypes = new ArrayColumnTypes();
             try (ArrayAggDoubleGroupByFunction aggPrimary = new ArrayAggDoubleGroupByFunction(arrayAggPrimaryArg, configuration);
                  ArrayAggDoubleGroupByFunction aggShared = new ArrayAggDoubleGroupByFunction(arrayAggSharedArg, configuration);
-                 GroupByAllocator allocator = new FastGroupByAllocator(64, Numbers.SIZE_1MB);
+                 GroupByAllocator allocator = new FastGroupByAllocator(64, Numbers.SIZE_1MB) {
+                     private long buffer;
+
+                     // Reuses the first buffer for each value, as an allocator may after clear().
+                     @Override
+                     public long malloc(long size) {
+                         if (buffer == 0) {
+                             buffer = super.malloc(size);
+                         }
+                         return buffer;
+                     }
+                 };
                  SimpleMapValue mapValue = new SimpleMapValue(5)) {
                 aggPrimary.initValueTypes(aggTypes);
                 aggPrimary.initValueIndex(0);
@@ -3646,12 +3657,11 @@ public class LateralJoinSharedCursorTest extends AbstractCairoTest {
                 final ArrayView firstView = aggShared.getArray(mapValue);
                 Assert.assertEquals(1.0, firstView.getDouble(0), 0.0);
 
-                // Reset allocator without calling aggPrimary.clear() so the allocator hands back
-                // the same buffer address for a new value.
-                allocator.clear();
+                // A new value at the address of the cached one, without aggPrimary.clear(), reads stale.
                 sampleVal[0] = 99.0;
                 aggPrimary.computeFirst(mapValue, null, 0);
                 Assert.assertEquals(firstPtr, mapValue.getLong(0));
+                Assert.assertEquals(1.0, aggShared.getArray(mapValue).getDouble(0), 0.0);
 
                 aggShared.cursorClosedShared();
                 Assert.assertEquals(0, arrayAggArgClosed[0]);
