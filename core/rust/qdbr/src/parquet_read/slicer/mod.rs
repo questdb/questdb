@@ -134,7 +134,11 @@ impl<const N: usize> DataPageSlicer for DataPageFixedSlicer<'_, N> {
 
     #[inline]
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
-        self.pos += N * count;
+        let bytes = N.saturating_mul(count);
+        if bytes > self.data.len() - self.pos {
+            return Err(fmt_err!(Layout, "fixed value skip exceeds values buffer"));
+        }
+        self.pos += bytes;
         Ok(())
     }
 

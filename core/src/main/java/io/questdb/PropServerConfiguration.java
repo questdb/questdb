@@ -834,6 +834,7 @@ public class PropServerConfiguration implements ServerConfiguration {
     private int httpNetConnectionSndBuf;
     private long httpNetConnectionTimeout;
     private int httpRecvBufferSize;
+    private long httpRecvTimeSliceMillis;
     private short integerDefaultColumnType;
     private int jsonQueryConnectionCheckFrequency;
     private int lineDefaultTimestampColumnType;
@@ -1607,6 +1608,7 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.httpNetConnectionRcvBuf = getIntSize(properties, env, PropertyKey.HTTP_NET_CONNECTION_RCVBUF, httpNetConnectionRcvBuf);
             this.httpRecvBufferSize = getIntSize(properties, env, PropertyKey.HTTP_RECEIVE_BUFFER_SIZE, 2 * Numbers.SIZE_1MB);
             this.httpRecvBufferSize = getIntSize(properties, env, PropertyKey.HTTP_RECV_BUFFER_SIZE, httpRecvBufferSize);
+            this.httpRecvTimeSliceMillis = getMillis(properties, env, PropertyKey.HTTP_RECV_TIME_SLICE, HttpServerConfiguration.DEFAULT_RECV_TIME_SLICE_MILLIS);
             this.httpRecvMaxBufferSize = getLongSize(properties, env, PropertyKey.LINE_HTTP_MAX_RECV_BUFFER_SIZE, Numbers.SIZE_1GB);
 
             this.dateAdapterPoolCapacity = getInt(properties, env, PropertyKey.HTTP_TEXT_DATE_ADAPTER_POOL_CAPACITY, 16);
@@ -2298,6 +2300,14 @@ public class PropServerConfiguration implements ServerConfiguration {
             this.cairoSqlLegacyOperatorPrecedence = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LEGACY_OPERATOR_PRECEDENCE, false);
             this.cairoSqlLegacyUnionColumnPropagation = getBoolean(properties, env, PropertyKey.CAIRO_SQL_LEGACY_UNION_COLUMN_PROPAGATION, false);
             this.sqlWindowInitialRangeBufferSize = getInt(properties, env, PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE, 32);
+            // Partitioned range-frame rings and cume_dist slices require capacity >= 1;
+            // a capacity below 1 breaks ring indexing and lets partitions alias offset 0.
+            if (this.sqlWindowInitialRangeBufferSize < 1) {
+                throw ServerConfigurationException.forInvalidKey(
+                        PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE.getPropertyPath(),
+                        this.sqlWindowInitialRangeBufferSize + ", expected 1 or more"
+                );
+            }
             this.sqlTxnScoreboardEntryCount = Numbers.ceilPow2(getInt(properties, env, PropertyKey.CAIRO_O3_TXN_SCOREBOARD_ENTRY_COUNT, 16384));
             this.sqlTimerShardCount = Math.max(1, getInt(properties, env, PropertyKey.CAIRO_TIMER_SHARDS,
                     Math.min(4, Math.max(1, cpuAvailable / 4))));
@@ -7412,6 +7422,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public int getRecvBufferSize() {
             return httpRecvBufferSize;
+        }
+
+        @Override
+        public long getRecvTimeSliceMillis() {
+            return httpRecvTimeSliceMillis;
         }
 
         @Override
