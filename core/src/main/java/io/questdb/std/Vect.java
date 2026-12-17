@@ -42,6 +42,8 @@ public final class Vect {
     // Part 2:
     // (1-8) bytes of reverse index, e.g. what is the index of the row with current index in the sorted result set
     public static final byte SHUFFLE_INDEX_FORMAT = 2;
+    // Same layout as SHUFFLE_INDEX_FORMAT, except reverse index entries are 1-based and 0 marks a dropped duplicate.
+    public static final byte DEDUP_SHUFFLE_INDEX_FORMAT = 3;
 
     // Note: high is inclusive!
     public static native long binarySearch64Bit(long pData, long value, long low, long high, int scanDirection);
