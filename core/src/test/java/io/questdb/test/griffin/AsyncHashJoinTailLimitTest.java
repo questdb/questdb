@@ -137,7 +137,12 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                                 .returns(header + expected);
                         // The first window of the last execution, whose rows the assertion read.
                         Assert.assertEquals(label, lo > 0 ? lo : Long.MAX_VALUE, AsyncHashJoinRecordCursorFactory.takeLastFirstWindowRowsForTesting());
-                        TestUtils.assertNotContains(label, plan(factory, sqlExecutionContext), "tail-window");
+                        // The plan shows the LIMIT's value and its tail window only while a cursor of the factory is open.
+                        try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                            final String plan = plan(factory, sqlExecutionContext);
+                            TestUtils.assertContains(label, plan, "[" + lo + "]");
+                            TestUtils.assertNotContains(label, plan, "tail-window");
+                        }
                     }
                 }
             }
@@ -352,9 +357,8 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
         assertReadsTail(sql + limit(lo, hi), slice(all, all.length + lo, all.length + hi));
     }
 
-    // The ordinary plan reads the tail, and so does the second execution of the factory that the
-    // assertion runs. The assertion takes the random access and the designated timestamp from the
-    // factory, as in assertKeepsParallel().
+    // The ordinary plan reads the tail. The assertion takes the random access and the designated
+    // timestamp from the factory, as in assertKeepsParallel().
     private void assertReadsTail(String limited, String expected) throws Exception {
         assertOrdinaryPlan(limited, sqlExecutionContext);
         assertQuery(limited)
@@ -364,6 +368,15 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                 .expectSize()
                 .withPlanContaining("tail-window: true")
                 .returns(header(limited) + expected);
+        // A second execution of the same factory reads the tail too. The plan shows the tail window
+        // only while a cursor of the factory is open.
+        try (RecordCursorFactory factory = select(limited)) {
+            for (int execution = 1; execution <= 2; execution++) {
+                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                    TestUtils.assertContains(limited + ", execution " + execution, plan(factory, sqlExecutionContext), "tail-window: true");
+                }
+            }
+        }
     }
 
     // t has 500 rows, more than w and u, so that no INNER join swaps its inputs.
