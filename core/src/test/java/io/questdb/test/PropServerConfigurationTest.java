@@ -1407,6 +1407,43 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testWindowInitialRangeBufferSizeValidation() throws Exception {
+        final String key = PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE.getPropertyPath();
+        final String envKey = PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE.getEnvVarName();
+
+        final ObjList<String> invalidValues = new ObjList<>("0", "-1", Integer.toString(Integer.MIN_VALUE));
+        for (int i = 0, n = invalidValues.size(); i < n; i++) {
+            final String invalid = invalidValues.getQuick(i);
+            final String expectedMessage = "invalid configuration value [key=" + key + ", value=" + invalid + ", expected 1 or more]";
+
+            final Properties properties = new Properties();
+            properties.setProperty(key, invalid);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected ServerConfigurationException for " + key + '=' + invalid);
+            } catch (ServerConfigurationException expected) {
+                Assert.assertEquals(expectedMessage, expected.getMessage());
+            }
+
+            final Map<String, String> env = Map.of(envKey, invalid);
+            try {
+                newPropServerConfiguration(root, new Properties(), env, new BuildInformationHolder());
+                Assert.fail("expected ServerConfigurationException for " + envKey + '=' + invalid);
+            } catch (ServerConfigurationException expected) {
+                Assert.assertEquals(expectedMessage, expected.getMessage());
+            }
+        }
+
+        final Properties minProps = new Properties();
+        minProps.setProperty(key, "1");
+        Assert.assertEquals(1, newPropServerConfiguration(minProps).getCairoConfiguration().getSqlWindowInitialRangeBufferSize());
+
+        final Map<String, String> minEnv = Map.of(envKey, "1");
+        Assert.assertEquals(1, newPropServerConfiguration(root, new Properties(), minEnv, new BuildInformationHolder())
+                .getCairoConfiguration().getSqlWindowInitialRangeBufferSize());
+    }
+
+    @Test
     public void testWindowCacheResolvedDefault() throws Exception {
         Properties properties = new Properties();
 

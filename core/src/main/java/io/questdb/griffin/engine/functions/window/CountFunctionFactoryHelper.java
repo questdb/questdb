@@ -65,6 +65,11 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.advanceRingIndex;
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.nextRingIndex;
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.validateRowsBounds;
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.wrapRingIndex;
+
 public class CountFunctionFactoryHelper {
     public static final ArrayColumnTypes COUNT_COLUMN_TYPES;
     public static final ArrayColumnTypes COUNT_COLUMN_TYPES_LV;
@@ -97,6 +102,7 @@ public class CountFunctionFactoryHelper {
                     partitionByRecord,
                     0);
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
@@ -631,25 +637,24 @@ public class CountFunctionFactoryHelper {
                 size = value.getLong(windowStateRingSizeSlot);
                 capacity = value.getLong(windowStateRingCapacitySlot);
                 firstIdx = value.getLong(windowStateRingIndexSlot);
-                long newFirstIdx = firstIdx;
 
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             // if rangeHi < 0, some elements from the window can be not in the frame
                             if (frameSize > 0) {
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (isNotNullFunc.isNotNull(arg, record)) {
                     if (size == capacity) { // buffer full
@@ -661,38 +666,37 @@ public class CountFunctionFactoryHelper {
                     }
 
                     // add ts element to buffer
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
+                    memory.putLong(startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE, timestamp);
                     size++;
                 }
 
                 // find new top border of range frame and add new elements
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
                         if (diff <= maxDiff && diff >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
             }
 
@@ -817,25 +821,24 @@ public class CountFunctionFactoryHelper {
                 size = mapValue.getLong(2);
                 capacity = mapValue.getLong(3);
                 firstIdx = mapValue.getLong(4);
-                long newFirstIdx = firstIdx;
 
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             // if rangeHi < 0, some elements from the window can be not in the frame
                             if (frameSize > 0) {
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (isNotNullFunc.isNotNull(arg, record)) {
                     if (size == capacity) { // buffer full
@@ -847,38 +850,37 @@ public class CountFunctionFactoryHelper {
                     }
 
                     // add ts element to buffer
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
+                    memory.putLong(startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE, timestamp);
                     size++;
                 }
 
                 // find new top border of range frame and add new elements
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
                         if (diff <= maxDiff && diff >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
             }
 
@@ -1208,7 +1210,7 @@ public class CountFunctionFactoryHelper {
         // value and gives back the row leaving the frame on the row that actually drops it, so
         // that row's flag has to survive one row longer than the unfused ring keeps it. Only
         // where the low bound is bounded - nothing ever leaves an unbounded one.
-        private final int fusedRingSize;
+        private final long fusedRingSize;
         private final IsRecordNotNull isRecordNotNull;
         // holds fixed-size ring buffers of boolean values
         private final MemoryARW memory;
@@ -1245,7 +1247,7 @@ public class CountFunctionFactoryHelper {
                 frameLoBounded = false;
             }
             frameIncludesCurrentValue = rowsHi == 0;
-            fusedRingSize = bufferSize + (frameLoBounded ? 1 : 0);
+            fusedRingSize = (long) bufferSize + (frameLoBounded ? 1 : 0);
             fusedEnteringOffset = frameSize - 1 + (frameLoBounded ? 1 : 0);
 
             this.memory = memory;
@@ -1295,7 +1297,7 @@ public class CountFunctionFactoryHelper {
                 // allocate. A false flag in every cell is "no row here yet", which is what the
                 // rows before a partition's first one contribute.
                 ringOffset = memory.appendAddressFor(fusedRingSize) - memory.getPageAddress(0);
-                for (int i = 0; i < fusedRingSize; i++) {
+                for (long i = 0; i < fusedRingSize; i++) {
                     memory.putBool(ringOffset + i, false);
                 }
                 value.putLong(windowStateRingOffsetSlot, ringOffset);
@@ -1390,7 +1392,7 @@ public class CountFunctionFactoryHelper {
                 count = value.getLong(0);
                 loIdx = value.getLong(1);
                 startOffset = value.getLong(2);
-                if (frameIncludesCurrentValue ? isNotNull : memory.getBool(startOffset + ((loIdx + frameSize - 1) % bufferSize))) {
+                if (frameIncludesCurrentValue ? isNotNull : memory.getBool(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize))) {
                     count++;
                 }
                 this.count = count;
@@ -1404,7 +1406,7 @@ public class CountFunctionFactoryHelper {
             }
 
             value.putLong(0, count);
-            value.putLong(1, (loIdx + 1) % bufferSize);
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);//not necessary because it doesn't change
             memory.putBool(startOffset + loIdx, isNotNull);
         }
@@ -1670,25 +1672,24 @@ public class CountFunctionFactoryHelper {
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             boolean isNotNull = isRecordNotNull.isNotNull(arg, record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
                 // find new bottom border of range frame and remove unneeded elements
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         // if rangeHi < 0, some elements from the window can be not in the frame
                         if (count > 0) {
                             count--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (isNotNull) {
                 if (size == capacity) { //buffer full
@@ -1712,37 +1713,37 @@ public class CountFunctionFactoryHelper {
                 }
 
                 // add element to buffer
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
+                memory.putLong(startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE, timestamp);
                 size++;
             }
 
             // find new top border of range frame and add new elements
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + count, capacity);
                 for (long i = count, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
                     if (diff <= maxDiff && diff >= minDiff) {
                         count++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         count++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
         }
 
@@ -1862,9 +1863,9 @@ public class CountFunctionFactoryHelper {
             boolean isNotNull = originIsNotNull;
 
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                isNotNull = buffer.getBool((loIdx + frameSize - 1) % bufferSize);
+                isNotNull = buffer.getBool(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize));
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                isNotNull = buffer.getBool(loIdx % bufferSize);
+                isNotNull = buffer.getBool(loIdx);
             }
             if (isNotNull) {
                 lastcount++;
@@ -1873,14 +1874,14 @@ public class CountFunctionFactoryHelper {
 
             if (frameLoBounded) {
                 //remove the oldest element with newest
-                if (buffer.getBool(loIdx % bufferSize)) {
+                if (buffer.getBool(loIdx)) {
                     lastcount--;
                 }
             }
 
             //overwrite oldest element
             buffer.putBool(loIdx, originIsNotNull);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

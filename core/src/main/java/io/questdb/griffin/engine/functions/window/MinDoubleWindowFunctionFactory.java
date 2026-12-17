@@ -79,6 +79,7 @@ public class MinDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     framingMode == WindowExpression.FRAMING_RANGE,
                     partitionByRecord);
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
