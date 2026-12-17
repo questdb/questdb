@@ -1591,6 +1591,14 @@ public class ExpressionParserTest extends AbstractCairoTest {
         assertFail("a in -all", 5, "unexpected operator");
         assertFail("a in (1 + all)", 8, "unexpected operator");
         assertFail("a between all and 1", 10, "missing operator");
+        // ALL after a complete right operand of IN is no list of that IN, whatever completes the operand
+        assertFail("a in f(b) all", 10, "missing operator");
+        assertFail("a not in f(b) all", 14, "missing operator");
+        assertFail("a in cast(b as int) all", 20, "missing operator");
+        assertFail("a in case when b then 1 end all", 28, "missing operator");
+        assertFail("a in b[1] all", 10, "missing operator");
+        assertFail("a in array[1] all", 14, "missing operator");
+        assertFail("f(a in g(b) all)", 12, "missing operator");
     }
 
     @Test

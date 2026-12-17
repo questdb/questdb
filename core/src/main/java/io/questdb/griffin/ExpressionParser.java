@@ -1623,6 +1623,10 @@ public class ExpressionParser {
                             }
                         } else if (SqlKeywords.isAllKeyword(tok)) {
                             ExpressionNode operator = opStack.peek();
+                            // ALL is the list of an IN only where the list starts: right after the IN, or alone
+                            // in its brackets. After a complete right operand, as in `x IN f(y) ALL`, the IN is on
+                            // top of the stack too, and ALL is a missing operator there, as after any operand.
+                            boolean isListPosition = prevBranch == BRANCH_OPERATOR;
                             if (operator != null && operator.type == ExpressionNode.CONTROL && Chars.equals(operator.token, '(')
                                     && opStack.size() > 1 && opStack.peek(1).type == ExpressionNode.SET_OPERATION
                                     && SqlKeywords.isInKeyword(opStack.peek(1).token)) {
@@ -1646,8 +1650,9 @@ public class ExpressionParser {
                                 argStackDepth = argStackDepthStack.pop();
                                 paramCount = paramCountStack.pop();
                                 operator = opStack.peek();
+                                isListPosition = true;
                             }
-                            if (operator != null && operator.type == ExpressionNode.SET_OPERATION && SqlKeywords.isInKeyword(operator.token)) {
+                            if (isListPosition && operator != null && operator.type == ExpressionNode.SET_OPERATION && SqlKeywords.isInKeyword(operator.token)) {
                                 // `x IN ALL` holds for every x. ALL is the whole right operand of
                                 // the IN on top of the stack, whose left operand is already out, so
                                 // the IN goes out now, as a function of that operand alone. Left on

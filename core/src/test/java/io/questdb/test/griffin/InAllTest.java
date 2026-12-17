@@ -87,6 +87,39 @@ public class InAllTest extends AbstractCairoTest {
             """;
 
     @Test
+    public void testAllAfterInOperandFails() throws Exception {
+        assertMemoryLeak(() -> {
+            createT();
+            // ALL after a complete right operand of IN is no list of that IN. Read as one, it would drop the left
+            // operand of the IN, and the filter with it, or, in a sub-query, hand that operand to the IN around it.
+            assertQuery("SELECT * FROM t WHERE s IN upper('a') ALL").noLeakCheck().fails(38, "missing operator");
+            assertQuery("SELECT * FROM t WHERE s NOT IN upper('a') ALL").noLeakCheck().fails(42, "missing operator");
+            assertQuery("SELECT * FROM t WHERE x > 1 AND s IN upper('a') ALL").noLeakCheck().fails(48, "missing operator");
+            assertQuery("SELECT s IN upper('a') ALL FROM t").noLeakCheck().fails(23, "missing operator");
+            assertQuery("SELECT * FROM t WHERE x IN (SELECT x FROM t WHERE s IN upper('a') ALL)")
+                    .noLeakCheck()
+                    .fails(66, "missing operator");
+            // and a statement that writes changes nothing
+            assertQuery("UPDATE t SET x = 0 WHERE s IN upper('a') ALL").noLeakCheck().fails(41, "missing operator");
+            assertQuery("ALTER TABLE t DROP PARTITION WHERE ts IN to_timestamp('2024-01-01', 'yyyy-MM-dd') ALL")
+                    .noLeakCheck()
+                    .fails(82, "missing operator");
+            drainWalQueue();
+            assertQuery("SELECT * FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            s\tx\tts
+                            a\t1\t2024-01-01T00:00:00.000000Z
+                            b\t2\t2024-01-02T00:00:00.000000Z
+                            a\t3\t2024-01-03T00:00:00.000000Z
+                            \tnull\t2024-01-04T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testDeclaredAll() throws Exception {
         assertMemoryLeak(() -> {
             createT();
