@@ -468,11 +468,12 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                             Assert.assertTrue(cursor.hasNext());
                             final String touchJson = cursor.getRecord().getStrA(0).toString();
                             Assert.assertFalse(cursor.hasNext());
-                            // target holds 5 daily partitions of 1,000 rows: id (4B), l (8B), str (4B len + 20 UTF-16 chars = 44B), sym (4B), ts (8B).
+                            // target holds 5 daily partitions of 1,000 rows: id (4B), l (8B), str (4B len + 20 UTF-16 chars = 44B data + 8B aux), sym (4B), ts (8B).
                             final long pageSize = Files.PAGE_SIZE;
                             final long expectedDataPagesPerPartition = (1_000L * Integer.BYTES + pageSize - 1) / pageSize
                                     + (1_000L * Long.BYTES + pageSize - 1) / pageSize
                                     + (1_000L * (Integer.BYTES + 20L * Character.BYTES) + pageSize - 1) / pageSize
+                                    + (1_000L * Long.BYTES + pageSize - 1) / pageSize
                                     + (1_000L * Integer.BYTES + pageSize - 1) / pageSize
                                     + (1_000L * Long.BYTES + pageSize - 1) / pageSize;
                             TestUtils.assertContains(touchJson, "\"data_pages\": " + (5L * expectedDataPagesPerPartition));
@@ -604,8 +605,8 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                         }
 
                         // Re-execution after inserting a new partition refreshes the touch summary.
-                        // One row in a new partition adds 1 data page per column (id, l, str, sym, ts)
-                        // and 1 index key + 1 index value page regardless of OS page size.
+                        // One row in a new partition adds 1 data page per column (id, l, str, sym, ts),
+                        // 1 auxiliary page for str, and 1 index key + 1 index value page regardless of OS page size.
                         eng.execute(
                                 "INSERT INTO target VALUES (9999, 9999L, 'bbbbbbbbbbbbbbbbbbbb', 'k1', '2024-01-09T00:00:00.000000Z')",
                                 ctx
@@ -614,7 +615,7 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                             Assert.assertTrue(c.hasNext());
                             final String updatedTouch = c.getRecord().getStrA(0).toString();
                             Assert.assertNotEquals(expectedTouch, updatedTouch);
-                            Assert.assertEquals(addTouchCounts(expectedTouch, 5, 1, 1), updatedTouch);
+                            Assert.assertEquals(addTouchCounts(expectedTouch, 6, 1, 1), updatedTouch);
                         }
                     }
                 },
