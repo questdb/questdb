@@ -23,7 +23,7 @@
  ******************************************************************************/
 
 /**
- * The query planner as it was at commit {@code 866ea5c8b363175f796ea55346924e65720dc496}, kept as a fallback
+ * The query planner as it was at commit {@code 926337872d8cfca0cdf13d0fa6562b8d2554a209}, kept as a fallback
  * for the logical-plan planner. The reloadable {@code cairo.sql.legacy.planner.enabled} property selects it.
  * <p>
  * The legacy planner takes no fixes, and goes once the new planner has run stably for several releases.

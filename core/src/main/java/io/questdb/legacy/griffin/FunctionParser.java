@@ -1205,7 +1205,9 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
 
         Function function;
         try {
-            LOG.debug().$("call ").$(node)
+            // Name only: the node prints its whole subtree, and every call in a nested
+            // expression logs, so the log would grow with the square of the expression.
+            LOG.debug().$("call ").$safe(node.token)
                     .$(" -> ").$safe(factory.getSignature())
                     .$("[factory=").$(factory)
                     .I$();
