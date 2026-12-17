@@ -42,6 +42,7 @@ import io.questdb.griffin.engine.table.AsyncHashJoinGroupByRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.jit.JitUtil;
+import io.questdb.std.Numbers;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
@@ -66,6 +67,8 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
  * number of rounds of tasks, however often its cursor goes back to the top or counts its rows, and
  * indexes the chain lengths of a stage that hands its chains on once, for its counts, whose breaker
  * checks then follow the frames and the MiB of the indexed rows rather than the chains' links. A
+ * probe row whose LEFT join residual reads the row alone and fails reads NULLs without a walk of its
+ * key's chain, so the breaker checks of a read of such rows follow the frames too. A
  * small build whose filter runs interpreted over more than one frame builds in the two rounds of a
  * large one, and copies its payload and presizes its key table as builds in rounds do.
  */
@@ -213,6 +216,54 @@ public class AsyncHashJoinPerformancePropertiesTest extends AbstractCairoTest {
                     Assert.assertTrue(checks, breaker.throttledChecks.get() <= frameCount + passCheckCount + 16);
                     Assert.assertEquals(checks, passCheckCount, breaker.passChecks.get());
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testFailingLeftOnlyResidualWalksNoChain() throws Exception {
+        // Each of f's 1_000 rows meets the 1_000_000 rows of key 1 in d, and the LEFT join's ON
+        // residual, which reads f alone, fails for each of them. The workers run such a residual once
+        // per probe row whose key has a match, before they would walk the key's chain, and a row that
+        // fails it reads NULLs without the walk, so the breaker checks of the read follow the frames,
+        // not the links: one per frame, at most a few more. A walk of the 10^9 links would check the
+        // breaker every 1_000 pairs, the frames' rows, about 10^6 times, pass the cap, and the breaker
+        // then cancels the read.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE f AS (SELECT 1 k, x v FROM long_sequence(1_000))");
+            execute("CREATE TABLE d AS (SELECT 1 k, x w FROM long_sequence(1_000_000))");
+            sqlExecutionContext.changePageFrameSizes(1_000, 1_000);
+            final String sql = "SELECT f.v, d.w FROM f LEFT JOIN d ON f.k = d.k AND f.v < 0";
+            final int frameCount = 1;
+            try (RecordCursorFactory factory = select(sql)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                TestUtils.assertContains(plan(factory, sqlExecutionContext), "onFilter: ");
+                final CountCheckBreaker breaker = new CountCheckBreaker(frameCount + 16, frameCount + 16);
+                final SqlExecutionCircuitBreaker previous = sqlExecutionContext.getCircuitBreaker();
+                ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    breaker.isArmed = true;
+                    final Record record = cursor.getRecord();
+                    try {
+                        for (long v = 1; v <= 1_000; v++) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(v, record.getLong(0));
+                            Assert.assertEquals(Numbers.LONG_NULL, record.getLong(1));
+                        }
+                        Assert.assertFalse(cursor.hasNext());
+                    } catch (CairoException e) {
+                        throw new AssertionError("the read failed with " + breaker.stateChecks + " state checks and "
+                                + breaker.throttledChecks + " time-throttled checks: " + e.getFlyweightMessage(), e);
+                    }
+                    breaker.isArmed = false;
+                    Assert.assertEquals(frameCount, join.getProbeFrameCount());
+                } finally {
+                    ((SqlExecutionContextImpl) sqlExecutionContext).with(previous);
+                }
+                final String checks = breaker.stateChecks + " state checks, " + breaker.throttledChecks + " time-throttled checks";
+                Assert.assertTrue(checks, breaker.stateChecks.get() <= frameCount + 16);
+                Assert.assertTrue(checks, breaker.throttledChecks.get() <= frameCount + 16);
             }
         });
     }
@@ -832,12 +883,13 @@ public class AsyncHashJoinPerformancePropertiesTest extends AbstractCairoTest {
     }
 
     /**
-     * Counts, once armed, the breaker checks of a count of a parallel hash join's rows outside its
-     * build: the state checks, which the frames' tasks make before each frame and the steppers every so
-     * many walked pairs, and the time-throttled checks, which the consumer makes, those of the pass
-     * that indexes the chain lengths among them. Cancels the count once either passes its cap, so
-     * that a count that checks the breaker per walked link, or per chain, fails fast. A breaker of a
-     * class of its own is thread safe, so the tasks consult it directly rather than through a copy.
+     * Counts, once armed, the breaker checks of a count or a read of a parallel hash join's rows
+     * outside its build: the state checks, which the frames' tasks make before each frame and the
+     * steppers every so many walked pairs, and the time-throttled checks, which the consumer makes,
+     * those of the pass that indexes the chain lengths among them. Cancels the execution once either
+     * passes its cap, so that one that checks the breaker per walked link, or per chain, fails fast.
+     * A breaker of a class of its own is thread safe, so the tasks consult it directly rather than
+     * through a copy.
      */
     private static class CountCheckBreaker extends AtomicBooleanCircuitBreaker {
         private static final String CURSOR = "io.questdb.griffin.engine.table.AsyncHashJoinRecordCursor";

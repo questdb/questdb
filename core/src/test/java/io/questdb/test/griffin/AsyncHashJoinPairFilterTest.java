@@ -486,6 +486,64 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLeftOnlyResidualOfFirstStageOfStack() throws Exception {
+        assertMemoryLeak(() -> {
+            createLeftOnlyResidualTables();
+            // The first stage's residual reads pa alone, and its counter runs for id 5 alone: ids 1 to 3
+            // meet rows of pb but fail pa.id > 3 first, and id 4 meets none. The stage hands the later
+            // stage ids 1 to 4 with NULLs for pb, and id 5 with its two rows of pb, newest first; the later
+            // stage joins each of them with pc's rows of its key, newest first: two for ids 1, 2 and 4,
+            // none for id 3 and one for id 5.
+            final String join = "pa LEFT JOIN pb ON pa.y = pb.k AND pa.id > 3 AND test_latched_counter() LEFT JOIN pc ON pc.k = pa.y";
+            final String select = "SELECT pa.id, pb.v, pc.w FROM " + join;
+            assertLaterStageCalls(select, 2, 9, 1);
+            assertQuery(select)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tv\tw
+                            1\tnull\t101
+                            1\tnull\t100
+                            2\tnull\t101
+                            2\tnull\t100
+                            3\tnull\tnull
+                            4\tnull\t301
+                            4\tnull\t300
+                            5\t21\t200
+                            5\t20\t200
+                            """);
+            // A count, whose tasks count the later stage's chains rather than walk them.
+            final String count = "SELECT count(*) FROM " + join;
+            assertQuery(count)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            count
+                            9
+                            """);
+            assertCalls(count, 1);
+            // A residual of the later stage over pb's column alone runs once per row of the first stage
+            // that meets pc: it fails over the NULLs of ids 1, 2 and 4 before it calls the counter, and
+            // holds for id 5's two rows, which add two calls to the first stage's one.
+            final String both = select + " AND pb.v > 0 AND test_latched_counter()";
+            assertLaterStageCalls(both, 2, 6, 3);
+            assertQuery(both)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            id\tv\tw
+                            1\tnull\tnull
+                            2\tnull\tnull
+                            3\tnull\tnull
+                            4\tnull\tnull
+                            5\t21\t200
+                            5\t20\t200
+                            """);
+        });
+    }
+
+    @Test
     public void testLeftOnlyResidualOfLaterStage() throws Exception {
         assertMemoryLeak(() -> {
             createLeftOnlyResidualTables();
