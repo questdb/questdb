@@ -119,9 +119,17 @@ public final class OrderProof implements Mutable {
      * decided yet, a light INNER hash join among them, which a fact that passes through the join relies on.
      */
     public void addSteps(JoinPlan join, int inputCount) {
+        addSteps(join, 1, inputCount);
+    }
+
+    /**
+     * As {@link #addSteps(JoinPlan, int)}, from the step at {@code firstStep} of the ordered inputs, at least 1.
+     */
+    public void addSteps(JoinPlan join, int firstStep, int inputCount) {
+        assert firstStep > 0 : "the first ordered input is no step";
         if (isRecording) {
             final ObjList<JoinInput> ordered = join.getOrderedInputs();
-            for (int i = 1; i < inputCount; i++) {
+            for (int i = firstStep; i < inputCount; i++) {
                 final JoinInput step = ordered.getQuick(i);
                 if (step.getAlgorithm() != null && !step.isAlgorithmDecided()) {
                     steps.add(step);

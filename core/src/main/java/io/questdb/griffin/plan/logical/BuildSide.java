@@ -49,8 +49,10 @@ public enum BuildSide {
      * of a filter, the join hashes that input until it holds more rows than the other cursor reported, and then hashes
      * the other input instead and probes it with the rows it read, by their row ids, before it reads on. A consumer
      * that may stop early reads less of the master when the join streams it, so under such a consumer the join hashes
-     * the slave when the master cannot tell. Where neither can tell, the slave. Operator planning records it only over
-     * a master that supports random access.
+     * the slave when the master cannot tell. A LIMIT whose bounds only execution knows may keep the first rows at one
+     * execution and the last ones at the next, so operator planning fixes the master of the steps it reads instead, and
+     * every bound slices the rows of one order. Where neither can tell, the slave. Operator planning records it only
+     * over a master that supports random access.
      */
     SMALLER;
 

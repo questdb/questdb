@@ -445,6 +445,30 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLimitWithRuntimeBoundFixesStreamedJoinSteps() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            try {
+                bindVariableService.setLong(0, 2);
+                // the master cannot tell its size and may hold more rows than t, so execution picks the input to hash
+                final String join = "SELECT u.y, t.x FROM (SELECT * FROM u WHERE y > 10 LIMIT 100) u JOIN t ON u.x = t.x";
+                assertStepBuildSide(join + " LIMIT -2", false, BuildSide.SMALLER);
+                assertStepBuildSide(join + " LIMIT 1, 3", false, BuildSide.SMALLER);
+                assertStepBuildSide(join + " LIMIT $1", false, BuildSide.FIXED_MASTER);
+                assertStepBuildSide(join + " LIMIT 1, $1", false, BuildSide.FIXED_MASTER);
+                assertStepBuildSide("SELECT * FROM (" + join + ") WHERE y > 11 LIMIT $1", false, BuildSide.FIXED_MASTER);
+                // the outer join hashes its master and streams the slave, whose join the hint reaches
+                final String outer = "SELECT a.x, s.y, s.r FROM t a JOIN (SELECT x, y, pg_catalog.pg_class() r FROM (" + join + ")) s ON a.x = s.x";
+                assertStepBuildSide(outer + " LIMIT -2", true, BuildSide.SMALLER);
+                assertStepBuildSide(outer + " LIMIT $1", true, BuildSide.FIXED_MASTER);
+            } finally {
+                sqlExecutionContext.setParallelFilterEnabled(true);
+            }
+        });
+    }
+
+    @Test
     public void testHashJoinOfCursorColumnSlave() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -3231,6 +3255,20 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
         execute("CREATE TABLE b (k INT, v INT)");
         execute("INSERT INTO b SELECT CASE WHEN x <= 5 THEN 2 ELSE 1 END, x::INT FROM long_sequence(10)");
         drainWalQueue();
+    }
+
+    private static void assertStepBuildSide(String sql, boolean isUnderMasterHash, BuildSide expected) throws Exception {
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+             RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+            JoinPlan join = PlanShape.find(compiler.getPlanForTesting(), JoinPlan.class);
+            if (isUnderMasterHash) {
+                final JoinInput outer = join.getOrderedInputs().getQuick(1);
+                Assert.assertEquals(sql, BuildSide.MASTER, outer.getBuildSide());
+                join = PlanShape.find(outer.getInput(), JoinPlan.class,
+                        inner -> inner.getOrderedInputs().getQuick(1).getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH);
+            }
+            Assert.assertEquals(sql, expected, join.getOrderedInputs().getQuick(1).getBuildSide());
+        }
     }
 
     private static void createTables() throws Exception {

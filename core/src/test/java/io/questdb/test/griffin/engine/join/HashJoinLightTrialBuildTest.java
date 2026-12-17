@@ -352,11 +352,19 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
                     3\t2
                     """, true, 4);
             assertJoin(FILTERED_SLAVE + "0", S_ORDER, true, 9);
-            // the join picks the input to hash at each execution: a LIMIT that keeps the first rows hashes m, while
-            // one that keeps the last rows reads the join in full, and the join hashes the rows of s it counts
-            final String sql = "SELECT s.id, m.id FROM (SELECT id, k FROM s WHERE counted(v) > 6 LIMIT 100) s JOIN m ON s.k = m.k LIMIT :n";
+            // a constant LIMIT that keeps the last rows reads the join in full, and the join hashes the rows of s it
+            // counts, which emits them in m order
+            final String sql = "SELECT s.id, m.id FROM (SELECT id, k FROM s WHERE counted(v) > 6 LIMIT 100) s JOIN m ON s.k = m.k LIMIT ";
+            assertJoin(sql + "-2", """
+                    id\tid1
+                    7\t2
+                    8\t3
+                    """, true, 9);
+            // a LIMIT whose bounds only execution knows streams s at every execution, so each bound slices the rows
+            // of s order: the last 2 rows are the last 2 of the rows LIMIT 100 returns, which the LIMIT reads after
+            // it counted the rows of the join, so it reads s twice
             bindVariableService.setLong("n", 2);
-            try (RecordCursorFactory factory = select(sql)) {
+            try (RecordCursorFactory factory = select(sql + ":n")) {
                 assertJoin(factory, """
                         id\tid1
                         7\t2
@@ -365,9 +373,9 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
                 bindVariableService.setLong("n", -2);
                 assertJoin(factory, """
                         id\tid1
-                        7\t2
                         8\t3
-                        """, true, 9);
+                        9\t1
+                        """, false, 18);
                 bindVariableService.setLong("n", 100);
                 assertJoin(factory, """
                         id\tid1

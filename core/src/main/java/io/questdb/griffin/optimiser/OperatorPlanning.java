@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.BuildSide;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
@@ -218,6 +219,13 @@ final class OperatorPlanning implements Mutable {
         };
     }
 
+    /**
+     * True when the LIMIT bound is absent or a constant, which execution resolves to the same value every time.
+     */
+    private static boolean isConstantBound(@Nullable BoundExpression bound) {
+        return bound == null || bound instanceof ConstantExpression;
+    }
+
     private static boolean isEncodedKey(WindowSpec spec, OutputSchema input) {
         final IntList keys = spec.getOrderByColumnIds();
         for (int i = 0, n = keys.size(); i < n; i++) {
@@ -256,6 +264,13 @@ final class OperatorPlanning implements Mutable {
             }
         }
         return true;
+    }
+
+    /**
+     * True when operator planning decided that the light INNER hash join step hashes its master and streams its slave.
+     */
+    private static boolean isMasterHashed(JoinInput step) {
+        return step.isAlgorithmDecided() && step.getBuildSide() == BuildSide.MASTER;
     }
 
     /**
@@ -927,6 +942,40 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * Fixes the master side of every light INNER hash join step whose rows a LIMIT with a bound only execution knows
+     * reads as they stream, see {@link OrderProof#pin}, so that every bound of the factory slices the rows of one order.
+     * A LIMIT that keeps the first rows tells the operators under it that it may stop early, and a step that leaves the
+     * input to hash to execution then streams a master that cannot tell its size, which it hashes under any other
+     * bound, see {@link BuildSide#SMALLER}: a constant LIMIT sends the same hint at every execution. The hint passes
+     * projections and filters, and reaches the input each join streams: its master, unless a step hashes its master,
+     * see {@link BuildSide#MASTER}, and streams its slave. A sort that keeps the order its input delivers pinned the
+     * steps that order relies on already.
+     */
+    private void pinBoundIndependentOrder(LimitPlan limit) {
+        if (isConstantBound(limit.getLo()) && isConstantBound(limit.getHi())) {
+            return;
+        }
+        final OrderProof proof = this.proof.open();
+        LogicalPlan plan = limit.getChild();
+        while (true) {
+            if (plan instanceof ProjectPlan || plan instanceof FilterPlan) {
+                plan = plan.inputAt(0);
+            } else if (plan instanceof JoinPlan join) {
+                final ObjList<JoinInput> ordered = join.getOrderedInputs();
+                int streamed = ordered.size() - 1;
+                while (streamed > 0 && !isMasterHashed(ordered.getQuick(streamed))) {
+                    streamed--;
+                }
+                proof.addSteps(join, streamed + 1, ordered.size());
+                plan = ordered.getQuick(streamed).getInput();
+            } else {
+                break;
+            }
+        }
+        proof.pin();
+    }
+
+    /**
      * Decides how the generator builds the aggregate: the factory, see {@link AggregatePlan#getFactory}, and, for a GROUP
      * BY or the aggregate over a horizon join, its algorithm. A GROUP BY whose functions read the designated timestamp
      * of its base or depend on the order of its rows, see {@link LogicalPlans#hasTimestampAggregate} and
@@ -1045,6 +1094,19 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
+     * Decides how the LIMIT applies over its input when no sort under it applies it: from a growing suffix of the
+     * master rows of the join under it, see {@link #planMasterSuffix}, or as an operator over every row, see
+     * {@link #pinBoundIndependentOrder}.
+     */
+    private LimitPlan.Application planJoinLimit(LimitPlan limit) {
+        if (planMasterSuffix(limit)) {
+            return LimitPlan.Application.MASTER_SUFFIX;
+        }
+        pinBoundIndependentOrder(limit);
+        return LimitPlan.Application.OPERATOR;
+    }
+
+    /**
      * Decides how a LATEST BY that does not scan a table reads its base: by row id when the base offers it, else twice,
      * the latest row of each key and then the rows at their positions, from a copy of rows a stream GROUP BY would
      * compute again, see {@link RowCopyPlanning#copyInput}. The light one that takes the last row of a key as its
@@ -1086,11 +1148,7 @@ final class OperatorPlanning implements Mutable {
     private void planLimitApplication(LimitPlan limit, boolean isTimestampRequired) throws SqlException {
         final LogicalPlan limited = limit.getChild();
         if (!LogicalPlans.hasSortUnderStableProjects(limited)) {
-            if (isInputLimit(limited)) {
-                limit.setApplication(LimitPlan.Application.INPUT);
-            } else {
-                limit.setApplication(planMasterSuffix(limit) ? LimitPlan.Application.MASTER_SUFFIX : LimitPlan.Application.OPERATOR);
-            }
+            limit.setApplication(isInputLimit(limited) ? LimitPlan.Application.INPUT : planJoinLimit(limit));
             return;
         }
         final SortPlan sort = (SortPlan) LogicalPlans.skipProjects(limited);
@@ -1103,8 +1161,7 @@ final class OperatorPlanning implements Mutable {
         if (isInputLimit || deliveredAlgorithm != null) {
             proof.pinIf(deliveredAlgorithm != null);
             sort.setAlgorithm(deliveredAlgorithm != null ? deliveredAlgorithm : sortAlgorithm(input));
-            limit.setApplication(isInputLimit ? LimitPlan.Application.INPUT
-                    : planMasterSuffix(limit) ? LimitPlan.Application.MASTER_SUFFIX : LimitPlan.Application.OPERATOR);
+            limit.setApplication(isInputLimit ? LimitPlan.Application.INPUT : planJoinLimit(limit));
             return;
         }
         final BoundExpression lo = limit.getLo();
