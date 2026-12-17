@@ -68,8 +68,10 @@ public class PGResultFormatCodesTest extends BasePGTest {
     private static final int DATA_ROW_HEADER_SIZE = Byte.BYTES + Integer.BYTES + Short.BYTES;
     private static final short FORMAT_BINARY = RawPGClient.FORMAT_BINARY;
     private static final short FORMAT_TEXT = RawPGClient.FORMAT_TEXT;
+    private static final int MAX_MESSAGE_LEN = 1 << 20;
     private static final int PG_OID_INT8_ARRAY = RawPGClient.PG_OID_INT8_ARRAY;
     private static final int PG_OID_VARCHAR_ARRAY = RawPGClient.PG_OID_VARCHAR_ARRAY;
+    private static final int SOCKET_TIMEOUT_MS = 10_000;
 
     @BeforeClass
     public static void setUpStatic() throws Exception {
@@ -121,7 +123,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                       FROM long_sequence(20))""");
 
             final String sql = "SELECT pad, a1 FROM nulls";
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 ObjList<ObjList<String>> reference = client.query(sql, formats(1, FORMAT_TEXT));
                 ObjList<ObjList<String>> perColumn = client.query(sql, formats(2, FORMAT_TEXT));
                 Assert.assertEquals(20, reference.size());
@@ -150,7 +152,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                       SELECT rnd_str(4000, 4000, 0)::varchar AS v
                       FROM long_sequence(1))""");
 
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 final short[] mixedFormats = {FORMAT_TEXT, FORMAT_BINARY};
                 ObjList<ObjList<String>> rows = client.query(
                         "SELECT v, 1.5::decimal(10, 2) AS d FROM resumable",
@@ -209,7 +211,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                 Assert.assertFalse(rs.next());
             }
 
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 ObjList<ObjList<String>> rows = client.query(
                         "SELECT a[3:,3:] FROM strided",
                         formats(1, FORMAT_BINARY)
@@ -245,7 +247,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                 Assert.assertEquals(0, rs.getInt(3));
             }
 
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 ObjList<ObjList<String>> rows = client.query(
                         "SELECT " + empty + " FROM empty3d",
                         formats(1, FORMAT_BINARY)
@@ -308,7 +310,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                 Assert.assertFalse(rs.next());
             }
 
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 ObjList<ObjList<String>> rows = client.query(
                         "SELECT " + slice + " FROM strided3d",
                         formats(1, FORMAT_BINARY)
@@ -369,7 +371,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
     @Test
     public void testLongArrayParametersAreRejectedWithActionableError() throws Exception {
         assertWithPgServerExtendedBinaryOnly((connection, binary, mode, port) -> {
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 try {
                     client.queryParam("SELECT $1 AS arr", PG_OID_INT8_ARRAY, "{1,2}", FORMAT_TEXT);
                     Assert.fail("expected a rejection");
@@ -379,7 +381,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                 }
             }
 
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 try {
                     client.queryBinaryLongArrayParam("SELECT $1 AS arr", new long[]{1, 2}, FORMAT_TEXT);
                     Assert.fail("expected a rejection");
@@ -400,11 +402,11 @@ public class PGResultFormatCodesTest extends BasePGTest {
                         factory.getMetadata().getColumnType(0)
                 );
             }
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 assertLongArrayResultRejected(client, FORMAT_TEXT);
-                assertClientCanQueryAfterError(client);
+                client.assertHealthy();
                 assertLongArrayResultRejected(client, FORMAT_BINARY);
-                assertClientCanQueryAfterError(client);
+                client.assertHealthy();
             }
         });
 
@@ -439,7 +441,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
         // unconditional AssertionError inside countNotNull() - a critical log line and an opaque
         // "Unsupported array element type: 26" for what is a plain limitation.
         assertWithPgServerExtendedBinaryOnly((connection, binary, mode, port) -> {
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 try {
                     client.queryParam("SELECT $1 AS arr", PG_OID_VARCHAR_ARRAY, "{hello,world}", FORMAT_BINARY);
                     Assert.fail("expected a rejection");
@@ -468,7 +470,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                       FROM long_sequence(20))""");
 
             final String sql = "SELECT pad, a1 FROM emptyarr";
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 ObjList<ObjList<String>> perColumn = client.query(sql, formats(2, FORMAT_TEXT));
                 Assert.assertEquals(20, perColumn.size());
                 for (int i = 0; i < 20; i++) {
@@ -500,7 +502,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
             // "null AS n" has to sit in the projection, not in the table: only there does the
             // column keep ColumnType.NULL, which is the tag that had no binary label
             final String sql = "SELECT ip, g1, g3, g6, g12, gbits, null AS n FROM geo";
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 ObjList<ObjList<String>> asText = client.query(sql, formats(7, FORMAT_TEXT));
                 ObjList<ObjList<String>> asBinary = client.query(sql, formats(7, FORMAT_BINARY));
 
@@ -544,7 +546,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
         // the query must fail cleanly instead.
         assertWithPgServerExtendedBinaryOnly((connection, binary, mode, port) -> {
             final String sql = "SELECT to_long128(1L, 2L) AS v, x FROM long_sequence(3)";
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 for (short code : new short[]{FORMAT_TEXT, FORMAT_BINARY}) {
                     try {
                         client.query(sql, formats(2, code));
@@ -577,7 +579,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                              null::double[] AS a
                       FROM long_sequence(1))""");
 
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 ObjList<ObjList<String>> rows = client.query("SELECT v, a FROM nullarr", formats(2, FORMAT_TEXT));
                 Assert.assertEquals(1, rows.size());
                 Assert.assertEquals(4000, rows.getQuick(0).getQuick(0).length());
@@ -619,7 +621,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                     + (Integer.BYTES + padLen)
                     + (Integer.BYTES + arrLen);
 
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 try {
                     client.query("SELECT pad, a1 FROM big", formats(2, FORMAT_TEXT));
                     Assert.fail("expected a send-buffer error");
@@ -655,7 +657,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
             final int emptyLen = renderedByteLength(connection, "SELECT empty FROM oversized");
             Assert.assertEquals("an empty array renders as {}", 2, emptyLen);
 
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 assertRequiredSizeCoversRow(client, "SELECT pad, empty FROM oversized", 4000, emptyLen);
             }
         });
@@ -674,7 +676,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
             big.append('}');
             final String literal = big.toString();
 
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 try {
                     client.queryParam("SELECT $1 AS arr", PG_OID_VARCHAR_ARRAY, literal, FORMAT_TEXT);
                     Assert.fail("expected a send-buffer error");
@@ -704,7 +706,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
             final int renderedArrayLength = value.length() + 2; // {value}
             final long trueRowSize = DATA_ROW_HEADER_SIZE + Integer.BYTES + renderedArrayLength;
 
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 try {
                     client.queryBinaryVarcharArrayParam(
                             "SELECT $1 AS arr", new String[]{value}, FORMAT_TEXT
@@ -738,7 +740,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                       FROM long_sequence(5))""");
 
             final String sql = "SELECT ip, g6, null AS n FROM geo1";
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 ObjList<ObjList<String>> allBinary = client.query(sql, formats(1, FORMAT_BINARY));
                 ObjList<ObjList<String>> allText = client.query(sql, formats(1, FORMAT_TEXT));
                 Assert.assertEquals(5, allBinary.size());
@@ -766,7 +768,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                       FROM long_sequence(20))""");
 
             final String sql = "SELECT pad, a1 FROM arr1";
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 ObjList<ObjList<String>> perColumn = client.query(sql, formats(2, FORMAT_TEXT));
                 Assert.assertEquals(20, perColumn.size());
                 for (int i = 0; i < 20; i++) {
@@ -794,7 +796,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
                       FROM long_sequence(20))""");
 
             final String sql = "SELECT pad, a1 FROM arr";
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 // one format code takes the known good atomic-rewind path, and is the reference
                 ObjList<ObjList<String>> reference = client.query(sql, formats(1, FORMAT_TEXT));
                 ObjList<ObjList<String>> perColumn = client.query(sql, formats(2, FORMAT_TEXT));
@@ -832,7 +834,7 @@ public class PGResultFormatCodesTest extends BasePGTest {
             final int schemasLen = renderedByteLength(connection,
                     "SELECT current_schemas(true) FROM long_sequence(1)");
 
-            try (RawPGClient client = new RawPGClient(port)) {
+            try (RawPGClient client = newRawClient(port)) {
                 assertRequiredSizeCoversRow(client,
                         "SELECT pad, interval('2020-01-01', '2021-01-01') AS i FROM wide", 4000, intervalLen);
                 assertRequiredSizeCoversRow(client,
@@ -905,13 +907,6 @@ public class PGResultFormatCodesTest extends BasePGTest {
         }
     }
 
-    private static void assertClientCanQueryAfterError(RawPGClient client) throws IOException {
-        final ObjList<ObjList<String>> rows = client.query("SELECT 1", formats(1, FORMAT_TEXT));
-        Assert.assertEquals(1, rows.size());
-        Assert.assertEquals(1, rows.getQuick(0).size());
-        Assert.assertEquals("1", rows.getQuick(0).getQuick(0));
-    }
-
     private static void assertLongArrayResultRejected(RawPGClient client, short resultFormat) throws IOException {
         try {
             client.query("SELECT * FROM test_long_array_result()", formats(1, resultFormat));
@@ -937,5 +932,9 @@ public class PGResultFormatCodesTest extends BasePGTest {
                 ColumnType.encodeArrayType(ColumnType.LONG, 1, false)
         ));
         return metadata;
+    }
+
+    private static RawPGClient newRawClient(int port) throws IOException {
+        return new RawPGClient(port, MAX_MESSAGE_LEN, SOCKET_TIMEOUT_MS);
     }
 }
