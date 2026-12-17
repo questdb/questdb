@@ -90,15 +90,28 @@ stages:
           libName: libquestdbr.so
           expectedArch: aarch64
 
-  - stage: SelfHostedRunGriffin
-    displayName: "SelfHosted Griffin tests"
+  # Griffin runs in two stages, split as the PR build's coverage legs split it: in one
+  # stage its tests passed the 55-minute limit of the test step on linux-arm64.
+  - stage: SelfHostedRunGriffinRoot
+    displayName: "SelfHosted Griffin tests (root)"
     dependsOn:
       - CheckChanges
       - BuildRustLibrary
     jobs:
       - template: templates/self-hosted-jobs.yml
     variables:
-      includeTests: "**/griffin/**"
+      includeTests: "**/griffin/*"
+
+  - stage: SelfHostedRunGriffinSub
+    displayName: "SelfHosted Griffin tests (sub)"
+    dependsOn:
+      - CheckChanges
+      - BuildRustLibrary
+    jobs:
+      - template: templates/self-hosted-jobs.yml
+    variables:
+      includeTests: "**/griffin/**/*"
+      excludeTests: "**/griffin/*"
 
   - stage: SelfHostedRunCairoA
     displayName: "SelfHosted Cairo tests (A)"
@@ -172,7 +185,8 @@ stages:
     dependsOn:
       - CheckChanges
       - BuildRustLibrary
-      - SelfHostedRunGriffin
+      - SelfHostedRunGriffinRoot
+      - SelfHostedRunGriffinSub
       - SelfHostedRunCairoA
       - SelfHostedRunCairoB
       - SelfHostedRunOtherA

@@ -51,8 +51,10 @@ public class WindowContextImpl implements WindowContext, Mutable {
     private VirtualRecord partitionByRecord;
     private RecordSink partitionBySink;
     private long rowsHi;
+    private int rowsHiExprPos;
     private int rowsHiKindPos;
     private long rowsLo;
+    private int rowsLoExprPos;
     private int rowsLoKindPos;
     private int timestampIndex;
     private int timestampType;
@@ -125,7 +127,9 @@ public class WindowContextImpl implements WindowContext, Mutable {
         this.rowsLo = Long.MIN_VALUE;
         this.rowsHi = Long.MAX_VALUE;
         this.exclusionKind = WindowExpression.EXCLUDE_NO_OTHERS;
+        this.rowsLoExprPos = 0;
         this.rowsLoKindPos = 0;
+        this.rowsHiExprPos = 0;
         this.rowsHiKindPos = 0;
         this.exclusionKindPos = 0;
         this.timestampIndex = -1;
@@ -197,12 +201,22 @@ public class WindowContextImpl implements WindowContext, Mutable {
     }
 
     @Override
+    public int getRowsHiExprPos() {
+        return rowsHiExprPos;
+    }
+
+    @Override
     public int getRowsHiKindPos() {
         return rowsHiKindPos;
     }
 
     public long getRowsLo() {
         return rowsLo;
+    }
+
+    @Override
+    public int getRowsLoExprPos() {
+        return rowsLoExprPos;
     }
 
     @Override
@@ -299,8 +313,10 @@ public class WindowContextImpl implements WindowContext, Mutable {
         this.orderByPos = orderByPos;
         this.framingMode = framingMode;
         this.rowsLo = convertedRowsLo;
+        this.rowsLoExprPos = rowsLoExprPos;
         this.rowsLoKindPos = rowsLoKindPos;
         this.rowsHi = convertedRowsHi;
+        this.rowsHiExprPos = rowsHiExprPos;
         this.rowsHiKindPos = rowsHiKindPos;
         this.exclusionKind = exclusionKind;
         this.exclusionKindPos = exclusionKindPos;
