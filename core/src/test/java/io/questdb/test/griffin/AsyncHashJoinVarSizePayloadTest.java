@@ -124,9 +124,7 @@ public class AsyncHashJoinVarSizePayloadTest extends AbstractCairoTest {
                     // A GROUP BY over the joined rows' flags runs over the operator, whose consumer reads
                     // s and vc.
                     final String groupBy = "SELECT d.vc IS NULL vn, d.s = '' se, count() c FROM " + t + " t JOIN " + d + " d ON t.k = d.k";
-                    try (RecordCursorFactory factory = select(groupBy)) {
-                        TestUtils.assertContains(ParallelHashJoinTestUtils.plan(factory, sqlExecutionContext), "Hash Join workers:");
-                    }
+                    assertQuery(groupBy).noLeakCheck().assertsPlanContaining("Hash Join workers:");
                     assertQuery(groupBy + " ORDER BY vn, se")
                             .noLeakCheck()
                             .expectSize()
@@ -237,17 +235,11 @@ public class AsyncHashJoinVarSizePayloadTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertCount(String sql, long expected) throws SqlException {
-        try (
-                RecordCursorFactory factory = select(sql);
-                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-        ) {
-            Assert.assertTrue(sql, cursor.hasNext());
-            Assert.assertEquals(sql, expected, cursor.getRecord().getLong(0));
-        }
+    private void assertCount(String sql, long expected) throws Exception {
+        assertQuery(sql).noLeakCheck().noRandomAccess().expectSize().returns("count\n" + expected + "\n");
     }
 
-    private static void createTables(String storage) throws Exception {
+    private void createTables(String storage) throws Exception {
         execute("CREATE TABLE t_" + storage + " AS (" +
                 "SELECT CASE WHEN x % 13 = 0 THEN NULL ELSE (x % 9)::INT END k, x v, " +
                 "CASE WHEN x % 4 = 0 THEN NULL ELSE ('n' || (x % 7))::VARCHAR END note, " +

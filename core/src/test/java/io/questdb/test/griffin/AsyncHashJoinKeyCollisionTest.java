@@ -27,11 +27,8 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableWriter;
-import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.WorkerPoolMode;
-import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -125,19 +122,19 @@ public class AsyncHashJoinKeyCollisionTest extends AbstractCairoTest {
     // Runs each query on the parallel hash join and asserts the rows that HashJoinTest expects of
     // the serial plan, null where it states none, and the ordinary plan's rows; then drops the
     // tables.
-    private static void assertCase(CairoEngine db, SqlExecutionContext context, String... queriesAndRows) throws Exception {
+    private void assertCase(CairoEngine db, SqlExecutionContext context, String... queriesAndRows) throws Exception {
         for (int i = 0; i < queriesAndRows.length; i += 2) {
             final String sql = queriesAndRows[i];
             final String expected = queriesAndRows[i + 1];
             assertParallelHashJoin(sql, context);
             if (expected != null) {
-                Assert.assertEquals(sql, expected, rows(db, context, sql));
+                assertQuery(sql).withEngine(db).withContext(context).noLeakCheck().inferTimestamp().inferRandomAccess().returns(expected);
             }
         }
         db.execute("DROP ALL TABLES", context);
     }
 
-    private static void assertCases(CairoEngine db, SqlExecutionContext context) throws Exception {
+    private void assertCases(CairoEngine db, SqlExecutionContext context) throws Exception {
         final String inner = "SELECT o.ts, o.sym, f.qty FROM orders o JOIN fills f ON o.sym = f.sym AND o.venue = f.venue";
         final String left = "SELECT o.ts, o.sym, f.qty FROM orders o LEFT JOIN fills f ON o.sym = f.sym AND o.venue = f.venue";
         for (String venueType : new String[]{"STRING", "VARCHAR"}) {
@@ -370,17 +367,5 @@ public class AsyncHashJoinKeyCollisionTest extends AbstractCairoTest {
                     ('2024-01-01T00:00:00.000000Z', 'AAPL', 'NYSE', 10),
                     ('2024-01-01T00:00:00.000000Z', 'MSFT', 'NASDAQ', 20),
                     ('2024-01-01T00:00:00.000000Z', 'IBM', 'ARCA', 30)""", context);
-    }
-
-    // The rows of the query, which runs the parallel hash join, as printSql() prints them.
-    private static String rows(CairoEngine db, SqlExecutionContext context, String sql) throws Exception {
-        final StringSink sink = new StringSink();
-        try (SqlCompiler compiler = db.getSqlCompiler()) {
-            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
-                Assert.assertNotNull(sql, find(factory));
-            }
-            TestUtils.printSql(compiler, context, sql, sink);
-        }
-        return sink.toString();
     }
 }

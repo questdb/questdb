@@ -25,9 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
-import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.test.AbstractCairoTest;
-import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -93,11 +91,8 @@ public class AsyncHashJoinContextTest extends AbstractCairoTest {
             sqlExecutionContext.changePageFrameSizes(3, 3);
             // A single join under a GROUP BY that the fused hash join GROUP BY takes stays fused.
             final String fused = "SELECT t.sym, sum(d.w) w, count() n FROM t JOIN d ON t.k = d.k ORDER BY t.sym";
-            try (RecordCursorFactory factory = select(fused)) {
-                final String plan = plan(factory, sqlExecutionContext);
-                TestUtils.assertContains(plan, "Async Hash Join Group By");
-                Assert.assertFalse(plan, plan.contains("Hash Join workers:"));
-            }
+            assertQuery(fused).noLeakCheck().assertsPlanContaining("Async Hash Join Group By");
+            assertQuery(fused).noLeakCheck().assertsPlanNotContaining("Hash Join workers:");
             // With the fused plan off, or an aggregate that it does not take, the GROUP BY runs over
             // the operator.
             sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);

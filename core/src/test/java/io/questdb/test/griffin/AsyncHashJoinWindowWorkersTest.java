@@ -466,80 +466,6 @@ public class AsyncHashJoinWindowWorkersTest extends AbstractCairoTest {
         }
     }
 
-    // Holds the consumer on frame 1 of t's frames of 64 rows once the frame after the window that
-    // the first row dispatched went out too, and the workers joined it, while the consumer holds
-    // frame 1; then reads on, cancels the query and reads on, or closes the cursor. Each leaves the
-    // workers' slots and the readers free, and the factory runs again.
-    private static void assertFrameOneHeldWithFramesAhead(WorkerPoolMode mode, HeldFrameAction action) throws Exception {
-        // A window of three frames, which the dispatch limit sets and the ring's default budget keeps.
-        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 3);
-        assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, null, configuration, LOG, (db, context) -> {
-            createTables(db, context);
-            context.changePageFrameSizes(64, 64);
-            final String expected = ordinaryRows(db, WALK_T, context);
-            context.setParallelHashJoinEnabled(true);
-            final SqlExecutionCircuitBreaker previous = context.getCircuitBreaker();
-            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(db, 0);
-            context.with(breaker);
-            try (RecordCursorFactory factory = db.select(WALK_T, context)) {
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
-                Assert.assertNotNull(join);
-                final RecordMetadata metadata = factory.getMetadata();
-                final StringSink sink = new StringSink();
-                try (RecordCursor cursor = factory.getCursor(context)) {
-                    final Record record = cursor.getRecord();
-                    // The first row comes with frame 0, which went out alone, and frame 1, which the
-                    // ramp sent out once the consumer took frame 0.
-                    Assert.assertTrue(cursor.hasNext());
-                    CursorPrinter.println(record, metadata, sink);
-                    Assert.assertEquals(2, join.getDispatchedFrameCount());
-                    awaitReducedFrames(join);
-                    // Frame 1's first row: the consumer took frame 1, which was ready, which stepped
-                    // the ramp past the window, and frames 2 and 3 went out, ...
-                    while (cursor.hasNext()) {
-                        CursorPrinter.println(record, metadata, sink);
-                        if (record.getLong(0) == 65) {
-                            break;
-                        }
-                    }
-                    Assert.assertEquals(65, record.getLong(0));
-                    Assert.assertEquals(4, join.getDispatchedFrameCount());
-                    // ... which the workers join while the consumer holds frame 1.
-                    awaitReducedFrames(join);
-                    Assert.assertEquals(4, join.getReducedFrameCount());
-                    switch (action) {
-                        case READ_ON -> {
-                            while (cursor.hasNext()) {
-                                CursorPrinter.println(record, metadata, sink);
-                            }
-                            TestUtils.assertEquals(expected, sink);
-                        }
-                        case CANCEL -> {
-                            breaker.cancel();
-                            final CairoException e = Assert.assertThrows(CairoException.class, () -> {
-                                //noinspection StatementWithEmptyBody
-                                while (cursor.hasNext()) {
-                                }
-                            });
-                            Assert.assertTrue(e.isCancellation());
-                            TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
-                        }
-                        case CLOSE -> {
-                            // The cursor closes with frames 2 and 3 joined and unread.
-                        }
-                    }
-                }
-                Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
-                Assert.assertEquals(0, db.getBusyReaderCount());
-                breaker.reset();
-                TestUtils.assertEquals(expected, printRows(factory, context));
-                Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
-            } finally {
-                context.with(previous);
-            }
-        }));
-    }
-
     private static void assertFramesAheadInSqlContexts(WorkerPoolMode mode) throws Exception {
         withEightFrames(mode, (db, context) -> {
             db.execute("CREATE TABLE e8 (k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", context);
@@ -630,130 +556,6 @@ public class AsyncHashJoinWindowWorkersTest extends AbstractCairoTest {
                         }
                 );
                 Assert.assertTrue(failures > 0);
-            }
-        });
-    }
-
-    // An ASOF or LT join whose master and slave are both parallel hash joins reads the two in
-    // lock-step: for each row of the master, it reads the slave on to the master's timestamp. Both
-    // joins then have frames in flight at once, on the one shard of four slots that the test leaves
-    // them, fewer than the two windows of three frames ask for, so that each join's dispatch meets
-    // a queue that the other's frames fill, and the owner, as it waits for a frame of one join,
-    // meets the tasks of the other.
-    private static void assertTwoJoinsReadInLockStep(WorkerPoolMode mode) throws Exception {
-        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
-        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 4);
-        withEightFrames(mode, (db, context) -> {
-            // u8's rows come half a minute after t8's, so the slave's frame f ends where the master's
-            // frame f + 1 begins.
-            db.execute("""
-                    CREATE TABLE u8 AS (
-                        SELECT (x % 4)::INT k, x * 3 uv, timestamp_sequence('2024-01-01T00:00:30', 60_000_000) ts
-                        FROM long_sequence(64)
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """, context);
-            final String master = "(SELECT t8.ts, t8.k, t8.v, d3.w FROM t8 LEFT JOIN d3 ON t8.k = d3.k) a";
-            final String slave = "((SELECT u8.ts, u8.k, u8.uv, d3.w uw FROM u8 LEFT JOIN d3 ON u8.k = d3.k) TIMESTAMP(ts)) b";
-            final String asOf = "SELECT a.ts, a.v, a.w, b.uv, b.uw FROM " + master + " ASOF JOIN " + slave;
-            for (String sql : new String[]{
-                    asOf,
-                    asOf + " ON (k)",
-                    "SELECT a.ts, a.v, a.w, b.uv, b.uw FROM " + master + " LT JOIN " + slave + " ON (k)",
-                    // The LIMIT reaches the master, whose first window it narrows, and closes both
-                    // joins with frames in flight; a negative one counts both first.
-                    asOf + " LIMIT 5",
-                    asOf + " LIMIT -5",
-            }) {
-                // The plan runs both joins on the operator.
-                final String plan = assertParallelHashJoin(sql, context);
-                final String operator = "Async Hash Join workers:";
-                Assert.assertTrue(plan, plan.indexOf(operator, plan.indexOf(operator) + 1) > -1);
-            }
-            final String expected = ordinaryRows(db, asOf, context);
-            try (RecordCursorFactory factory = db.select(asOf, context)) {
-                final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, context);
-                Assert.assertEquals(2, joins.size());
-                try (RecordCursor cursor = factory.getCursor(context)) {
-                    final Record record = cursor.getRecord();
-                    // The first row of the master's frame 4, half way through both joins.
-                    boolean isHalfWay = false;
-                    while (!isHalfWay && cursor.hasNext()) {
-                        isHalfWay = record.getLong(1) == 33;
-                    }
-                    Assert.assertTrue(isHalfWay);
-                    // Each join read some of its frames, with a window of three, and has others to
-                    // go: the cursor closes here, with frames of both in flight or not yet out.
-                    for (int i = 0, n = joins.size(); i < n; i++) {
-                        final int dispatched = joins.getQuick(i).getDispatchedFrameCount();
-                        Assert.assertTrue("join " + i + " dispatched " + dispatched, dispatched > 3 && dispatched < 8);
-                    }
-                }
-                for (int i = 0, n = joins.size(); i < n; i++) {
-                    final AsyncHashJoinRecordCursorFactory join = joins.getQuick(i);
-                    Assert.assertFalse(join.isExecutionActive());
-                    Assert.assertEquals(0, join.getAtom().getRing().getAllocatedBytes());
-                    Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
-                }
-                Assert.assertEquals(0, db.getBusyReaderCount());
-                // The factory reads every row again, after the close that left both joins half way.
-                Assert.assertEquals(expected, printRows(factory, context));
-            }
-        });
-    }
-
-    private static void assertWindowStaysFullAsTheConsumerReads(WorkerPoolMode mode) throws Exception {
-        withEightFrames(mode, (db, context) -> {
-            final String expected = ordinaryRows(db, WALK, context);
-            try (RecordCursorFactory factory = db.select(WALK, context)) {
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
-                Assert.assertNotNull(join);
-                final IntList dispatched = new IntList();
-                final StringSink sink = new StringSink();
-                try (RecordCursor cursor = factory.getCursor(context)) {
-                    // Frame 0 goes out alone, and taking it sends frame 1 out; from frame 1 on, which
-                    // steps the ramp past the window, each frame the consumer takes sends the frame
-                    // three past it out, so that three frames stay in flight, the one the consumer
-                    // reads included.
-                    readFramesWhenReady(cursor, factory.getMetadata(), join, 2, dispatched, sink);
-                    TestUtils.assertEquals("[2,4,5]", dispatched.toString());
-                    // toTop() in the middle of frame 2 starts the ramp over.
-                    cursor.toTop();
-                    dispatched.clear();
-                    sink.clear();
-                    readFramesWhenReady(cursor, factory.getMetadata(), join, Integer.MAX_VALUE, dispatched, sink);
-                    TestUtils.assertEquals("[2,4,5,6,7,8,8,8]", dispatched.toString());
-                    TestUtils.assertEquals(expected, sink);
-                }
-                Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
-                // The cached factory runs again.
-                TestUtils.assertEquals(expected, printRows(factory, context));
-            }
-        });
-    }
-
-    private static void assertWindowStaysFullUnderTheLimitsFirstWindow(WorkerPoolMode mode) throws Exception {
-        withEightFrames(mode, (db, context) -> {
-            // LIMIT 20 needs the first two frames' 16 probe rows and four of frame 2's: the first
-            // window holds frames 0 to 2, and frame 2's task joins four rows. Up to frame 2 the
-            // frames go out within the first window, and from frame 3 on the window holds three
-            // frames again.
-            final String sql = WALK + " LIMIT 20";
-            final String all = ordinaryJoinRows(db, sql, context);
-            try (RecordCursorFactory factory = db.select(sql, context)) {
-                final AsyncHashJoinRecordCursorFactory join = find(factory);
-                Assert.assertNotNull(join);
-                TestUtils.assertEquals(ordinaryRows(db, sql, context), printRows(factory, context));
-                final IntList dispatched = new IntList();
-                final StringSink sink = new StringSink();
-                // The join's own cursor returns every row: the LIMIT stays above it.
-                try (RecordCursor cursor = join.getCursor(context)) {
-                    readFramesWhenReady(cursor, join.getMetadata(), join, Integer.MAX_VALUE, dispatched, sink);
-                    TestUtils.assertEquals("[3,3,3,6,7,8,8,8]", dispatched.toString());
-                    TestUtils.assertEquals(all, sink);
-                    // The consumer joined the rest of frame 2 itself.
-                    Assert.assertTrue(join.getAtom().getContinuationCount() > 0);
-                }
-                Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
             }
         });
     }
@@ -941,6 +743,204 @@ public class AsyncHashJoinWindowWorkersTest extends AbstractCairoTest {
             context.setParallelHashJoinEnabled(true);
             code.run(db, context);
         }));
+    }
+
+    // Holds the consumer on frame 1 of t's frames of 64 rows once the frame after the window that
+    // the first row dispatched went out too, and the workers joined it, while the consumer holds
+    // frame 1; then reads on, cancels the query and reads on, or closes the cursor. Each leaves the
+    // workers' slots and the readers free, and the factory runs again.
+    private void assertFrameOneHeldWithFramesAhead(WorkerPoolMode mode, HeldFrameAction action) throws Exception {
+        // A window of three frames, which the dispatch limit sets and the ring's default budget keeps.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 3);
+        assertMemoryLeak(() -> executeOnWorkers(mode, WORKER_COUNT, null, configuration, LOG, (db, context) -> {
+            createTables(db, context);
+            context.changePageFrameSizes(64, 64);
+            final String expected = ordinaryRows(db, WALK_T, context);
+            context.setParallelHashJoinEnabled(true);
+            final SqlExecutionCircuitBreaker previous = context.getCircuitBreaker();
+            final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(db, 0);
+            context.with(breaker);
+            try (RecordCursorFactory factory = db.select(WALK_T, context)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                final RecordMetadata metadata = factory.getMetadata();
+                final StringSink sink = new StringSink();
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    final Record record = cursor.getRecord();
+                    // The first row comes with frame 0, which went out alone, and frame 1, which the
+                    // ramp sent out once the consumer took frame 0.
+                    Assert.assertTrue(cursor.hasNext());
+                    CursorPrinter.println(record, metadata, sink);
+                    Assert.assertEquals(2, join.getDispatchedFrameCount());
+                    awaitReducedFrames(join);
+                    // Frame 1's first row: the consumer took frame 1, which was ready, which stepped
+                    // the ramp past the window, and frames 2 and 3 went out, ...
+                    while (cursor.hasNext()) {
+                        CursorPrinter.println(record, metadata, sink);
+                        if (record.getLong(0) == 65) {
+                            break;
+                        }
+                    }
+                    Assert.assertEquals(65, record.getLong(0));
+                    Assert.assertEquals(4, join.getDispatchedFrameCount());
+                    // ... which the workers join while the consumer holds frame 1.
+                    awaitReducedFrames(join);
+                    Assert.assertEquals(4, join.getReducedFrameCount());
+                    switch (action) {
+                        case READ_ON -> {
+                            while (cursor.hasNext()) {
+                                CursorPrinter.println(record, metadata, sink);
+                            }
+                            TestUtils.assertEquals(expected, sink);
+                        }
+                        case CANCEL -> {
+                            breaker.cancel();
+                            final CairoException e = Assert.assertThrows(CairoException.class, () -> {
+                                //noinspection StatementWithEmptyBody
+                                while (cursor.hasNext()) {
+                                }
+                            });
+                            Assert.assertTrue(e.isCancellation());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                        }
+                        case CLOSE -> {
+                            // The cursor closes with frames 2 and 3 joined and unread.
+                        }
+                    }
+                }
+                Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                Assert.assertEquals(0, db.getBusyReaderCount());
+                breaker.reset();
+                assertFactory(factory).withContext(context).noRandomAccess().returns("v\tw\n" + expected);
+                Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+            } finally {
+                context.with(previous);
+            }
+        }));
+    }
+
+    // An ASOF or LT join whose master and slave are both parallel hash joins reads the two in
+    // lock-step: for each row of the master, it reads the slave on to the master's timestamp. Both
+    // joins then have frames in flight at once, on the one shard of four slots that the test leaves
+    // them, fewer than the two windows of three frames ask for, so that each join's dispatch meets
+    // a queue that the other's frames fill, and the owner, as it waits for a frame of one join,
+    // meets the tasks of the other.
+    private void assertTwoJoinsReadInLockStep(WorkerPoolMode mode) throws Exception {
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_SHARD_COUNT, 1);
+        setProperty(PropertyKey.CAIRO_PAGE_FRAME_REDUCE_QUEUE_CAPACITY, 4);
+        withEightFrames(mode, (db, context) -> {
+            // u8's rows come half a minute after t8's, so the slave's frame f ends where the master's
+            // frame f + 1 begins.
+            db.execute("""
+                    CREATE TABLE u8 AS (
+                        SELECT (x % 4)::INT k, x * 3 uv, timestamp_sequence('2024-01-01T00:00:30', 60_000_000) ts
+                        FROM long_sequence(64)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """, context);
+            final String master = "(SELECT t8.ts, t8.k, t8.v, d3.w FROM t8 LEFT JOIN d3 ON t8.k = d3.k) a";
+            final String slave = "((SELECT u8.ts, u8.k, u8.uv, d3.w uw FROM u8 LEFT JOIN d3 ON u8.k = d3.k) TIMESTAMP(ts)) b";
+            final String asOf = "SELECT a.ts, a.v, a.w, b.uv, b.uw FROM " + master + " ASOF JOIN " + slave;
+            for (String sql : new String[]{
+                    asOf,
+                    asOf + " ON (k)",
+                    "SELECT a.ts, a.v, a.w, b.uv, b.uw FROM " + master + " LT JOIN " + slave + " ON (k)",
+                    // The LIMIT reaches the master, whose first window it narrows, and closes both
+                    // joins with frames in flight; a negative one counts both first.
+                    asOf + " LIMIT 5",
+                    asOf + " LIMIT -5",
+            }) {
+                // The plan runs both joins on the operator.
+                final String plan = assertParallelHashJoin(sql, context);
+                final String operator = "Async Hash Join workers:";
+                Assert.assertTrue(plan, plan.indexOf(operator, plan.indexOf(operator) + 1) > -1);
+            }
+            final String expected = ordinaryRows(db, asOf, context);
+            try (RecordCursorFactory factory = db.select(asOf, context)) {
+                final ObjList<AsyncHashJoinRecordCursorFactory> joins = findAll(factory, context);
+                Assert.assertEquals(2, joins.size());
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    final Record record = cursor.getRecord();
+                    // The first row of the master's frame 4, half way through both joins.
+                    boolean isHalfWay = false;
+                    while (!isHalfWay && cursor.hasNext()) {
+                        isHalfWay = record.getLong(1) == 33;
+                    }
+                    Assert.assertTrue(isHalfWay);
+                    // Each join read some of its frames, with a window of three, and has others to
+                    // go: the cursor closes here, with frames of both in flight or not yet out.
+                    for (int i = 0, n = joins.size(); i < n; i++) {
+                        final int dispatched = joins.getQuick(i).getDispatchedFrameCount();
+                        Assert.assertTrue("join " + i + " dispatched " + dispatched, dispatched > 3 && dispatched < 8);
+                    }
+                }
+                for (int i = 0, n = joins.size(); i < n; i++) {
+                    final AsyncHashJoinRecordCursorFactory join = joins.getQuick(i);
+                    Assert.assertFalse(join.isExecutionActive());
+                    Assert.assertEquals(0, join.getAtom().getRing().getAllocatedBytes());
+                    Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                }
+                Assert.assertEquals(0, db.getBusyReaderCount());
+                // The factory reads every row again, after the close that left both joins half way.
+                assertFactory(factory).withContext(context).noRandomAccess().timestamp("ts").returns("ts\tv\tw\tuv\tuw\n" + expected);
+            }
+        });
+    }
+
+    private void assertWindowStaysFullAsTheConsumerReads(WorkerPoolMode mode) throws Exception {
+        withEightFrames(mode, (db, context) -> {
+            final String expected = ordinaryRows(db, WALK, context);
+            try (RecordCursorFactory factory = db.select(WALK, context)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                final IntList dispatched = new IntList();
+                final StringSink sink = new StringSink();
+                try (RecordCursor cursor = factory.getCursor(context)) {
+                    // Frame 0 goes out alone, and taking it sends frame 1 out; from frame 1 on, which
+                    // steps the ramp past the window, each frame the consumer takes sends the frame
+                    // three past it out, so that three frames stay in flight, the one the consumer
+                    // reads included.
+                    readFramesWhenReady(cursor, factory.getMetadata(), join, 2, dispatched, sink);
+                    TestUtils.assertEquals("[2,4,5]", dispatched.toString());
+                    // toTop() in the middle of frame 2 starts the ramp over.
+                    cursor.toTop();
+                    dispatched.clear();
+                    sink.clear();
+                    readFramesWhenReady(cursor, factory.getMetadata(), join, Integer.MAX_VALUE, dispatched, sink);
+                    TestUtils.assertEquals("[2,4,5,6,7,8,8,8]", dispatched.toString());
+                    TestUtils.assertEquals(expected, sink);
+                }
+                Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                // The cached factory runs again.
+                assertFactory(factory).withContext(context).noRandomAccess().returns("v\tw\n" + expected);
+            }
+        });
+    }
+
+    private void assertWindowStaysFullUnderTheLimitsFirstWindow(WorkerPoolMode mode) throws Exception {
+        withEightFrames(mode, (db, context) -> {
+            // LIMIT 20 needs the first two frames' 16 probe rows and four of frame 2's: the first
+            // window holds frames 0 to 2, and frame 2's task joins four rows. Up to frame 2 the
+            // frames go out within the first window, and from frame 3 on the window holds three
+            // frames again.
+            final String sql = WALK + " LIMIT 20";
+            final String all = ordinaryJoinRows(db, sql, context);
+            try (RecordCursorFactory factory = db.select(sql, context)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(join);
+                assertFactory(factory).withContext(context).noRandomAccess().returns("v\tw\n" + ordinaryRows(db, sql, context));
+                final IntList dispatched = new IntList();
+                final StringSink sink = new StringSink();
+                // The join's own cursor returns every row: the LIMIT stays above it.
+                try (RecordCursor cursor = join.getCursor(context)) {
+                    readFramesWhenReady(cursor, join.getMetadata(), join, Integer.MAX_VALUE, dispatched, sink);
+                    TestUtils.assertEquals("[3,3,3,6,7,8,8,8]", dispatched.toString());
+                    TestUtils.assertEquals(all, sink);
+                    // The consumer joined the rest of frame 2 itself.
+                    Assert.assertTrue(join.getAtom().getContinuationCount() > 0);
+                }
+                Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+            }
+        });
     }
 
     private enum HeldFrameAction {

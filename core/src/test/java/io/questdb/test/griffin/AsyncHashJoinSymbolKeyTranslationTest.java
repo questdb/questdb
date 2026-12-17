@@ -720,11 +720,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                 }
             }
             // EXPLAIN shows the build's filter and the SYMBOL key.
-            try (RecordCursorFactory factory = select(inner)) {
-                final String plan = plan(factory, sqlExecutionContext);
-                TestUtils.assertContains(plan, "symbolKeyJoin: true");
-                TestUtils.assertContains(plan, "buildJitFilter: 100>=v");
-            }
+            assertQuery(inner).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true", "buildJitFilter: 100>=v");
         });
     }
 
@@ -969,14 +965,10 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             execute("INSERT INTO fw SELECT 'k' || x, x, timestamp_sequence('2024-03-02T05', 10_000_000) FROM long_sequence(360)");
             drainWalAndMatViewQueues();
             Assert.assertTrue(isOperatorCached("mv"));
-            final StringSink actual = new StringSink();
-            printSql("SELECT * FROM mv ORDER BY ts, v", actual);
             final boolean isEnabledBefore = sqlExecutionContext.isParallelHashJoinEnabled();
             sqlExecutionContext.setParallelHashJoinEnabled(false);
             try {
-                final StringSink expected = new StringSink();
-                printSql("SELECT * FROM (" + view + ") ORDER BY ts, v", expected);
-                TestUtils.assertEquals(expected, actual);
+                assertSqlCursors("SELECT * FROM (" + view + ") ORDER BY ts, v", "SELECT * FROM mv ORDER BY ts, v");
             } finally {
                 sqlExecutionContext.setParallelHashJoinEnabled(isEnabledBefore);
             }
@@ -1004,14 +996,10 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
             Assert.assertTrue(isOperatorCached("mv"));
             assertProbeKeyCount("fw", 0, PROBE_KEY_COUNT);
-            final StringSink actual = new StringSink();
-            printSql("SELECT * FROM mv ORDER BY ts, w", actual);
             final boolean isEnabledBefore = sqlExecutionContext.isParallelHashJoinEnabled();
             sqlExecutionContext.setParallelHashJoinEnabled(false);
             try {
-                final StringSink expected = new StringSink();
-                printSql("SELECT * FROM (" + view + ") ORDER BY ts, w", expected);
-                TestUtils.assertEquals(expected, actual);
+                assertSqlCursors("SELECT * FROM (" + view + ") ORDER BY ts, w", "SELECT * FROM mv ORDER BY ts, w");
             } finally {
                 sqlExecutionContext.setParallelHashJoinEnabled(isEnabledBefore);
             }
@@ -1620,11 +1608,7 @@ public class AsyncHashJoinSymbolKeyTranslationTest extends AbstractCairoTest {
                 assertParallelHashJoin("(" + join + ")" + operation + "(" + other + ")", sqlExecutionContext);
             }
             // EXPLAIN shows what it showed before.
-            try (RecordCursorFactory factory = select(join)) {
-                final String plan = plan(factory, sqlExecutionContext);
-                TestUtils.assertContains(plan, "symbolKeyJoin: true");
-                TestUtils.assertContains(plan, "Interval forward scan on: f");
-            }
+            assertQuery(join).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true", "Interval forward scan on: f");
             // A star of two SYMBOL stages: f.sym's 300,000 texts translate through the slots, and f.sym3's
             // 50, fewer than eight per text of e.sym3's 25, through the shared cache that the slots fill.
             execute("CREATE TABLE e AS (SELECT ('s3_' || x)::SYMBOL sym3, x u FROM long_sequence(25))");

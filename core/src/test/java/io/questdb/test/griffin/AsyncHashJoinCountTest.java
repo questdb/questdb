@@ -748,10 +748,7 @@ public class AsyncHashJoinCountTest extends AbstractCairoTest {
             for (long lo : new long[]{1, 4}) {
                 sqlExecutionContext.getBindVariableService().clear();
                 sqlExecutionContext.getBindVariableService().setLong("lo", lo);
-                try (RecordCursorFactory factory = select(buildFiltered)) {
-                    final String plan = plan(factory, sqlExecutionContext);
-                    Assert.assertTrue(plan, plan.contains("buildJitFilter: ") || plan.contains("buildFilter: "));
-                }
+                assertQuery(buildFiltered).noLeakCheck().assertsPlanContaining(JitUtil.isJitSupported() ? "buildJitFilter: :lo::long<w" : "buildFilter: :lo::long<w");
                 assertResultIndexes(buildFiltered, 1);
             }
         });

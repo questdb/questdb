@@ -605,9 +605,7 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
             Assert.assertFalse(plan, plan.contains("Async Hash Join Group By"));
             // A single join under GROUP BY stays fused.
             final String single = "SELECT t.k, count() c, sum(d1.w) sw FROM t LEFT JOIN d1 ON t.k = d1.k ORDER BY t.k";
-            try (RecordCursorFactory factory = select(single)) {
-                TestUtils.assertContains(plan(factory, sqlExecutionContext), "Async Hash Join Group By");
-            }
+            assertQuery(single).noLeakCheck().assertsPlanContaining("Async Hash Join Group By");
         });
     }
 

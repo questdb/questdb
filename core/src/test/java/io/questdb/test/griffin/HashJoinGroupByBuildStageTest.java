@@ -224,9 +224,7 @@ public class HashJoinGroupByBuildStageTest extends AbstractCairoTest {
                 assertBuild("SELECT r.g, count() n, sum(b.w) w FROM r JOIN d b ON r.k = b.k WHERE b.note::STRING LIKE '1%' ORDER BY r.g", false, context);
                 assertBuild("SELECT r.g, count() n, sum(b.w) w FROM r JOIN u b ON r.k = b.k ORDER BY r.g", false, context);
                 final String buildOn = "SELECT r.g, count() n, sum(b.w) w FROM r LEFT JOIN u b ON r.k = b.k AND b.note::STRING LIKE '1%' ORDER BY r.g";
-                try (RecordCursorFactory factory = engine.select(buildOn, context)) {
-                    TestUtils.assertContains(plan(factory, context), "buildOnFilter: ");
-                }
+                assertQuery(buildOn).withContext(context).noLeakCheck().assertsPlanContaining("buildOnFilter: ");
                 assertBuild(buildOn, false, context);
                 // The rounds split the kept rows into hash partitions of about rows.per.partition rows:
                 // the LIKE keeps the 111 rows with note 1, 10 to 19 and 100 to 199, more than 16.
@@ -268,14 +266,13 @@ public class HashJoinGroupByBuildStageTest extends AbstractCairoTest {
                 // r's interval holds ten hours of rows, 600, more than u's 200, so the build choice
                 // builds u.
                 final String choice = "SELECT r.g, count() n, sum(b.w) w FROM r JOIN " + build + " ON r.k = b.k WHERE r.ts IN '2020-01-01T00:00;10h' ORDER BY r.g";
-                try (RecordCursorFactory factory = engine.select(choice, context)) {
-                    TestUtils.assertContains(plan(factory, context), "Hash Join Group By Build Choice");
-                }
+                assertQuery(choice).withContext(context).noLeakCheck().assertsPlanContaining("Hash Join Group By Build Choice");
                 assertFusedFilterRunsInRounds(choice, context);
                 // EXPLAIN shows the filter as before: the decision is the execution's.
-                try (RecordCursorFactory factory = engine.select("SELECT r.g, count() n, sum(b.w) w FROM r JOIN u b ON r.k = b.k WHERE b.note::STRING LIKE '1%'", context)) {
-                    TestUtils.assertContains(plan(factory, context), "buildFilter: note::string like 1%");
-                }
+                assertQuery("SELECT r.g, count() n, sum(b.w) w FROM r JOIN u b ON r.k = b.k WHERE b.note::STRING LIKE '1%'")
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlanContaining("buildFilter: note::string like 1%");
             }
         });
     }

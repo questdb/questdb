@@ -115,17 +115,65 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
     public void testJsonPlan() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            final StringSink sink = new StringSink();
-            printSql("EXPLAIN (FORMAT JSON) SELECT t.k, d.w FROM t JOIN d ON t.k = d.k WHERE t.ts IN '2024-01-01'", sink);
-            final String plan = sink.toString();
-            // The JSON plan nests the probe and the build node, with its attributes, under the operator.
-            TestUtils.assertContains(plan, "\"Node Type\": \"Async Hash Join\"");
-            TestUtils.assertContains(plan, "\"stages\":  1");
-            TestUtils.assertContains(plan, "\"Node Type\": \"Probe\"");
-            TestUtils.assertContains(plan, "\"Node Type\": \"Build\"");
-            TestUtils.assertContains(plan, "\"joinType\": \"inner\"");
-            TestUtils.assertContains(plan, "\"condition\": \"d.k=t.k\"");
-            Assert.assertTrue(plan, plan.indexOf("\"Node Type\": \"Probe\"") < plan.indexOf("\"Node Type\": \"Build\""));
+            // The JSON plan nests the probe and the build node, with its attributes, under the operator,
+            // the tree of testInnerIntervalPlan(). JsonPlanSink.child(CharSequence, Plannable) never
+            // closes the wrapper node, so the Build node lands in the Probe node's Plans array and the
+            // JSON does not parse, as ExplainPlanTest#testExplainWithJsonFormat2 pins for the ordinary
+            // plan's Hash node; the intervals value keeps its quotes unescaped.
+            assertQuery("EXPLAIN (FORMAT JSON) SELECT t.k, d.w FROM t JOIN d ON t.k = d.k WHERE t.ts IN '2024-01-01'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("""
+                            QUERY PLAN
+                            [
+                              {
+                                "Plan": {
+                                    "Node Type": "SelectedRecord",
+                                    "Plans": [
+                                    {
+                                        "Node Type": "Async Hash Join",
+                                        "workers":  1,
+                                        "stages":  1,
+                                        "Plans": [
+                                        {
+                                            "Node Type": "Probe",
+                                            "Plans": [
+                                            {
+                                                "Node Type": "PageFrame",
+                                                "Plans": [
+                                                {
+                                                    "Node Type": "Row forward scan"
+                                                },
+                                                {
+                                                    "Node Type": "Interval forward scan",
+                                                    "on": "t",
+                                                    "intervals": "[("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]"
+                                                } ]
+                                        },
+                                        {
+                                            "Node Type": "Build",
+                                            "joinType": "inner",
+                                            "condition": "d.k=t.k",
+                                            "buildPayload": "copied when the probe is large enough",
+                                            "Plans": [
+                                            {
+                                                "Node Type": "PageFrame",
+                                                "Plans": [
+                                                {
+                                                    "Node Type": "Row forward scan"
+                                                },
+                                                {
+                                                    "Node Type": "Frame forward scan",
+                                                    "on": "d"
+                                                } ]
+                                            } ]
+                                        } ]
+                                    } ]
+                                }
+                              }
+                            ]
+                            """);
         });
     }
 
@@ -184,15 +232,13 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
             // over its base metadata: the join gives the plan sink back its metadata and mode, so the
             // text that follows the sub-query's plan reads as in the ordinary plan.
             final String sql = "SELECT t.k, sum(CASE WHEN t.v > (SELECT d.w FROM t t2 LEFT JOIN d ON t2.k = d.k LIMIT 1) THEN t.v ELSE 0 END) s FROM t ORDER BY 1";
-            final String plan = plan(sql);
-            Assert.assertTrue(plan, plan.contains("Async Hash Join"));
-            sqlExecutionContext.setParallelHashJoinEnabled(false);
-            final String ordinaryPlan = plan(sql);
-            Assert.assertFalse(ordinaryPlan, ordinaryPlan.contains("Async Hash Join"));
+            final String ordinaryPlan = ordinaryExplain(sql, sqlExecutionContext);
             final String tail = ordinaryPlan.substring(ordinaryPlan.lastIndexOf("Frame forward scan on: d") + "Frame forward scan on: d".length());
             // The outer aggregate's next argument resolves as column v of t.
             Assert.assertTrue(ordinaryPlan, tail.startsWith(",v,0]))]"));
-            Assert.assertTrue(plan, plan.endsWith(tail));
+            assertQuery(sql).noLeakCheck().assertsPlanContaining("Async Hash Join", tail);
+            sqlExecutionContext.setParallelHashJoinEnabled(false);
+            assertQuery(sql).noLeakCheck().assertsPlanNotContaining("Async Hash Join");
         });
     }
 
@@ -324,14 +370,11 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
             assertParallelHashJoin(sql, sqlExecutionContext);
             // The operator is off.
             sqlExecutionContext.setParallelHashJoinEnabled(false);
-            Assert.assertFalse(plan(sql).contains("Async Hash Join"));
+            assertQuery(sql).noLeakCheck().assertsPlanNotContaining("Async Hash Join");
             // No shared query worker runs it, even with the flag on.
             try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 0).with(AllowAllSecurityContext.INSTANCE, null, null, -1, null)) {
                 context.setParallelHashJoinEnabled(true);
-                try (RecordCursorFactory factory = engine.select(sql, context)) {
-                    Assert.assertNull(find(factory));
-                    Assert.assertFalse(ParallelHashJoinTestUtils.plan(factory, context).contains("Async Hash Join"));
-                }
+                assertQuery(sql).withContext(context).noLeakCheck().assertsPlanNotContaining("Async Hash Join");
             }
             // The compiler plans full-fat joins.
             sqlExecutionContext.setParallelHashJoinEnabled(true);
@@ -394,12 +437,6 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
         execute("CREATE TABLE c (s SYMBOL INDEX TYPE POSTING INCLUDE (k, v), k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
         execute("INSERT INTO c SELECT ('s' || (x % 3))::SYMBOL, (x % 4)::INT, x, timestamp_sequence('2024-01-01', 600_000_000) FROM long_sequence(12)");
         drainWalQueue();
-    }
-
-    private static String plan(String sql) throws Exception {
-        try (RecordCursorFactory factory = select(sql)) {
-            return ParallelHashJoinTestUtils.plan(factory, sqlExecutionContext);
-        }
     }
 
     private static String rows(String sql) throws Exception {

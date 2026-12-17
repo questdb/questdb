@@ -907,7 +907,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
 
                 final String filteredCov = "(SELECT * FROM cov WHERE sym = 'A' AND vk IS NOT NULL)";
                 assertHashJoinOverCoveredAsyncFilter(
-                        compiler,
+                        engine,
                         ctx,
                         "SELECT r.vk, count(), count(l.k) FROM l RIGHT JOIN " + filteredCov + " r ON l.vk = r.vk ORDER BY r.vk",
                         "Hash Right Outer Join Light",
@@ -921,7 +921,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                                 """
                 );
                 assertHashJoinOverCoveredAsyncFilter(
-                        compiler,
+                        engine,
                         ctx,
                         "SELECT l.vk, count(), count(r.ts) FROM l LEFT JOIN " + filteredCov + " r ON l.vk = r.vk ORDER BY l.vk",
                         "Hash Left Outer Join Light",
@@ -935,7 +935,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                                 """
                 );
                 assertHashJoinOverCoveredAsyncFilter(
-                        compiler,
+                        engine,
                         ctx,
                         "SELECT r.vk, count() FROM l JOIN " + filteredCov + " r ON l.vk = r.vk ORDER BY r.vk",
                         "Hash Join Light",
@@ -950,7 +950,7 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
                 // The covering cursor materializes multi-key frames at production, and they live until
                 // the cursor closes, so the task's pool keeps reporting them as stable.
                 assertHashJoinOverCoveredAsyncFilter(
-                        compiler,
+                        engine,
                         ctx,
                         """
                                 SELECT r.vk, count(), count(l.k)
@@ -2591,30 +2591,6 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
         }
     }
 
-    // Checks that the join hashes an Async Filter over the covering index, and whether the covering
-    // cursor materializes the frames at production or leaves them for the frame memory pools to decode.
-    // Then runs the query a few times: which freed buffer a stale key pointer reads varies by run.
-    private static void assertHashJoinOverCoveredAsyncFilter(
-            SqlCompiler compiler,
-            SqlExecutionContext context,
-            String query,
-            String joinName,
-            boolean isMaterialized,
-            String expected
-    ) throws Exception {
-        final StringSink sink = new StringSink();
-        TestUtils.printSql(compiler, context, "EXPLAIN " + query, sink);
-        TestUtils.assertContains(sink, joinName);
-        TestUtils.assertContains(sink, "Async Filter");
-        TestUtils.assertContains(sink, "CoveringIndex on: sym with:");
-        CoveringIndexRecordCursorFactory.resetCoveredRowsWrittenForTesting();
-        for (int i = 0; i < 3; i++) {
-            TestUtils.printSql(compiler, context, query, sink);
-            TestUtils.assertEquals(expected, sink);
-        }
-        assertEquals(isMaterialized, CoveringIndexRecordCursorFactory.getCoveredRowsWrittenForTesting() > 0);
-    }
-
     private static long countRows(SqlCompiler compiler, SqlExecutionContext context, String countQuery) throws Exception {
         try (
                 RecordCursorFactory factory = compiler.compile(countQuery, context).getRecordCursorFactory();
@@ -2814,6 +2790,26 @@ public class CoveringIndexParallelDecodeTest extends AbstractCairoTest {
         final boolean reachesParity = parity <= 1.5;  // A/C ~ 1 (within 1.5x of scan)
         return String.format("  VERDICT [%s]: parallelizes=%s (B/A=%.2fx)  scan-parity=%s (A/C=%.2fx)  [median]%n",
                 label, parallelizes, speedup, reachesParity, parity);
+    }
+
+    // Checks that the join hashes an Async Filter over the covering index, and whether the covering
+    // cursor materializes the frames at production or leaves them for the frame memory pools to decode.
+    // Then runs the query a few times: which freed buffer a stale key pointer reads varies by run.
+    private void assertHashJoinOverCoveredAsyncFilter(
+            CairoEngine engine,
+            SqlExecutionContext context,
+            String query,
+            String joinName,
+            boolean isMaterialized,
+            String expected
+    ) throws Exception {
+        assertQuery(query).withEngine(engine).withContext(context).noLeakCheck()
+                .assertsPlanContaining(joinName, "Async Filter", "CoveringIndex on: sym with:");
+        CoveringIndexRecordCursorFactory.resetCoveredRowsWrittenForTesting();
+        for (int i = 0; i < 3; i++) {
+            assertQuery(query).withEngine(engine).withContext(context).noLeakCheck().expectSize().returns(expected);
+        }
+        assertEquals(isMaterialized, CoveringIndexRecordCursorFactory.getCoveredRowsWrittenForTesting() > 0);
     }
 
     /**

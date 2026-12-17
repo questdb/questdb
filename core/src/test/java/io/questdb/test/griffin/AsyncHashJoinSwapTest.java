@@ -188,7 +188,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                 // An empty left input reports a size of zero, which the rule does not swap by.
                 execute("TRUNCATE TABLE l");
                 assertExecution(factory, join, sql, false);
-                Assert.assertEquals("", rows(result(factory, sqlExecutionContext)));
+                assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("k\tv\ts\tstr\tvc\tts\tw\trvc\tk1\ts1\trts\n");
             }
         });
     }
@@ -223,7 +223,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                 // returns no row and runs no condition.
                 execute("TRUNCATE TABLE a");
                 assertCachedExecution(factory, sql, false, 0);
-                Assert.assertEquals("", rows(result(factory, sqlExecutionContext)));
+                assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("id\tid1\n");
                 assertCount(countFactory, countSql, 0, false, 0, 0);
                 execute("DROP TABLE a");
                 for (RecordCursorFactory dropped : new RecordCursorFactory[]{factory, countFactory}) {
@@ -828,7 +828,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             assertSortedRows(sql, "id\tid1\n1\t10\n2\t11\n");
             assertSwapped(sql);
             assertParallelHashJoin(countSql, sqlExecutionContext);
-            assertRows(countSql, "count\n2\n");
+            assertQuery(countSql).noLeakCheck().noRandomAccess().expectSize().returns("count\n2\n");
             assertSwapped(countSql);
             // a14 meets o row 1, so both plans run the condition on it, and fail with the cast's error,
             // the rows and the count alike.
@@ -943,17 +943,21 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             TestUtils.assertContains(assertParallelHashJoin(view, sqlExecutionContext), "rightRowFilter: rw.k<rw.w");
             execute("CREATE MATERIALIZED VIEW mv WITH BASE lw AS (" + view + ") PARTITION BY DAY");
             drainWalAndMatViewQueues();
-            final StringSink actual = new StringSink();
-            printSql("SELECT * FROM mv ORDER BY ts", actual);
-            final StringSink expected = new StringSink();
+            // lw holds keys 1, 0, 1, 0, 1, 0 in hour 00 and NULL, 0, 1 in hour 01; rw holds w 1, 9, 13,
+            // 17, 21 and 29 for key 1, w 4, 8, 12, 16, 24 and 28 for key 0, and the multiples of 5 for
+            // NULL. rw.w > lw.k keeps five rows of key 1, sum 89, all six of key 0, sum 92, and none of
+            // the NULL key, so hour 00 sums three of each key and hour 01 one of each.
+            assertQuery("SELECT * FROM mv").noLeakCheck().timestamp("ts").expectSize().returns("""
+                    ts\tsw\tc
+                    2024-01-01T00:00:00.000000Z\t543\t33
+                    2024-01-01T01:00:00.000000Z\t181\t11
+                    """);
             sqlExecutionContext.setParallelHashJoinEnabled(false);
             try {
-                printSql("SELECT * FROM (" + view + ") ORDER BY ts", expected);
+                assertSqlCursors("SELECT * FROM (" + view + ") ORDER BY ts", "SELECT * FROM mv ORDER BY ts");
             } finally {
                 sqlExecutionContext.setParallelHashJoinEnabled(true);
             }
-            Assert.assertTrue(expected.length() > "ts\tsw\tc\n".length());
-            TestUtils.assertEquals(expected, actual);
         });
     }
 
@@ -1008,7 +1012,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             // them with b rows 100 and 102.
             assertSortedRows("SELECT o.id, l.aid FROM o JOIN LATERAL (SELECT a.id aid FROM a WHERE a.x = o.x AND " + RIGHT_ROW_CONDITION + ") l",
                     "id\taid\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n");
-            assertRows("SELECT * FROM (SELECT o.id, a.id, b.id FROM o JOIN a ON o.x = a.x JOIN b ON o.x = b.x WHERE " + RIGHT_ROW_CONDITION + ") ORDER BY 1, 2, 3", """
+            assertQuery("SELECT * FROM (SELECT o.id, a.id, b.id FROM o JOIN a ON o.x = a.x JOIN b ON o.x = b.x WHERE " + RIGHT_ROW_CONDITION + ") ORDER BY 1, 2, 3").noLeakCheck().returns("""
                     id\tid1\tid2
                     1\t10\t100
                     1\t10\t102
@@ -1038,7 +1042,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             // A keyed GROUP BY fixes the join's order: both plans run the condition per pair.
             final String groupBy = "SELECT a.x, count(*) FROM " + join + " GROUP BY a.x ORDER BY 1";
             assertParallelHashJoin(groupBy, sqlExecutionContext);
-            assertRows(groupBy, "x\tcount\n1\t6\n");
+            assertQuery(groupBy).noLeakCheck().expectSize().returns("x\tcount\n1\t6\n");
             assertEvaluations(groupBy, false, 7);
             sqlExecutionContext.setParallelHashJoinEnabled(false);
             try {
@@ -1636,48 +1640,6 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
         return plan;
     }
 
-    // o and a, with a join key of oType and aType, the given values of each and NULL, and a's second
-    // column k2 of aType, which WHERE a.k2 != o.k compares with o's key, with = and != treating NULL
-    // as a value. Per row of o, the rows of a whose key matches and whose k2 differs from it: a5 and
-    // a6 for v1, a1 for v2 and a2 for NULL, as DuckDB returns them with IS [NOT] DISTINCT FROM, or a5
-    // and a1 for a type that holds no NULL. The join hashes o, the smaller input, and moves the
-    // condition onto a's key when the two keys have one type whose equal values are the same.
-    private static void assertKeyTypeRows(String oType, String aType, String v1, String v2, boolean isMoved, boolean hasNull) throws Exception {
-        final String label = oType + " = " + aType;
-        execute("CREATE TABLE o (id INT, k " + oType + ")");
-        execute("CREATE TABLE a (id INT, k " + aType + ", k2 " + aType + ")");
-        final String o1 = "CAST(" + v1 + " AS " + oType + ")";
-        final String o2 = "CAST(" + v2 + " AS " + oType + ")";
-        final String a1 = "CAST(" + v1 + " AS " + aType + ")";
-        final String a2 = "CAST(" + v2 + " AS " + aType + ")";
-        final String aNull = "CAST(NULL AS " + aType + ")";
-        if (hasNull) {
-            execute("INSERT INTO o VALUES (1, " + o1 + "), (2, " + o2 + "), (3, CAST(NULL AS " + oType + "))");
-            execute("INSERT INTO a VALUES (0, " + a1 + ", " + a1 + "), (5, " + a1 + ", " + a2 + "), (6, " + a1 + ", " + aNull + "), "
-                    + "(1, " + a2 + ", " + a1 + "), (7, " + a2 + ", " + a2 + "), (2, " + aNull + ", " + a1 + "), (8, " + aNull + ", " + aNull + ")");
-        } else {
-            execute("INSERT INTO o VALUES (1, " + o1 + "), (2, " + o2 + ")");
-            execute("INSERT INTO a VALUES (0, " + a1 + ", " + a1 + "), (5, " + a1 + ", " + a2 + "), (1, " + a2 + ", " + a1 + "), (7, " + a2 + ", " + a2 + ")");
-        }
-        final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.k = a.k WHERE a.k2 != o.k";
-        final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
-        Assert.assertEquals(label + '\n' + plan, isMoved, plan.contains("rightRowFilter: "));
-        Assert.assertEquals(label + '\n' + plan, !isMoved, plan.contains("postJoinFilter: "));
-        assertSwapped(sql);
-        if (isMoved) {
-            assertSortedRows(sql, hasNull ? "id\tid1\n1\t5\n1\t6\n2\t1\n3\t2\n" : "id\tid1\n1\t5\n2\t1\n");
-        }
-        execute("DROP TABLE o");
-        execute("DROP TABLE a");
-    }
-
-    // Asserts the query's rows as printed, with a header.
-    private static void assertRows(String sql, String expected) throws SqlException {
-        final StringSink actual = new StringSink();
-        printSql(sql, actual);
-        TestUtils.assertEquals(expected, actual);
-    }
-
     private static void assertSerialSize(String input, long expected, String sql, boolean isLeft) throws SqlException {
         try (RecordCursorFactory factory = select(sql)) {
             final AsyncHashJoinRecordCursorFactory join = find(factory);
@@ -1688,11 +1650,6 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                 Assert.assertEquals(input, expected, hashJoinInput.getSerialSize(cursor));
             }
         }
-    }
-
-    // Asserts the query's rows ordered by their first two columns, as DuckDB returns them.
-    private static void assertSortedRows(String sql, String expected) throws SqlException {
-        assertRows("SELECT * FROM (" + sql + ") ORDER BY 1, 2", expected);
     }
 
     // Asserts that an execution of the query, which runs one parallel hash join, swaps its inputs.
@@ -1849,5 +1806,45 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
             PartitionEncoder.encode(descriptor, path);
         }
+    }
+
+    // o and a, with a join key of oType and aType, the given values of each and NULL, and a's second
+    // column k2 of aType, which WHERE a.k2 != o.k compares with o's key, with = and != treating NULL
+    // as a value. Per row of o, the rows of a whose key matches and whose k2 differs from it: a5 and
+    // a6 for v1, a1 for v2 and a2 for NULL, as DuckDB returns them with IS [NOT] DISTINCT FROM, or a5
+    // and a1 for a type that holds no NULL. The join hashes o, the smaller input, and moves the
+    // condition onto a's key when the two keys have one type whose equal values are the same.
+    private void assertKeyTypeRows(String oType, String aType, String v1, String v2, boolean isMoved, boolean hasNull) throws Exception {
+        final String label = oType + " = " + aType;
+        execute("CREATE TABLE o (id INT, k " + oType + ")");
+        execute("CREATE TABLE a (id INT, k " + aType + ", k2 " + aType + ")");
+        final String o1 = "CAST(" + v1 + " AS " + oType + ")";
+        final String o2 = "CAST(" + v2 + " AS " + oType + ")";
+        final String a1 = "CAST(" + v1 + " AS " + aType + ")";
+        final String a2 = "CAST(" + v2 + " AS " + aType + ")";
+        final String aNull = "CAST(NULL AS " + aType + ")";
+        if (hasNull) {
+            execute("INSERT INTO o VALUES (1, " + o1 + "), (2, " + o2 + "), (3, CAST(NULL AS " + oType + "))");
+            execute("INSERT INTO a VALUES (0, " + a1 + ", " + a1 + "), (5, " + a1 + ", " + a2 + "), (6, " + a1 + ", " + aNull + "), "
+                    + "(1, " + a2 + ", " + a1 + "), (7, " + a2 + ", " + a2 + "), (2, " + aNull + ", " + a1 + "), (8, " + aNull + ", " + aNull + ")");
+        } else {
+            execute("INSERT INTO o VALUES (1, " + o1 + "), (2, " + o2 + ")");
+            execute("INSERT INTO a VALUES (0, " + a1 + ", " + a1 + "), (5, " + a1 + ", " + a2 + "), (1, " + a2 + ", " + a1 + "), (7, " + a2 + ", " + a2 + ")");
+        }
+        final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.k = a.k WHERE a.k2 != o.k";
+        final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
+        Assert.assertEquals(label + '\n' + plan, isMoved, plan.contains("rightRowFilter: "));
+        Assert.assertEquals(label + '\n' + plan, !isMoved, plan.contains("postJoinFilter: "));
+        assertSwapped(sql);
+        if (isMoved) {
+            assertSortedRows(sql, hasNull ? "id\tid1\n1\t5\n1\t6\n2\t1\n3\t2\n" : "id\tid1\n1\t5\n2\t1\n");
+        }
+        execute("DROP TABLE o");
+        execute("DROP TABLE a");
+    }
+
+    // Asserts the query's rows ordered by their first two columns, as DuckDB returns them.
+    private void assertSortedRows(String sql, String expected) throws Exception {
+        assertQuery("SELECT * FROM (" + sql + ") ORDER BY 1, 2").noLeakCheck().returns(expected);
     }
 }

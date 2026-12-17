@@ -277,7 +277,7 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
                 Assert.assertEquals(4, countCalls(factory));
                 execute("TRUNCATE TABLE pz");
                 Assert.assertEquals(0, countCalls(factory));
-                Assert.assertEquals("", rows(result(factory, sqlExecutionContext)));
+                assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("id\tv\n");
                 execute("INSERT INTO pz SELECT * FROM pa");
                 Assert.assertEquals(4, countCalls(factory));
                 Assert.assertEquals(ordinary(truncated, sqlExecutionContext), result(factory, sqlExecutionContext));
@@ -952,20 +952,15 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
             // sub-query's plan reads as in the ordinary plan.
             sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
             final String sql = "SELECT t.k, sum(CASE WHEN t.v > (SELECT max(d.w) FROM t t2 LEFT JOIN d ON t2.k = d.k WHERE d.w IS NULL OR d.s <> t2.sym) THEN t.v ELSE 0 END) s FROM t ORDER BY 1";
-            final String plan = planText(sql);
-            TestUtils.assertContains(plan, "postJoinFilter: (d.w=null or d.s!=t2.sym)");
-            final String ordinaryPlan = ordinaryPlan(sql, sqlExecutionContext);
+            final String ordinaryPlan = ordinaryExplain(sql, sqlExecutionContext);
             final String tail = ordinaryPlan.substring(ordinaryPlan.lastIndexOf("Frame forward scan on: d") + "Frame forward scan on: d".length());
             Assert.assertTrue(ordinaryPlan, tail.startsWith(",v,0]))]"));
-            Assert.assertTrue(plan, plan.endsWith(tail));
+            assertQuery(sql).noLeakCheck().assertsPlanContaining("postJoinFilter: (d.w=null or d.s!=t2.sym)", tail);
             // So with an ON residual, whose ordinary plan cannot print in this place: its join resolves
             // the residual's columns through a base factory that it does not have.
-            final String residualPlan = planText(
-                    "SELECT t.k, sum(CASE WHEN t.v > (SELECT max(d.w) FROM t t2 LEFT JOIN d ON t2.k = d.k AND d.w > t2.v WHERE d.w IS NULL OR d.s <> t2.sym) THEN t.v ELSE 0 END) s FROM t ORDER BY 1"
-            );
-            TestUtils.assertContains(residualPlan, "onFilter: t2.v<d.w");
-            TestUtils.assertContains(residualPlan, "postJoinFilter: (d.w=null or d.s!=t2.sym)");
-            Assert.assertTrue(residualPlan, residualPlan.endsWith(tail));
+            assertQuery("SELECT t.k, sum(CASE WHEN t.v > (SELECT max(d.w) FROM t t2 LEFT JOIN d ON t2.k = d.k AND d.w > t2.v WHERE d.w IS NULL OR d.s <> t2.sym) THEN t.v ELSE 0 END) s FROM t ORDER BY 1")
+                    .noLeakCheck()
+                    .assertsPlanContaining("onFilter: t2.v<d.w", "postJoinFilter: (d.w=null or d.s!=t2.sym)", tail);
         });
     }
 
@@ -1229,12 +1224,6 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
                     FROM long_sequence(6)
                 )
                 """);
-    }
-
-    private static String planText(String sql) throws SqlException {
-        try (RecordCursorFactory factory = select(sql)) {
-            return plan(factory, sqlExecutionContext);
-        }
     }
 
     // Up to the given number of the cursor's next rows, as CursorPrinter prints them.

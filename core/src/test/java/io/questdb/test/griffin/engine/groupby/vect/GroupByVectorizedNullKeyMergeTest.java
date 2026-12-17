@@ -26,15 +26,12 @@ package io.questdb.test.griffin.engine.groupby.vect;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnTypes;
-import io.questdb.cairo.CursorPrinter;
-import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.groupby.vect.GroupByRecordCursorFactory;
 import io.questdb.std.Rosti;
 import io.questdb.std.RostiAllocFacadeImpl;
-import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -103,7 +100,7 @@ public class GroupByVectorizedNullKeyMergeTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select("SELECT k, sum(v) s, max(d) m, count() c FROM t ORDER BY k")) {
                 final GroupByRecordCursorFactory groupBy = findGroupBy(factory);
                 for (int i = 0; i < 2; i++) {
-                    assertCursor(factory, expected);
+                    assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns(expected);
                     // 10 frames of 100 column top rows, 3 functions.
                     Assert.assertEquals(30, groupBy.getNullKeyFrameCount());
                 }
@@ -118,19 +115,19 @@ public class GroupByVectorizedNullKeyMergeTest extends AbstractCairoTest {
                     1\t7
                     """;
             try (RecordCursorFactory factory = select(secondPartitionSql)) {
-                assertCursor(factory, secondPartitionExpected);
+                assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns(secondPartitionExpected);
                 Assert.assertEquals(0, findGroupBy(factory).getNullKeyFrameCount());
             }
             // A context of four workers has four maps, which merge into one before the NULL key does.
             try (SqlExecutionContext context = new SqlExecutionContextImpl(engine, 4)
                     .with(securityContext, bindVariableService, null, -1, circuitBreaker)) {
                 try (RecordCursorFactory factory = engine.select("SELECT k, sum(v) s, max(d) m, count() c FROM t ORDER BY k", context)) {
-                    assertCursor(factory, context, expected);
+                    assertFactory(factory).withContext(context).expectSize().returns(expected);
                     // The first partition is one frame of 1_000 column top rows, 3 functions.
                     Assert.assertEquals(3, findGroupBy(factory).getNullKeyFrameCount());
                 }
                 try (RecordCursorFactory factory = engine.select(secondPartitionSql, context)) {
-                    assertCursor(factory, context, secondPartitionExpected);
+                    assertFactory(factory).withContext(context).expectSize().returns(secondPartitionExpected);
                     Assert.assertEquals(0, findGroupBy(factory).getNullKeyFrameCount());
                 }
             }
@@ -265,23 +262,11 @@ public class GroupByVectorizedNullKeyMergeTest extends AbstractCairoTest {
     private void assertColumnTopResult(SqlExecutionContext context) throws Exception {
         // The NULL key: v 1 to 10, sum 55.
         try (RecordCursorFactory factory = engine.select(COLUMN_TOP_SQL, context)) {
-            assertCursor(factory, context, """
+            assertFactory(factory).withContext(context).expectSize().returns("""
                     k\ts
                     null\t55
                     1\t100
                     """);
-        }
-    }
-
-    private void assertCursor(RecordCursorFactory factory, String expected) throws Exception {
-        assertCursor(factory, sqlExecutionContext, expected);
-    }
-
-    private void assertCursor(RecordCursorFactory factory, SqlExecutionContext context, String expected) throws Exception {
-        try (RecordCursor cursor = factory.getCursor(context)) {
-            final StringSink sink = new StringSink();
-            CursorPrinter.println(cursor, factory.getMetadata(), sink);
-            TestUtils.assertEquals(expected, sink);
         }
     }
 

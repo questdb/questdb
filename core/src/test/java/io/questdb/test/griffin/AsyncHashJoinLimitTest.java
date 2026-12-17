@@ -357,9 +357,7 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
             for (String sql : queries) {
                 assertParallelHashJoin(sql, sqlExecutionContext);
                 // EXPLAIN must succeed identically without losing WHERE/LATEST ON.
-                try (RecordCursorFactory factory = select("EXPLAIN " + sql)) {
-                    Assert.assertFalse(printRows(factory).isEmpty());
-                }
+                assertQuery(sql).noLeakCheck().assertsPlanContaining("Async Hash Join workers:");
             }
             // Verify first window narrowed to 1 frame for LIMIT 1 via scalar subquery.
             assertDispatched(
@@ -1444,14 +1442,33 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
                 Assert.assertNotNull(join);
                 bindVariableService.setInt(0, 3);
                 // t's last rows, v = 62, 63 and 64, of keys 2, 3 and 0, meet d1's rows of w = 20, 30
-                // and 40; y = k + 3.
+                // and 40; y = k + 3, an INT.
                 final String expected = """
-                        5:INT\t20:LONG
-                        6:INT\t30:LONG
-                        3:INT\t40:LONG
+                        y\tw
+                        5\t20
+                        6\t30
+                        3\t40
                         """;
-                Assert.assertEquals(expected, printRows(factory));
-                Assert.assertEquals(expected, ordinaryRows(last, sqlExecutionContext));
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .columnType(0, ColumnType.INT)
+                        .columnType(1, ColumnType.LONG)
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
+                sqlExecutionContext.setParallelHashJoinEnabled(false);
+                try {
+                    assertQuery(last)
+                            .noLeakCheck()
+                            .columnType(0, ColumnType.INT)
+                            .columnType(1, ColumnType.LONG)
+                            .noRandomAccess()
+                            .expectSize()
+                            .withPlanNotContaining("Hash Join workers:")
+                            .returns(expected);
+                } finally {
+                    sqlExecutionContext.setParallelHashJoinEnabled(true);
+                }
                 try (RecordCursor cursor = join.getCursor(sqlExecutionContext)) {
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(2, join.getDispatchedFrameCount());
@@ -1473,8 +1490,18 @@ public class AsyncHashJoinLimitTest extends AbstractCairoTest {
                 Assert.assertNotNull(find(factory));
                 Assert.assertEquals("INT", ColumnType.nameOf(bindVariableService.getFunction(0).getType()));
                 bindVariableService.setInt(0, 3);
-                Assert.assertEquals("", printRows(factory));
-                Assert.assertEquals("", ordinaryRows(sql, sqlExecutionContext));
+                assertFactory(factory).withContext(sqlExecutionContext).columnType(0, ColumnType.INT).noRandomAccess().returns("y\n");
+                sqlExecutionContext.setParallelHashJoinEnabled(false);
+                try {
+                    assertQuery(sql)
+                            .noLeakCheck()
+                            .columnType(0, ColumnType.INT)
+                            .noRandomAccess()
+                            .withPlanNotContaining("Hash Join workers:")
+                            .returns("y\n");
+                } finally {
+                    sqlExecutionContext.setParallelHashJoinEnabled(true);
+                }
             } finally {
                 bindVariableService.clear();
             }

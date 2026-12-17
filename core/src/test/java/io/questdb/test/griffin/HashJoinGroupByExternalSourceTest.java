@@ -36,8 +36,6 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
-import static io.questdb.test.griffin.HashJoinGroupByQualificationTest.plan;
-
 /**
  * Pins how the fused hash join GROUP BY treats an input that reads a file outside the database.
  * <p>
@@ -129,17 +127,22 @@ public class HashJoinGroupByExternalSourceTest extends AbstractCairoTest {
     }
 
     private void assertPlanAndSource(String sql, boolean isFused, boolean isExternal, String expected) throws Exception {
+        // A query takes either the fused plan or an external source, so that the plan's fragments
+        // below pin both flags.
+        Assert.assertNotEquals(sql, isFused, isExternal);
         try (RecordCursorFactory factory = select(sql)) {
-            final String plan = plan(factory, sqlExecutionContext);
-            Assert.assertEquals(plan, isFused, plan.contains(FUSED));
-            // The read_parquet() input is a ReadParquetPageFrameRecordCursorFactory, which serves
-            // the page frames that the fused plan reads.
-            Assert.assertEquals(plan, isExternal, plan.contains("parquet page frame scan"));
             Assert.assertEquals(sql, isExternal, factory.usesExternalDataSource());
         }
-        // The test's own memory leak check covers the query, and the one of the assertion would clear
-        // the engine, and with it the view's compiled state.
-        assertQuery(sql).noLeakCheck().noRandomAccess().expectSize().returns(expected);
+        // The read_parquet() input is a ReadParquetPageFrameRecordCursorFactory, which serves the page
+        // frames that the fused plan reads. The test's own memory leak check covers the query, and the
+        // one of the assertion would clear the engine, and with it the view's compiled state.
+        assertQuery(sql)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .withPlanContaining(isExternal ? "parquet page frame scan" : FUSED)
+                .withPlanNotContaining(isExternal ? FUSED : "parquet page frame scan")
+                .returns(expected);
     }
 
     private static void createTables() throws Exception {

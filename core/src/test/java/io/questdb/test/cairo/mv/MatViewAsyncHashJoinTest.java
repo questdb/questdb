@@ -32,7 +32,6 @@ import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.ParallelHashJoinTestUtils;
-import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -134,9 +133,7 @@ public class MatViewAsyncHashJoinTest extends AbstractCairoTest {
                         sqlExecutionContext.setParallelHashJoinEnabled(true);
                         execute("CREATE TABLE trades (plant_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
                         createDimensions();
-                        try (RecordCursorFactory factory = select(view)) {
-                            TestUtils.assertContains(ParallelHashJoinTestUtils.plan(factory, sqlExecutionContext), "stages: 2");
-                        }
+                        assertQuery(view).noLeakCheck().assertsPlanContaining("stages: 2");
                         execute("DROP TABLE trades");
                         dropDimensions();
                     }

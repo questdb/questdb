@@ -217,11 +217,7 @@ public class GroupByVectorizedNullKeyTest extends AbstractCairoTest {
                 Assert.assertTrue(failures > 0);
                 // The factory runs again without a limit.
                 setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    sink.clear();
-                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
-                    TestUtils.assertEquals(expected, sink);
-                }
+                assertFactory(factory).withContext(sqlExecutionContext).expectSize().returns(expected);
             }
             assertVectorized(sqlExecutionContext, sql, expected);
             assertMatchesNonVectorized(sqlExecutionContext, sql);
@@ -396,8 +392,7 @@ public class GroupByVectorizedNullKeyTest extends AbstractCairoTest {
                 execute("INSERT INTO t (v, ts, k) SELECT x, timestamp_sequence('2024-01-01', 1_000_000), x::INT FROM long_sequence(" + liveKeys + ")");
                 drainWalIfNeeded();
                 final String sql = "SELECT k, count() c, sum(v) s FROM t ORDER BY k";
-                printSql("EXPLAIN " + sql);
-                TestUtils.assertContains(sink, "GroupBy vectorized: true");
+                assertQuery(sql).noLeakCheck().assertsPlanContaining("GroupBy vectorized: true");
                 // The NULL key has the 8 column top rows, whose values are 1 to 8.
                 final StringSink expected = new StringSink();
                 expected.put("k\tc\ts\nnull\t8\t36\n");
@@ -677,9 +672,7 @@ public class GroupByVectorizedNullKeyTest extends AbstractCairoTest {
         final StringSink expected = new StringSink();
         sqlExecutionContext.setParallelGroupByEnabled(false);
         try {
-            final StringSink plan = new StringSink();
-            engine.print("EXPLAIN " + sql, plan, sqlExecutionContext);
-            Assert.assertFalse(plan.toString(), plan.toString().contains("vectorized: true"));
+            assertQuery(sql).noLeakCheck().assertsPlanNotContaining("vectorized: true");
             engine.print(sql, expected, sqlExecutionContext);
         } finally {
             sqlExecutionContext.setParallelGroupByEnabled(true);

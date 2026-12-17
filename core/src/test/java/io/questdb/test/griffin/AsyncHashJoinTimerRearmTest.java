@@ -556,10 +556,12 @@ public class AsyncHashJoinTimerRearmTest extends AbstractCairoTest {
             String join,
             int work,
             String branchA
-    ) throws SqlException {
-        try (RecordCursorFactory factory = parallelFactory(db, join, context)) {
-            // Each join with two ON keys stacks them into one operator.
-            Assert.assertEquals(join, join.indexOf(" JOIN ") != join.lastIndexOf(" JOIN "), plan(factory, context).contains("stages: 2"));
+    ) throws Exception {
+        // Each join with two ON keys stacks them into one operator.
+        if (join.indexOf(" JOIN ") != join.lastIndexOf(" JOIN ")) {
+            assertQuery(join).withEngine(db).withContext(context).noLeakCheck().assertsPlanContaining("stages: 2");
+        } else {
+            assertQuery(join).withEngine(db).withContext(context).noLeakCheck().assertsPlanNotContaining("stages: 2");
         }
         // At the top, with a pause before the first row too, which a join first read in a later
         // Execute meets: its builds then run after the pause.

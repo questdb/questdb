@@ -385,12 +385,7 @@ public class HashJoinGroupBySymbolKeyTranslationTest extends AbstractCairoTest {
                 }
             }
             // EXPLAIN shows what it showed before.
-            try (RecordCursorFactory factory = select(groupBy)) {
-                final String plan = plan(factory, sqlExecutionContext);
-                TestUtils.assertContains(plan, "Async Hash Join Group By");
-                TestUtils.assertContains(plan, "symbolKeyJoin: true");
-                TestUtils.assertContains(plan, "Interval forward scan on: f");
-            }
+            assertQuery(groupBy).noLeakCheck().assertsPlanContaining("Async Hash Join Group By", "symbolKeyJoin: true", "Interval forward scan on: f");
         });
     }
 

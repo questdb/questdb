@@ -101,12 +101,12 @@ public class AsyncHashJoinModesTest extends AbstractCairoTest {
                 execute("TRUNCATE TABLE d");
                 assertExecution(innerFactory, inner, false);
                 assertExecution(leftFactory, left, false);
-                Assert.assertEquals("", rows(result(innerFactory, sqlExecutionContext)));
+                assertFactory(innerFactory).withContext(sqlExecutionContext).noRandomAccess().returns("k\tv\tsym\tw\ts\n");
                 insertBuild(5, "2024-01-02");
                 execute("TRUNCATE TABLE t");
                 assertExecution(innerFactory, inner, false);
                 assertExecution(leftFactory, left, false);
-                Assert.assertEquals("", rows(result(leftFactory, sqlExecutionContext)));
+                assertFactory(leftFactory).withContext(sqlExecutionContext).noRandomAccess().returns("k\tv\tsym\tw\ts\n");
                 insertProbe(3, "2024-01-02", "sym");
                 assertExecution(innerFactory, inner, true);
                 assertExecution(leftFactory, left, false);

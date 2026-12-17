@@ -279,7 +279,12 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
                     }
                 }
                 final boolean isJitExpected = jitMode == SqlJitMode.JIT_MODE_ENABLED && JitUtil.isJitSupported();
-                Assert.assertEquals(isJitExpected, planText("SELECT t.k, d2.w FROM t LEFT JOIN (SELECT * FROM d WHERE w > 10) d2 ON t.k = d2.k").contains("buildJitFilter: 10<w"));
+                final String buildFiltered = "SELECT t.k, d2.w FROM t LEFT JOIN (SELECT * FROM d WHERE w > 10) d2 ON t.k = d2.k";
+                if (isJitExpected) {
+                    assertQuery(buildFiltered).noLeakCheck().assertsPlanContaining("buildJitFilter: 10<w");
+                } else {
+                    assertQuery(buildFiltered).noLeakCheck().assertsPlanNotContaining("buildJitFilter: 10<w");
+                }
                 // A LIMIT stops the cursor with frames in flight, and a negative LIMIT counts the rows
                 // first, then reads them again. The optimiser hands a LIMIT to the left input's
                 // filter, which the join cannot steal then, but not to the build's.
@@ -525,7 +530,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
                     }
                 }
             }
-            TestUtils.assertContains(planText(queries[3]), "symbolKeyJoin: true");
+            assertQuery(queries[3]).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true");
         });
     }
 
@@ -665,7 +670,7 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             assertBuildPath("SELECT p.k, p.v, b.w, b.vch FROM pt p JOIN bd1 b ON p.k = b.k WHERE b.vch LIKE '%a%'", "buildFilter: ", false);
             assertBuildPath("SELECT p.k, p.v, b.w, b.vch FROM pt p LEFT JOIN bd b ON p.k = b.k", null, false);
             final String buildOn = "SELECT p.k, p.v, b.w, b.vch FROM pt p LEFT JOIN bd b ON p.k = b.k AND b.vch LIKE '%a%'";
-            TestUtils.assertContains(planText(buildOn), "buildOnFilter: ");
+            assertQuery(buildOn).noLeakCheck().assertsPlanContaining("buildOnFilter: ");
             assertBuildPath(buildOn, null, false);
         });
     }
@@ -945,14 +950,10 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             // plan reads as in the ordinary plan. The sub-query's own GROUP BY runs over the join.
             sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
             final String sql = "SELECT t.k, sum(CASE WHEN t.v > (SELECT max(d2.w) FROM t t2 LEFT JOIN (SELECT * FROM d WHERE w > 3) d2 ON t2.k = d2.k WHERE t2.v > 5) THEN t.v ELSE 0 END) s FROM t ORDER BY 1";
-            final String plan = planText(sql);
-            TestUtils.assertContains(plan, "Hash Join workers");
-            TestUtils.assertContains(plan, "filter: 5<v");
-            TestUtils.assertContains(plan, "Filter: 3<w");
-            final String ordinaryPlan = ordinaryPlan(sql, sqlExecutionContext);
+            final String ordinaryPlan = ordinaryExplain(sql, sqlExecutionContext);
             final String tail = ordinaryPlan.substring(ordinaryPlan.lastIndexOf("Frame forward scan on: d") + "Frame forward scan on: d".length());
             Assert.assertTrue(ordinaryPlan, tail.startsWith(",v,0]))]"));
-            Assert.assertTrue(plan, plan.endsWith(tail));
+            assertQuery(sql).noLeakCheck().assertsPlanContaining("Hash Join workers", "filter: 5<v", "Filter: 3<w", tail);
         });
     }
 
@@ -1027,7 +1028,14 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
                     }
                 }
                 final boolean isJitExpected = jitMode == SqlJitMode.JIT_MODE_ENABLED && JitUtil.isJitSupported();
-                Assert.assertEquals(isJitExpected, planText("SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE t.v > 20").contains("Async JIT Hash Join"));
+                final String probeFiltered = "SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE t.v > 20";
+                if (isJitExpected) {
+                    assertQuery(probeFiltered).noLeakCheck().assertsPlanContaining("Async JIT Hash Join");
+                } else {
+                    // On a host without JIT the assertion reads "Async JIT" in a fragment as "Async", so
+                    // the fragment leaves "Async" out.
+                    assertQuery(probeFiltered).noLeakCheck().assertsPlanNotContaining("JIT Hash Join");
+                }
             }
         });
     }

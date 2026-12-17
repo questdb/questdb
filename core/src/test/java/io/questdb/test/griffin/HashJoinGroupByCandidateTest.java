@@ -221,7 +221,12 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = select(sql)) {
                     TestUtils.assertContains(HashJoinGroupByQualificationTest.plan(factory, sqlExecutionContext), "Hash Join Group By");
                     Assert.assertEquals(2 * depth, idCount.get());
-                    Assert.assertEquals("plant_id\tsum\n1:INT\t10.0:DOUBLE\n", HashJoinGroupByQualificationTest.result(factory, sqlExecutionContext));
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .columnType(0, ColumnType.INT)
+                            .columnType(1, ColumnType.DOUBLE)
+                            .expectSize()
+                            .returns("plant_id\tsum\n1\t10.0\n");
                 }
             } finally {
                 factories.remove("test_id");
@@ -426,7 +431,8 @@ public class HashJoinGroupByCandidateTest extends AbstractCairoTest {
             // which the parallel hash join runs in the serial join's row order.
             assertPlanContains("select p.country, sum(r.energy_kwh)" + JOIN, "physicalJoinType: inner", true);
             assertPlanContains("select p.country, sum(r.energy_kwh)" + outer, "physicalJoinType: left outer", true);
-            assertPlanContains("select p.country, first(r.energy_kwh)" + JOIN, "Async Hash Join", false);
+            assertQuery("select p.country, first(r.energy_kwh)" + JOIN).noLeakCheck().assertsPlanContaining("Async Hash Join");
+            assertQuery("select p.country, first(r.energy_kwh)" + JOIN).noLeakCheck().assertsPlanNotContaining("Hash Join Group By");
         });
     }
 

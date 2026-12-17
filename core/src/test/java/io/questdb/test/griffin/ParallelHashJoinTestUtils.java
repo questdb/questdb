@@ -365,6 +365,25 @@ public final class ParallelHashJoinTestUtils {
     }
 
     /**
+     * The query's plan with the operator off as EXPLAIN prints it, a row per line, the text in which
+     * the plan assertions of {@code assertQuery()} look for their fragments.
+     */
+    public static String ordinaryExplain(String sql, SqlExecutionContext context) throws SqlException {
+        final boolean isEnabledBefore = context.isParallelHashJoinEnabled();
+        context.setParallelHashJoinEnabled(false);
+        try (
+                RecordCursorFactory factory = context.getCairoEngine().select("EXPLAIN " + sql, context);
+                RecordCursor cursor = factory.getCursor(context)
+        ) {
+            final StringSink sink = new StringSink();
+            CursorPrinter.println(cursor, factory.getMetadata(), sink, false, false);
+            return sink.toString();
+        } finally {
+            context.setParallelHashJoinEnabled(isEnabledBefore);
+        }
+    }
+
+    /**
      * The query's plan with the operator off.
      */
     public static String ordinaryPlan(String sql, SqlExecutionContext context) throws SqlException {

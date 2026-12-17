@@ -840,13 +840,7 @@ public class AsyncHashJoinTest extends AbstractCairoTest {
                     Assert.assertEquals(0, join.getAtom().getStage(0).getBuildFrameCount());
                 }
             }
-            try (RecordCursorFactory factory = select("EXPLAIN " + sql)) {
-                final StringSink sink = new StringSink();
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    CursorPrinter.println(cursor, factory.getMetadata(), sink);
-                }
-                TestUtils.assertContains(sink, "Async Hash Join");
-            }
+            assertQuery(sql).noLeakCheck().assertsPlanContaining("Async Hash Join");
             // Whereas reading a row builds, which the limit fails.
             try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 cursor.hasNext();

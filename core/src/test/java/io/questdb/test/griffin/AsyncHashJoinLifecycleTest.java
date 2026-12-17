@@ -84,7 +84,7 @@ public class AsyncHashJoinLifecycleTest extends AbstractCairoTest {
                 TestUtils.assertContains(result(factory, sqlExecutionContext), "\tnull:LONG\n");
                 execute("TRUNCATE TABLE d2");
                 assertExecution(factory, sql, 3, true);
-                Assert.assertEquals("", rows(result(factory, sqlExecutionContext)));
+                assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("w\tv\tw2\tw3\n");
                 execute("INSERT INTO d2 SELECT (x % 5)::LONG, -x FROM long_sequence(7)");
                 execute("INSERT INTO d3 SELECT (x % 4)::LONG, -x FROM long_sequence(3)");
                 assertExecution(factory, sql, 3, true);

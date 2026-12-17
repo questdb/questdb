@@ -189,7 +189,7 @@ public class AsyncHashJoinStackSwapTest extends AbstractCairoTest {
                 execute("TRUNCATE TABLE l");
                 assertExecution(factory, join, sql, false);
                 assertLaterStagePresized(factory, join, false);
-                Assert.assertEquals("", rows(result(factory, sqlExecutionContext)));
+                assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().returns("v\ts\tw\tw1\tw2\tw3\tw21\n");
             }
         });
     }

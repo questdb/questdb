@@ -71,20 +71,25 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                 Assert.assertNotNull(find(factory));
                 for (int lo : new int[]{-3, 4, -10, 0, -3}) {
                     bindVariableService.setLong(0, lo);
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final String expected = lo < 0 ? slice(all, all.length + lo, all.length) : slice(all, 0, lo);
-                        TestUtils.assertEquals(expected, print(cursor, factory));
-                    }
+                    final String expected = lo < 0 ? slice(all, all.length + lo, all.length) : slice(all, 0, lo);
+                    // A positive LIMIT takes the first rows of a join whose size is unknown.
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .noRandomAccess()
+                            .expectSize(lo <= 0)
+                            .returns("id\tk\n" + expected);
                 }
             }
             // an expression over the variable, whose value the compilation knows no better
             bindVariableService.clear();
             bindVariableService.setLong(0, 3);
             for (String limit : new String[]{"-$1", "-6 + $1", "-3, $1 - 3"}) {
-                try (RecordCursorFactory factory = select(INNER + " LIMIT " + limit); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    Assert.assertNotNull(limit, find(factory));
-                    TestUtils.assertEquals(limit, slice(all, all.length - 3, all.length), print(cursor, factory));
-                }
+                assertQuery(INNER + " LIMIT " + limit)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("Hash Join workers:")
+                        .returns("id\tk\n" + slice(all, all.length - 3, all.length));
             }
             bindVariableService.clear();
         });
@@ -114,6 +119,7 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                     "SELECT id, k FROM t UNION ALL " + INNER,
             }) {
                 final String[] all = lines(sql);
+                final String header = header(sql);
                 final String limited = sql + " LIMIT $1";
                 bindVariableService.clear();
                 bindVariableService.setLong(0, -3);
@@ -122,13 +128,16 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                     for (int lo : new int[]{-3, 3, -7, 0}) {
                         bindVariableService.setLong(0, lo);
                         final String label = limited + ", $1 = " + lo;
+                        final String expected = lo < 0 ? slice(all, all.length + lo, all.length) : slice(all, 0, lo);
                         AsyncHashJoinRecordCursorFactory.takeLastFirstWindowRowsForTesting();
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            Assert.assertEquals(label, lo > 0 ? lo : Long.MAX_VALUE, AsyncHashJoinRecordCursorFactory.takeLastFirstWindowRowsForTesting());
-                            TestUtils.assertNotContains(label, plan(factory, sqlExecutionContext), "tail-window");
-                            final String expected = lo < 0 ? slice(all, all.length + lo, all.length) : slice(all, 0, lo);
-                            TestUtils.assertEquals(label, expected, print(cursor, factory));
-                        }
+                        assertFactory(factory)
+                                .withContext(sqlExecutionContext)
+                                .noRandomAccess()
+                                .expectSize(lo <= 0)
+                                .returns(header + expected);
+                        // The first window of the last execution, whose rows the assertion read.
+                        Assert.assertEquals(label, lo > 0 ? lo : Long.MAX_VALUE, AsyncHashJoinRecordCursorFactory.takeLastFirstWindowRowsForTesting());
+                        TestUtils.assertNotContains(label, plan(factory, sqlExecutionContext), "tail-window");
                     }
                 }
             }
@@ -152,11 +161,19 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                         final String sql = "SELECT ta.id, a.v, w.k FROM ta LEFT JOIN w ON w.k = ta.id CROSS JOIN UNNEST(ta.arr) a(v) WHERE " + filter;
                         final String[] all = lines(sql);
                         assertOrdinaryPlan(sql + " LIMIT -3", sqlExecutionContext);
-                        assertQuery(sql + " LIMIT -3").noLeakCheck().assertsPlanContaining("fan-out limit: 3");
-                        TestUtils.assertEquals(sql, slice(all, all.length - 3, all.length), read(sql + " LIMIT -3"));
+                        assertQuery(sql + " LIMIT -3")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .withPlanContaining("fan-out limit: 3")
+                                .returns("id\tv\tk\n" + slice(all, all.length - 3, all.length));
                         bindVariableService.clear();
                         bindVariableService.setLong(0, -5);
-                        TestUtils.assertEquals(sql, slice(all, all.length - 5, all.length), read(sql + " LIMIT $1"));
+                        assertQuery(sql + " LIMIT $1")
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .returns("id\tv\tk\n" + slice(all, all.length - 5, all.length));
                         bindVariableService.clear();
                         // no LIMIT, no fan-out limit
                         assertParallelHashJoin(sql, sqlExecutionContext);
@@ -316,11 +333,18 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
         });
     }
 
+    // The list of queries mixes sorted, timestamped and plain results, whose random access and
+    // designated timestamp the assertion takes from the factory.
     private void assertKeepsParallel(String sql, int lo, int hi) throws Exception {
         final String limited = sql + limit(lo, hi);
         assertParallelHashJoin(limited, sqlExecutionContext);
         final String[] all = lines(sql);
-        TestUtils.assertEquals(limited, slice(all, all.length + lo, all.length + hi), read(limited));
+        assertQuery(limited)
+                .noLeakCheck()
+                .inferTimestamp()
+                .inferRandomAccess()
+                .expectSize()
+                .returns(header(sql) + slice(all, all.length + lo, all.length + hi));
     }
 
     private void assertReadsTail(String sql, int lo, int hi) throws Exception {
@@ -328,17 +352,18 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
         assertReadsTail(sql + limit(lo, hi), slice(all, all.length + lo, all.length + hi));
     }
 
+    // The ordinary plan reads the tail, and so does the second execution of the factory that the
+    // assertion runs. The assertion takes the random access and the designated timestamp from the
+    // factory, as in assertKeepsParallel().
     private void assertReadsTail(String limited, String expected) throws Exception {
         assertOrdinaryPlan(limited, sqlExecutionContext);
-        try (RecordCursorFactory factory = select(limited)) {
-            // A second execution reads the same tail.
-            for (int i = 0; i < 2; i++) {
-                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                    TestUtils.assertContains(plan(factory, sqlExecutionContext), "tail-window: true");
-                    TestUtils.assertEquals(limited, expected, print(cursor, factory));
-                }
-            }
-        }
+        assertQuery(limited)
+                .noLeakCheck()
+                .inferTimestamp()
+                .inferRandomAccess()
+                .expectSize()
+                .withPlanContaining("tail-window: true")
+                .returns(header(limited) + expected);
     }
 
     // t has 500 rows, more than w and u, so that no INNER join swaps its inputs.
@@ -369,6 +394,18 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
         }
         Assert.fail("expected the query to fail: " + sql);
         return null;
+    }
+
+    // The column names of the ordinary plan, the header of its rows.
+    private String header(String sql) throws SqlException {
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
+        try (RecordCursorFactory factory = select(sql)) {
+            final StringSink sink = new StringSink();
+            CursorPrinter.println(factory.getMetadata(), sink);
+            return sink.toString();
+        } finally {
+            sqlExecutionContext.setParallelHashJoinEnabled(true);
+        }
     }
 
     private String limit(int lo, int hi) {

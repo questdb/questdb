@@ -1329,9 +1329,7 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
                 final String expected = error(failing, false, sqlExecutionContext);
                 TestUtils.assertContains(expected, "inconvertible value: ");
                 Assert.assertEquals(failing, expected, error(failing, true, sqlExecutionContext));
-                try (RecordCursorFactory factory = select(failing)) {
-                    Assert.assertFalse(plan(factory, sqlExecutionContext).contains("buildOnFilter"));
-                }
+                assertQuery(failing).noLeakCheck().assertsPlanNotContaining("buildOnFilter");
             }
         });
     }
