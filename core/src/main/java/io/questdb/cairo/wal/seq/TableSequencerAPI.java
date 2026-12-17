@@ -392,6 +392,11 @@ public class TableSequencerAPI implements QuietCloseable {
         return seqTxnTracker.initTxns(writerTxn, seqTxn, isSuspended(tableToken));
     }
 
+    public int getCachedSeqPartTxnCount(final TableToken tableToken) {
+        final TableSequencerImpl sequencer = seqRegistry.get(tableToken.getDirName());
+        return sequencer != null ? sequencer.getSeqPartTxnCount() : 0;
+    }
+
     public boolean isSuspended(final TableToken tableToken) {
         return getSeqTxnTracker(tableToken).isSuspended();
     }

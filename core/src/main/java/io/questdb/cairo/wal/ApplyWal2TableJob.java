@@ -626,19 +626,11 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                                                 && alterOp.getRemoteSourceTxn() >= 0;
                                         if (hasRemoteAlter) {
                                             final AlterOperation alterOp = (AlterOperation) metadataChangeOp;
-                                            final long srcEpoch = alterOp.getRemoteSourceEpoch();
-                                            final long srcTxn = alterOp.getRemoteSourceTxn();
-                                            writer.stagePreTxnCommitAction(
+                                            writer.stageRemoteSourceTxnCommitAction(
                                                     seqTxn,
-                                                    (tok, committedSeqTxn, targetSeqTxn, commitMode) -> engine.getTableDefinitionExtension().onBeforeRemoteSourceTxnCommit(
-                                                            tok,
-                                                            committedSeqTxn,
-                                                            targetSeqTxn,
-                                                            srcEpoch,
-                                                            srcTxn,
-                                                            Numbers.LONG_NULL,
-                                                            commitMode
-                                                    )
+                                                    alterOp.getRemoteSourceEpoch(),
+                                                    alterOp.getRemoteSourceTxn(),
+                                                    Numbers.LONG_NULL
                                             );
                                         }
                                         // A column change under the name of a zero-argument function can switch a

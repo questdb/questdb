@@ -127,7 +127,7 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
     private final MemoryCMARW txnPartMem = Vm.getCMARWInstance();
     private final WalDirectoryPolicy walDirectoryPolicy;
     private long partId = -1;
-    private int partTransactionCount;
+    private volatile int partTransactionCount;
     // The part an ADAPTIVE append of this instance has made zero past its append position; -1 until the first one.
     private long pastTailZeroedPartId = -1;
 
@@ -357,6 +357,11 @@ public class TableTransactionLogV2 implements TableTransactionLogFile {
             return WalUtils.DROP_TABLE_WAL_ID == txnPartMem.getInt(lastPartTxn * RECORD_SIZE + TX_LOG_WAL_ID_OFFSET);
         }
         return false;
+    }
+
+    @Override
+    public int getPartTransactionCount() {
+        return Math.max(partTransactionCount, 0);
     }
 
     @Override

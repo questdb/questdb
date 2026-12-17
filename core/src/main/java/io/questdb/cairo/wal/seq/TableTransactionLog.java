@@ -73,7 +73,7 @@ public class TableTransactionLog implements Closeable {
     private final MemoryCMARW txnMetaMemIndex = Vm.getCMARWInstance();
     private final WalDirectoryPolicy walDirectoryPolicy;
     private volatile long lastTxn = -1;
-    private TableTransactionLogFile txnLogFile;
+    private volatile TableTransactionLogFile txnLogFile;
 
     /**
      * @param committedTableTxn one read of the table's {@code _txn}, asked only when an open finds a torn record: its
@@ -501,6 +501,11 @@ public class TableTransactionLog implements Closeable {
                 configuration.getBypassWalFdCache()
         );
         return cursor;
+    }
+
+    int getPartTransactionCount() {
+        final TableTransactionLogFile file = this.txnLogFile;
+        return file != null ? file.getPartTransactionCount() : 0;
     }
 
     boolean isDropped() {

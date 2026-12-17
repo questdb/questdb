@@ -432,6 +432,10 @@ public class TableSequencerImpl implements TableSequencer {
         return coveredSeqTxn;
     }
 
+    int getSeqPartTxnCount() {
+        return tableTransactionLog.getPartTransactionCount();
+    }
+
     public boolean isDistressed() {
         return distressed;
     }

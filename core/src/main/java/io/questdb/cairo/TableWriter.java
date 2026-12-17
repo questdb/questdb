@@ -6402,6 +6402,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         pendingPreTxnCommitAction = action;
     }
 
+    public void stageRemoteSourceTxnCommitAction(long targetSeqTxn, long sourceEpoch, long sourceTxn, long sourceCommitTs) {
+        stagePreTxnCommitAction(targetSeqTxn, remoteSourceTxnCommitAction.of(sourceEpoch, sourceTxn, sourceCommitTs));
+    }
+
     @TestOnly
     public void squashAllPartitionsIntoOne() {
         squashSplitPartitions(0, txWriter.getPartitionCount(), 1, false);
