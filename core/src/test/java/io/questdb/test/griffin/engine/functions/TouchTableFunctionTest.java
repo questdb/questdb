@@ -1369,6 +1369,10 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
     }
 
     private static final class TargetTrackingFilesFacade extends TestFilesFacadeImpl {
+        // Path writes the separator of the platform, a backslash on Windows.
+        private static final String TARGET_DIR = Files.SEPARATOR + "target" + Files.SEPARATOR;
+        private static final String TARGET_WAL_DIR = Files.SEPARATOR + "target~";
+
         final AtomicBoolean isFailTargetOpenRO = new AtomicBoolean();
         final LongHashSet targetFds = new LongHashSet();
         final AtomicInteger targetMmap = new AtomicInteger();
@@ -1449,7 +1453,7 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                 return false;
             }
             final String path = name.asAsciiCharSequence().toString();
-            return path.contains("/target~") || path.contains("/target/");
+            return path.contains(TARGET_WAL_DIR) || path.contains(TARGET_DIR);
         }
     }
 
