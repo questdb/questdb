@@ -217,7 +217,7 @@ fn array_rejects_bad_metadata_and_lengths() {
             3,
             &[3, 0b01_100_000, 0, 0],
             &[6, 6],
-            "incomplete array structure",
+            "incomplete array structure: expected 4 elements, present 3",
         ),
         (0, 1, &[], &[2, 2], "invalid array max repetition level 0"),
         (1, -1, &[2, 0], &[2, 3], "invalid array level metadata"),
@@ -242,7 +242,7 @@ fn array_rejects_bad_metadata_and_lengths() {
             3,
             &[3, 0b01_11_00, 0],
             &[6, 5],
-            "incomplete array structure",
+            "incomplete array structure: expected 4 elements, present 3",
         ),
     ];
     for &(dims, count, rep, def, msg) in cases {
@@ -930,5 +930,28 @@ fn array_rejects_zero_max_rep_level_v2() {
         assert!(matches!(err.reason(), ParquetErrorReason::InvalidLayout));
         assert_eq!(err.to_string(), "invalid array max repetition level 0");
     }
+    assert_eq!(tas.rss_mem_used(), 0);
+}
+
+#[test]
+fn array_rejects_overflowing_shape() {
+    let tas = TestAllocatorState::new();
+    // 32D ragged array with shape [4; 32]: product 4^32 = 2^64 overflows usize.
+    let mut rep = vec![0u32];
+    for dim in 1..=32u32 {
+        rep.extend([dim; 3]);
+    }
+    let count = rep.len();
+    let rep = encoded(&rep, 32);
+    let def = encoded(&vec![33u32; count], 34);
+    with_page(32, count as i32, &rep, &def, &[], |page, slicer| {
+        let mut buffers = ColumnChunkBuffers::new(tas.allocator());
+        let err = decode_unfiltered(page, 0..1, slicer, &mut buffers).unwrap_err();
+        assert!(matches!(err.reason(), ParquetErrorReason::InvalidLayout));
+        assert_eq!(
+            err.to_string(),
+            "incomplete array structure: expected element count overflows, present 97"
+        );
+    });
     assert_eq!(tas.rss_mem_used(), 0);
 }

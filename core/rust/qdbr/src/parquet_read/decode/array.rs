@@ -298,11 +298,23 @@ fn read_and_append_one_row<T: DataPageSlicer, const D: usize>(
 
     // Empty prefixes need no rectangular element grid.
     if D == 0 {
-        let expected = shape[..dims]
+        match shape[..dims]
             .iter()
-            .try_fold(1usize, |n, &d| n.checked_mul(d as usize));
-        if expected != Some(count) {
-            return Err(fmt_err!(InvalidLayout, "incomplete array structure"));
+            .try_fold(1usize, |n, &d| n.checked_mul(d as usize))
+        {
+            Some(expected) if expected == count => {}
+            Some(expected) => {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "incomplete array structure: expected {expected} elements, present {count}"
+                ));
+            }
+            None => {
+                return Err(fmt_err!(
+                    InvalidLayout,
+                    "incomplete array structure: expected element count overflows, present {count}"
+                ));
+            }
         }
     }
 
