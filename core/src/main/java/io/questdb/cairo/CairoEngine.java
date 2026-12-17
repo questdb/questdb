@@ -2372,6 +2372,11 @@ public class CairoEngine implements Closeable, WriterSource {
                     while (!lockTableCreate(tableToken)) {
                         Os.pause();
                     }
+                } catch (Throwable th) {
+                    unlockTableUnsafe(tableToken, null, false);
+                    throw th;
+                }
+                try {
                     try {
                         path.of(configuration.getDbRoot()).concat(tableToken).$();
                         if (!configuration.getFilesFacade().unlinkOrRemove(path, LOG)) {
@@ -2389,10 +2394,10 @@ public class CairoEngine implements Closeable, WriterSource {
                         invalidateLiveViewsForBaseTable(tableToken, "base table drop");
                         recentWriteTracker.removeTable(tableToken);
                     } finally {
-                        unlockTableCreate(tableToken);
+                        unlockTableUnsafe(tableToken, null, false);
                     }
                 } finally {
-                    unlockTableUnsafe(tableToken, null, false);
+                    unlockTableCreate(tableToken);
                 }
                 return;
             }
@@ -4221,6 +4226,11 @@ public class CairoEngine implements Closeable, WriterSource {
                         while (!lockTableCreate(fromTableToken)) {
                             Os.pause();
                         }
+                    } catch (Throwable th) {
+                        unlockTableUnsafe(fromTableToken, null, false);
+                        throw th;
+                    }
+                    try {
                         try {
                             // No readers exist for the table, no checkpoint
                             // it is ok to remove the scoreboard in case it's in memory implementation
@@ -4234,10 +4244,10 @@ public class CairoEngine implements Closeable, WriterSource {
                             );
                             tableNameRegistry.dropTable(fromTableToken);
                         } finally {
-                            unlockTableCreate(fromTableToken);
+                            unlockTableUnsafe(fromTableToken, null, false);
                         }
                     } finally {
-                        unlockTableUnsafe(fromTableToken, null, false);
+                        unlockTableCreate(fromTableToken);
                     }
                 } else {
                     LOG.error()
