@@ -3773,6 +3773,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         ) {
             validateNewColumnName(columnName);
             validateNewColumnType(columnType);
+            ddlListener.checkColumnAllowed(tableToken, AlterOperation.ADD_COLUMN, columnName, columnType);
             structureVersion++;
         }
 
@@ -3785,6 +3786,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 throw CairoException.nonCritical().put("column '").put(columnName)
                         .put("' type is already '").put(ColumnType.nameOf(newType)).put('\'');
             }
+            ddlListener.checkColumnAllowed(tableToken, AlterOperation.CHANGE_COLUMN_TYPE, columnName, newType);
             structureVersion++;
         }
 
