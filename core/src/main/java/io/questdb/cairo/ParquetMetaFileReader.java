@@ -424,6 +424,8 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     }
 
     public long getChunkByteRangeStart(int rowGroupIndex, int columnIndex) {
+        assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
+        assert columnIndex >= 0 && columnIndex < columnCount;
         return Unsafe.getLong(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_BYTE_RANGE_START_OFF);
     }
 
@@ -463,6 +465,8 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     }
 
     public long getChunkTotalCompressed(int rowGroupIndex, int columnIndex) {
+        assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
+        assert columnIndex >= 0 && columnIndex < columnCount;
         return Unsafe.getLong(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_TOTAL_COMPRESSED_OFF);
     }
 

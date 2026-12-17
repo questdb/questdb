@@ -89,6 +89,7 @@ public class TouchTableFunctionFactory implements FunctionFactory {
     private static class TouchTableFunc extends StrFunction implements UnaryFunction {
         private final Function arg;
         private final IntIntHashMap parquetColumnIds = new IntIntHashMap();
+        private final IntList parquetRowGroups = new IntList();
         private final StringSink result = new StringSink();
         private final IntHashSet selectedParquetColumns = new IntHashSet();
         // Exposes result as a stateless ASCII UTF-8 view so getVarcharA()/getVarcharB()
@@ -122,11 +123,18 @@ public class TouchTableFunctionFactory implements FunctionFactory {
         private boolean isStateInherited;
         private boolean isStateShared;
         private boolean isTouched;
+        private DirectIntList parquetColumns;
         private SqlExecutionContext sqlExecutionContext;
 
         public TouchTableFunc(Function arg) {
             this.arg = arg;
             arg.markShareableWithWorkers();
+        }
+
+        @Override
+        public void close() {
+            parquetColumns = Misc.free(parquetColumns);
+            UnaryFunction.super.close();
         }
 
         @Override
@@ -269,28 +277,38 @@ public class TouchTableFunctionFactory implements FunctionFactory {
             final long trackerAddr = tracker == null ? 0 : tracker.nativeAddress();
             // factory belongs to the function, do not close
             final RecordCursorFactory recordCursorFactory = arg.getRecordCursorFactory();
-            DirectIntList parquetColumns = null;
+            parquetRowGroups.clear();
+            ParquetDecoder activeParquetDecoder = null;
+            int activeParquetPartition = -1;
+            int previousRowGroup = -1;
             try (PageFrameCursor pageFrameCursor = recordCursorFactory.getPageFrameCursor(executionContext, ORDER_ASC)) {
-                int previousPartition = -1;
-                int previousRowGroup = -1;
                 PageFrame frame;
                 final RecordMetadata metadata = recordCursorFactory.getMetadata();
                 while ((frame = pageFrameCursor.next()) != null) {
-                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                     final boolean isParquet = frame.getFormat() == PartitionFormat.PARQUET;
+                    if (activeParquetDecoder != null && (!isParquet || frame.getPartitionIndex() != activeParquetPartition)) {
+                        dataPages += activeParquetDecoder.touchRowGroups(parquetColumns, parquetRowGroups, circuitBreaker, trackerAddr);
+                        parquetRowGroups.clear();
+                        activeParquetDecoder = null;
+                        activeParquetPartition = -1;
+                        previousRowGroup = -1;
+                    }
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                     if (isParquet) {
                         if (parquetColumns == null) {
                             parquetColumns = new DirectIntList(32, MemoryTag.NATIVE_DEFAULT, true);
                         }
                         final ParquetDecoder decoder = frame.getParquetDecoder();
-                        if (frame.getPartitionIndex() != previousPartition) {
+                        if (frame.getPartitionIndex() != activeParquetPartition) {
                             prepareParquetColumns(pageFrameCursor, decoder, parquetColumns);
-                            previousPartition = frame.getPartitionIndex();
+                            activeParquetDecoder = decoder;
+                            activeParquetPartition = frame.getPartitionIndex();
                             previousRowGroup = -1;
                         }
-                        if (frame.getParquetRowGroup() != previousRowGroup) {
-                            dataPages += decoder.touchRowGroup(parquetColumns, frame.getParquetRowGroup(), circuitBreaker, trackerAddr);
-                            previousRowGroup = frame.getParquetRowGroup();
+                        final int rowGroup = frame.getParquetRowGroup();
+                        if (rowGroup != previousRowGroup) {
+                            parquetRowGroups.add(rowGroup);
+                            previousRowGroup = rowGroup;
                         }
                     }
                     for (int columnIndex = 0, sz = metadata.getColumnCount(); columnIndex < sz; columnIndex++) {
@@ -316,10 +334,13 @@ public class TouchTableFunctionFactory implements FunctionFactory {
                         }
                     }
                 }
+                if (activeParquetDecoder != null) {
+                    dataPages += activeParquetDecoder.touchRowGroups(parquetColumns, parquetRowGroups, circuitBreaker, trackerAddr);
+                }
             } catch (SqlException e) {
                 throw CairoException.nonCritical().put("cannot acquire page frame cursor during TOUCH: ").put(e.getFlyweightMessage());
             } finally {
-                Misc.free(parquetColumns);
+                parquetRowGroups.clear();
             }
             result.clear();
             result.put("{\"data_pages\": ")
