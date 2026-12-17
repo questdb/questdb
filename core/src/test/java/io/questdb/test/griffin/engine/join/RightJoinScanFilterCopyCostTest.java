@@ -4580,7 +4580,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
             bindVariableService.setStr(0, "2024-01-02");
             bindVariableService.setStr(1, "2024-01-05");
             bindVariableService.setInt(2, 20);
-            final String intervalPlan = planFrom(intervalSql, "Conditional Filter");
+            // g.ts < $2 rejects the NULL of a NULL-extended row for every value, which the comparison parses as the
+            // cursor opens, so the RIGHT JOIN reduces to INNER and the bounds read g by interval with no guard
+            final String intervalPlan = explainPlan(intervalSql);
+            Assert.assertFalse(intervalPlan, intervalPlan.contains("Conditional Filter"));
             Assert.assertTrue(intervalPlan, intervalPlan.contains("Interval forward scan on: g"));
             try (RecordCursorFactory factory = select(intervalSql)) {
                 assertGuardedRows(factory, "rk\tgk\n2\t2\n4\t4\n", s -> {

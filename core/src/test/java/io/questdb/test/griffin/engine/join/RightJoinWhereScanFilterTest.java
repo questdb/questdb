@@ -134,20 +134,33 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     BindVarTuple.ok("2", "count\n3\n", s -> s.setInt(0, 2)),
                     BindVarTuple.ok("NULL again", "count\n4\n", s -> s.setInt(0, Numbers.INT_NULL))
             );
-            // ts > $1 with a typed TIMESTAMP bind is unconditionally null-rejecting; with a STRING bind
-            // an unparseable value can throw ImplicitCastException, so Conditional Filter guards the
-            // Interval forward scan at open time.
+            // ts > $1 is null-rejecting for a typed TIMESTAMP bind and a STRING bind alike: the comparison
+            // parses a STRING bind once as the cursor opens, so an unparseable value fails the query there,
+            // whichever input reads the conjunct, and the Interval forward scan needs no guard.
             assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts > $1", true,
                     BindVarTuple.ok("01:30", "count\n6\n", s -> s.setTimestamp(0, 1_704_418_200_000_000L)),
                     BindVarTuple.ok("NULL", "count\n0\n", s -> s.setTimestamp(0, Numbers.LONG_NULL))
             );
-            assertConditionalBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts > $1",
+            assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts > $1", true,
                     BindVarTuple.ok("01:30", "count\n6\n", s -> s.setStr(0, "2024-01-05T01:30:00.000000Z")),
                     BindVarTuple.ok("NULL", "count\n0\n", s -> s.setStr(0, null))
             );
-            // ts >= $1 AND ts < $2 with STRING binds: Conditional Filter guards the scan copy and still
-            // runs Interval forward scan when the bounds parse.
-            assertConditionalBindCounts("SELECT count(*) " + X_JOINS + " WHERE t0.ts >= $1 AND t0.ts < $2",
+            // an unparseable STRING bind fails the query as its cursor opens, before any row reads the conjunct
+            for (String predicate : new String[]{"t0.ts > $1", "t0.ts BETWEEN $1 AND $2"}) {
+                bindVariableService.clear();
+                bindVariableService.setStr(0, "not a timestamp");
+                bindVariableService.setStr(1, "2024-01-06");
+                try (RecordCursorFactory factory = select("SELECT count(*) " + Y_JOINS + " WHERE " + predicate)) {
+                    try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                        Assert.fail("Expected ImplicitCastException as the cursor opens: " + predicate);
+                    } catch (ImplicitCastException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `not a timestamp` [STRING -> TIMESTAMP]");
+                    }
+                }
+            }
+            // ts >= $1 AND ts < $2 with STRING binds: ts < $2 rejects the NULL of a NULL-extended row for
+            // every value, so the bounds filter the scan unconditionally and run Interval forward scan.
+            assertBindCounts("SELECT count(*) " + X_JOINS + " WHERE t0.ts >= $1 AND t0.ts < $2", true,
                     BindVarTuple.ok("day", "count\n6\n", s -> {
                         s.setStr(0, "2024-01-05");
                         s.setStr(1, "2024-01-06");
@@ -184,13 +197,14 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                         s.setStr(1, null);
                     })
             );
-            // ts < $1 with a STRING bind takes c != 1 along under Conditional Filter: r2 and r3 three times each
-            assertConditionalBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.c != 1 AND t0.ts < $1",
+            // ts < $1 rejects the NULL of a NULL-extended row for every STRING value, so it filters the scan with
+            // c != 1 along and no guard: r2 and r3 three times each
+            assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.c != 1 AND t0.ts < $1", true,
                     BindVarTuple.ok("2024-01-06", "count\n6\n", s -> s.setStr(0, "2024-01-06")),
                     BindVarTuple.ok("NULL", "count\n0\n", s -> s.setStr(0, null))
             );
-            // BETWEEN rejects NULL whatever the bounds, but STRING binds may not parse
-            assertConditionalBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts BETWEEN $1 AND $2",
+            // BETWEEN rejects NULL whatever the bounds, and parses STRING bounds as the cursor opens
+            assertBindCounts("SELECT count(*) " + Y_JOINS + " WHERE t0.ts BETWEEN $1 AND $2", true,
                     BindVarTuple.ok("day", "count\n9\n", s -> {
                         s.setStr(0, "2024-01-05");
                         s.setStr(1, "2024-01-05T23:59:00.000000Z");
@@ -3270,7 +3284,7 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                     typeCase("x = '2024-01-05T01:00:00.000000Z'", true, false),
                     typeCase("x IN '2024-01-05'", true, false),
                     typeCase("x BETWEEN '2024-01-05' AND '2024-01-06'", true, false),
-                    // Typed same-precision timestamp bind stays unconditional; STRING bind is runtime-guarded
+                    // a typed bind and a STRING bind, which the comparison parses as the cursor opens, alike
                     typeCase("x > $1", true, false, s -> {
                         if (isNano) {
                             s.setTimestampNano(0, 1_704_067_200_000_000_000L);
@@ -3278,13 +3292,13 @@ public class RightJoinWhereScanFilterTest extends AbstractCairoTest {
                             s.setTimestamp(0, 1_704_067_200_000_000L);
                         }
                     }),
-                    new TypeCase("x > $1", true, false, ScanFilterMode.CONDITIONAL, s -> s.setStr(0, "2024-01-01"))
+                    typeCase("x > $1", true, false, s -> s.setStr(0, "2024-01-01"))
             );
         }
         assertTypeCases(column, "DATE", "'2024-01-05T01:00:00.000Z'",
                 typeCase("x = '2024-01-05T01:00:00.000Z'", true, false),
                 typeCase("x > $1", true, false, s -> s.setDate(0, 1_704_067_200_000L)),
-                new TypeCase("x > $1", true, false, ScanFilterMode.CONDITIONAL, s -> s.setStr(0, "2024-01-01"))
+                typeCase("x > $1", true, false, s -> s.setStr(0, "2024-01-01"))
         );
         for (String decimalType : new String[]{"DECIMAL(18, 2)", "DECIMAL(38, 10)"}) {
             assertTypeCases(column, decimalType, "1.25m",

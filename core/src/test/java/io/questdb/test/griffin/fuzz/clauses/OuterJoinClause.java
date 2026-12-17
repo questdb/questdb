@@ -125,7 +125,8 @@ public final class OuterJoinClause {
         switch (rnd.nextInt(4)) {
             case 0 -> sql.put(text).put(' ').put(COMPARISONS[rnd.nextInt(COMPARISONS.length)]).put(' ').put(literal);
             case 1 -> sql.put(ts).put(' ').put(COMPARISONS[rnd.nextInt(COMPARISONS.length)]).put(' ').put(text);
-            case 2 -> sql.put(ts).put(" IN (").put(text).put(", ").put(TIMESTAMP_LITERALS[rnd.nextInt(TIMESTAMP_LITERALS.length)]).put(')');
+            case 2 ->
+                    sql.put(ts).put(" IN (").put(text).put(", ").put(TIMESTAMP_LITERALS[rnd.nextInt(TIMESTAMP_LITERALS.length)]).put(')');
             default -> sql.put(text).put(" = ").put(ts);
         }
     }
