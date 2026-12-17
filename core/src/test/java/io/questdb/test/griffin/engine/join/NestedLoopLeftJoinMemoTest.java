@@ -383,6 +383,59 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMemoChainGrowthFailureStopsStoringRowIds() throws Exception {
+        // a chain page holds one row id, which key 2 takes; the chain fails to grow for key 3 under the native memory
+        // limit, so the memo stores keys 1 and 2 and every later key scans c for each row of r
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 16);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_MAX_PAGES, 1_024);
+        assertMemoryLeak(() -> {
+            createProbeTables();
+            assertMemoFailure(
+                    "SELECT a.k, r.i, c.v FROM a CROSS JOIN UNNEST(ARRAY[1.0, 2.0, 3.0]) r(i) LEFT JOIN c ON test_latched_counter() AND a.x > c.v",
+                    "SELECT a.k, r.i, c.v FROM a CROSS JOIN UNNEST(ARRAY[1.0, 2.0, 3.0]) r(i) LEFT JOIN c ON a.x > c.v AND r.i + c.v IS NOT NULL",
+                    "[a.x]",
+                    1,
+                    (2 + 3 * (A_ROWS - 2)) * (long) C_ROWS
+            );
+        });
+    }
+
+    @Test
+    public void testMemoFirstPageOverBudgetKeepsNoMemo() throws Exception {
+        // the first page of the chain takes the whole budget and leaves the map no room, so the memo frees itself as it
+        // opens and every row of r scans c
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, NestedLoopLeftJoinRecordCursorFactory.MEMO_MAX_HEAP_SIZE);
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_MAX_PAGES, 1);
+        assertMemoryLeak(() -> {
+            createProbeTables();
+            final String query = "SELECT a.k, r.i, c.v FROM a CROSS JOIN UNNEST(ARRAY[1.0, 2.0, 3.0]) r(i) LEFT JOIN c ON test_latched_counter() AND a.x > c.v";
+            assertPlanContains(query, "memoKeys: [a.x]");
+            assertEvaluations(query, 3 * leftJoinRows(1) / B_REPEATS, 3L * A_ROWS * C_ROWS);
+        });
+    }
+
+    @Test
+    public void testMemoKeyFailureFreesMemo() throws Exception {
+        // the memo stores the short key of row 1; the map's heap fails to grow for the 300,000-byte key of row 2 under
+        // the native memory limit, so the cursor frees the memo and scans c for each row of r from then on
+        assertMemoryLeak(() -> {
+            createProbeTables();
+            execute("""
+                    CREATE TABLE m AS (
+                        SELECT x::INT n, CASE WHEN x = 1 THEN 'a'::VARCHAR ELSE rpad('a'::VARCHAR, 300_000, 'x'::VARCHAR) END vc
+                        FROM long_sequence(2)
+                    )""");
+            assertMemoFailure(
+                    "SELECT m.n, r.i, c.v FROM m CROSS JOIN UNNEST(ARRAY[1.0, 2.0, 3.0]) r(i) LEFT JOIN c ON test_latched_counter() AND length(m.vc) + m.n < c.v - 100",
+                    "SELECT m.n, r.i, c.v FROM m CROSS JOIN UNNEST(ARRAY[1.0, 2.0, 3.0]) r(i) LEFT JOIN c ON length(m.vc) + m.n < c.v - 100 AND r.i + c.v IS NOT NULL",
+                    "[m.vc, m.n]",
+                    1,
+                    4L * C_ROWS
+            );
+        });
+    }
+
+    @Test
     public void testMemoKeptOverLongRepeatPeriod() throws Exception {
         // each key of a repeats only after the 70,000 other keys: the memo keeps every key and scans c once per key
         assertMemoryLeak(() -> {
@@ -404,6 +457,21 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
                 xSum += 2 * x * Math.max(1, matches);
             }
             assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns("count\tsum\tsum1\n" + pairs + "\t" + vSum + "\t" + xSum + "\n");
+        });
+    }
+
+    @Test
+    public void testMemoOpenFailureKeepsNoMemo() throws Exception {
+        // the memo fails to open under the native memory limit, so every row of r scans c
+        assertMemoryLeak(() -> {
+            createProbeTables();
+            assertMemoFailure(
+                    "SELECT a.k, r.i, c.v FROM a CROSS JOIN UNNEST(ARRAY[1.0, 2.0, 3.0]) r(i) LEFT JOIN c ON test_latched_counter() AND a.x > c.v",
+                    "SELECT a.k, r.i, c.v FROM a CROSS JOIN UNNEST(ARRAY[1.0, 2.0, 3.0]) r(i) LEFT JOIN c ON a.x > c.v AND r.i + c.v IS NOT NULL",
+                    "[a.x]",
+                    0,
+                    3L * A_ROWS * C_ROWS
+            );
         });
     }
 
@@ -773,6 +841,18 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
         }
     }
 
+    // Reads the query under the native memory limit from its row rowsBeforeLimit on, and checks its rows against a
+    // reference that keeps no memo and the evaluations of its filter.
+    private static void assertMemoFailure(String query, String reference, String memoKeys, int rowsBeforeLimit, long expectedEvaluations) throws SqlException {
+        assertPlanContains(query, "memoKeys: " + memoKeys);
+        assertPlanNotContains(reference, "memoKeys");
+        final StringSink expected = new StringSink();
+        printSql(reference, expected);
+        final StringSink actual = new StringSink();
+        Assert.assertEquals(expectedEvaluations, readUnderRssLimit(query, rowsBeforeLimit, actual));
+        TestUtils.assertEquals(expected, actual);
+    }
+
     // Compares the query with a reference that reads every master input in its ON clause, which no memo keys.
     private void assertMemoized(String query, String reference, String memoKeys) throws Exception {
         assertPlanContains(query, "memoKeys: " + memoKeys);
@@ -867,8 +947,6 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
         execute("CREATE TABLE IF NOT EXISTS c AS (SELECT x::INT v FROM long_sequence(20))");
     }
 
-    // The rows of a JOIN bdup whose key is at least lo, each LEFT JOINed with the rows of c of a lower value, or with
-    // no row.
     // The filter evaluations of a memoized join of keys 1 to keyCount, each over 3 consecutive master rows, with a slave
     // of slaveRows rows, where key k matches matches.applyAsInt(k) of them: the memo stores a key whose row ids fit the
     // chain of capacity row ids, and stores none from the first key that does not fit. stored receives the stored keys.
@@ -896,12 +974,39 @@ public class NestedLoopLeftJoinMemoTest extends AbstractCairoTest {
         return evaluations;
     }
 
+    // The rows of a JOIN bdup whose key is at least lo, each LEFT JOINed with the rows of c of a lower value, or with
+    // no row.
     private static long leftJoinRows(int lo) {
         long rows = 0;
         for (int k = lo; k <= A_ROWS; k++) {
             rows += (long) B_REPEATS * Math.max(1, Math.min(k - 1, C_ROWS));
         }
         return rows;
+    }
+
+    // Reads the query into sink, holding the process to the native memory it uses once rowsBeforeLimit rows are read,
+    // and returns the evaluations of the filter.
+    private static long readUnderRssLimit(String query, int rowsBeforeLimit, StringSink sink) throws SqlException {
+        try (
+                RecordCursorFactory factory = select(query);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            TestLatchedCounterFunctionFactory.reset(null);
+            final Record record = cursor.getRecord();
+            CursorPrinter.println(factory.getMetadata(), sink);
+            for (int i = 0; i < rowsBeforeLimit && cursor.hasNext(); i++) {
+                CursorPrinter.println(record, factory.getMetadata(), sink);
+            }
+            Unsafe.setRssMemLimit(Unsafe.getRssMemUsed());
+            try {
+                while (cursor.hasNext()) {
+                    CursorPrinter.println(record, factory.getMetadata(), sink);
+                }
+            } finally {
+                Unsafe.setRssMemLimit(0);
+            }
+            return TestLatchedCounterFunctionFactory.getCount();
+        }
     }
 
     // The rows of the even keys of a, each LEFT JOINed with the rows of c of a lower value, or with no row.
