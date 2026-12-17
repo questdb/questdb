@@ -8248,7 +8248,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     private int calculateInsertTransactionBlock(long seqTxn, TableWriterPressureControl pressureControl, boolean isDeltaBlock) {
-        if (txWriter.getLagRowCount() > 0) {
+        if (txWriter.getLagRowCount() > 0 || (isDeltaBlock && seqTxn <= deltaReplaySingleTxnUntilSeqTxn)) {
+            walTxnDetails.clearLastBlockCutByRowLimit();
             pressureControl.updateInflightTxnBlockLength(
                     1,
                     Math.max(1, walTxnDetails.getSegmentRowHi(seqTxn) - walTxnDetails.getSegmentRowLo(seqTxn))
@@ -8265,21 +8266,21 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // records what it wrote in the geometry.
         long inOrderMinTimestamp = isLastPartitionAppendBlocked() ? Long.MAX_VALUE : txWriter.getMaxTimestamp();
         final long maxBlockBytes = configuration.getWalApplyBlockSize();
+        // Delta publication keeps each row's transaction, so a block of small transactions writes delta-active
+        // partitions as it writes native ones. Transactions larger than DELTA_BLOCK_MAX_TXN_ROWS stay off the
+        // sort path, whose sort would cost more than the transaction's own publication, unless the block applies
+        // without sorting.
         final int formedBlockSize = walTxnDetails.calculateInsertTransactionBlock(
                 seqTxn,
                 pressureControl,
                 getWalMaxBlockRows(),
                 inOrderMinTimestamp,
                 isCommitDedupMode(),
-                maxBlockBytes > 0 ? walBlockBudget.of(maxBlockBytes) : null
+                maxBlockBytes > 0 ? walBlockBudget.of(maxBlockBytes) : null,
+                isDeltaBlock ? DELTA_BLOCK_MAX_TXN_ROWS : Long.MAX_VALUE
         );
         int blockSize = formedBlockSize;
-        if (isDeltaBlock) {
-            // Delta publication keeps each row's transaction, so a block of small transactions writes delta-active
-            // partitions as it writes native ones. The range test is conservative: a false positive only costs a
-            // block's row transactions.
-            blockSize = seqTxn <= deltaReplaySingleTxnUntilSeqTxn ? 1 : endBlockAtLargeTxn(seqTxn, blockSize);
-        } else {
+        if (!isDeltaBlock) {
             // The Delta gate admits each apply by its first transaction, see ApplyWal2TableJob. A block that
             // starts without Delta ends before the first transaction that may touch a delta-active partition,
             // which starts the next block once the gate admits it.
@@ -11410,23 +11411,6 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         partitionRemoveCandidates.add(timestamp, partitionNameTxn);
         return true;
-    }
-
-    /**
-     * Ends a block that writes delta-active partitions before its first transaction of more than
-     * {@link #DELTA_BLOCK_MAX_TXN_ROWS} rows, whose sort would cost more than the transaction's own publication. A
-     * block that applies without the sort takes such a transaction as it takes a small one: when the block's
-     * sort-free prefix holds the first large transaction, the block is that prefix, and ends where the sort would
-     * start. A first transaction that large applies alone otherwise.
-     */
-    private int endBlockAtLargeTxn(long seqTxn, int blockSize) {
-        for (int k = 0; k < blockSize; k++) {
-            if (walTxnDetails.getSegmentRowHi(seqTxn + k) - walTxnDetails.getSegmentRowLo(seqTxn + k) > DELTA_BLOCK_MAX_TXN_ROWS) {
-                final int sortFreeTxnCount = walTxnDetails.getLastBlockSortFreeTxnCount();
-                return k < sortFreeTxnCount ? sortFreeTxnCount : Math.max(k, 1);
-            }
-        }
-        return blockSize;
     }
 
     private void enforceTtl(long wallClockMicros) {
