@@ -84,6 +84,11 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             int maxNegativeLimit
     ) {
         super(base.getMetadata());
+        // SqlCodeGenerator.generateLimit() looks for both in the base. collectRowBoundedJoins() reaches a
+        // parallel hash join through projections, runtime-constant filters, ASOF and LT masters and UNION ALL
+        // branches, and findTailWindowSource() follows such a path no further than its first UNION ALL or
+        // parallel hash join. So getCursor() hands the LIMIT to the joins only on its branch that reads no tail.
+        assert tailWindowSource == null || limitBoundJoins == null;
         this.base = base;
         this.cursor = new LimitRecordCursor(loFunction, hiFunction, argPos);
         this.limitBoundJoins = limitBoundJoins;
@@ -152,12 +157,6 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
         // LIMIT expressions are parsed against EmptyRecordMetadata, so evaluate them before
         // opening base to decide whether to arm the underlying TailWindowSource.
         cursor.initLimitFunctions(null, executionContext);
-        if (hasLimitBoundJoins) {
-            final long boundRows = cursor.getBoundRows();
-            for (int i = 0, n = limitBoundJoins.size(); i < n; i++) {
-                limitBoundJoins.getQuick(i).setLimitRows(boundRows);
-            }
-        }
         final boolean useTailWindow = tailWindowDriver.shouldUseTailWindow(cursor.lo, cursor.hi);
         final long need = useTailWindow ? -cursor.lo : 0;
 

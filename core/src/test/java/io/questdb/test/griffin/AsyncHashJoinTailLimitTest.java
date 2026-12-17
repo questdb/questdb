@@ -31,6 +31,7 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -83,6 +84,52 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = select(INNER + " LIMIT " + limit); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     Assert.assertNotNull(limit, find(factory));
                     TestUtils.assertEquals(limit, slice(all, all.length - 3, all.length), print(cursor, factory));
+                }
+            }
+            bindVariableService.clear();
+        });
+    }
+
+    @Test
+    public void testBindVariableLimitReachesTheParallelJoinAndReadsNoTail() throws Exception {
+        // A LIMIT whose bound the compilation does not know reaches the parallel join through each operator
+        // that reads one row of its input per row it returns, and reads no tail: the walk for a tail window
+        // ends at the parallel join and at a UNION ALL. A positive LIMIT narrows the join's first window,
+        // and a zero or negative one leaves it unbounded.
+        assertMemoryLeak(() -> {
+            createTables();
+            for (String sql : new String[]{
+                    LEFT,
+                    "SELECT * FROM (" + INNER + ")",
+                    "WITH j AS (" + INNER + ") SELECT * FROM j",
+                    "SELECT t.id + 1 y, w.k FROM t JOIN w ON t.k = w.k",
+                    INNER + " WHERE now() > '2020-01-01'::TIMESTAMP",
+                    // the ASOF and LT joins whose tail window walk goes on to their master, the parallel join
+                    "SELECT t.id, w.k, q.v FROM t JOIN w ON t.k = w.k ASOF JOIN q",
+                    "SELECT t.id, w.k, q.v FROM t JOIN w ON t.k = w.k ASOF JOIN q ON t.k = q.v",
+                    "SELECT t.id, w.k, q.v FROM t JOIN w ON t.k = w.k LT JOIN q",
+                    "SELECT t.id, w.k, q.v FROM t JOIN w ON t.k = w.k ASOF JOIN (SELECT * FROM q WHERE v > 0) q",
+                    "SELECT t.id, w.k, q.v FROM t LEFT JOIN w ON t.k = w.k ASOF JOIN q",
+                    INNER + " UNION ALL SELECT id, k FROM t",
+                    "SELECT id, k FROM t UNION ALL " + INNER,
+            }) {
+                final String[] all = lines(sql);
+                final String limited = sql + " LIMIT $1";
+                bindVariableService.clear();
+                bindVariableService.setLong(0, -3);
+                try (RecordCursorFactory factory = select(limited)) {
+                    Assert.assertTrue(limited, findAll(factory, sqlExecutionContext).size() > 0);
+                    for (int lo : new int[]{-3, 3, -7, 0}) {
+                        bindVariableService.setLong(0, lo);
+                        final String label = limited + ", $1 = " + lo;
+                        AsyncHashJoinRecordCursorFactory.takeLastFirstWindowRowsForTesting();
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertEquals(label, lo > 0 ? lo : Long.MAX_VALUE, AsyncHashJoinRecordCursorFactory.takeLastFirstWindowRowsForTesting());
+                            TestUtils.assertNotContains(label, plan(factory, sqlExecutionContext), "tail-window");
+                            final String expected = lo < 0 ? slice(all, all.length + lo, all.length) : slice(all, 0, lo);
+                            TestUtils.assertEquals(label, expected, print(cursor, factory));
+                        }
+                    }
                 }
             }
             bindVariableService.clear();
