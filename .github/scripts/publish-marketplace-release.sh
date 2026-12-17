@@ -85,7 +85,10 @@ with open(images_file, encoding="utf-8") as fh:
 
 images = data.get("Images")
 if not isinstance(images, list) or len(images) != 1:
-    found = [img.get("ImageId") for img in images] if isinstance(images, list) else images
+    found = [
+        img.get("ImageId") if isinstance(img, dict) else img
+        for img in images
+    ] if isinstance(images, list) else images
     raise SystemExit(
         f"expected exactly 1 available AMI named {expected_name} in {region}, found: {found or 'none'}"
     )
@@ -183,12 +186,20 @@ def parse_iso_utc(raw: object) -> datetime:
 def is_valid_port(val: object) -> bool:
     return type(val) is int and 1 <= val <= 65535
 
+def is_valid_icmp_value(val: object) -> bool:
+    return type(val) is int and -1 <= val <= 255
+
 with open(entity_file, encoding="utf-8") as fh:
     entity = json.load(fh)
 
 details_raw = entity.get("Details")
 if isinstance(details_raw, str):
-    details = json.loads(details_raw)
+    try:
+        details = json.loads(details_raw)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Marketplace product entity has invalid Details JSON: {exc}")
+    if not isinstance(details, dict):
+        raise SystemExit("Marketplace product entity Details JSON did not decode to an object")
 elif isinstance(details_raw, dict):
     details = details_raw
 elif isinstance(entity.get("DetailsDocument"), dict):
@@ -285,7 +296,10 @@ for sg in raw_security_groups:
         raise SystemExit(f"Invalid SecurityGroups protocol in template delivery option: {ip_protocol!r}")
     if not isinstance(ip_ranges, list) or not ip_ranges or not all(isinstance(c, str) and c.strip() for c in ip_ranges):
         raise SystemExit(f"Invalid SecurityGroups IpRanges in template delivery option: {ip_ranges!r}")
-    if not is_valid_port(from_port) or not is_valid_port(to_port) or from_port > to_port:
+    if ip_protocol == "icmp":
+        if not is_valid_icmp_value(from_port) or not is_valid_icmp_value(to_port):
+            raise SystemExit(f"Invalid SecurityGroups ICMP type/code in template delivery option: {from_port!r}/{to_port!r}")
+    elif not is_valid_port(from_port) or not is_valid_port(to_port) or from_port > to_port:
         raise SystemExit(f"Invalid SecurityGroups port range in template delivery option: {from_port!r}-{to_port!r}")
     security_groups.append({
         "IpProtocol": ip_protocol,
@@ -410,13 +424,16 @@ if cs_arn:
 print(f"Portal: {portal_url}")
 
 if summary_path:
-    with open(summary_path, "a", encoding="utf-8") as sf:
-        sf.write(f"### AWS Marketplace Submission ({release_version})\n\n")
-        sf.write(f"- **us-east-1 AMI:** `{ami_id}`\n")
-        sf.write(f"- **ChangeSetId:** `{cs_id}`\n")
-        if cs_arn:
-            sf.write(f"- **ChangeSetArn:** `{cs_arn}`\n")
-        sf.write(f"- **Portal:** {portal_url}\n")
+    try:
+        with open(summary_path, "a", encoding="utf-8") as sf:
+            sf.write(f"### AWS Marketplace Submission ({release_version})\n\n")
+            sf.write(f"- **us-east-1 AMI:** `{ami_id}`\n")
+            sf.write(f"- **ChangeSetId:** `{cs_id}`\n")
+            if cs_arn:
+                sf.write(f"- **ChangeSetArn:** `{cs_arn}`\n")
+            sf.write(f"- **Portal:** {portal_url}\n")
+    except OSError as exc:
+        print(f"warning: failed to append Marketplace submission summary to {summary_path}: {exc}", file=sys.stderr)
 PY
         then
             echo "failed to parse start-change-set response; raw payload follows:" >&2
