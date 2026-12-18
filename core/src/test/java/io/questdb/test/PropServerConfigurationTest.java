@@ -352,6 +352,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(50_000, configuration.getCairoConfiguration().getSqlParallelWorkStealingSpinTimeout());
         Assert.assertEquals(1_000_000, configuration.getCairoConfiguration().getSqlPageFrameMaxRows());
         Assert.assertEquals(100_000, configuration.getCairoConfiguration().getSqlPageFrameMinRows());
+        Assert.assertEquals(1_000, configuration.getCairoConfiguration().getSqlPageFrameRampStartRows());
         Assert.assertEquals(256, configuration.getCairoConfiguration().getPageFrameReduceRowIdListCapacity());
         Assert.assertEquals(16, configuration.getCairoConfiguration().getPageFrameReduceColumnListCapacity());
         Assert.assertEquals(2048, configuration.getCairoConfiguration().getGroupByBatchSize());
@@ -1406,6 +1407,43 @@ public class PropServerConfigurationTest {
     }
 
     @Test
+    public void testWindowInitialRangeBufferSizeValidation() throws Exception {
+        final String key = PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE.getPropertyPath();
+        final String envKey = PropertyKey.CAIRO_SQL_ANALYTIC_INITIAL_RANGE_BUFFER_SIZE.getEnvVarName();
+
+        final ObjList<String> invalidValues = new ObjList<>("0", "-1", Integer.toString(Integer.MIN_VALUE));
+        for (int i = 0, n = invalidValues.size(); i < n; i++) {
+            final String invalid = invalidValues.getQuick(i);
+            final String expectedMessage = "invalid configuration value [key=" + key + ", value=" + invalid + ", expected 1 or more]";
+
+            final Properties properties = new Properties();
+            properties.setProperty(key, invalid);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected ServerConfigurationException for " + key + '=' + invalid);
+            } catch (ServerConfigurationException expected) {
+                Assert.assertEquals(expectedMessage, expected.getMessage());
+            }
+
+            final Map<String, String> env = Map.of(envKey, invalid);
+            try {
+                newPropServerConfiguration(root, new Properties(), env, new BuildInformationHolder());
+                Assert.fail("expected ServerConfigurationException for " + envKey + '=' + invalid);
+            } catch (ServerConfigurationException expected) {
+                Assert.assertEquals(expectedMessage, expected.getMessage());
+            }
+        }
+
+        final Properties minProps = new Properties();
+        minProps.setProperty(key, "1");
+        Assert.assertEquals(1, newPropServerConfiguration(minProps).getCairoConfiguration().getSqlWindowInitialRangeBufferSize());
+
+        final Map<String, String> minEnv = Map.of(envKey, "1");
+        Assert.assertEquals(1, newPropServerConfiguration(root, new Properties(), minEnv, new BuildInformationHolder())
+                .getCairoConfiguration().getSqlWindowInitialRangeBufferSize());
+    }
+
+    @Test
     public void testWindowCacheResolvedDefault() throws Exception {
         Properties properties = new Properties();
 
@@ -2358,6 +2396,27 @@ public class PropServerConfigurationTest {
         Properties properties = new Properties();
         properties.setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS.getPropertyPath(), "0");
         assertInvalidConfiguration(properties, PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS);
+    }
+
+    @Test
+    public void testPageFrameRampStartRowsAcceptsZero() throws Exception {
+        // 0 gives every page frame its regular size
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS.getPropertyPath(), "0");
+        PropServerConfiguration configuration = newPropServerConfiguration(properties);
+        Assert.assertEquals(0, configuration.getCairoConfiguration().getSqlPageFrameRampStartRows());
+    }
+
+    @Test
+    public void testPageFrameRampStartRowsRejectsNegative() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS.getPropertyPath(), "-1");
+        try {
+            newPropServerConfiguration(properties);
+            Assert.fail("expected ServerConfigurationException");
+        } catch (ServerConfigurationException e) {
+            TestUtils.assertContains(e.getMessage(), "cairo.sql.page.frame.ramp.start.rows must not be negative");
+        }
     }
 
     @Test
@@ -4202,6 +4261,7 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(100_000, configuration.getSqlParallelWorkStealingSpinTimeout());
         Assert.assertEquals(1000, configuration.getSqlPageFrameMaxRows());
         Assert.assertEquals(100, configuration.getSqlPageFrameMinRows());
+        Assert.assertEquals(10, configuration.getSqlPageFrameRampStartRows());
         Assert.assertEquals(128, configuration.getPageFrameReduceShardCount());
         Assert.assertEquals(1024, configuration.getPageFrameReduceQueueCapacity());
         Assert.assertEquals(2048, configuration.getUnorderedPageFrameReduceQueueCapacity());

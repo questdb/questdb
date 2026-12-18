@@ -101,6 +101,7 @@ public class MinLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                     partitionByRecord,
                     Numbers.LONG_NULL);
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {

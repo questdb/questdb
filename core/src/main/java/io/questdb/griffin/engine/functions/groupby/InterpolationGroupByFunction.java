@@ -342,6 +342,21 @@ public class InterpolationGroupByFunction implements GroupByFunction, FunctionEx
         wrappedFunction.initValueTypes(columnTypes);
     }
 
+    @Override
+    public boolean isNonDeterministic() {
+        return wrappedFunction.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isRandom() {
+        return wrappedFunction.isRandom();
+    }
+
+    @Override
+    public boolean isStableWithinExecution() {
+        return wrappedFunction.isStableWithinExecution();
+    }
+
     /**
      * Sets the start timestamp of the bucket being interpolated. The fill cursor calls this for each bucket
      * of a gap after the first one, which {@link #startInterpolating(long, long, long)} sets up. The bucket

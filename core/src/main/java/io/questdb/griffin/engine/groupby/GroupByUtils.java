@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -606,6 +607,55 @@ public class GroupByUtils {
         return keyColumnIndices;
     }
 
+    /**
+     * Closes a shared GROUP BY cursor's functions and releases its owner holder, folding all
+     * cleanup failures onto {@code cleanupFailure} before rethrowing.
+     */
+    public static void closeSharedCursor(
+            @Nullable Throwable cleanupFailure,
+            ObjList<Function> sharedFunctions,
+            SharedCursorOwnership.Holder ownerHolder
+    ) {
+        try {
+            cleanupFailure = closeSharedFunctions(cleanupFailure, sharedFunctions);
+        } finally {
+            try {
+                ownerHolder.release();
+            } catch (Throwable th) {
+                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+            }
+        }
+        CairoException.rethrowCleanupFailure(cleanupFailure);
+    }
+
+    /**
+     * Releases cursor-scoped state and clears per-execution buffers for every function of a shared
+     * GROUP BY consumer in a single pass, folding any cleanup failure onto {@code cleanupFailure}
+     * so the remaining functions still clean up.
+     */
+    public static @Nullable Throwable closeSharedFunctions(
+            @Nullable Throwable cleanupFailure,
+            ObjList<Function> sharedFunctions
+    ) {
+        for (int i = 0, n = sharedFunctions.size(); i < n; i++) {
+            final Function function = sharedFunctions.getQuick(i);
+            if (function == null) {
+                continue;
+            }
+            try {
+                if (function instanceof GroupByFunction gbf) {
+                    gbf.cursorClosedShared();
+                } else {
+                    function.cursorClosed();
+                }
+            } catch (Throwable th) {
+                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+            }
+            cleanupFailure = Misc.clearBestEffort(cleanupFailure, function);
+        }
+        return cleanupFailure;
+    }
+
     public static Function createColumnFunction(
             @Nullable RecordMetadata metadata,
             int keyColumnIndex,
@@ -928,6 +978,59 @@ public class GroupByUtils {
         return -1;
     }
 
+    /**
+     * Binds and initializes the aligned {@code sharedFunctions} of a shared GROUP BY consumer
+     * against {@code ownerFunctions} and {@code ownerSymbolTableSource}.
+     * <p>
+     * A shared consumer reads the owner's map or value through its own copies of the record
+     * functions (see {@link #assembleGroupByFunctions}): key copies such as
+     * {@link MapSymbolColumn} receive owner state via {@link Function#offerStateTo(Function)} and
+     * bind to {@code ownerSymbolTableSource}, while {@link GroupByFunction} copies run
+     * {@link GroupByFunction#initShared} to bind only the post-init state their getters read
+     * without initializing unused input argument expressions.
+     * <p>
+     * Callers invoke this method on every execution after {@code openOwner} opens the owner's base
+     * cursor and initializes {@code ownerFunctions} for that execution.
+     */
+    public static void initSharedFunctions(
+            ObjList<? extends Function> ownerFunctions,
+            ObjList<Function> sharedFunctions,
+            SymbolTableSource ownerSymbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        assert ownerSymbolTableSource != null;
+        assert ownerFunctions.size() == sharedFunctions.size();
+        int initializedCount = 0;
+        try {
+            for (int i = 0, n = sharedFunctions.size(); i < n; i++) {
+                final Function ownerFunction = ownerFunctions.getQuick(i);
+                final Function sharedFunction = sharedFunctions.getQuick(i);
+                assert ownerFunction != null && sharedFunction != null;
+                initializedCount = i + 1;
+                if (sharedFunction instanceof GroupByFunction sharedGbf) {
+                    sharedGbf.initShared((GroupByFunction) ownerFunction, ownerSymbolTableSource, executionContext);
+                } else {
+                    ownerFunction.offerStateTo(sharedFunction);
+                    sharedFunction.init(ownerSymbolTableSource, executionContext);
+                }
+            }
+        } catch (Throwable th) {
+            for (int i = 0; i < initializedCount; i++) {
+                try {
+                    final Function sharedFunction = sharedFunctions.getQuick(i);
+                    if (sharedFunction instanceof GroupByFunction sharedGbf) {
+                        sharedGbf.cursorClosedShared();
+                    } else {
+                        sharedFunction.cursorClosed();
+                    }
+                } catch (Throwable closeFailure) {
+                    Misc.foldCleanupFailure(th, closeFailure);
+                }
+            }
+            throw th;
+        }
+    }
+
     public static boolean isEarlyExitSupported(ObjList<GroupByFunction> functions) {
         for (int i = 0, n = functions.size(); i < n; i++) {
             if (!functions.getQuick(i).isEarlyExitSupported()) {
@@ -971,6 +1074,23 @@ public class GroupByUtils {
 
     public static void toTop(ObjList<? extends Function> args) {
         PerWorkerFunctionList.toTop(args);
+    }
+
+    /**
+     * Rewinds every function of a shared GROUP BY consumer, dispatching {@link GroupByFunction}
+     * clones to {@link GroupByFunction#toTopShared()} without touching uninitialized input
+     * arguments.
+     */
+    public static void toTopSharedFunctions(ObjList<Function> sharedFunctions) {
+        for (int i = 0, n = sharedFunctions.size(); i < n; i++) {
+            final Function function = sharedFunctions.getQuick(i);
+            assert function != null;
+            if (function instanceof GroupByFunction gbf) {
+                gbf.toTopShared();
+            } else {
+                function.toTop();
+            }
+        }
     }
 
     public static void validateGroupByColumns(

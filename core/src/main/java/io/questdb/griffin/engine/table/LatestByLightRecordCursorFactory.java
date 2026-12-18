@@ -37,6 +37,7 @@ import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapValue;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -48,6 +49,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 
 /**
@@ -119,6 +121,11 @@ public class LatestByLightRecordCursorFactory extends AbstractRecordCursorFactor
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return base.recordCursorSupportsRandomAccess();
     }
@@ -174,6 +181,13 @@ public class LatestByLightRecordCursorFactory extends AbstractRecordCursorFactor
                 baseCursor = Misc.free(baseCursor);
                 Misc.free(mapCursor);
                 Misc.free(latestByMap);
+            }
+        }
+
+        @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            if (baseCursor != null) {
+                baseCursor.collectFrameMemoryPools(out);
             }
         }
 
@@ -246,6 +260,11 @@ public class LatestByLightRecordCursorFactory extends AbstractRecordCursorFactor
         @Override
         public void recordAt(Record record, long atRowId) {
             baseCursor.recordAt(record, atRowId);
+        }
+
+        @Override
+        public long resolveBaseRowId(long rowId) {
+            return baseCursor != null ? baseCursor.resolveBaseRowId(rowId) : rowId;
         }
 
         @Override

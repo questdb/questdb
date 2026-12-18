@@ -96,6 +96,11 @@ public class ListFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isStableWithinExecution() {
+            return false;
+        }
+
+        @Override
         public boolean isSymbolTableStatic() {
             return false;
         }

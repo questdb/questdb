@@ -92,18 +92,24 @@ class AsyncHorizonJoinNotKeyedRecordCursor implements NoRandomAccessRecordCursor
     @Override
     public void close() {
         if (isOpen) {
+            Throwable cleanupFailure = null;
             try {
                 if (frameSequence != null) {
                     frameSequence.await();
                     frameSequence.reset();
                 }
+            } catch (Throwable th) {
+                cleanupFailure = th;
             } finally {
                 // Free shared resources only after workers have finished
-                Misc.clearObjList(groupByFunctions);
-                slaveFrameCursor = Misc.free(slaveFrameCursor);
-                Misc.free(slaveTimeFrameState);
+                final TablePageFrameCursor slave = slaveFrameCursor;
+                slaveFrameCursor = null;
+                cleanupFailure = Misc.clearObjListBestEffort(cleanupFailure, groupByFunctions);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, slave);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, slaveTimeFrameState);
                 isOpen = false;
             }
+            CairoException.rethrowCleanupFailure(cleanupFailure);
         }
     }
 

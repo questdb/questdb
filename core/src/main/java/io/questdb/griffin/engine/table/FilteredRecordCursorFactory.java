@@ -88,6 +88,11 @@ public class FilteredRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return filter.isStableWithinExecution() && base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         return filter.isStableWithinExecution() && base.isStableWithinExecution();
     }
@@ -112,6 +117,16 @@ public class FilteredRecordCursorFactory extends AbstractRecordCursorFactory {
     @Override
     public @Nullable ExpressionNode getStealFilterExpr() {
         return filterExpr;
+    }
+
+    @Override
+    public @Nullable RecordCursorFactory getTailWindowBase() {
+        return filter.isStableWithinExecution() ? base : null;
+    }
+
+    @Override
+    public boolean isTailWindowBlocking() {
+        return true;
     }
 
     @Override

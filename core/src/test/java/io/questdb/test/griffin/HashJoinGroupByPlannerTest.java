@@ -1941,7 +1941,8 @@ public class HashJoinGroupByPlannerTest extends AbstractCairoTest {
                         .withContext(context)
                         .noLeakCheck()
                         .expectSize()
-                        .withPlanContaining("Async Hash Join Group By", "logicalJoinType: right outer", "postJoinFilter: 1<a.v")
+                        .withPlanContaining("Async Hash Join Group By", "logicalJoinType: right outer", "physicalJoinType: inner", "buildJitFilter: 1<v")
+                        .withPlanNotContaining("postJoinFilter:")
                         .returns("""
                                 bk\tc\ts
                                 y\t2\t4

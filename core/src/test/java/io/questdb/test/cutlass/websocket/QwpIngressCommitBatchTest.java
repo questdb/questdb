@@ -6796,7 +6796,15 @@ public class QwpIngressCommitBatchTest extends AbstractCairoTest {
 
         @Override
         public long openRW(LPSZ name, int opts) {
-            final long fd = super.openRW(name, opts);
+            return trackPath(super.openRW(name, opts), name);
+        }
+
+        @Override
+        public long openRWExisting(LPSZ name) {
+            return trackPath(super.openRWExisting(name), name);
+        }
+
+        private long trackPath(long fd, LPSZ name) {
             if (fd > -1) {
                 paths.put(fd, Utf8s.stringFromUtf8BytesSafe(name));
             }

@@ -65,6 +65,11 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.advanceRingIndex;
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.nextRingIndex;
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.validateRowsBounds;
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.wrapRingIndex;
+
 /**
  * Type-agnostic building blocks shared by the first_value window function over DATE and TIMESTAMP
  * arguments. Each window shape has one abstract base here (holding the framing logic and the
@@ -124,6 +129,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                     Numbers.LONG_NULL
             );
         }
+        validateRowsBounds(windowContext);
 
         return windowContext.isIgnoreNulls() ?
                 generateIgnoreNullsFunction(
@@ -968,14 +974,13 @@ public class FirstValueWindowFunctionFactoryHelper {
                     return;
                 }
 
-                long newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 boolean findNewFirstValue = false;
                 // find new bottom border of range frame and remove unneeded elements
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
@@ -985,7 +990,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
                 long d = readArgValue(record);
                 if (d != Numbers.LONG_NULL) {
                     if (size == capacity) { //buffer full
@@ -997,8 +1002,9 @@ public class FirstValueWindowFunctionFactoryHelper {
                     }
 
                     // add element to buffer
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putLong(slotOffset + Long.BYTES, d);
                     size++;
                 }
 
@@ -1240,14 +1246,16 @@ public class FirstValueWindowFunctionFactoryHelper {
                     this.firstValue = memory.getLong(startOffset + firstNotNullIdx * Long.BYTES);
                 } else {
                     boolean find = false;
+                    long idx = loIdx;
                     for (int i = 0; i < frameSize; i++) {
-                        long res = memory.getLong(startOffset + (loIdx + i) % bufferSize * Long.BYTES);
+                        long res = memory.getLong(startOffset + idx * Long.BYTES);
                         if (res != Numbers.LONG_NULL) {
                             find = true;
-                            firstNotNullIdx = (loIdx + i) % bufferSize;
+                            firstNotNullIdx = idx;
                             this.firstValue = res;
                             break;
                         }
+                        idx = nextRingIndex(idx, bufferSize);
                     }
                     if (!find) {
                         this.firstValue = frameIncludesCurrentValue ? d : Numbers.LONG_NULL;
@@ -1258,7 +1266,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                 if (firstNotNullIdx == loIdx) {
                     firstNotNullIdx = -1;
                 }
-                value.putLong(0, (loIdx + 1) % bufferSize);
+                value.putLong(0, advanceRingIndex(loIdx, bufferSize));
                 value.putLong(2, firstNotNullIdx);
                 memory.putLong(startOffset + loIdx * Long.BYTES, d);
             }
@@ -1400,14 +1408,13 @@ public class FirstValueWindowFunctionFactoryHelper {
                 return;
             }
 
-            long newFirstIdx = firstIdx;
+            long idx = firstIdx;
             boolean findNewFirstValue = false;
             // find new bottom border of range frame and remove unneeded elements
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                    newFirstIdx = (idx + 1) % capacity;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) { // find the first not null value
@@ -1417,7 +1424,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                     break;
                 }
             }
-            firstIdx = newFirstIdx;
+            firstIdx = idx;
             long d = readArgValue(record);
             if (d != Numbers.LONG_NULL) {
                 if (size == capacity) { //buffer full
@@ -1440,8 +1447,9 @@ public class FirstValueWindowFunctionFactoryHelper {
                 }
 
                 // add element to buffer
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putLong(slotOffset + Long.BYTES, d);
                 size++;
             }
 
@@ -1522,14 +1530,16 @@ public class FirstValueWindowFunctionFactoryHelper {
                     this.firstValue = buffer.getLong(firstNotNullIdx * Long.BYTES);
                 } else {
                     boolean find = false;
+                    int idx = loIdx;
                     for (int i = 0; i < frameSize; i++) {
-                        long res = buffer.getLong((long) (loIdx + i) % bufferSize * Long.BYTES);
+                        long res = buffer.getLong((long) idx * Long.BYTES);
                         if (res != Numbers.LONG_NULL) {
                             find = true;
-                            firstNotNullIdx = (loIdx + i) % bufferSize;
+                            firstNotNullIdx = idx;
                             this.firstValue = res;
                             break;
                         }
+                        idx = nextRingIndex(idx, bufferSize);
                     }
                     if (!find) {
                         this.firstValue = frameIncludesCurrentValue ? d : Numbers.LONG_NULL;
@@ -1540,7 +1550,7 @@ public class FirstValueWindowFunctionFactoryHelper {
                     firstNotNullIdx = -1;
                 }
                 buffer.putLong((long) loIdx * Long.BYTES, d);
-                loIdx = (loIdx + 1) % bufferSize;
+                loIdx = advanceRingIndex(loIdx, bufferSize);
             }
         }
 
@@ -2206,25 +2216,23 @@ public class FirstValueWindowFunctionFactoryHelper {
                     return;
                 }
 
-                long newFirstIdx = firstIdx;
-
                 if (frameLoBounded) {
                     // find new bottom border of range frame and remove unneeded elements
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 // add new element
                 if (size == capacity) { //buffer full
@@ -2236,34 +2244,32 @@ public class FirstValueWindowFunctionFactoryHelper {
                 }
 
                 // add element to buffer
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putLong(slotOffset + Long.BYTES, d);
                 size++;
 
                 // find new top border of range frame and add new elements
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
                         if (diff <= maxDiff && diff >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
                     if (size > 0) {
-                        long idx = firstIdx % capacity;
-                        long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
+                        long ts = memory.getLong(startOffset + firstIdx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             frameSize++;
-                            newFirstIdx = idx;
                         }
                     }
-
-                    firstIdx = newFirstIdx;
                 }
 
                 if (frameSize != 0) {
@@ -2740,13 +2746,13 @@ public class FirstValueWindowFunctionFactoryHelper {
             if (count == 0 && frameIncludesCurrentValue) {
                 firstValue = d;
             } else if (count > bufferSize - frameSize) {
-                firstValue = memory.getLong(startOffset + (loIdx + bufferSize - count) % bufferSize * Long.BYTES);
+                firstValue = memory.getLong(startOffset + wrapRingIndex(loIdx + bufferSize - count, bufferSize) * Long.BYTES);
             } else {
                 firstValue = Numbers.LONG_NULL;
             }
 
             count = Math.min(count + 1, bufferSize);
-            value.putLong(0, (loIdx + 1) % bufferSize);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, count);
 
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
@@ -3064,25 +3070,23 @@ public class FirstValueWindowFunctionFactoryHelper {
             long timestamp = record.getTimestamp(timestampIndex);
             long d = readArgValue(record);
 
-            long newFirstIdx = firstIdx;
-
             if (frameLoBounded) {
                 // find new bottom border of range frame and remove unneeded elements
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             // add new element (even if it's null)
             if (size == capacity) { // buffer full
@@ -3105,33 +3109,32 @@ public class FirstValueWindowFunctionFactoryHelper {
             }
 
             // add element to buffer
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putLong(slotOffset + Long.BYTES, d);
             size++;
 
             // find new top border of range frame and add new elements
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
                     if (diff <= maxDiff && diff >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
                 if (size > 0) {
-                    long idx = firstIdx % capacity;
-                    long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
+                    long ts = memory.getLong(startOffset + firstIdx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         frameSize++;
-                        newFirstIdx = idx;
                     }
                 }
-                firstIdx = newFirstIdx;
             }
 
             if (frameSize != 0) {
@@ -3324,14 +3327,14 @@ public class FirstValueWindowFunctionFactoryHelper {
         @Override
         public void computeNext(Record record) {
             if (!frameLoBounded && count > (bufferSize - frameSize)) {
-                firstValue = buffer.getLong((loIdx + bufferSize - count) % bufferSize * Long.BYTES);
+                firstValue = buffer.getLong(wrapRingIndex((long) loIdx + bufferSize - count, bufferSize) * Long.BYTES);
                 return;
             }
 
             long d = readArgValue(record);
 
             if (count > bufferSize - frameSize) {//we've some elements in the frame
-                firstValue = buffer.getLong((loIdx + bufferSize - count) % bufferSize * Long.BYTES);
+                firstValue = buffer.getLong(wrapRingIndex((long) loIdx + bufferSize - count, bufferSize) * Long.BYTES);
             } else if (count == 0 && frameIncludesCurrentValue) {
                 firstValue = d;
             } else {
@@ -3342,7 +3345,7 @@ public class FirstValueWindowFunctionFactoryHelper {
 
             //overwrite oldest element
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         /**
