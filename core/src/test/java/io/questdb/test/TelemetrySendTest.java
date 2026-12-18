@@ -55,6 +55,7 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.mp.Job;
 import io.questdb.network.Net;
 import io.questdb.network.NetworkFacade;
@@ -671,21 +672,31 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     engine.execute("DROP TABLE telemetry", sqlCtx);
                     engine.execute(TELEMETRY_DDL, sqlCtx);
 
-                    try (RecordCursorFactory explainFactory = engine.select(
-                            "EXPLAIN SELECT created::long, (x * 1000)::short, case x when 1 then rowsK when 2 then requests else latencyMax end FROM ("
-                                    + "(SELECT created, r::short AS rowsK, c::short AS requests, l::short AS latencyMax FROM ("
-                                    + "SELECT created, ceil(sum(rowCount) / 1000.0) AS r, count() AS c, max(latency) / 1000.0 AS l "
-                                    + "FROM \"" + walTable + "\" WHERE created >= 0 AND created < " + h3 + " AND rowCount > 0 SAMPLE BY 1h ALIGN TO CALENDAR"
-                                    + ")) CROSS JOIN long_sequence(3))",
-                            sqlCtx
-                    ); RecordCursor explainCursor = explainFactory.getCursor(sqlCtx)) {
-                        final StringSink plan = new StringSink();
-                        while (explainCursor.hasNext()) {
-                            plan.put(explainCursor.getRecord().getStrA(0)).put('\n');
+                    // Plan of the exact SQL TelemetryReader compiles, in a serial context like the reader's:
+                    // telemetry_wal is scanned once, on the outer side of the CROSS JOIN, with nothing materialized.
+                    final BindVariableServiceImpl planBindVars = new BindVariableServiceImpl(config);
+                    try (SqlExecutionContextImpl planCtx = new SqlExecutionContextImpl(engine, 0)) {
+                        planCtx.with(config.getFactoryProvider().getSecurityContextFactory().getRootContext(), planBindVars, null);
+                        planBindVars.setTimestamp(0, h1);
+                        planBindVars.setTimestamp(1, h3);
+                        try (
+                                RecordCursorFactory explainFactory = engine.select(
+                                        "EXPLAIN " + TelemetryReader.buildUsageSql(config.getSystemTableNamePrefix()),
+                                        planCtx
+                                );
+                                RecordCursor explainCursor = explainFactory.getCursor(planCtx)
+                        ) {
+                            final StringSink sink = new StringSink();
+                            while (explainCursor.hasNext()) {
+                                sink.put(explainCursor.getRecord().getStrA(0)).put('\n');
+                            }
+                            final String plan = sink.toString();
+                            final String walScan = "scan on: " + walTable;
+                            final int walScanIdx = plan.indexOf(walScan);
+                            Assert.assertTrue("expected one telemetry_wal scan:\n" + plan, walScanIdx > 0 && plan.indexOf(walScan, walScanIdx + walScan.length()) < 0);
+                            Assert.assertTrue("expected telemetry_wal before long_sequence in CROSS JOIN plan:\n" + plan, plan.indexOf("long_sequence") > walScanIdx);
+                            Assert.assertFalse("expected no Materialize in plan:\n" + plan, plan.contains("Materialize"));
                         }
-                        final int walScanIdx = plan.toString().indexOf(walTable);
-                        final int longSeqIdx = plan.toString().indexOf("long_sequence");
-                        Assert.assertTrue("expected WAL scan before long_sequence in CROSS JOIN plan:\n" + plan, walScanIdx > 0 && longSeqIdx > walScanIdx);
                     }
 
                     engine.execute("INSERT INTO \"" + walTable + "\" VALUES (" + h0 + "::timestamp, 1, 1, 1, 1, 500, 500, 1000.0, 0, 0)", sqlCtx);
@@ -892,7 +903,8 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     Assert.assertEquals(0, collector.requests.size());
 
                     engine.execute("INSERT INTO telemetry_config VALUES ('0x01'::long256, true, '10.0', 'Linux', NULL, '', 't', 'd')", sqlCtx);
-                    handlerRef.set(req -> WireReply.status(503, "Retry-After: 7200\r\n", "{}"));
+                    // Retry-After: 0 must not undercut the 2h backoff.
+                    handlerRef.set(req -> WireReply.status(503, "Retry-After: 0\r\n", "{}"));
                     monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
                     Assert.assertFalse(job.run(Job.RUNNING_STATUS));
                     Assert.assertEquals(1, resolveCalls.get());
