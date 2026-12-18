@@ -705,10 +705,10 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             for (String[] type : AsyncHashJoinTest.KEY_TYPES) {
                 final String keyType = type[0];
-                execute("CREATE TABLE o AS (SELECT x::INT id, " + keyValue(type, "x % 6") + " k, " +
+                execute("CREATE TABLE o AS (SELECT x::INT id, " + AsyncHashJoinTest.keyValue(type, "x % 6") + " k, " +
                         "timestamp_sequence('2024-01-01', 7_200_000_000) ts FROM long_sequence(30)) TIMESTAMP(ts) PARTITION BY DAY");
                 execute("ALTER TABLE o CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-03'");
-                execute("CREATE TABLE a AS (SELECT x::INT id, " + keyValue(type, "x % 6") + " k, " + keyValue(type, "(x / 6) % 6") + " k2 " +
+                execute("CREATE TABLE a AS (SELECT x::INT id, " + AsyncHashJoinTest.keyValue(type, "x % 6") + " k, " + AsyncHashJoinTest.keyValue(type, "(x / 6) % 6") + " k2 " +
                         "FROM long_sequence(90))");
                 final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.k = a.k WHERE a.k2 != o.k AND o.id + a.id > 0";
                 if (keyType.equals("VARCHAR") || keyType.equals("STRING")) {
@@ -1533,13 +1533,6 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
         }
     }
 
-    private static void assertIntSetEquals(String label, int[] expected, IntHashSet actual) {
-        Assert.assertEquals(label + " size: " + actual, expected.length, actual.size());
-        for (int col : expected) {
-            Assert.assertTrue(label + " missing col " + col + " in " + actual, actual.contains(col));
-        }
-    }
-
     private static void assertCursorResultAndCheck(
             RecordCursorFactory factory,
             SqlExecutionContext context,
@@ -1669,15 +1662,11 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             boolean isCountOnly,
             String... expectedProbeColumns
     ) {
+        assertProbeReaderProjection(label, join, stageIndex, workerCount, expectedProbeColumns);
         final HashJoinBuildStage stage = join.getAtom().getStage(stageIndex);
         final HashJoinInput buildInput = stageIndex == 0 && join.getAtom().isSwapped()
                 ? join.getSpec().getLeftInput()
                 : join.getSpec().getStage(stageIndex).getBuildInput();
-        final RecordMetadata buildMeta = buildInput.getFactory().getMetadata();
-        final int[] expectedProbeProjection = new int[expectedProbeColumns.length];
-        for (int i = 0; i < expectedProbeColumns.length; i++) {
-            expectedProbeProjection[i] = buildMeta.getColumnIndex(expectedProbeColumns[i]);
-        }
         final IntList colMap = buildInput.getColumnMap();
         final IntHashSet expectedOutputSet = new IntHashSet();
         for (int i = 0, n = colMap.size(); i < n; i++) {
@@ -1687,15 +1676,12 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
         for (int i = 0, n = expectedOutputSet.size(); i < n; i++) {
             expectedOutputProjection[i] = expectedOutputSet.get(i);
         }
-        int probeReaderCount = 0;
         long totalProbeDecodes = 0;
         for (int slot = -1; slot < workerCount; slot++) {
             final HashJoinPayloadSource.Reader reader = stage.getPayloadReader(slot);
             if (reader == null) {
                 continue;
             }
-            probeReaderCount++;
-            assertIntSetEquals(label + " slot=" + slot + " projection", expectedProbeProjection, HashJoinBuildFrames.getReaderProjection(reader));
             final long cached = HashJoinBuildFrames.getReaderCachedBytes(reader);
             final long decodes = HashJoinBuildFrames.getReaderFrameDecodeCount(reader);
             totalProbeDecodes += decodes;
@@ -1708,7 +1694,6 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
                     decodes <= maxDecodesPerSlot
             );
         }
-        Assert.assertTrue(label + " expected non-null probe readers", probeReaderCount > 0);
         if (isCountOnly) {
             Assert.assertTrue(label + " expected payload copy for fixed-size count-only build", stage.getPayloadCopySize() > 0);
         } else if (expectedProbeColumns.length > 0) {
@@ -1742,24 +1727,7 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             Assert.assertTrue(sql + " expected stageCount > " + stageIndex, join.getSpec().getStageCount() > stageIndex);
             final Runnable check = () -> {
                 Assert.assertEquals(sql, isSwapped, join.getAtom().isSwapped());
-                final HashJoinInput buildInput = stageIndex == 0 && isSwapped
-                        ? join.getSpec().getLeftInput()
-                        : join.getSpec().getStage(stageIndex).getBuildInput();
-                final RecordMetadata buildMeta = buildInput.getFactory().getMetadata();
-                final int[] expectedProjection = new int[expectedProbeColumns.length];
-                for (int i = 0; i < expectedProbeColumns.length; i++) {
-                    expectedProjection[i] = buildMeta.getColumnIndex(expectedProbeColumns[i]);
-                }
-                final HashJoinBuildStage stage = join.getAtom().getStage(stageIndex);
-                int probeReaderCount = 0;
-                for (int slot = -1, n = sqlExecutionContext.getSharedQueryWorkerCount(); slot < n; slot++) {
-                    final HashJoinPayloadSource.Reader reader = stage.getPayloadReader(slot);
-                    if (reader != null) {
-                        probeReaderCount++;
-                        assertIntSetEquals(sql + " slot=" + slot + " projection", expectedProjection, HashJoinBuildFrames.getReaderProjection(reader));
-                    }
-                }
-                Assert.assertTrue(sql + " expected non-null probe readers", probeReaderCount > 0);
+                assertProbeReaderProjection(sql, join, stageIndex, sqlExecutionContext.getSharedQueryWorkerCount(), expectedProbeColumns);
             };
             assertCursorResultAndCheck(factory, sqlExecutionContext, expected, sql, true, check);
             assertCursorResultAndCheck(factory, sqlExecutionContext, expected, sql + " (re-exec)", false, check);
@@ -1793,15 +1761,6 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             );
             Assert.assertTrue(Files.exists(path.$()));
         }
-    }
-
-    // A value of the key type for each remainder of x: NULL for 0, and the type's values for the rest.
-    private static String keyValue(String[] type, String remainder) {
-        final StringBuilder sb = new StringBuilder("CAST(CASE ").append(remainder).append(" WHEN 0 THEN NULL");
-        for (int i = 1; i < type.length; i++) {
-            sb.append(" WHEN ").append(i).append(" THEN ").append(type[i]);
-        }
-        return sb.append(" END AS ").append(type[0]).append(')').toString();
     }
 
     private static boolean isOnStack(String methodName) {

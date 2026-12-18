@@ -75,7 +75,8 @@ import static io.questdb.test.griffin.ParallelHashJoinTestUtils.*;
 public class AsyncHashJoinTest extends AbstractCairoTest {
     // The key types that HashJoinGroupByKeys stages, each with five values: an INT and a SYMBOL key
     // read their keys straight off the frames, every other type stages its key. There is no LONG128
-    // column type, and UUID covers a 128-bit key. AsyncHashJoinSwapTest joins on them too.
+    // column type, and UUID covers a 128-bit key. AsyncHashJoinSwapTest and
+    // AsyncHashJoinParquetVarSizeTest join on them too.
     static final String[][] KEY_TYPES = {
             {"BOOLEAN", "true", "false", "true", "false", "true"},
             {"BYTE", "1", "2", "3", "-4", "127"},
@@ -1008,6 +1009,17 @@ public class AsyncHashJoinTest extends AbstractCairoTest {
         });
     }
 
+    // A key column's value of a SQL type for each remainder of the given expression: NULL for zero, the
+    // type's values otherwise. A CAST rather than ::, which takes the alias after a GEOHASH(1c) type
+    // for part of the type.
+    static String keyValue(String[] type, String remainder) {
+        final StringBuilder sb = new StringBuilder("CAST(CASE ").append(remainder).append(" WHEN 0 THEN NULL");
+        for (int i = 1; i < type.length; i++) {
+            sb.append(" WHEN ").append(i).append(" THEN ").append(type[i]);
+        }
+        return sb.append(" END AS ").append(type[0]).append(')').toString();
+    }
+
     private static void assertPresizing(RecordCursorFactory factory, HashJoinBuildStage stage, boolean isPresized, int growCount) throws SqlException {
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             Assert.assertTrue(cursor.hasNext());
@@ -1087,17 +1099,6 @@ public class AsyncHashJoinTest extends AbstractCairoTest {
             }
         }
         return sink.toString();
-    }
-
-    // A key column's value of a SQL type for each remainder of the given expression: NULL for zero, the
-    // type's values otherwise. A CAST rather than ::, which takes the alias after a GEOHASH(1c) type
-    // for part of the type.
-    private static String keyValue(String[] type, String remainder) {
-        final StringBuilder sb = new StringBuilder("CAST(CASE ").append(remainder).append(" WHEN 0 THEN NULL");
-        for (int i = 1; i < type.length; i++) {
-            sb.append(" WHEN ").append(i).append(" THEN ").append(type[i]);
-        }
-        return sb.append(" END AS ").append(type[0]).append(')').toString();
     }
 
     // Writes the table's first partition to a Parquet file under the input root, for read_parquet().

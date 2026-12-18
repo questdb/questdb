@@ -43,10 +43,15 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
+import io.questdb.griffin.engine.table.HashJoinBuildFrames;
+import io.questdb.griffin.engine.table.HashJoinBuildStage;
+import io.questdb.griffin.engine.table.HashJoinInput;
 import io.questdb.log.Log;
 import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -74,6 +79,13 @@ public final class ParallelHashJoinTestUtils {
     private static final int SHARD_FREE_TIMEOUT_SECONDS = 30;
 
     private ParallelHashJoinTestUtils() {
+    }
+
+    public static void assertIntSetEquals(String label, int[] expected, IntHashSet actual) {
+        Assert.assertEquals(label + " size: " + actual, expected.length, actual.size());
+        for (int col : expected) {
+            Assert.assertTrue(label + " missing col " + col + " in " + actual, actual.contains(col));
+        }
     }
 
     /**
@@ -164,6 +176,40 @@ public final class ParallelHashJoinTestUtils {
         } finally {
             context.setParallelHashJoinEnabled(isEnabledBefore);
         }
+    }
+
+    /**
+     * Asserts that the readers through which the probes of the join's stage read its build's
+     * payload, the owner's (slot -1) and each worker's, decode the named columns of the input that
+     * the stage hashes, and no other, in the execution whose cursor is open: the left input for the
+     * first stage of a swapped execution, the stage's build input otherwise. Fails when the stage has
+     * no probe reader.
+     */
+    public static void assertProbeReaderProjection(
+            String label,
+            AsyncHashJoinRecordCursorFactory join,
+            int stageIndex,
+            int workerCount,
+            String... columns
+    ) {
+        final HashJoinInput hashedInput = stageIndex == 0 && join.getAtom().isSwapped()
+                ? join.getSpec().getLeftInput()
+                : join.getSpec().getStage(stageIndex).getBuildInput();
+        final RecordMetadata metadata = hashedInput.getFactory().getMetadata();
+        final int[] expected = new int[columns.length];
+        for (int i = 0; i < columns.length; i++) {
+            expected[i] = metadata.getColumnIndex(columns[i]);
+        }
+        final HashJoinBuildStage stage = join.getAtom().getStage(stageIndex);
+        int readerCount = 0;
+        for (int slot = -1; slot < workerCount; slot++) {
+            final HashJoinPayloadSource.Reader reader = stage.getPayloadReader(slot);
+            if (reader != null) {
+                readerCount++;
+                assertIntSetEquals(label + " slot=" + slot + " projection", expected, HashJoinBuildFrames.getReaderProjection(reader));
+            }
+        }
+        Assert.assertTrue(label + " expected non-null probe readers", readerCount > 0);
     }
 
     /**

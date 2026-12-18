@@ -45,13 +45,11 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
-import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
 import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinSpec;
-import io.questdb.griffin.engine.table.HashJoinBuildFrames;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.griffin.engine.table.HashJoinInput;
 import io.questdb.griffin.engine.table.HashJoinStageSpec;
@@ -1676,26 +1674,12 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
         try (RecordCursorFactory factory = select(sql)) {
             final AsyncHashJoinRecordCursorFactory join = find(factory);
             Assert.assertNotNull(sql, join);
-            final RecordMetadata leftMetadata = join.getSpec().getLeftInput().getFactory().getMetadata();
             try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 //noinspection StatementWithEmptyBody
                 while (cursor.hasNext()) {
                 }
                 Assert.assertTrue(sql, join.getAtom().isSwapped());
-                final HashJoinBuildStage stage = join.getAtom().getStage(0);
-                int readerCount = 0;
-                for (int slot = -1, n = sqlExecutionContext.getSharedQueryWorkerCount(); slot < n; slot++) {
-                    final HashJoinPayloadSource.Reader reader = stage.getPayloadReader(slot);
-                    if (reader != null) {
-                        readerCount++;
-                        final IntHashSet projection = HashJoinBuildFrames.getReaderProjection(reader);
-                        Assert.assertEquals(sql + " slot=" + slot + " projection: " + projection, columns.length, projection.size());
-                        for (String column : columns) {
-                            Assert.assertTrue(sql + " slot=" + slot + " projection: " + projection, projection.contains(leftMetadata.getColumnIndex(column)));
-                        }
-                    }
-                }
-                Assert.assertTrue(sql, readerCount > 0);
+                assertProbeReaderProjection(sql, join, 0, sqlExecutionContext.getSharedQueryWorkerCount(), columns);
             }
         }
     }

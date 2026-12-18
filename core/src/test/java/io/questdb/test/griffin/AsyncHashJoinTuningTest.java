@@ -476,11 +476,8 @@ public class AsyncHashJoinTuningTest extends AbstractCairoTest {
             createProbeTable();
             createBuildTable("dp", true);
             // dpl and tl, as dp and t with LONG keys.
-            execute("CREATE TABLE dpl AS (SELECT (x % 8)::LONG k, x * 10 w, timestamp_sequence('2024-01-01', 14_400_000_000) dts " +
-                    "FROM long_sequence(16)) TIMESTAMP(dts) PARTITION BY DAY");
-            execute("ALTER TABLE dpl CONVERT PARTITION TO PARQUET WHERE dts < '2024-01-03'");
-            execute("CREATE TABLE tl AS (SELECT (x % 10)::LONG k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts " +
-                    "FROM long_sequence(32)) TIMESTAMP(ts) PARTITION BY DAY");
+            createBuildTable("dpl", "LONG", true);
+            createProbeTable("tl", "LONG");
 
             // B = 128, a share of 42 bytes: the INT key, 12 * 4 = 48 bytes, would not fit it, while the
             // payload, the key alone, fits B. No copy, as without the conjunct, under a LIMIT too.
@@ -687,19 +684,29 @@ public class AsyncHashJoinTuningTest extends AbstractCairoTest {
         }
     }
 
-    // A dimension of 16 rows over keys 0 to 7, two rows a key, in three daily partitions, which all
-    // but the active one convert to Parquet for a Parquet build.
+    // A dimension with INT keys.
     private static void createBuildTable(String name, boolean isParquet) throws Exception {
-        execute("CREATE TABLE " + name + " AS (SELECT (x % 8)::INT k, x * 10 w, timestamp_sequence('2024-01-01', 14_400_000_000) dts " +
+        createBuildTable(name, "INT", isParquet);
+    }
+
+    // A dimension of 16 rows over keys 0 to 7 of the given type, two rows a key, in three daily
+    // partitions, which all but the active one convert to Parquet for a Parquet build.
+    private static void createBuildTable(String name, String keyType, boolean isParquet) throws Exception {
+        execute("CREATE TABLE " + name + " AS (SELECT (x % 8)::" + keyType + " k, x * 10 w, timestamp_sequence('2024-01-01', 14_400_000_000) dts " +
                 "FROM long_sequence(16)) TIMESTAMP(dts) PARTITION BY DAY");
         if (isParquet) {
             execute("ALTER TABLE " + name + " CONVERT PARTITION TO PARQUET WHERE dts < '2024-01-03'");
         }
     }
 
-    // t, the probe: 32 rows over keys 0 to 9, some of which no dimension holds.
+    // t, the probe, with INT keys.
     private static void createProbeTable() throws Exception {
-        execute("CREATE TABLE t AS (SELECT (x % 10)::INT k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts " +
+        createProbeTable("t", "INT");
+    }
+
+    // A probe of 32 rows over keys 0 to 9 of the given type, some of which no dimension holds.
+    private static void createProbeTable(String name, String keyType) throws Exception {
+        execute("CREATE TABLE " + name + " AS (SELECT (x % 10)::" + keyType + " k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts " +
                 "FROM long_sequence(32)) TIMESTAMP(ts) PARTITION BY DAY");
     }
 }
