@@ -24,12 +24,14 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.test.TestCloseCounterFunctionFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.std.Unsafe;
@@ -307,12 +309,27 @@ public class ParallelSampleBySubqueryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonStreamableViewCompilesSelectListOnce() throws Exception {
+        // test_close_counter() counts its instantiations, so it counts compiles of the SELECT list.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t_sec (ts TIMESTAMP, ts2 TIMESTAMP, qty LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            // A promoted non-designated timestamp cannot stream: the stream path must bail before compiling.
+            execute("CREATE VIEW v_sec AS ((SELECT ts2, qty FROM t_sec WHERE qty > 0) TIMESTAMP(ts2))");
+            TestCloseCounterFunctionFactory.reset();
+            try (RecordCursorFactory ignore = select("SELECT ts2, sum(length(test_close_counter('k'))) s FROM v_sec SAMPLE BY 30s")) {
+                Assert.assertEquals(1, TestCloseCounterFunctionFactory.created("k"));
+            }
+        });
+    }
+
+    @Test
     public void testNonStringTimeZoneOrOffsetDoesNotLeakBaseFactory() throws Exception {
         assertMemoryLeak(() -> {
             createOrdersTable();
             // A UUID constant passes the time zone and offset type checks but cannot be read as a
             // string. Compilation fails, and the filtered base factory must still be closed.
-            for (String clause : new String[]{"TIME ZONE cast(null as uuid)", "WITH OFFSET cast(null as uuid)"}) {
+            for (String clause : new String[]{"TIME ZONE null::uuid", "WITH OFFSET null::uuid"}) {
                 final String sql = "SELECT ts, sum(qty) s FROM (SELECT ts, qty FROM orders WHERE ex != 'XLON') SAMPLE BY 30s ALIGN TO CALENDAR " + clause;
                 Assert.assertThrows(UnsupportedOperationException.class, () -> select(sql).close());
             }
