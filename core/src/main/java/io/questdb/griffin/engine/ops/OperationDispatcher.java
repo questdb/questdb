@@ -119,6 +119,22 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
                 if (engine.isDeltaTableSwitchComplete(tableToken, -1)) {
                     return doneFuture.of(0);
                 }
+                if (tableToken.isWal()
+                        && !tableToken.isView()
+                        && !tableToken.isMatView()
+                        && !tableToken.isLiveView()
+                        && !tableToken.isSystem()
+                        && !tableToken.isProtected()) {
+                    final long pendingSwitchTxn = engine.getTableSequencerAPI().getPendingDeltaTableSwitch(tableToken);
+                    if (pendingSwitchTxn > 0) {
+                        if (sqlExecutionContext.isValidationOnly()) {
+                            return doneFuture.of(0);
+                        }
+                        OperationFutureImpl future = futurePool.pop();
+                        future.ofDeltaTableSwitch(tableToken, pendingSwitchTxn, sqlExecutionContext, alter.getTableNamePosition());
+                        return future;
+                    }
+                }
                 final long deadline = engine.getConfiguration().getMillisecondClock().getTicks()
                         + engine.getConfiguration().getWriterAsyncCommandMaxTimeout();
                 long switchTxn;

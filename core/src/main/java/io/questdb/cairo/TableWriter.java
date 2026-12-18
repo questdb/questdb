@@ -1548,6 +1548,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // Partitioned table must have a timestamp
         // SQL compiler will check that table has it
         assert metadata.getTimestampIndex() > -1;
+        if (metadata.getWriteMode() == TableWriteMode.DELTA_RUNS) {
+            throw CairoException.nonCritical().put("cannot attach partition to a Delta table [table=").put(tableToken).put(']');
+        }
 
         if (txWriter.attachedPartitionsContains(timestamp)) {
             LOG.info().$("partition is already attached [path=").$substr(pathRootSize, path).I$();

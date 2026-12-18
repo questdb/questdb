@@ -124,11 +124,14 @@ public class TableSequencerAPI implements QuietCloseable {
             // View creation, storage-policy writes, and SET TYPE _convert writes use this monitor
             // through publication. Recheck their preconditions in role -> graph -> sequencer order.
             synchronized (engine.getDependentViewGraph()) {
-                engine.validateDeltaTableSwitchDependencies(tableToken);
-                final Path convertPath = Path.getThreadLocal(engine.getConfiguration().getDbRoot())
-                        .concat(tableToken).concat(CONVERT_FILE_NAME);
-                if (engine.getConfiguration().getFilesFacade().exists(convertPath.$())) {
-                    throw CairoException.nonCritical().put("table already has a pending type conversion");
+                final boolean isAlreadyPending = getPendingDeltaTableSwitch(tableToken) > 0;
+                if (!isAlreadyPending) {
+                    engine.validateDeltaTableSwitchDependencies(tableToken);
+                    final Path convertPath = Path.getThreadLocal(engine.getConfiguration().getDbRoot())
+                            .concat(tableToken).concat(CONVERT_FILE_NAME);
+                    if (engine.getConfiguration().getFilesFacade().exists(convertPath.$())) {
+                        throw CairoException.nonCritical().put("table already has a pending type conversion");
+                    }
                 }
                 final Lock switchFence = engine.getDeltaSwitchFenceWriteLock();
                 switchFence.lock();
@@ -137,7 +140,9 @@ public class TableSequencerAPI implements QuietCloseable {
                         if (!sequencer.getTableToken().equals(tableToken)) {
                             throw TableReferenceOutOfDateException.of(tableToken);
                         }
-                        engine.fireRoleSwitchMintObserver();
+                        if (!isAlreadyPending && sequencer.getPendingDeltaTableSwitch() <= 0) {
+                            engine.fireRoleSwitchMintObserver();
+                        }
                         return sequencer.beginDeltaTableSwitch(validatedMetadataVersion, validatedSeqTxn);
                     } finally {
                         sequencer.unlockWrite();
@@ -405,7 +410,7 @@ public class TableSequencerAPI implements QuietCloseable {
     }
 
     public long getPendingDeltaTableSwitch(TableToken tableToken) {
-        if (tableToken.isDelta() && pendingDeltaTableSwitchCount.get() == 0) {
+        if (!tableToken.isWal() || (tableToken.isDelta() && pendingDeltaTableSwitchCount.get() == 0)) {
             return -1;
         }
         final SeqTxnTracker tracker = seqTxnTrackers.get(tableToken.getDirName());

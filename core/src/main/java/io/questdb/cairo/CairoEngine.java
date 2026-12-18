@@ -6147,7 +6147,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             pendingRefreshWalSeqTxn = Math.max(pendingRefreshWalSeqTxn, Math.max(unreadSeqTxn, newestBackfillSeqTxn));
                         }
                         if (hasPendingDefinition) {
-                            scanPendingBaseOnly = true;
+                            break;
                         }
                         continue;
                     }
@@ -6165,7 +6165,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             );
                         }
                         if (hasPendingDefinition) {
-                            scanPendingBaseOnly = true;
+                            break;
                         }
                         continue;
                     }
@@ -6206,7 +6206,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                         .I$();
                                 if (newestBackfillSeqTxn < 0 && unreadSeqTxn < 0) {
                                     // every refresh waits for this definition, and no backfill or unreadable record sits above it
-                                    scanPendingBaseOnly = true;
+                                    break;
                                 }
                             }
                         } else {
@@ -6220,7 +6220,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                     : Math.max(seqTxn, Math.max(newestBackfillSeqTxn, unreadSeqTxn));
                             pendingRefreshWalSeqTxn = Math.max(pendingRefreshWalSeqTxn, barrier);
                             if (isWallClockEnabled) {
-                                scanPendingBaseOnly = true;
+                                break;
                             }
                         }
                     }
