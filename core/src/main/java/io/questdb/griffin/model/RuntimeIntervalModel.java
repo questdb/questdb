@@ -68,7 +68,6 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     private boolean isClosed;
     // This used to assemble the result
     private LongList outIntervals;
-    private IntList scopeOffsets;
 
     public RuntimeIntervalModel(TimestampDriver timestampDriver, int partitionBy, LongList intervals) {
         this(timestampDriver, partitionBy, intervals, null, null);
@@ -130,18 +129,12 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         }
 
         if (intervalExpr != null) {
-            if (scopeOffsets == null) {
-                scopeOffsets = new IntList();
-            } else {
-                scopeOffsets.clear();
-            }
             int oldIntervalType = sqlExecutionContext.getIntervalFunctionType();
             try {
                 sqlExecutionContext.setIntervalFunctionType(IntervalUtils.getIntervalType(timestampDriver.getTimestampType()));
-                intervalExpr.evaluate(this, outIntervals, scopeOffsets, sqlExecutionContext);
+                intervalExpr.evaluate(this, outIntervals, sqlExecutionContext);
             } finally {
                 sqlExecutionContext.setIntervalFunctionType(oldIntervalType);
-                scopeOffsets.clear();
                 intervalExpr.cursorClosed();
             }
             if (currentIntervalPlanGeneration < 0) {

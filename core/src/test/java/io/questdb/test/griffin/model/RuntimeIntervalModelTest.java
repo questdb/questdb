@@ -702,6 +702,111 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntervalExprExceptionUnwindingAndCleanReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            // ts >= $1 AND (ts <= $2 OR (ts >= $3 AND ts <= $4))
+            // $4 fails mid-evaluation after $1, $2, and $3 have appended to outIntervals.
+            final CursorCloseTrackingFunction f0 = new CursorCloseTrackingFunction(0);
+            final CursorCloseTrackingFunction f1 = new CursorCloseTrackingFunction(1);
+            final CursorCloseTrackingFunction f2 = new CursorCloseTrackingFunction(2);
+            final FailingCursorCloseTrackingFunction f3 = new FailingCursorCloseTrackingFunction(3);
+
+            final RuntimeIntervalModelBuilder innerAnd = new RuntimeIntervalModelBuilder();
+            innerAnd.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            innerAnd.intersect(f2, Long.MAX_VALUE, (short) 0, 0);
+            innerAnd.intersect(Long.MIN_VALUE, f3, (short) 0, 0);
+
+            final RuntimeIntervalModelBuilder orBranch = new RuntimeIntervalModelBuilder();
+            orBranch.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            orBranch.intersect(Long.MIN_VALUE, f1, (short) 0, 0);
+            orBranch.unionBuilder(innerAnd, 0);
+
+            final RuntimeIntervalModelBuilder outerAnd = new RuntimeIntervalModelBuilder();
+            outerAnd.of(ColumnType.TIMESTAMP, PartitionBy.DAY, configuration);
+            outerAnd.intersect(f0, Long.MAX_VALUE, (short) 0, 0);
+            outerAnd.intersectBuilder(orBranch);
+
+            try (RuntimeIntrinsicIntervalModel model = outerAnd.build()) {
+                outerAnd.clear();
+
+                // Run 1: succeeds normally
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, 100L);
+                bindVariableService.setTimestamp(1, 200L);
+                bindVariableService.setTimestamp(2, 500L);
+                bindVariableService.setTimestamp(3, 600L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100L, 200L, 500L, 600L);
+                Assert.assertEquals(1, f0.cursorClosedCount);
+                Assert.assertEquals(1, f1.cursorClosedCount);
+                Assert.assertEquals(1, f2.cursorClosedCount);
+                Assert.assertEquals(1, f3.cursorClosedCount);
+
+                // Run 2: throws mid-evaluation inside nested AndExpr/OrExpr with EXPLAIN generation active
+                bindVariableService.setTimestamp(0, 10L);
+                bindVariableService.setTimestamp(1, 20L);
+                bindVariableService.setTimestamp(2, 30L);
+                bindVariableService.setTimestamp(3, 40L);
+                f3.isFailing = true;
+                final int savedIntervalType = sqlExecutionContext.getIntervalFunctionType();
+                final long savedPlanGen = sqlExecutionContext.getIntervalPlanGeneration();
+                final long preparingGen = sqlExecutionContext.nextIntervalPlanGeneration();
+                try {
+                    Assert.assertTrue(preparingGen < 0);
+                    sqlExecutionContext.setIntervalFunctionType(ColumnType.INTERVAL_TIMESTAMP_NANO);
+                    model.calculateIntervals(sqlExecutionContext);
+                    Assert.fail("expected SqlException from nested dynamic leaf");
+                } catch (SqlException e) {
+                    Assert.assertEquals(19, e.getPosition());
+                    TestUtils.assertContains(e.getFlyweightMessage(), "boom");
+                    Assert.assertEquals(ColumnType.INTERVAL_TIMESTAMP_NANO, sqlExecutionContext.getIntervalFunctionType());
+                } finally {
+                    sqlExecutionContext.setIntervalFunctionType(savedIntervalType);
+                    sqlExecutionContext.setIntervalPlanGeneration(savedPlanGen);
+                }
+                Assert.assertEquals(2, f0.cursorClosedCount);
+                Assert.assertEquals(2, f1.cursorClosedCount);
+                Assert.assertEquals(2, f2.cursorClosedCount);
+                Assert.assertEquals(2, f3.cursorClosedCount);
+
+                // Run 3: toPlan() must not reuse partial intervals from the failed run
+                f3.isFailing = false;
+                bindVariableService.setTimestamp(0, 1_000L);
+                bindVariableService.setTimestamp(1, 1_100L);
+                bindVariableService.setTimestamp(2, 2_000L);
+                bindVariableService.setTimestamp(3, 2_100L);
+                sqlExecutionContext.setIntervalPlanGeneration(-preparingGen);
+                try {
+                    final TextPlanSink sink = new TextPlanSink();
+                    sink.of(null, sqlExecutionContext);
+                    model.toPlan(sink);
+                    TestUtils.assertEquals(
+                            "[(\"1970-01-01T00:00:00.001000Z\",\"1970-01-01T00:00:00.001100Z\"),"
+                                    + "(\"1970-01-01T00:00:00.002000Z\",\"1970-01-01T00:00:00.002100Z\")]",
+                            sink.getSink()
+                    );
+                } finally {
+                    sqlExecutionContext.setIntervalPlanGeneration(savedPlanGen);
+                }
+                Assert.assertEquals(3, f0.cursorClosedCount);
+                Assert.assertEquals(3, f1.cursorClosedCount);
+                Assert.assertEquals(3, f2.cursorClosedCount);
+                Assert.assertEquals(3, f3.cursorClosedCount);
+
+                // Run 4: subsequent calculateIntervals() produces exact clean intervals
+                bindVariableService.setTimestamp(0, 3_000L);
+                bindVariableService.setTimestamp(1, 2_500L);
+                bindVariableService.setTimestamp(2, 4_000L);
+                bindVariableService.setTimestamp(3, 4_500L);
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 4_000L, 4_500L);
+            }
+            Assert.assertEquals(1, f0.closeCount);
+            Assert.assertEquals(1, f1.closeCount);
+            Assert.assertEquals(1, f2.closeCount);
+            Assert.assertEquals(1, f3.closeCount);
+        });
+    }
+
+    @Test
     public void testIntervalExprOuterAndWithDynamicOr() throws Exception {
         assertMemoryLeak(() -> {
             // ts >= $1 AND (ts <= $2 OR ts >= $3)
@@ -1152,8 +1257,8 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
     }
 
     private static class CursorCloseTrackingFunction extends IndexedParameterLinkFunction {
-        private int closeCount;
-        private int cursorClosedCount;
+        int closeCount;
+        int cursorClosedCount;
 
         private CursorCloseTrackingFunction(int index) {
             super(index, ColumnType.TIMESTAMP, 0);
@@ -1167,6 +1272,22 @@ public class RuntimeIntervalModelTest extends AbstractCairoTest {
         @Override
         public void cursorClosed() {
             cursorClosedCount++;
+        }
+    }
+
+    private static class FailingCursorCloseTrackingFunction extends CursorCloseTrackingFunction {
+        private boolean isFailing;
+
+        private FailingCursorCloseTrackingFunction(int index) {
+            super(index);
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            if (isFailing) {
+                throw SqlException.$(19, "boom");
+            }
+            super.init(symbolTableSource, executionContext);
         }
     }
 

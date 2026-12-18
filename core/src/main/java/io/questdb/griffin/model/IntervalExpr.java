@@ -32,7 +32,6 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
-import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -319,7 +318,6 @@ abstract class IntervalExpr implements QuietCloseable {
     abstract void evaluate(
             RuntimeIntervalModel model,
             LongList outIntervals,
-            IntList scopeOffsets,
             SqlExecutionContext executionContext
     ) throws SqlException;
 
@@ -380,7 +378,6 @@ abstract class IntervalExpr implements QuietCloseable {
         void evaluate(
                 RuntimeIntervalModel model,
                 LongList outIntervals,
-                IntList scopeOffsets,
                 SqlExecutionContext executionContext
         ) throws SqlException {
             final int n = children.size();
@@ -391,35 +388,30 @@ abstract class IntervalExpr implements QuietCloseable {
                 return;
             }
             final int base = outIntervals.size();
-            scopeOffsets.add(base);
-            try {
-                int startIdx = 0;
-                if (staticIntervals != null) {
-                    outIntervals.add(staticIntervals);
-                } else {
-                    children.getQuick(0).evaluate(model, outIntervals, scopeOffsets, executionContext);
-                    startIdx = 1;
-                }
-                for (int i = startIdx; i < n; i++) {
-                    if (outIntervals.size() == base) {
-                        for (int j = i; j < n; j++) {
-                            final IntervalExpr remaining = children.getQuick(j);
-                            if (remaining.hasSharedBoundHolder()) {
-                                remaining.initSharedBoundHolders(executionContext);
-                            }
+            int startIdx = 0;
+            if (staticIntervals != null) {
+                outIntervals.add(staticIntervals);
+            } else {
+                children.getQuick(0).evaluate(model, outIntervals, executionContext);
+                startIdx = 1;
+            }
+            for (int i = startIdx; i < n; i++) {
+                if (outIntervals.size() == base) {
+                    for (int j = i; j < n; j++) {
+                        final IntervalExpr remaining = children.getQuick(j);
+                        if (remaining.hasSharedBoundHolder()) {
+                            remaining.initSharedBoundHolders(executionContext);
                         }
-                        return;
                     }
-                    final int divider = outIntervals.size();
-                    children.getQuick(i).evaluate(model, outIntervals, scopeOffsets, executionContext);
-                    if (outIntervals.size() == divider) {
-                        outIntervals.setPos(base);
-                    } else {
-                        IntervalUtils.intersectInPlace(outIntervals, base, divider);
-                    }
+                    return;
                 }
-            } finally {
-                scopeOffsets.setPos(scopeOffsets.size() - 1);
+                final int divider = outIntervals.size();
+                children.getQuick(i).evaluate(model, outIntervals, executionContext);
+                if (outIntervals.size() == divider) {
+                    outIntervals.setPos(base);
+                } else {
+                    IntervalUtils.intersectInPlace(outIntervals, base, divider);
+                }
             }
         }
 
@@ -520,7 +512,6 @@ abstract class IntervalExpr implements QuietCloseable {
         void evaluate(
                 RuntimeIntervalModel model,
                 LongList outIntervals,
-                IntList scopeOffsets,
                 SqlExecutionContext executionContext
         ) throws SqlException {
             final int base = outIntervals.size();
@@ -698,7 +689,6 @@ abstract class IntervalExpr implements QuietCloseable {
         void evaluate(
                 RuntimeIntervalModel model,
                 LongList outIntervals,
-                IntList scopeOffsets,
                 SqlExecutionContext executionContext
         ) throws SqlException {
             assert !isStaticDirty;
@@ -710,43 +700,38 @@ abstract class IntervalExpr implements QuietCloseable {
                 return;
             }
             final int base = outIntervals.size();
-            scopeOffsets.add(base);
-            try {
-                if (staticIntervals != null) {
-                    outIntervals.add(staticIntervals);
+            if (staticIntervals != null) {
+                outIntervals.add(staticIntervals);
+            }
+            final int dynBase = outIntervals.size();
+            final SqlExecutionCircuitBreaker circuitBreaker = executionContext != null
+                    ? executionContext.getCircuitBreaker()
+                    : null;
+            int firstDynEnd = dynBase;
+            for (int i = 0; i < n; i++) {
+                if (i > 0 && circuitBreaker != null) {
+                    circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
                 }
-                final int dynBase = outIntervals.size();
-                final SqlExecutionCircuitBreaker circuitBreaker = executionContext != null
-                        ? executionContext.getCircuitBreaker()
-                        : null;
-                int firstDynEnd = dynBase;
-                for (int i = 0; i < n; i++) {
-                    if (i > 0 && circuitBreaker != null) {
-                        circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottled();
-                    }
-                    children.getQuick(i).evaluate(model, outIntervals, scopeOffsets, executionContext);
-                    if (i == 0) {
-                        firstDynEnd = outIntervals.size();
-                    }
+                children.getQuick(i).evaluate(model, outIntervals, executionContext);
+                if (i == 0) {
+                    firstDynEnd = outIntervals.size();
                 }
-                final int end = outIntervals.size();
-                if (end == dynBase) {
-                    return;
-                }
-                if (n == 2) {
-                    // Both dynamic children already guarantee sorted, non-overlapping output:
-                    // merge them in linear time instead of quicksorting.
-                    IntervalUtils.unionInPlace(outIntervals, dynBase, firstDynEnd);
-                } else if (n > 2) {
-                    // Sort and coalesce only the dynamic outputs so a large already-sorted static
-                    // prefix [base, dynBase) is merged in O(S + D) instead of re-sorted in O((S + D) log (S + D)).
-                    IntervalUtils.sortAndUnionInPlace(outIntervals, dynBase);
-                }
-                if (dynBase > base) {
-                    IntervalUtils.unionInPlace(outIntervals, base, dynBase);
-                }
-            } finally {
-                scopeOffsets.setPos(scopeOffsets.size() - 1);
+            }
+            final int end = outIntervals.size();
+            if (end == dynBase) {
+                return;
+            }
+            if (n == 2) {
+                // Both dynamic children already guarantee sorted, non-overlapping output:
+                // merge them in linear time instead of quicksorting.
+                IntervalUtils.unionInPlace(outIntervals, dynBase, firstDynEnd);
+            } else if (n > 2) {
+                // Sort and coalesce only the dynamic outputs so a large already-sorted static
+                // prefix [base, dynBase) is merged in O(S + D) instead of re-sorted in O((S + D) log (S + D)).
+                IntervalUtils.sortAndUnionInPlace(outIntervals, dynBase);
+            }
+            if (dynBase > base) {
+                IntervalUtils.unionInPlace(outIntervals, base, dynBase);
             }
         }
 
@@ -844,7 +829,6 @@ abstract class IntervalExpr implements QuietCloseable {
         void evaluate(
                 RuntimeIntervalModel model,
                 LongList outIntervals,
-                IntList scopeOffsets,
                 SqlExecutionContext executionContext
         ) {
             outIntervals.add(intervals);
