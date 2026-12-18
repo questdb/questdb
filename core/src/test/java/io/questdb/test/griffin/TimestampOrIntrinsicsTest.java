@@ -2137,12 +2137,12 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
             assertMatchesOracle(
                     windowJoinOrSql,
                     """
-                    SELECT t.sym, t.ts, avg(p.price)
-                    FROM trades t
-                    WINDOW JOIN prices p ON (t.sym = p.sym)
-                    RANGE BETWEEN 2 minute PRECEDING AND 2 minute FOLLOWING EXCLUDE PREVAILING
-                    WHERE (t.ts IN '2024-01-15' OR t.ts < now()) OR false
-                    """
+                            SELECT t.sym, t.ts, avg(p.price)
+                            FROM trades t
+                            WINDOW JOIN prices p ON (t.sym = p.sym)
+                            RANGE BETWEEN 2 minute PRECEDING AND 2 minute FOLLOWING EXCLUDE PREVAILING
+                            WHERE (t.ts IN '2024-01-15' OR t.ts < now()) OR false
+                            """
             );
 
             // Indexed SYMBOL single-partition ORDER BY sym avoids Encode sort light
