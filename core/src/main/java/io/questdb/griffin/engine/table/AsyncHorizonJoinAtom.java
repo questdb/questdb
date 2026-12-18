@@ -31,6 +31,7 @@ import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
+import io.questdb.cairo.RecordSinkTemplate;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -72,11 +73,12 @@ public class AsyncHorizonJoinAtom extends BaseAsyncHorizonJoinAtom {
             @Transient @NotNull ArrayColumnTypes keyTypes,
             @Transient @NotNull ArrayColumnTypes valueTypes,
             @Nullable ColumnTypes asOfJoinKeyTypes,
-            @Nullable Class<RecordSink> masterAsOfJoinMapSinkClass,
-            @Nullable Class<RecordSink> slaveAsOfJoinMapSinkClass,
+            @Nullable RecordSinkTemplate masterAsOfJoinMapSinkTemplate,
+            @Nullable RecordSinkTemplate slaveAsOfJoinMapSinkTemplate,
             int masterColumnCount,
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices,
+            @Nullable HorizonJoinSharedKeyCheckTemplate sharedKeyCheckTemplate,
             @Transient @NotNull ListColumnFilter groupByColumnFilter,
             @NotNull ObjList<Function> keyFunctions,
             int @NotNull [] columnSources,
@@ -94,11 +96,12 @@ public class AsyncHorizonJoinAtom extends BaseAsyncHorizonJoinAtom {
                 masterTimestampColumnIndex,
                 offsets,
                 asOfJoinKeyTypes,
-                masterAsOfJoinMapSinkClass,
-                slaveAsOfJoinMapSinkClass,
+                masterAsOfJoinMapSinkTemplate,
+                slaveAsOfJoinMapSinkTemplate,
                 masterColumnCount,
                 masterSymbolKeyColumnIndices,
                 slaveSymbolKeyColumnIndices,
+                sharedKeyCheckTemplate,
                 columnSources,
                 columnIndexes,
                 ownerGroupByFunctions,
@@ -278,6 +281,9 @@ public class AsyncHorizonJoinAtom extends BaseAsyncHorizonJoinAtom {
     @Override
     protected void clearAggregationState() {
         shardingCtx.clear();
+        Throwable cleanupFailure = Function.cursorClosedBestEffort(null, ownerKeyFunctions);
+        cleanupFailure = PerWorkerFunctionList.cursorClosedEachBestEffort(cleanupFailure, perWorkerKeyFunctions);
+        CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 
     @Override

@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.CharConstant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
@@ -59,8 +60,10 @@ public class StrPosCharFunctionFactory implements FunctionFactory {
         if (substrFunc.isConstant()) {
             char substr = substrFunc.getChar(null);
             if (substr == CharConstant.ZERO.getChar(null)) {
+                Misc.freeObjList(args);
                 return IntConstant.NULL;
             }
+            Misc.free(substrFunc);
             return new ConstFunc(args.getQuick(0), substr);
         }
         return new Func(args.getQuick(0), substrFunc);
@@ -96,6 +99,11 @@ public class StrPosCharFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public int getInt(Record rec) {
             final CharSequence str = this.strFunc.getStrA(rec);
             if (str == null) {
@@ -118,6 +126,11 @@ public class StrPosCharFunctionFactory implements FunctionFactory {
         public Func(Function strFunc, Function substrFunc) {
             this.strFunc = strFunc;
             this.substrFunc = substrFunc;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override

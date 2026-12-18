@@ -72,9 +72,19 @@ public class QueryModel implements IQueryModel {
     private final ObjList<LowerCaseCharSequenceIntHashMap> correlatedColumns = new ObjList<>();
     private final IntIntHashMap correlatedDepths = new IntIntHashMap();
     private final LowerCaseCharSequenceObjHashMap<ExpressionNode> decls = new LowerCaseCharSequenceObjHashMap<>();
+    // The join models that SqlOptimiser orders after this one. The pins of RIGHT/FULL OUTER join prefixes,
+    // the edges from non-equi RIGHT/FULL joins to the joins that consume their rows, and the edges from
+    // master-nulling joins to later implied-key LEFT joins are not here: SqlOptimiser keeps them in
+    // OuterJoinOrderingEdges and reads the ordering graph through hasOrderingDependents() and the other
+    // ordering-graph readers.
     private final IntHashSet dependencies = new IntHashSet();
+    private final ObjList<ExpressionNode> expiryWindowPartitionBy = new ObjList<>();
     private final ObjList<ExpressionNode> expressionModels = new ObjList<>();
     private final ObjList<ExpressionNode> groupBy = new ObjList<>();
+    // The alias of the column that SqlOptimiser.rewriteSelectClause0 creates for each groupBy key of
+    // a GROUPING SETS model, in groupBy order. Keys and column ASTs name the same input in different
+    // namespaces, so only this list ties a key to its column.
+    private final ObjList<CharSequence> groupingKeyAliases = new ObjList<>();
     private final LowerCaseCharSequenceObjHashMap<CharSequence> hintsMap = new LowerCaseCharSequenceObjHashMap<>();
     private final HorizonJoinContext horizonJoinContext = new HorizonJoinContext();
     private final ObjList<ExpressionNode> joinColumns = new ObjList<>(4);
@@ -131,11 +141,24 @@ public class QueryModel implements IQueryModel {
     // since whereClause can be changed during optimization/generation stage.
     private ExpressionNode backupWhereClause;
     private boolean cacheable = true;
-    // where clause expressions that do not reference any tables, not necessarily constants
+    // Runtime-guarded scan-filter copy placed on a join model that sits before a master-nulling
+    // join when its WHERE conjuncts contain bind variables or runtime constants. Codegen wraps
+    // the scan in ConditionalScanFilterRecordCursorFactory instead of merging into whereClause.
+    private ExpressionNode conditionalScanFilter;
+    private int conditionalScanMaxWhereOrder = -1;
+    private int conditionalScanMinWhereOrder = Integer.MAX_VALUE;
+    // where clause expressions that do not reference any tables, not necessarily constants. On a join model
+    // other than the first, the conjuncts of its INNER join ON clause that read no table and have one value
+    // per execution, which gate the rows of that model, see SqlOptimiser.processJoinConditions()
     private ExpressionNode constWhereClause;
     private JoinContext context;
     private boolean distinct = false;
+    private ExpressionNode expiryViewNameExpr;
     private boolean explicitTimestamp;
+    // The timestamp_floor_utc bucket key node that SqlOptimiser.rewriteSampleBy creates.
+    // SqlCodeGenerator.generateFill locates the bucket column by this node's identity,
+    // so alias renames in SqlOptimiser.rewriteSelectClause0 need no bookkeeping here.
+    private ExpressionNode fillBucketKey;
     private ExpressionNode fillFrom;
     private ExpressionNode fillOffset;
     private ExpressionNode fillStride;
@@ -143,19 +166,38 @@ public class QueryModel implements IQueryModel {
     private ExpressionNode fillTo;
     private ObjList<ExpressionNode> fillValues;
     private boolean forceBackwardScan;
+    private int groupByPosition;
+    // Each IntList contains indices into groupBy for columns active in that grouping set.
+    // Empty IntList = empty set () = grand total. Null means no GROUPING SETS syntax.
+    private ObjList<IntList> groupingSets;
+    // Coalesced outer-ref tags produced by a correlated LATERAL FULL JOIN on this join model.
+    // Lazily allocated so non-lateral models incur zero extra list allocation; cleared in clear().
+    private ObjList<ExpressionNode> fullJoinTagMasterExprs;
+    private ObjList<CharSequence> fullJoinTagNames;
+    private ObjList<ExpressionNode> fullJoinTagSlaveExprs;
+    private boolean isConditionalNullExtensionMatched;
     private boolean isCteModel;
-    private ExpressionNode lateralCountCoalesceGuard;
+    private boolean isExpiryKeepFilter;
+    private boolean isExpiryStructuralPolicy;
+    private boolean isExpiryWindowBarrier;
+    private boolean isImpliedKeyOuterJoin;
     private boolean isLateralCountCoalesceRequired;
+    // see IQueryModel.isOuterRefJoinChecked()
+    private boolean isOuterRefJoinChecked;
     // LateralJoinRewriter marks the final lateral output so SqlOptimiser can hide
     // synthesized alignment columns after wildcard expansion assigns final aliases.
     private boolean isOuterRefWildcardExcluded;
+    private boolean isScalarExpiryRead;
     // A flag to mark intermediate SELECT translation models. Such models do not contain the full list of selected
     // columns (e.g. they lack virtual columns), so they should be skipped when rewriting positional ORDER BY.
     private boolean isSelectTranslation = false;
     private boolean isUpdateModel;
+    // whether the parser parsed the model from the text of a view the statement reads, see isWrittenInView()
+    private boolean isWrittenInView;
     private ExpressionNode joinCriteria;
     private int joinKeywordPosition;
     private int joinType = JOIN_NONE;
+    private ExpressionNode lateralCountCoalesceGuard;
     private int latestByType = LATEST_BY_NONE;
     private ExpressionNode limitAdviceHi;
     private ExpressionNode limitAdviceLo;
@@ -163,9 +205,11 @@ public class QueryModel implements IQueryModel {
     private ExpressionNode limitLo;
     // position of the limit clause token
     private int limitPosition;
+    private boolean masterNullRejected;
     private long metadataVersion = -1;
     private int modelPosition = 0;
     private int modelType = ExecutionModel.QUERY;
+    private boolean movableAfterOuterJoins;
     private IQueryModel nestedModel;
     private boolean nestedModelIsSubQuery = false;
     private int orderByAdviceMnemonic = OrderByMnemonic.ORDER_BY_UNKNOWN;
@@ -270,10 +314,10 @@ public class QueryModel implements IQueryModel {
         final CharSequence alias = column.getAlias();
         final ExpressionNode ast = column.getAst();
         assert alias != null;
-        aliasToColumnMap.put(alias, column);
         int aliasKeyIndex = aliasToColumnNameMap.keyIndex(alias);
         if (aliasKeyIndex > -1) {
             aliasToColumnNameMap.putAt(aliasKeyIndex, alias, ast.token);
+            aliasToColumnMap.put(alias, column);
             wildcardColumnNames.add(alias);
             columnNameToAliasMap.put(ast.token, alias);
             columnAliasIndexes.put(alias, wildcardColumnNames.size() - 1);
@@ -285,6 +329,13 @@ public class QueryModel implements IQueryModel {
     @Override
     public void addGroupBy(ExpressionNode node) {
         groupBy.add(node);
+    }
+
+    public void addGroupingSet(IntList columnIndices) {
+        if (groupingSets == null) {
+            groupingSets = new ObjList<>();
+        }
+        groupingSets.add(columnIndices);
     }
 
     @Override
@@ -403,12 +454,20 @@ public class QueryModel implements IQueryModel {
         orderByDirectionAdvice.clear();
         orderByPosition = 0;
         orderByAdviceMnemonic = OrderByMnemonic.ORDER_BY_UNKNOWN;
+        isScalarExpiryRead = false;
         isSelectTranslation = false;
         groupBy.clear();
+        groupByPosition = 0;
+        groupingKeyAliases.clear();
+        groupingSets = null;
         dependencies.clear();
         parsedWhere.clear();
         whereClause = null;
         backupWhereClause = null;
+        conditionalScanFilter = null;
+        conditionalScanMaxWhereOrder = -1;
+        conditionalScanMinWhereOrder = Integer.MAX_VALUE;
+        isConditionalNullExtensionMatched = false;
         constWhereClause = null;
         nestedModel = null;
         tableNameExpr = null;
@@ -450,9 +509,12 @@ public class QueryModel implements IQueryModel {
         tableId = -1;
         metadataVersion = -1;
         wildcardColumnNames.clear();
+        expiryWindowPartitionBy.clear();
         expressionModels.clear();
         distinct = false;
         nestedModelIsSubQuery = false;
+        masterNullRejected = false;
+        movableAfterOuterJoins = false;
         unionModel = null;
         orderHash.clear();
         modelPosition = 0;
@@ -463,9 +525,16 @@ public class QueryModel implements IQueryModel {
         // TODO: replace booleans with an enum-like type: UPDATE/MAT_VIEW/INSERT_AS_SELECT/SELECT
         //  default is SELECT
         isUpdateModel = false;
+        isWrittenInView = false;
         isCteModel = false;
+        isExpiryKeepFilter = false;
+        isExpiryStructuralPolicy = false;
+        isExpiryWindowBarrier = false;
+        isImpliedKeyOuterJoin = false;
+        expiryViewNameExpr = null;
         isLateralCountCoalesceRequired = false;
         lateralCountCoalesceGuard = null;
+        isOuterRefJoinChecked = false;
         isOuterRefWildcardExcluded = false;
         lateralCountTemplates.clear();
         modelType = ExecutionModel.QUERY;
@@ -488,6 +557,7 @@ public class QueryModel implements IQueryModel {
         sampleByOffset = ZERO_OFFSET;
         sampleByTo = null;
         sampleByFrom = null;
+        fillBucketKey = null;
         fillFrom = null;
         fillOffset = null;
         fillTo = null;
@@ -518,6 +588,7 @@ public class QueryModel implements IQueryModel {
         Misc.clearObjList(correlatedColumns);
         sharedRefs.clear();
         sharedRefByParentCount = 0;
+        clearFullJoinCoalescedTags();
     }
 
     @Override
@@ -746,6 +817,21 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public ExpressionNode getConditionalScanFilter() {
+        return conditionalScanFilter;
+    }
+
+    @Override
+    public int getConditionalScanMaxWhereOrder() {
+        return conditionalScanMaxWhereOrder;
+    }
+
+    @Override
+    public int getConditionalScanMinWhereOrder() {
+        return conditionalScanMinWhereOrder;
+    }
+
+    @Override
     public ExpressionNode getConstWhereClause() {
         return constWhereClause;
     }
@@ -766,8 +852,23 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public ExpressionNode getExpiryViewNameExpr() {
+        return expiryViewNameExpr;
+    }
+
+    @Override
+    public ObjList<ExpressionNode> getExpiryWindowPartitionBy() {
+        return expiryWindowPartitionBy;
+    }
+
+    @Override
     public ObjList<ExpressionNode> getExpressionModels() {
         return expressionModels;
+    }
+
+    @Override
+    public ExpressionNode getFillBucketKey() {
+        return fillBucketKey;
     }
 
     @Override
@@ -803,6 +904,21 @@ public class QueryModel implements IQueryModel {
     @Override
     public ObjList<ExpressionNode> getGroupBy() {
         return groupBy;
+    }
+
+    @Override
+    public int getGroupByPosition() {
+        return groupByPosition;
+    }
+
+    @Override
+    public ObjList<CharSequence> getGroupingKeyAliases() {
+        return groupingKeyAliases;
+    }
+
+    @Override
+    public ObjList<IntList> getGroupingSets() {
+        return groupingSets;
     }
 
     @NotNull
@@ -1271,6 +1387,11 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public boolean hasGroupingSets() {
+        return groupingSets != null && groupingSets.size() > 0;
+    }
+
+    @Override
     public boolean hasSharedRefs() {
         return sharedRefs.size() > 0;
     }
@@ -1304,6 +1425,11 @@ public class QueryModel implements IQueryModel {
             return cacheable && nestedModel.isCacheable();
         }
         return cacheable;
+    }
+
+    @Override
+    public boolean isConditionalNullExtensionMatched() {
+        return isConditionalNullExtensionMatched;
     }
 
     @Override
@@ -1347,8 +1473,28 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public boolean isExpiryKeepFilter() {
+        return isExpiryKeepFilter;
+    }
+
+    @Override
+    public boolean isExpiryStructuralPolicy() {
+        return isExpiryStructuralPolicy;
+    }
+
+    @Override
+    public boolean isExpiryWindowBarrier() {
+        return isExpiryWindowBarrier;
+    }
+
+    @Override
     public boolean isForceBackwardScan() {
         return forceBackwardScan;
+    }
+
+    @Override
+    public boolean isImpliedKeyOuterJoin() {
+        return isImpliedKeyOuterJoin;
     }
 
     @Override
@@ -1359,6 +1505,16 @@ public class QueryModel implements IQueryModel {
     @Override
     public boolean isLateralCountCoalesceRequired() {
         return isLateralCountCoalesceRequired;
+    }
+
+    @Override
+    public boolean isMasterNullRejected() {
+        return masterNullRejected;
+    }
+
+    @Override
+    public boolean isMovableAfterOuterJoins() {
+        return movableAfterOuterJoins;
     }
 
     @Override
@@ -1374,6 +1530,11 @@ public class QueryModel implements IQueryModel {
     @Override
     public boolean isOrderDescendingByDesignatedTimestampOnly() {
         return orderDescendingByDesignatedTimestampOnly;
+    }
+
+    @Override
+    public boolean isOuterRefJoinChecked() {
+        return isOuterRefJoinChecked;
     }
 
     @Override
@@ -1398,6 +1559,11 @@ public class QueryModel implements IQueryModel {
     @Override
     public boolean isPivotGroupByColumnHasNoAlias() {
         return pivotGroupByColumnHasNoAlias;
+    }
+
+    @Override
+    public boolean isScalarExpiryRead() {
+        return isScalarExpiryRead;
     }
 
     @Override
@@ -1440,6 +1606,11 @@ public class QueryModel implements IQueryModel {
     @Override
     public boolean isUpdate() {
         return isUpdateModel;
+    }
+
+    @Override
+    public boolean isWrittenInView() {
+        return isWrittenInView;
     }
 
     @Override
@@ -1513,6 +1684,13 @@ public class QueryModel implements IQueryModel {
     public void moveGroupByFrom(IQueryModel model) {
         ObjList<ExpressionNode> thatGroupBy = model.getGroupBy();
         groupBy.addAll(thatGroupBy);
+        groupByPosition = model.getGroupByPosition();
+        if (model instanceof QueryModel that) {
+            groupingKeyAliases.addAll(that.groupingKeyAliases);
+            that.groupingKeyAliases.clear();
+            groupingSets = that.groupingSets;
+            that.groupingSets = null;
+        }
         // clear the source
         thatGroupBy.clear();
     }
@@ -1555,6 +1733,7 @@ public class QueryModel implements IQueryModel {
         // and clears sampleBy in the same block, so the gate `sampleBy != null` at the caller
         // (SqlOptimiser.rewriteSelectClause0) is mutually exclusive with fill* being set.
         assert model.getFillStride() == null
+                && model.getFillBucketKey() == null
                 && model.getFillOffset() == null
                 && model.getFillTimezoneName() == null
                 && model.getFillFrom() == null
@@ -1693,7 +1872,102 @@ public class QueryModel implements IQueryModel {
 
     @Override
     public void replaceJoinModel(int pos, IQueryModel model) {
+        if (pos > 0) {
+            final IQueryModel prev = joinModels.getQuick(pos);
+            if (prev != null && prev != model && prev.hasFullJoinCoalescedTags()) {
+                model.moveFullJoinCoalescedTagsFrom(prev);
+            }
+        }
         joinModels.setQuick(pos, model);
+    }
+
+    @Override
+    public void addFullJoinCoalescedTag(CharSequence name, ExpressionNode masterExpr, ExpressionNode slaveExpr) {
+        if (fullJoinTagNames == null) {
+            fullJoinTagNames = new ObjList<>(2);
+            fullJoinTagMasterExprs = new ObjList<>(2);
+            fullJoinTagSlaveExprs = new ObjList<>(2);
+        }
+        fullJoinTagNames.add(name);
+        fullJoinTagMasterExprs.add(masterExpr);
+        fullJoinTagSlaveExprs.add(slaveExpr);
+    }
+
+    @Override
+    public void clearFullJoinCoalescedTags() {
+        if (fullJoinTagNames != null) {
+            fullJoinTagNames.clear();
+            fullJoinTagMasterExprs.clear();
+            fullJoinTagSlaveExprs.clear();
+        }
+    }
+
+    @Override
+    public int getFullJoinCoalescedTagCount() {
+        return fullJoinTagNames != null ? fullJoinTagNames.size() : 0;
+    }
+
+    @Override
+    public int getFullJoinCoalescedTagIndex(CharSequence name) {
+        if (fullJoinTagNames != null
+                && name != null
+                && name.length() >= 16
+                && name.charAt(0) == '_'
+                && name.charAt(1) == '_') {
+            for (int i = 0, n = fullJoinTagNames.size(); i < n; i++) {
+                if (Chars.equalsIgnoreCase(fullJoinTagNames.getQuick(i), name)) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    @Override
+    public ExpressionNode getFullJoinTagMasterExpr(int index) {
+        return fullJoinTagMasterExprs.getQuick(index);
+    }
+
+    @Override
+    public CharSequence getFullJoinTagName(int index) {
+        return fullJoinTagNames.getQuick(index);
+    }
+
+    @Override
+    public ExpressionNode getFullJoinTagSlaveExpr(int index) {
+        return fullJoinTagSlaveExprs.getQuick(index);
+    }
+
+    @Override
+    public boolean hasFullJoinCoalescedTags() {
+        return fullJoinTagNames != null && fullJoinTagNames.size() > 0;
+    }
+
+    @Override
+    public boolean isFullJoinCoalescedTag(CharSequence name) {
+        return getFullJoinCoalescedTagIndex(name) >= 0;
+    }
+
+    @Override
+    public void moveFullJoinCoalescedTagsFrom(IQueryModel source) {
+        if (source == null || source == this || !source.hasFullJoinCoalescedTags()) {
+            return;
+        }
+        for (int i = 0, n = source.getFullJoinCoalescedTagCount(); i < n; i++) {
+            addFullJoinCoalescedTag(
+                    source.getFullJoinTagName(i),
+                    source.getFullJoinTagMasterExpr(i),
+                    source.getFullJoinTagSlaveExpr(i)
+            );
+        }
+        if (source.isOptimisable()) {
+            source.clearFullJoinCoalescedTags();
+        }
+    }
+
+    @Override
+    public void setFullJoinTagSlaveExpr(int index, ExpressionNode slaveExpr) {
+        fullJoinTagSlaveExprs.setQuick(index, slaveExpr);
     }
 
     @Override
@@ -1727,6 +2001,22 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public void setConditionalNullExtensionMatched(boolean conditionalNullExtensionMatched) {
+        this.isConditionalNullExtensionMatched = conditionalNullExtensionMatched;
+    }
+
+    @Override
+    public void setConditionalScanFilter(ExpressionNode conditionalScanFilter) {
+        this.conditionalScanFilter = conditionalScanFilter;
+    }
+
+    @Override
+    public void setConditionalScanWhereOrder(int minWhereOrder, int maxWhereOrder) {
+        this.conditionalScanMinWhereOrder = minWhereOrder;
+        this.conditionalScanMaxWhereOrder = maxWhereOrder;
+    }
+
+    @Override
     public void setConstWhereClause(ExpressionNode constWhereClause) {
         this.constWhereClause = constWhereClause;
     }
@@ -1744,6 +2034,31 @@ public class QueryModel implements IQueryModel {
     @Override
     public void setExplicitTimestamp(boolean explicitTimestamp) {
         this.explicitTimestamp = explicitTimestamp;
+    }
+
+    @Override
+    public void setExpiryKeepFilter(boolean isExpiryKeepFilter) {
+        this.isExpiryKeepFilter = isExpiryKeepFilter;
+    }
+
+    @Override
+    public void setExpiryStructuralPolicy(boolean isExpiryStructuralPolicy) {
+        this.isExpiryStructuralPolicy = isExpiryStructuralPolicy;
+    }
+
+    @Override
+    public void setExpiryViewNameExpr(ExpressionNode expiryViewNameExpr) {
+        this.expiryViewNameExpr = expiryViewNameExpr;
+    }
+
+    @Override
+    public void setExpiryWindowBarrier(boolean isExpiryWindowBarrier) {
+        this.isExpiryWindowBarrier = isExpiryWindowBarrier;
+    }
+
+    @Override
+    public void setFillBucketKey(ExpressionNode fillBucketKey) {
+        this.fillBucketKey = fillBucketKey;
     }
 
     @Override
@@ -1782,8 +2097,18 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public void setGroupByPosition(int groupByPosition) {
+        this.groupByPosition = groupByPosition;
+    }
+
+    @Override
     public void setIsCteModel(boolean isCteModel) {
         this.isCteModel = isCteModel;
+    }
+
+    @Override
+    public void setImpliedKeyOuterJoin(boolean impliedKeyOuterJoin) {
+        this.isImpliedKeyOuterJoin = impliedKeyOuterJoin;
     }
 
     @Override
@@ -1854,6 +2179,16 @@ public class QueryModel implements IQueryModel {
     }
 
     @Override
+    public void setMasterNullRejected(boolean masterNullRejected) {
+        this.masterNullRejected = masterNullRejected;
+    }
+
+    @Override
+    public void setMovableAfterOuterJoins(boolean movableAfterOuterJoins) {
+        this.movableAfterOuterJoins = movableAfterOuterJoins;
+    }
+
+    @Override
     public void setNestedModel(IQueryModel nestedModel) {
         this.nestedModel = nestedModel;
         if (nestedModel != null && viewNameExpr != null) {
@@ -1895,6 +2230,11 @@ public class QueryModel implements IQueryModel {
     @Override
     public void setOuterJoinExpressionClause(ExpressionNode outerJoinExpressionClause) {
         this.outerJoinExpressionClause = outerJoinExpressionClause;
+    }
+
+    @Override
+    public void setOuterRefJoinChecked(boolean isOuterRefJoinChecked) {
+        this.isOuterRefJoinChecked = isOuterRefJoinChecked;
     }
 
     @Override
@@ -1945,6 +2285,11 @@ public class QueryModel implements IQueryModel {
     @Override
     public void setSampleByTimezoneName(ExpressionNode sampleByTimezoneName) {
         this.sampleByTimezoneName = sampleByTimezoneName;
+    }
+
+    @Override
+    public void setScalarExpiryRead(boolean isScalarExpiryRead) {
+        this.isScalarExpiryRead = isScalarExpiryRead;
     }
 
     @Override
@@ -2074,6 +2419,11 @@ public class QueryModel implements IQueryModel {
     @Override
     public void setWhereClause(ExpressionNode whereClause) {
         this.whereClause = whereClause;
+    }
+
+    @Override
+    public void setWrittenInView(boolean isWrittenInView) {
+        this.isWrittenInView = isWrittenInView;
     }
 
     @Override

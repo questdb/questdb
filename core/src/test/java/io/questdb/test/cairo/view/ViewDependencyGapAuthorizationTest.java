@@ -25,21 +25,18 @@
 package io.questdb.test.cairo.view;
 
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.TableToken;
-import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.std.ObjList;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.test.tools.TestUtils;
-import org.jetbrains.annotations.NotNull;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 /**
@@ -54,8 +51,92 @@ import static org.junit.Assert.fail;
  * fall back to requiring explicit per-column SELECT on the base table, rather than dereferencing
  * the null set and aborting the read with a {@link NullPointerException}. These tests simulate
  * the missing entry by removing it from the live dependency map after the view is created.
+ * <p>
+ * The {@code LATEST ON} cases cover the other way the view branch can be missed: the optimiser's
+ * hoist drops the layer a pass-through view expanded into, so the view name has to travel up with
+ * the table read for {@code authorizeSelect} to know a view is in play at all.
  */
 public class ViewDependencyGapAuthorizationTest extends AbstractViewTest {
+    private static final String LATEST_ON_VIEW1 = "SELECT * FROM " + VIEW1 + " LATEST ON ts PARTITION BY k";
+
+    @Test
+    public void testLatestOnOverFilteringViewAuthorizesAgainstTheView() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            createView(VIEW1, "SELECT * FROM " + TABLE1 + " WHERE v > 4", TABLE1);
+
+            // The view's own WHERE rides along with the hoisted table read, and so must the view name.
+            try (SqlExecutionContext denyContext = denyBaseTableSelectContext()) {
+                assertEquals(4, readRowCount(LATEST_ON_VIEW1, denyContext));
+            }
+        });
+    }
+
+    @Test
+    public void testLatestOnOverViewAuthorizesAgainstTheView() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            createView(VIEW1, "SELECT * FROM " + TABLE1, TABLE1);
+
+            // LATEST ON over a pass-through view hoists the table read up into the LATEST ON model,
+            // dropping the layer the view expanded into. The view name travels with the read, so
+            // authorizeSelect still takes the view branch and this caller - allowed on the view,
+            // denied on the base table - reads the rows it is entitled to.
+            try (SqlExecutionContext denyContext = denyBaseTableSelectContext()) {
+                assertEquals(9, readRowCount(LATEST_ON_VIEW1, denyContext));
+            }
+        });
+    }
+
+    @Test
+    public void testLatestOnOverViewWithMissingDependencyEntryRequiresBaseTableSelect() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            createView(VIEW1, "SELECT * FROM " + TABLE1, TABLE1);
+            removeDependencyEntry(VIEW1, TABLE1);
+
+            // The dependency gap makes the view branch fall back to the per-column base-table check,
+            // which this caller fails. Proves the hoisted read runs the view branch rather than
+            // skipping authorization altogether.
+            try (SqlExecutionContext denyContext = denyBaseTableSelectContext()) {
+                try (RecordCursorFactory factory = engine.select(LATEST_ON_VIEW1, denyContext)) {
+                    try (RecordCursor cursor = factory.getCursor(denyContext)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                            // drain
+                        }
+                        fail("expected the read to be denied");
+                    }
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "permission denied");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMissingDependencyColumnRequiresExplicitBaseTableSelect() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable(TABLE1);
+            // A read that names n alone keeps the sub-query whole, and scans k and v: the view lends k only to the
+            // reads that set none of its variables.
+            createView(VIEW1, "SELECT count() n, max(v) mx FROM (SELECT k, v FROM " + TABLE1 + ")", TABLE1);
+            final LowerCaseCharSequenceHashSet columns = getViewDefinition(VIEW1).getDependencies().get(TABLE1);
+            assertEquals(2, columns.size());
+            assertTrue(columns.contains(ViewDefinition.OTHER_READ_COLUMN_PREFIX + "k"));
+            // simulate the gap: the entry no longer lists v
+            assertTrue(columns.remove("v") > -1);
+
+            // The view lends the column it marks, and not the one it lists neither plainly nor marked, which the
+            // read then needs SELECT on the base table for.
+            try (SqlExecutionContext denyContext = denyBaseTableSelectContext()) {
+                assertQuery("SELECT n FROM " + VIEW1)
+                        .withContext(denyContext)
+                        .noLeakCheck()
+                        .failsWith("permission denied [table=" + TABLE1 + ", columns=v]");
+            }
+        });
+    }
 
     @Test
     public void testMissingDependencyEntryDoesNotThrowUnderAllowAll() throws Exception {
@@ -66,7 +147,7 @@ public class ViewDependencyGapAuthorizationTest extends AbstractViewTest {
 
             // Allow-all caller: the fallback requires per-column SELECT on the base table, which is
             // granted, so the read completes. Before the guard, the null lookup tripped an NPE here.
-            assertEquals(9, readViewRowCount(sqlExecutionContext));
+            assertEquals(9, readRowCount("SELECT * FROM " + VIEW1, sqlExecutionContext));
         });
     }
 
@@ -104,24 +185,14 @@ public class ViewDependencyGapAuthorizationTest extends AbstractViewTest {
             // per-column base-table check. The deny-base-table caller therefore still reads cleanly.
 
             try (SqlExecutionContext denyContext = denyBaseTableSelectContext()) {
-                assertEquals(9, readViewRowCount(denyContext));
+                assertEquals(9, readRowCount("SELECT * FROM " + VIEW1, denyContext));
             }
         });
     }
 
-    private static SqlExecutionContext denyBaseTableSelectContext() {
-        return new SqlExecutionContextImpl(engine, 1).with(
-                new DenyBaseTableSelectSecurityContext(),
-                bindVariableService,
-                null,
-                -1,
-                null
-        );
-    }
-
-    private static long readViewRowCount(SqlExecutionContext context) throws SqlException {
+    private static long readRowCount(String sql, SqlExecutionContext context) throws SqlException {
         long count = 0;
-        try (RecordCursorFactory factory = engine.select("SELECT * FROM " + VIEW1, context)) {
+        try (RecordCursorFactory factory = engine.select(sql, context)) {
             try (RecordCursor cursor = factory.getCursor(context)) {
                 while (cursor.hasNext()) {
                     count++;
@@ -136,16 +207,5 @@ public class ViewDependencyGapAuthorizationTest extends AbstractViewTest {
         // guard the test itself: the entry must be present before we simulate the gap by removing it
         assertNotNull(viewDefinition.getDependencies().get(baseTableName));
         viewDefinition.getDependencies().remove(baseTableName);
-    }
-
-    /**
-     * Grants everything except per-column SELECT on a base table, so the view-level authorization
-     * still passes while the fallback's explicit per-column base-table check is rejected.
-     */
-    private static final class DenyBaseTableSelectSecurityContext extends AllowAllSecurityContext {
-        @Override
-        public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
-            throw CairoException.nonCritical().put("permission denied [table=").put(tableToken.getTableName()).put(']');
-        }
     }
 }

@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.orderby;
 
 import io.questdb.cairo.sql.DelegatingRecordCursor;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -67,6 +68,13 @@ class SortedLightRecordCursor implements DelegatingRecordCursor {
             Misc.free(chain);
             baseCursor = Misc.free(baseCursor);
             baseRecord = null;
+        }
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        if (baseCursor != null) {
+            baseCursor.collectFrameMemoryPools(out);
         }
     }
 
@@ -132,14 +140,34 @@ class SortedLightRecordCursor implements DelegatingRecordCursor {
     }
 
     @Override
+    public long resolveBaseRowId(long rowId) {
+        return baseCursor != null ? baseCursor.resolveBaseRowId(rowId) : rowId;
+    }
+
+    @Override
     public void setParquetDecodeHint(ParquetDecodeHint hint) {
         // We emit out of order, so of() pins the base to SCATTERED. An outer MONOTONIC push
         // (e.g. an ASOF light join slave) must not downgrade it and force base re-decodes.
     }
 
     @Override
+    public boolean isSizeCheap() {
+        return baseCursor == null || baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return baseCursor != null ? baseCursor.sizeEstimate() : -1;
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
     }
 
     @Override

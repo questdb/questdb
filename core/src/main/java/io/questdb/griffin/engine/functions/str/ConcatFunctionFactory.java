@@ -264,8 +264,8 @@ public class ConcatFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getComplexity() {
-            return Function.addComplexity(COMPLEXITY_STRING_OP, MultiArgFunction.super.getComplexity());
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override
@@ -320,6 +320,11 @@ public class ConcatFunctionFactory implements FunctionFactory {
             for (int i = 0; i < functionCount; i++) {
                 adapters.getQuick(i).sink(decimal256, decimal128, sink, functions.getQuick(i), null);
             }
+        }
+
+        @Override
+        public void close() {
+            Misc.freeObjList(functions);
         }
 
         @Override

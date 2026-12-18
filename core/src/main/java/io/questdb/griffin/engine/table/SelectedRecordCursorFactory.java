@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TimeFrame;
@@ -105,6 +106,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
     @Override
     public boolean isNonDeterministic() {
         return base.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
     }
 
     @Override
@@ -188,6 +194,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
     }
 
     @Override
+    public RecordCursorFactory getTailWindowBase() {
+        return base;
+    }
+
+    @Override
     public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) throws SqlException {
         if (!needsProjection) {
             return base.getSharedCursor(executionContext, sharedId);
@@ -220,6 +231,16 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
     @Override
     public void halfClose() {
         base.halfClose();
+    }
+
+    // The column the metadata marks as the timestamp must pass through the base's own timestamp: a timestamp(col)
+    // claim over another column of the base marks a column that may hold NULL in rows of any order.
+    @Override
+    public boolean hasTableScanTimestamp() {
+        final int timestampIndex = getMetadata().getTimestampIndex();
+        return timestampIndex > -1
+                && columnCrossIndex.getQuick(timestampIndex) == base.getMetadata().getTimestampIndex()
+                && base.hasTableScanTimestamp();
     }
 
     @Override
@@ -264,8 +285,23 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
     }
 
     @Override
+    public boolean supportsConcurrentTimeFrameCursor() {
+        return base.supportsConcurrentTimeFrameCursor();
+    }
+
+    @Override
     public boolean supportsPageFrameCursor() {
         return base.supportsPageFrameCursor();
+    }
+
+    @Override
+    public boolean supportsReversePageFrameCursor() {
+        return base.supportsReversePageFrameCursor();
+    }
+
+    @Override
+    public boolean supportsReversePageFrameScan() {
+        return base.supportsReversePageFrameScan();
     }
 
     @Override
@@ -494,6 +530,31 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public long getDedupKeyPage(int key, int cell) {
+            return baseFrame.getDedupKeyPage(key, cell);
+        }
+
+        @Override
+        public int getDedupKeyPageCount() {
+            return baseFrame.getDedupKeyPageCount();
+        }
+
+        @Override
+        public long getDesignatedTimestampPageAddress() {
+            return baseFrame.getDesignatedTimestampPageAddress();
+        }
+
+        @Override
+        public long getDesignatedTimestampPageSize() {
+            return baseFrame.getDesignatedTimestampPageSize();
+        }
+
+        @Override
+        public long getDesignatedTimestampPageTop() {
+            return baseFrame.getDesignatedTimestampPageTop();
+        }
+
+        @Override
         public byte getFormat() {
             return baseFrame.getFormat();
         }
@@ -504,6 +565,16 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public long getIndexRowHi() {
+            return baseFrame.getIndexRowHi();
+        }
+
+        @Override
+        public long getIndexRowLo() {
+            return baseFrame.getIndexRowLo();
+        }
+
+        @Override
         public long getPageAddress(int columnIndex) {
             return baseFrame.getPageAddress(columnCrossIndex.getQuick(columnIndex));
         }
@@ -511,6 +582,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         @Override
         public long getPageSize(int columnIndex) {
             return baseFrame.getPageSize(columnCrossIndex.getQuick(columnIndex));
+        }
+
+        @Override
+        public long getPageTop(int columnIndex) {
+            return baseFrame.getPageTop(columnCrossIndex.getQuick(columnIndex));
         }
 
         @Override
@@ -534,6 +610,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public long getPartitionFrameState() {
+            return baseFrame.getPartitionFrameState();
+        }
+
+        @Override
         public long getPartitionHi() {
             return baseFrame.getPartitionHi();
         }
@@ -546,6 +627,26 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         @Override
         public long getPartitionLo() {
             return baseFrame.getPartitionLo();
+        }
+
+        @Override
+        public long getResolvedRowCount() {
+            return baseFrame.getResolvedRowCount();
+        }
+
+        @Override
+        public long getRowCountHi() {
+            return baseFrame.getRowCountHi();
+        }
+
+        @Override
+        public long getRowCountLo() {
+            return baseFrame.getRowCountLo();
+        }
+
+        @Override
+        public boolean isSkipSkeleton() {
+            return baseFrame.isSkipSkeleton();
         }
 
         public SelectedPageFrame of(PageFrame basePageFrame) {
@@ -578,6 +679,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+            baseCursor.calculateSize(circuitBreaker, counter);
+        }
+
+        @Override
         public void close() {
             baseCursor = Misc.free(baseCursor);
         }
@@ -603,6 +709,16 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public boolean hasCustomFrames() {
+            return baseCursor.hasCustomFrames();
+        }
+
+        @Override
+        public boolean hasInexactFrames() {
+            return baseCursor.hasInexactFrames();
+        }
+
+        @Override
         public boolean isExternal() {
             return baseCursor.isExternal();
         }
@@ -619,6 +735,21 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public void rampUpFrameSizes(int firstFrameRowCount) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount);
+        }
+
+        @Override
+        public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+            baseCursor.rampUpFrameSizes(firstFrameRowCount, isParquetPrefixCapped);
+        }
+
+        @Override
+        public void releaseConsumedFrames() {
+            baseCursor.releaseConsumedFrames();
+        }
+
+        @Override
         public void releaseOpenPartitions() {
             baseCursor.releaseOpenPartitions();
         }
@@ -631,6 +762,16 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         @Override
         public long size() {
             return baseCursor.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return baseCursor.sizeEstimate();
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return baseCursor.sizeUpperBound();
         }
 
         @Override
@@ -650,6 +791,12 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
             // PageFrameAddressCache assume mapping[i] corresponds to metadata column i.
             final ColumnMapping baseMapping = baseCursor.getColumnMapping();
             columnMapping.clear();
+            // Delta merging needs the designated timestamp even when the projection omits it.
+            columnMapping.setTimestamp(
+                    baseMapping.getTimestampColumnIndex(),
+                    baseMapping.getTimestampWriterIndex(),
+                    baseMapping.getTimestampType()
+            );
             for (int i = 0, n = columnCrossIndex.size(); i < n; i++) {
                 final int basePos = columnCrossIndex.getQuick(i);
                 columnMapping.addColumn(
@@ -740,6 +887,11 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
+        public long getIndexRowLoForCurrentFrame() {
+            return baseCursor.getIndexRowLoForCurrentFrame();
+        }
+
+        @Override
         public Record getRecord() {
             return recordA;
         }
@@ -817,6 +969,15 @@ public final class SelectedRecordCursorFactory extends AbstractRecordCursorFacto
         public void recordAtRowIndex(Record record, long rowIndex) {
             record = ((SelectedRecord) record).getBaseRecord();
             baseCursor.recordAtRowIndex(record, rowIndex);
+        }
+
+        @Override
+        public boolean recordAtSourceRow(Record record, long sourceRowRef, long timestamp) {
+            return baseCursor.recordAtSourceRow(
+                    ((SelectedRecord) record).getBaseRecord(),
+                    sourceRowRef,
+                    timestamp
+            );
         }
 
         @Override

@@ -142,6 +142,16 @@ public final class Unsafe {
         return ptr;
     }
 
+    /**
+     * Tracker-aware variant. A {@code null} tracker degrades to the
+     * global-only {@link #calloc(long, int)} variant.
+     */
+    public static long calloc(long size, int memoryTag, @Nullable MemoryTracker tracker) {
+        long ptr = malloc(size, memoryTag, tracker);
+        Vect.memset(ptr, size, 0);
+        return ptr;
+    }
+
     public static boolean cas(Object o, long offset, long expected, long value) {
         return UNSAFE.compareAndSwapLong(o, offset, expected, value);
     }
@@ -152,6 +162,11 @@ public final class Unsafe {
 
     public static boolean cas(Object o, long offset, Object expected, Object value) {
         return UNSAFE.compareAndSwapObject(o, offset, expected, value);
+    }
+
+    public static boolean cas(int[] array, int index, int expected, int value) {
+        assert index > -1 && index < array.length;
+        return Unsafe.cas(array, Unsafe.INT_OFFSET + (((long) index) << Unsafe.INT_SCALE), expected, value);
     }
 
     public static boolean cas(long[] array, int index, long expected, long value) {
@@ -585,6 +600,28 @@ public final class Unsafe {
         } else {
             final long mem = UNSAFE.getAndAddLong(null, NON_RSS_MEM_USED_ADDR, size) + size;
             assert mem >= 0 : "unexpected non-RSS mem: " + mem + ", size: " + size + ", memoryTag:" + memoryTag;
+        }
+    }
+
+    /**
+     * Credits {@code size} bytes back to a per-workload {@link MemoryTracker} for
+     * native allocations managed outside {@link #malloc(long, int, MemoryTracker)}
+     * (such as C++ sinks or parsers). A {@code null} tracker is a no-op.
+     */
+    public static void releaseMem(long size, @Nullable MemoryTracker tracker) {
+        if (tracker != null && size > 0) {
+            tracker.release(size);
+        }
+    }
+
+    /**
+     * Reserves {@code size} bytes against a per-workload {@link MemoryTracker} for
+     * native allocations managed outside {@link #malloc(long, int, MemoryTracker)}
+     * (such as C++ sinks or parsers). A {@code null} tracker is a no-op.
+     */
+    public static void reserveMem(long size, int memoryTag, @Nullable MemoryTracker tracker) {
+        if (tracker != null && size > 0) {
+            tracker.reserve(size, memoryTag);
         }
     }
 

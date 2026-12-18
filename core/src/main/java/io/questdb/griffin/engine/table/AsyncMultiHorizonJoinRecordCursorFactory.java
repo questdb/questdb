@@ -100,8 +100,6 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
             @NotNull RecordCursorFactory masterFactory,
             @NotNull ObjList<HorizonJoinSlaveState> slaveStates,
             @Nullable ColumnTypes[] perSlaveAsOfJoinKeyTypes,
-            @Nullable Class<RecordSink> @NotNull [] masterAsOfJoinMapSinkClasses,
-            @Nullable Class<RecordSink> @NotNull [] slaveAsOfJoinMapSinkClasses,
             long @NotNull [] offsets,
             int masterTimestampColumnIndex,
             @NotNull ObjList<GroupByFunction> groupByFunctions,
@@ -133,8 +131,6 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
                     horizonJoinMetadata,
                     slaveStates,
                     perSlaveAsOfJoinKeyTypes,
-                    masterAsOfJoinMapSinkClasses,
-                    slaveAsOfJoinMapSinkClasses,
                     masterTimestampColumnIndex,
                     offsets,
                     keyTypes,
@@ -223,6 +219,9 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
             if (slaveFilter != null) {
                 sink.attr("slave filter").val(slaveFilter, slaveFactories.getQuick(i));
             }
+            if (slaveStates.getQuick(i).hasSharedKeyCheck()) {
+                sink.attr("sharedKeyCheck").val(true);
+            }
             sink.child(slaveFactories.getQuick(i));
         }
     }
@@ -294,7 +293,7 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
             @NotNull UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
 
         @SuppressWarnings("unchecked") final AsyncMultiHorizonJoinAtom atom =
@@ -309,6 +308,9 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
         final int slotId = atom.maybeAcquire(workerId, owner, circuitBreaker);
         PageFrameMemoryPool frameMemoryPool = null;
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final AsyncFilterContext filterCtx = atom.getFilterContext();
             final PageFrameAddressCache addressCache = frameSequence.getPageFrameAddressCache();
             final boolean isParquetFrame = addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
@@ -318,8 +320,12 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
             final PageFrameMemory frameMemory;
             if (useLateMaterialization) {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex, filterCtx.getFilterUsedColumnIndexes());
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                frameRowCount = frameMemory.getRowCount();
             } else {
                 frameMemory = frameMemoryPool.navigateTo(frameIndex);
+                // A frame whose row count is inexact reports its decoded count once decoded.
+                frameRowCount = frameMemory.getRowCount();
             }
             record.init(frameMemory);
 
@@ -384,11 +390,14 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
                     circuitBreaker,
                     slotId
             );
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             // Release the slot even if buffer cleanup throws; a stranded slot never returns (PerWorkerLocks has no reset).
             try {
                 if (frameMemoryPool != null) {
-                    frameMemoryPool.releaseParquetBuffers();
+                    frameMemoryPool.releaseDecodedFrameBuffers();
                 }
             } finally {
                 atom.release(slotId);
@@ -468,7 +477,7 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
                 final RecordSink masterSink = atom.getMasterAsOfJoinSink(slotId, s);
                 final RecordSink slaveSink = atom.getSlaveAsOfJoinMapSink(slotId, s);
 
-                if (asOfJoinMap != null && masterSink != null && slaveSink != null) {
+                if (asOfJoinMap != null) {
                     final Record masterKeyRecord = atom.getMasterKeyRecord(slotId, s, masterRecord);
                     final SymbolTranslatingRecord symbolTranslatingRecord =
                             masterKeyRecord instanceof SymbolTranslatingRecord rec ? rec : null;
@@ -512,7 +521,7 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
             @NotNull UnorderedPageFrameSequence<?> frameSequence,
             @Nullable UnorderedPageFrameSequence<?> stealingFrameSequence
     ) {
-        final long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
+        long frameRowCount = frameSequence.getFrameRowCount(frameIndex);
         assert frameRowCount > 0;
 
         @SuppressWarnings("unchecked") final AsyncMultiHorizonJoinAtom atom =
@@ -527,9 +536,14 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
         final int slotId = atom.maybeAcquire(workerId, owner, circuitBreaker);
         PageFrameMemoryPool frameMemoryPool = null;
         try {
+            if (!frameSequence.isActive()) {
+                return;
+            }
             final AsyncFilterContext filterCtx = atom.getFilterContext();
             frameMemoryPool = filterCtx.getMemoryPool(slotId);
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex);
+            // A frame whose row count is inexact reports its decoded count once decoded.
+            frameRowCount = frameMemory.getRowCount();
             record.init(frameMemory);
 
             final GroupByFunctionsUpdater functionUpdater = atom.getFunctionUpdater(slotId);
@@ -557,11 +571,14 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
                     circuitBreaker,
                     slotId
             );
+        } catch (Throwable th) {
+            frameSequence.onReducerError(th);
+            throw th;
         } finally {
             // Release the slot even if buffer cleanup throws; a stranded slot never returns (PerWorkerLocks has no reset).
             try {
                 if (frameMemoryPool != null) {
-                    frameMemoryPool.releaseParquetBuffers();
+                    frameMemoryPool.releaseDecodedFrameBuffers();
                 }
             } finally {
                 atom.release(slotId);

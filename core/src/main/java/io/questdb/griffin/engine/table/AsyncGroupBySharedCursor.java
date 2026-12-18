@@ -34,11 +34,12 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
-import io.questdb.std.DirectLongLongSortedList;
+import io.questdb.griffin.engine.groupby.SharedCursorOwnership;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class AsyncGroupBySharedCursor implements RecordCursor {
+    private final SharedCursorOwnership.Holder ownerHolder;
     private final VirtualRecord record;
     private final VirtualRecord recordB;
     private final ObjList<Function> recordFunctions;
@@ -47,7 +48,8 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
     private MapRecordCursor nonShardedMapCursor;
     private AsyncGroupByRecordCursor primaryCursor;
 
-    public AsyncGroupBySharedCursor(ObjList<Function> recordFunctions) {
+    public AsyncGroupBySharedCursor(ObjList<Function> recordFunctions, SharedCursorOwnership.Holder ownerHolder) {
+        this.ownerHolder = ownerHolder;
         this.recordFunctions = recordFunctions;
         this.record = new VirtualRecord(recordFunctions);
         this.recordB = new VirtualRecord(recordFunctions);
@@ -61,7 +63,9 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
 
     @Override
     public void close() {
-        mapCursor = Misc.free(mapCursor);
+        final Throwable cleanupFailure = Misc.freeBestEffort(null, mapCursor);
+        mapCursor = null;
+        GroupByUtils.closeSharedCursor(cleanupFailure, recordFunctions, ownerHolder);
     }
 
     @Override
@@ -83,12 +87,6 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
     public boolean hasNext() {
         buildMapConditionally();
         return mapCursor.hasNext();
-    }
-
-    @Override
-    public void longTopK(DirectLongLongSortedList list, int columnIndex) {
-        buildMapConditionally();
-        primaryCursor.longTopK(list, recordFunctions.getQuick(columnIndex), mapCursor);
     }
 
     @Override
@@ -117,7 +115,7 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
     public void toTop() {
         if (mapCursor != null) {
             mapCursor.toTop();
-            GroupByUtils.toTop(recordFunctions);
+            GroupByUtils.toTopSharedFunctions(recordFunctions);
         }
     }
 
@@ -135,5 +133,6 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
 
     void of(AsyncGroupByRecordCursor primaryCursor) {
         this.primaryCursor = primaryCursor;
+        ownerHolder.hold();
     }
 }

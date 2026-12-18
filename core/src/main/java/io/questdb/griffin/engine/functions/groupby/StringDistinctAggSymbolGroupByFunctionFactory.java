@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class StringDistinctAggSymbolGroupByFunctionFactory implements FunctionFactory {
@@ -51,11 +52,13 @@ public class StringDistinctAggSymbolGroupByFunctionFactory implements FunctionFa
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new StringDistinctAggSymbolGroupByFunction(
+        final Function result = new StringDistinctAggSymbolGroupByFunction(
                 args.getQuick(0),
                 args.getQuick(1).getChar(null),
                 configuration.getCountDistinctCapacity(),
                 configuration.getCountDistinctLoadFactor()
         );
+        Misc.free(args.getQuick(1));
+        return result;
     }
 }

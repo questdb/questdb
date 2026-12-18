@@ -50,11 +50,13 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.engine.join.HashOuterJoinFilteredLightRecordCursorFactory.outerJoinTypeToString;
 
-public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory {
+public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory implements OuterJoinRecordSource {
     private final int columnSplit;
     private final int joinType;
     private final RecordSink masterSink;
+    private final boolean preservesScanOrder;
     private final RecordSink slaveKeySink;
+    private final @Nullable CoalescedTagSpec coalescedTagSpec;
     private AbstractHashOuterJoinRecordCursor cursor;
     private Map joinKeyMap;
     private RecordChain slaveChain;
@@ -76,7 +78,83 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices
     ) {
+        this(
+                configuration,
+                metadata,
+                masterFactory,
+                slaveFactory,
+                joinColumnTypes,
+                valueTypes,
+                masterSink,
+                slaveKeySink,
+                slaveChainSink,
+                columnSplit,
+                joinContext,
+                joinType,
+                masterSymbolKeyColumnIndices,
+                slaveSymbolKeyColumnIndices,
+                true
+        );
+    }
+
+    public HashOuterJoinRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            @Transient ColumnTypes joinColumnTypes,
+            @Transient ColumnTypes valueTypes, // this expected to be just 3 LONGs, we store chain references in map
+            RecordSink masterSink,
+            RecordSink slaveKeySink,
+            RecordSink slaveChainSink,
+            int columnSplit,
+            JoinContext joinContext,
+            int joinType,
+            int @Nullable [] masterSymbolKeyColumnIndices,
+            int @Nullable [] slaveSymbolKeyColumnIndices,
+            boolean preservesScanOrder
+    ) {
+        this(
+                configuration,
+                metadata,
+                masterFactory,
+                slaveFactory,
+                joinColumnTypes,
+                valueTypes,
+                masterSink,
+                slaveKeySink,
+                slaveChainSink,
+                columnSplit,
+                joinContext,
+                joinType,
+                masterSymbolKeyColumnIndices,
+                slaveSymbolKeyColumnIndices,
+                preservesScanOrder,
+                null
+        );
+    }
+
+    public HashOuterJoinRecordCursorFactory(
+            CairoConfiguration configuration,
+            RecordMetadata metadata,
+            RecordCursorFactory masterFactory,
+            RecordCursorFactory slaveFactory,
+            @Transient ColumnTypes joinColumnTypes,
+            @Transient ColumnTypes valueTypes, // this expected to be just 3 LONGs, we store chain references in map
+            RecordSink masterSink,
+            RecordSink slaveKeySink,
+            RecordSink slaveChainSink,
+            int columnSplit,
+            JoinContext joinContext,
+            int joinType,
+            int @Nullable [] masterSymbolKeyColumnIndices,
+            int @Nullable [] slaveSymbolKeyColumnIndices,
+            boolean preservesScanOrder,
+            @Nullable CoalescedTagSpec tagSpec
+    ) {
         super(metadata, joinContext, masterFactory, slaveFactory);
+        this.preservesScanOrder = preservesScanOrder;
+        this.coalescedTagSpec = tagSpec;
         try {
             this.masterSink = masterSink;
             this.slaveKeySink = slaveKeySink;
@@ -103,7 +181,7 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
 
     @Override
     public boolean followedOrderByAdvice() {
-        return joinType == IQueryModel.JOIN_LEFT_OUTER && masterFactory.followedOrderByAdvice();
+        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER && masterFactory.followedOrderByAdvice();
     }
 
     @Override
@@ -158,9 +236,25 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
         }
     }
 
+    // The record of the RIGHT or FULL join's cursor, see OuterJoinNullCheck.
+    @Override
+    public @Nullable Record getOuterJoinRecord() {
+        return cursor != null ? cursor.getRecord() : null;
+    }
+
     @Override
     public int getScanDirection() {
-        return joinType == IQueryModel.JOIN_LEFT_OUTER ? masterFactory.getScanDirection() : SCAN_DIRECTION_OTHER;
+        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER ? masterFactory.getScanDirection() : SCAN_DIRECTION_OTHER;
+    }
+
+    @Override
+    public @Nullable RecordCursorFactory getTailWindowBase() {
+        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER ? masterFactory : null;
+    }
+
+    @Override
+    public boolean isTailWindowBlocking() {
+        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER;
     }
 
     @Override
@@ -197,6 +291,11 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    @Override
+    protected boolean isSlaveHashed() {
+        return true;
+    }
+
     private class HashFullOuterJoinFilteredRecordCursor extends AbstractHashOuterJoinRecordCursor {
         private final FullOuterJoinRecord record;
         private MapRecordCursor mapCursor;
@@ -208,8 +307,10 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
                 Map joinKeyMap,
                 RecordChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
-            record = new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
+            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord, coalescedTagSpec, true);
+            record = tagSpec != null
+                    ? new CoalescedTagFullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord, tagSpec, getDynamicSymbolDicts())
+                    : new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
         }
 
         @Override
@@ -230,7 +331,6 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
                 populateRecordHashMapWithMatchFlag(circuitBreaker, slaveCursor, joinKeyMap, slaveKeySink, slaveChain, keyRecord);
                 isMapBuilt = true;
                 record.hasMaster(true);
-                mapCursor = joinKeyMap.getCursor();
             }
 
             if (useSlaveCursor && slaveChain.hasNext()) {
@@ -259,6 +359,10 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
 
             record.hasMaster(false);
             record.hasSlave(true);
+            // Take the cursor only now: the probe's withKey() can grow the map and move its memory.
+            if (mapCursor == null) {
+                mapCursor = joinKeyMap.getCursor();
+            }
             while (mapCursor.hasNext()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 MapValue value = mapCursor.getRecord().getValue();
@@ -276,9 +380,8 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
         @Override
         public void toTop() {
             super.toTop();
-            if (mapCursor != null) {
-                mapCursor.toTop();
-            }
+            // The next probe can grow the map, so hasNext() takes a fresh cursor after it.
+            mapCursor = null;
             record.hasMaster(true);
         }
 
@@ -299,6 +402,7 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
 
     private class HashLeftOuterJoinFilteredRecordCursor extends AbstractHashOuterJoinRecordCursor {
         private final OuterJoinRecord record;
+        private boolean isKnownEmpty;
 
         public HashLeftOuterJoinFilteredRecordCursor(
                 int columnSplit,
@@ -306,8 +410,10 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
                 Map joinKeyMap,
                 RecordChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
-            record = new OuterJoinRecord(columnSplit, nullRecord);
+            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord, coalescedTagSpec);
+            record = tagSpec != null
+                    ? new CoalescedTagOuterJoinRecord(columnSplit, nullRecord, tagSpec, getDynamicSymbolDicts())
+                    : new OuterJoinRecord(columnSplit, nullRecord);
         }
 
         @Override
@@ -350,6 +456,11 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
         }
 
         @Override
+        public boolean isKnownEmpty() {
+            return isKnownEmpty;
+        }
+
+        @Override
         public void toTop() {
             super.toTop();
         }
@@ -357,6 +468,13 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
         @Override
         protected void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
             ofWithoutAdopt(masterCursor, slaveCursor, sqlExecutionContext);
+            // A LEFT join returns no row without a master row, so a master that knows it has none, see
+            // RecordCursor.isKnownEmpty(), empties the join. The hash table then stays empty, and the cursor
+            // leaves the slave unread.
+            isKnownEmpty = masterCursor.isKnownEmpty();
+            if (isKnownEmpty) {
+                isMapBuilt = true;
+            }
             record.of(masterRecord, slaveRecord);
             if (symbolTranslatingRecord != null) {
                 symbolTranslatingRecord.of(slaveCursor.getRecord());
@@ -400,7 +518,6 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
                 populateRecordHashMapWithMatchFlag(circuitBreaker, slaveCursor, joinKeyMap, slaveKeySink, slaveChain, keyRecord);
                 isMapBuilt = true;
                 record.hasMaster(true);
-                mapCursor = joinKeyMap.getCursor();
             }
 
             if (useSlaveCursor && slaveChain.hasNext()) {
@@ -423,6 +540,10 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
             }
 
             record.hasMaster(false);
+            // Take the cursor only now: the probe's withKey() can grow the map and move its memory.
+            if (mapCursor == null) {
+                mapCursor = joinKeyMap.getCursor();
+            }
             while (mapCursor.hasNext()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
                 MapValue value = mapCursor.getRecord().getValue();
@@ -440,9 +561,8 @@ public class HashOuterJoinRecordCursorFactory extends AbstractJoinRecordCursorFa
         @Override
         public void toTop() {
             super.toTop();
-            if (mapCursor != null) {
-                mapCursor.toTop();
-            }
+            // The next probe can grow the map, so hasNext() takes a fresh cursor after it.
+            mapCursor = null;
             record.hasMaster(true);
         }
 

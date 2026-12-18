@@ -74,6 +74,22 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     int SCAN_DIRECTION_FORWARD = 1;
     int SCAN_DIRECTION_OTHER = 0;
 
+    static boolean areFunctionsStableWithinExecution(@Nullable ObjList<? extends Function> functions) {
+        if (functions != null) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                final Function f = functions.getQuick(i);
+                if (f != null && !f.isStableWithinExecution()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static boolean isFunctionStableWithinExecution(@Nullable Function function) {
+        return function == null || function.isStableWithinExecution();
+    }
+
     /**
      * Returns true if this factory may be peeled by the parallel top-K gate, so the
      * page-frame leaf below it can be wrapped by {@code AsyncTopKRecordCursorFactory}
@@ -171,6 +187,22 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
         return null;
     }
 
+    /**
+     * Returns the single master child factory along which a {@code LimitRecordCursorFactory}
+     * may walk to locate an underlying {@link TailWindowSource} for a negative {@code LIMIT},
+     * or {@code null} if this factory cannot participate in two-phase tail-windowing.
+     * <p>
+     * Fail-safe: unknown factories return {@code null} and fall back to the standard
+     * full-scan negative {@code LIMIT} path. Only pull-based operators that emit all output
+     * rows for each master row consecutively, remain deterministic across phase 1 and phase 2
+     * within one execution, and preserve master row order may override this.
+     *
+     * @return the master child factory, or {@code null}
+     */
+    default @Nullable RecordCursorFactory getTailWindowBase() {
+        return null;
+    }
+
     // to be used in combination with compiled filter
     @Nullable
     default ObjList<Function> getBindVarFunctions() {
@@ -241,6 +273,24 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     /**
      * Returns an independent cursor for the given consumer ID. Idempotent —
      * same sharedId always returns the same cursor instance.
+     * <p>
+     * The cursor reads the state that the primary cursor of this factory builds. Do not
+     * read its rows, nor a size that it computes by reading rows, before
+     * {@link #getCursor(SqlExecutionContext)} of this factory has returned in the same
+     * execution. The parents of both cursors open their children in their own order, so
+     * a cursor that reads the rows of its children while it opens can break this.
+     * <p>
+     * Everything a parent may read while it opens, such as the symbol tables that
+     * {@link Function#init} binds, must be valid when this method returns, whichever of
+     * this method and {@code getCursor()} runs first in the execution: a hash join, for
+     * example, opens its build side before its probe side. An implementation therefore
+     * opens the owner state (the base cursor that the primary aggregates and the
+     * functions bound to it) on the first of the two calls, and the other call reuses it.
+     * The primary cursor owns that state from when it opens and releases it when it closes.
+     * Until then, the shared cursors that are open hold it, and the last of them to close
+     * releases it: an execution can end before the primary opens, when it fails between the
+     * two calls or a parent never opens the primary, and must leave no owner state open
+     * for the next execution of the factory to read.
      *
      * @param executionContext SQL execution context
      * @param sharedId         unique consumer identifier (0-based)
@@ -336,6 +386,37 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns true if {@code toTop()} on this factory's cursor reruns a stream GROUP BY. A factory
+     * with an input that {@link #getBaseFactory()} does not expose must combine its inputs.
+     */
+    default boolean isRewindRecomputing() {
+        if (recordCursorSupportsRandomAccess()) {
+            return false;
+        }
+        final RecordCursorFactory base = getBaseFactory();
+        return base != null && base.isRewindRecomputing();
+    }
+
+    /**
+     * Returns true if rewinding an already-open cursor via {@link RecordCursor#toTop()} yields
+     * the same rows and column values on every pass within the current execution.
+     * <p>
+     * Unlike {@link #isStableWithinExecution()}, which governs separate {@link #getCursor} opens
+     * (for example scalar-subquery pruning in {@code WhereClauseParser}), this property assumes a
+     * single already-open cursor: factories backed by an open file descriptor such as
+     * {@code read_parquet()} remain rewind-stable even though a second {@code getCursor} open
+     * could observe external file changes.
+     * <p>
+     * Fail-safe: defaults to {@link #isStableWithinExecution()}, so unknown factories report
+     * unstable and never enable rewind-batching optimizations.
+     *
+     * @return true if every {@code toTop()} pass on an open cursor yields the same rows and values
+     */
+    default boolean isStableAcrossRewinds() {
+        return isStableWithinExecution();
+    }
+
+    /**
      * Returns true if this factory is guaranteed to produce the same result for every cursor
      * open within a single query execution (same {@code SqlExecutionContext}). This is a weaker
      * property than {@code !isNonDeterministic()}: a factory projecting {@code now()} or a bind
@@ -352,6 +433,18 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      */
     default boolean isStableWithinExecution() {
         return !isNonDeterministic();
+    }
+
+    /**
+     * Returns {@code true} if this factory blocks direct scan-limit pushdown or
+     * O(1) size/skip negative-limit evaluation (for example, an INNER hash join,
+     * a LEFT hash/nested-loop join, an UNNEST, or a post-join filter), making
+     * two-phase tail-windowing worthwhile when combined with a join.
+     *
+     * @return {@code true} if this operator benefits from tail-windowing
+     */
+    default boolean isTailWindowBlocking() {
+        return false;
     }
 
     /**
@@ -388,6 +481,22 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     default boolean hasParquetConvertedColumns(SqlExecutionContext executionContext) {
         final RecordCursorFactory base = getBaseFactory();
         return base != null && base.hasParquetConvertedColumns(executionContext);
+    }
+
+    /**
+     * Returns true when the column that this factory's metadata marks as its timestamp holds, in every row, the
+     * designated timestamp of the table row that the factory read, unchanged, and the rows follow the direction that
+     * {@link #getScanDirection()} reports: ascending for {@link #SCAN_DIRECTION_FORWARD}, descending for
+     * {@link #SCAN_DIRECTION_BACKWARD} ({@link #SCAN_DIRECTION_OTHER} promises no order). A table rejects NULL in its
+     * designated timestamp, so that column holds no NULL. Table scans and their row and index filters, LIMIT, sorts
+     * whose first key is that column, and projections and views that keep it answer true. A Parquet export of a
+     * lazily type-converted column streams such a plan and writes that column as the file's designated timestamp.
+     * <p>
+     * Fail-safe: a factory that cannot prove both facts answers false, the default, and such an export goes through a
+     * temp table.
+     */
+    default boolean hasTableScanTimestamp() {
+        return false;
     }
 
     default boolean mayHaveParquetPartitions(SqlExecutionContext executionContext) {
@@ -450,6 +559,17 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns true if {@link #newTimeFrameCursor()} returns a cursor that parallel WINDOW and HORIZON
+     * JOINs can read: one whose records and timestamps come from the frames of
+     * {@link #getPageFrameCursor}. Implies {@link #supportsTimeFrameCursor()}.
+     *
+     * @return true if the factory supports concurrent time frames
+     */
+    default boolean supportsConcurrentTimeFrameCursor() {
+        return supportsTimeFrameCursor();
+    }
+
+    /**
      * Returns true if the factory stands for nothing more but a filter, so that
      * the above factory (e.g. a parallel GROUP BY one) can steal the filter.
      *
@@ -469,19 +589,48 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
     }
 
     /**
+     * Returns {@code true} if {@link #getPageFrameCursor(SqlExecutionContext, int)}
+     * supports reversing this factory's natural scan order (for example,
+     * {@code ORDER_DESC} for a forward scan or {@code ORDER_ASC} for a backward
+     * scan) without assertions or silent forward fallback.
+     * <p>
+     * Fail-safe: defaults to {@code false} so factories that only support forward
+     * page frames (such as {@code read_parquet()}, deferred single-symbol filters,
+     * or multi-key covering index merges) are excluded from tail-windowing.
+     *
+     * @return {@code true} if reverse-order page frames are supported
+     */
+    default boolean supportsReversePageFrameCursor() {
+        return false;
+    }
+
+    /**
+     * Returns true if {@link #getPageFrameCursor(SqlExecutionContext, int)} produces the exact
+     * same rows as {@link #getCursor(SqlExecutionContext)} in both
+     * {@link PartitionFrameCursorFactory#ORDER_ASC} and
+     * {@link PartitionFrameCursorFactory#ORDER_DESC}, with no row-level filter or index lookup
+     * omitted. Used by {@code LimitRecordCursorFactory} to serve negative limits by scanning
+     * page frames from the end when {@code base.size()} is unknown.
+     */
+    default boolean supportsReversePageFrameScan() {
+        return false;
+    }
+
+    /**
      * Returns true when this factory's page-frame cursor ({@link #getPageFrameCursor})
      * yields frames whose column page addresses are fully materialized — a raw
      * page-frame consumer that reads {@code frame.getPageAddress(col)} directly (the
-     * parquet {@code /exp} / {@code COPY} DIRECT_PAGE_FRAME export) sees real data.
+     * parquet {@code /exp} / {@code COPY} DIRECT_PAGE_FRAME export, QWP egress) sees
+     * real data.
      * <p>
      * The covering-index single-key scan ({@code sym = 'x'}) instead produces
      * METADATA-ONLY frames: the covered columns are decoded lazily on the async reduce
      * workers (via {@code PageFrameMemoryPool#patchCoveredFrameMemory}) and the raw
      * frame addresses are placeholders, so a direct reader would export all-null
-     * covered columns. Such factories return false, and the parquet exporter routes
-     * them through the row-wise cursor path, which drives the same covered decode the
-     * query path uses. Delegates to the base factory so a wrapper over a metadata-only
-     * scan reports the same.
+     * covered columns. Such factories return false, and those consumers route them
+     * through the row-wise cursor path, which reads the covered columns the same way
+     * the serial query path does. Delegates to the base factory so a wrapper over a
+     * metadata-only scan reports the same.
      *
      * @return true if raw page-frame addresses are directly readable
      */
@@ -504,8 +653,8 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
      * Time frames are supported only for full table scan cursors, i.e. "x" queries.
      *
      * @return true if the factory supports time frames
-     * and {@link #getTimeFrameCursor(SqlExecutionContext)}
-     * or {@link #newTimeFrameCursor()} can be safely called.
+     * and {@link #getTimeFrameCursor(SqlExecutionContext)} can be safely called;
+     * {@link #supportsConcurrentTimeFrameCursor()} governs {@link #newTimeFrameCursor()}.
      */
     default boolean supportsTimeFrameCursor() {
         return false;

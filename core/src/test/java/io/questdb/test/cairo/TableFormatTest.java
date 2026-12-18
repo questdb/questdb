@@ -126,7 +126,7 @@ public class TableFormatTest extends AbstractCairoTest {
 
     @Test
     public void testAlterTableSetFormatParquetRejectedOnMatView() throws Exception {
-        // compileAlterTable runs checkMatViewModification before dispatching to
+        // compileAlterTable runs checkViewModification before dispatching to
         // alterTableSetFormat, so ALTER TABLE on a matview never reaches the
         // FORMAT-specific "not supported on materialized views" branch in
         // SqlCompilerImpl.alterTableSetFormat or in TableWriter.setMetaTableFormat.
@@ -135,7 +135,7 @@ public class TableFormatTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
             drainWalQueue();
-            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, avg(x) FROM base SAMPLE BY 1m) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, avg(x) AS avg FROM base SAMPLE BY 1m) PARTITION BY DAY");
             drainWalQueue();
             try {
                 execute("ALTER TABLE mv SET FORMAT PARQUET");
@@ -923,6 +923,40 @@ public class TableFormatTest extends AbstractCairoTest {
                             CREATE TABLE 'tango' (\s
                             \tts TIMESTAMP
                             ) timestamp(ts) PARTITION BY DAY;
+                            """);
+        });
+    }
+
+    @Test
+    public void testTruncateThenBlockApplyBelowOldLastPartitionDoesNotSuspend() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tango (ts TIMESTAMP, n LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO tango VALUES ('2024-01-02T00:00:00.000000Z', 1)");
+            drainWalQueue();
+            final TableToken tt = engine.verifyTableName("tango");
+
+            // Everything below is applied by one drain, so by one writer instance.
+            execute("ALTER TABLE tango SET FORMAT PARQUET");
+            execute("TRUNCATE TABLE tango");
+            // Two inserts into a day below the truncated last partition, applied as one block:
+            // the partition is born parquet.
+            execute("INSERT INTO tango VALUES ('2024-01-01T01:00:00.000000Z', 2)");
+            execute("INSERT INTO tango VALUES ('2024-01-01T02:00:00.000000Z', 3)");
+            // A structural change ends the block, so the next insert is a single-txn commit.
+            execute("ALTER TABLE tango ADD COLUMN k INT");
+            execute("INSERT INTO tango VALUES ('2024-01-01T03:00:00.000000Z', 4, 5)");
+            drainWalQueue();
+
+            Assert.assertFalse("table is suspended", engine.getTableSequencerAPI().isSuspended(tt));
+            assertQuery("tango")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tn\tk
+                            2024-01-01T01:00:00.000000Z\t2\tnull
+                            2024-01-01T02:00:00.000000Z\t3\tnull
+                            2024-01-01T03:00:00.000000Z\t4\t5
                             """);
         });
     }

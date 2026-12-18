@@ -71,6 +71,14 @@ public class TableReferenceOutOfDateException extends RuntimeException implement
         return ex;
     }
 
+    public static TableReferenceOutOfDateException ofExpiryPolicyChange(TableToken tableToken) {
+        TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
+        ex.message.clear();
+        ex.message.put("cached statement cannot be used because the EXPIRE ROWS policy of the materialized view has changed [view=")
+                .put(tableToken.getTableName()).put(']');
+        return ex;
+    }
+
     public static TableReferenceOutOfDateException ofOutdatedView(TableToken tableToken, long expectedTxn, long actualTxn) {
         TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
         // This is to have correct stack trace in local debugging with -ea option
@@ -85,6 +93,20 @@ public class TableReferenceOutOfDateException extends RuntimeException implement
         TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
         ex.message.clear();
         ex.message.put("cached query plan cannot be used because table partition format has changed [table=").put(tableToken.getTableName()).put(']');
+        return ex;
+    }
+
+    /**
+     * Returns the exception for a plan built on the table of id expectedTableId, whose name another table, of id
+     * actualTableId, has taken since. The message gives no metadata version: nothing has read the metadata of the
+     * table that took the name.
+     */
+    public static TableReferenceOutOfDateException ofReplacedTable(TableToken tableToken, int expectedTableId, int actualTableId) {
+        TableReferenceOutOfDateException ex = new TableReferenceOutOfDateException();
+        ex.message.clear(prefix.length());
+        ex.message.put(tableToken.getTableName())
+                .put("', expectedTableId=").put(expectedTableId)
+                .put(", actualTableId=").put(actualTableId).put(']');
         return ex;
     }
 

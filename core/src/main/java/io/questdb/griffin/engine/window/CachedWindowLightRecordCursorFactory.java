@@ -32,6 +32,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.RecordArray;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -339,6 +340,13 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
         return windowMapGroups;
     }
 
+    // CachedWindowLightRecordCursor materializes window function outputs into narrowChain once;
+    // toTop() and recordAt() replay cached window columns and only re-read base columns via baseCursor.
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
     @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;
@@ -550,6 +558,13 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
         }
 
         @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            if (baseCursor != null) {
+                baseCursor.collectFrameMemoryPools(out);
+            }
+        }
+
+        @Override
         public Record getRecord() {
             return recordA;
         }
@@ -621,6 +636,11 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
         }
 
         @Override
+        public long resolveBaseRowId(long rowId) {
+            return baseCursor != null ? baseCursor.resolveBaseRowId(baseRowIds.get(rowId)) : rowId;
+        }
+
+        @Override
         public long size() {
             if (rowSelecting) {
                 // Mirror the FilteredRecordCursor contract this fusion replaces (size not advertised
@@ -642,7 +662,7 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
             // recordA pre-positioned so encoded sort key encoders can read base columns through it.
             recordA.of(baseRecord, narrowChain.getRecord(), -1);
 
-            final long baseSize = baseCursor.size();
+            final long baseSize = baseCursor.sizeEstimate();
             if (baseSize > 0) {
                 baseRowIds.setCapacity(baseSize);
             }
@@ -910,9 +930,11 @@ public class CachedWindowLightRecordCursorFactory extends AbstractRecordCursorFa
             recordB.of(baseCursor.getRecordB(), narrowChain.getRecordB(), -1);
             lightSpi.of(baseCursor);
             Function.init(allFunctions, this, executionContext, null);
-            final long expectedRows = baseCursor.size();
-            for (int i = 0; i < orderedGroupCount; i++) {
-                sortBuffers.getQuick(i).of(this, expectedRows);
+            if (orderedGroupCount > 0) {
+                final long expectedRows = baseCursor.sizeEstimate();
+                for (int i = 0; i < orderedGroupCount; i++) {
+                    sortBuffers.getQuick(i).of(this, expectedRows);
+                }
             }
         }
 

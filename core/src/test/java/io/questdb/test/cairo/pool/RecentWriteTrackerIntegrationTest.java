@@ -25,12 +25,15 @@
 package io.questdb.test.cairo.pool;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.pool.RecentWriteTracker;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.std.Numbers;
@@ -124,6 +127,7 @@ public class RecentWriteTrackerIntegrationTest extends AbstractCairoTest {
     public void testDedupCountNotInflatedBySkippedReplaceRange() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_WAL_MAX_LAG_SIZE, 1);
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 1);
             execute("CREATE TABLE wa_dedup (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts)");
             engine.getRecentWriteTracker().clear();
 
@@ -342,6 +346,104 @@ public class RecentWriteTrackerIntegrationTest extends AbstractCairoTest {
             Assert.assertEquals("third_table should be first (most recent)", "third_table", recent.get(0).getTableName());
             Assert.assertEquals("second_table should be second", "second_table", recent.get(1).getTableName());
             Assert.assertEquals("first_table should be third (oldest)", "first_table", recent.get(2).getTableName());
+        });
+    }
+
+    /**
+     * A writer that drops a WAL lag applies its transactions again: after it reopens, and before a change outside
+     * the WAL. Their rows leave wal_pending_row_count once, when they first enter the lag.
+     */
+    @Test
+    public void testPendingWalRowCountAfterReplay() throws Exception {
+        assertMemoryLeak(() -> {
+            // A merge-append table keeps no WAL lag, and the suite turns merge-append on.
+            setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "false");
+            // Only a one-txn block keeps lag. With cairo.wal.apply.block.size on, the block row limit dwarfs the
+            // 1,000-row txn, so the out-of-order txn would join it in one block and commit it in full.
+            setProperty(PropertyKey.DEBUG_WAL_APPLY_MAX_TXN_BLOCK_SIZE, 1);
+            for (String table : new String[]{"lag_reopen", "lag_outside_wal"}) {
+                setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, 0);
+                execute("CREATE TABLE " + table + " (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL WITH maxUncommittedRows=50");
+                execute("INSERT INTO " + table + " VALUES ('2022-02-24', 1), ('2022-02-25', 2)");
+                drainWalQueue();
+                // the 1,000 rows fill the lag; the out-of-order row, through a second WAL, keeps them there
+                execute("INSERT INTO " + table + " SELECT timestamp_sequence('2022-02-25T01:00', 1_000_000L), x FROM long_sequence(1_000)");
+                try (WalWriter ignore = engine.getWalWriter(engine.verifyTableName(table))) {
+                    execute("INSERT INTO " + table + " VALUES ('2022-02-25T00:30', -1)");
+                }
+                tickWalQueue(1);
+                assertQuery("SELECT wal_pending_row_count FROM tables() WHERE table_name = '" + table + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("wal_pending_row_count\n1\n");
+                if (table.equals("lag_reopen")) {
+                    engine.releaseAllWriters();
+                } else {
+                    execute("ALTER TABLE " + table + " FORCE DROP PARTITION LIST '2022-02-24'");
+                }
+                setProperty(PropertyKey.CAIRO_WAL_APPLY_TABLE_TIME_QUOTA, -1);
+                drainWalQueue();
+            }
+            assertQuery("SELECT table_name, table_row_count, wal_pending_row_count FROM tables() WHERE table_name IN ('lag_reopen', 'lag_outside_wal') ORDER BY table_name")
+                    .noLeakCheck()
+                    .returns("""
+                            table_name\ttable_row_count\twal_pending_row_count
+                            lag_outside_wal\t1002\t0
+                            lag_reopen\t1003\t0
+                            """);
+        });
+    }
+
+    @Test
+    public void testPendingWalRowsAfterWriteBeforeStartupScan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table startup_events (ts timestamp) timestamp(ts) partition by week wal");
+            execute("insert into startup_events select timestamp_sequence(0, 1) from long_sequence(10)");
+            engine.releaseInactive();
+            engine.releaseAllWriters();
+
+            try (
+                    CairoEngine restarted = new CairoEngine(configuration);
+                    ApplyWal2TableJob apply = new ApplyWal2TableJob(restarted, 0);
+                    CheckWalTransactionsJob check = new CheckWalTransactionsJob(restarted)
+            ) {
+                restarted.load();
+                TableToken token = restarted.verifyTableName("startup_events");
+                restarted.execute("insert into startup_events select timestamp_sequence(10, 1) from long_sequence(7)");
+                RecentWriteTracker.WriteStats stats = restarted.getRecentWriteTracker().getWriteStats(token);
+                Assert.assertEquals(7, stats.getWalRowCount());
+                Assert.assertEquals(1, stats.getFloorSeqTxn());
+                check.run();
+                apply.drain(0);
+                Assert.assertEquals(17, stats.getRowCount());
+                Assert.assertEquals(0, stats.getWalRowCount());
+            }
+        });
+    }
+
+    @Test
+    public void testPendingWalRowsAfterWriterBusyRetry() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table busy_events (ts timestamp) timestamp(ts) partition by week wal");
+            TableToken token = engine.verifyTableName("busy_events");
+            execute("insert into busy_events select timestamp_sequence(0, 1) from long_sequence(518)");
+            Assert.assertEquals(518, engine.getRecentWriteTracker().getWriteStats(token).getWalRowCount());
+
+            try (
+                    ApplyWal2TableJob apply = new ApplyWal2TableJob(engine, 0);
+                    CheckWalTransactionsJob check = new CheckWalTransactionsJob(engine)
+            ) {
+                try (TableWriter ignored = engine.getWriterUnsafe(token, "hold writer during WAL apply")) {
+                    Assert.assertTrue(apply.run());
+                }
+                check.run();
+                apply.drain(0);
+            }
+
+            assertQuery("select table_row_count, wal_pending_row_count from tables() where table_name = 'busy_events'")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("table_row_count\twal_pending_row_count\n518\t0\n");
         });
     }
 
@@ -818,6 +920,7 @@ public class RecentWriteTrackerIntegrationTest extends AbstractCairoTest {
     public void testWriteAmpNotInflatedBySkippedReplaceRange() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_WAL_MAX_LAG_SIZE, 1);
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 1);
             execute("CREATE TABLE wa_skip (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL DEDUP UPSERT KEYS(ts)");
             engine.getRecentWriteTracker().clear();
 
@@ -894,6 +997,7 @@ public class RecentWriteTrackerIntegrationTest extends AbstractCairoTest {
     public void testWriteAmpNotInflatedBySkippedTruncate() throws Exception {
         assertMemoryLeak(() -> {
             setProperty(PropertyKey.CAIRO_WAL_MAX_LAG_SIZE, 1);
+            setProperty(PropertyKey.CAIRO_WAL_APPLY_BLOCK_SIZE, 1);
             execute("CREATE TABLE wa_truncate_skip (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
 
             TableToken tt = engine.verifyTableName("wa_truncate_skip");

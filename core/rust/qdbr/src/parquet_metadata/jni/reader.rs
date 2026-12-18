@@ -35,7 +35,7 @@
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet_metadata::reader::ParquetMetaReader;
-use crate::parquet_metadata::types::SeqTxn;
+use crate::parquet_metadata::types::{SeqTxn, DEDUP_SORT_VERSION_UNSET};
 use crate::parquet_read::ColumnFilterPacked;
 use jni::objects::JClass;
 use jni::sys::jboolean;
@@ -268,6 +268,115 @@ pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_canSkipRowGro
             err.into_cairo_exception().throw(env)
         }
     }
+}
+
+/// Returns whether row groups `[row_group_lo..=row_group_hi]` are collectively in the dedup key
+/// order of `dedup_sort_version`: every row group claims `dedup_sort_version`, and at every
+/// boundary between adjacent row groups whose timestamps are not strictly separated, both row
+/// groups store boundary keys and `prev.last_key <= next.first_key`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_cairo_ParquetMetaFileReader_isRowGroupRangeDedupKeyOrdered0(
+    mut env: JNIEnv,
+    _class: JClass,
+    ptr: *const JniParquetMetaReader,
+    row_group_lo: i32,
+    row_group_hi: i32,
+    dedup_sort_version: i64,
+) -> bool {
+    let env = &mut env;
+    let res = (|| -> ParquetResult<bool> {
+        if ptr.is_null() {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "JniParquetMetaReader pointer is null"
+            ));
+        }
+        if row_group_lo < 0 || row_group_hi < row_group_lo {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "invalid row group range [{}, {}]",
+                row_group_lo,
+                row_group_hi
+            ));
+        }
+        let jni_reader = unsafe { &*ptr };
+        is_row_group_range_dedup_key_ordered_impl(
+            jni_reader.reader(),
+            row_group_lo as usize,
+            row_group_hi as usize,
+            dedup_sort_version,
+        )
+    })();
+    match res {
+        Ok(ordered) => ordered,
+        Err(mut err) => {
+            err.add_context("error in ParquetMetaFileReader.isRowGroupRangeDedupKeyOrdered");
+            err.into_cairo_exception().throw(env)
+        }
+    }
+}
+
+fn is_row_group_range_dedup_key_ordered_impl(
+    reader: &ParquetMetaReader,
+    row_group_lo: usize,
+    row_group_hi: usize,
+    dedup_sort_version: i64,
+) -> ParquetResult<bool> {
+    if dedup_sort_version == DEDUP_SORT_VERSION_UNSET {
+        return Ok(false);
+    }
+    let rg_count = reader.row_group_count() as usize;
+    if row_group_hi >= rg_count {
+        return Err(fmt_err!(
+            InvalidLayout,
+            "row group range [{}, {}] out of bounds (row_group_count={})",
+            row_group_lo,
+            row_group_hi,
+            rg_count
+        ));
+    }
+    let footer = reader.footer();
+    for rg in row_group_lo..=row_group_hi {
+        if footer.row_group_dedup_sort_version(rg)? != dedup_sort_version {
+            return Ok(false);
+        }
+    }
+    if row_group_lo == row_group_hi {
+        return Ok(true);
+    }
+    let ts_col = reader.designated_timestamp().map(|i| i as usize);
+    for rg in row_group_lo..row_group_hi {
+        if let Some(ts_idx) = ts_col {
+            let prev_chunk = reader.row_group(rg)?.column_chunk(ts_idx)?;
+            let next_chunk = reader.row_group(rg + 1)?.column_chunk(ts_idx)?;
+            let prev_flags = prev_chunk.stat_flags();
+            let next_flags = next_chunk.stat_flags();
+            if prev_flags.has_max_stat()
+                && prev_flags.is_max_inlined()
+                && next_flags.has_min_stat()
+                && next_flags.is_min_inlined()
+            {
+                let prev_max = prev_chunk.max_stat as i64;
+                let next_min = next_chunk.min_stat as i64;
+                if prev_max < next_min {
+                    continue;
+                }
+                if prev_max > next_min {
+                    return Ok(false);
+                }
+            }
+        }
+        let (Some((_, prev_last)), Some((next_first, _))) = (
+            reader.row_group_dedup_sort_keys(rg)?,
+            reader.row_group_dedup_sort_keys(rg + 1)?,
+        ) else {
+            return Ok(false);
+        };
+        if prev_last > next_first {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -610,5 +719,86 @@ mod tests {
         assert!(!r0, "rg 0 [0..99] contains 50, cannot skip");
         assert!(r1, "rg 1 [100..199] does not contain 50, skip");
         assert!(r2, "rg 2 [200..299] does not contain 50, skip");
+    }
+
+    type DedupRowGroupSpec<'a> = (i64, i64, i64, Option<(&'a [u8], &'a [u8])>);
+
+    fn build_dedup_sorted_meta(row_groups: &[DedupRowGroupSpec<'_>]) -> Vec<u8> {
+        let mut writer = ParquetMetaWriter::new();
+        writer
+            .designated_timestamp(0)
+            .add_column(
+                "ts",
+                0,
+                ColumnTypeTag::Timestamp as i32,
+                ColumnFlags::new().with_repetition(FieldRepetition::Required),
+                0,
+                PHYS_INT64,
+                0,
+                1,
+            )
+            .parquet_footer(0, 0);
+
+        for &(min_ts, max_ts, version, keys) in row_groups {
+            let mut rg = RowGroupBlockBuilder::new(1);
+            rg.set_num_rows(10);
+            if version != DEDUP_SORT_VERSION_UNSET {
+                rg.set_dedup_sort_version(version);
+            }
+            if let Some((first, last)) = keys {
+                rg.set_dedup_sort_keys(first.to_vec(), last.to_vec());
+            }
+
+            let mut chunk = ColumnChunkRaw::zeroed();
+            chunk.codec = Codec::Uncompressed as u8;
+            chunk.num_values = 10;
+            chunk.stat_flags = StatFlags::new().with_min(true, true).with_max(true, true).0;
+            chunk.stat_sizes = encode_stat_sizes(8, 8);
+            chunk.min_stat = min_ts as u64;
+            chunk.max_stat = max_ts as u64;
+            rg.set_column_chunk(0, chunk).unwrap();
+            writer.add_row_group(rg);
+        }
+        writer.finish().unwrap().0
+    }
+
+    #[test]
+    fn dedup_key_ordered_range_checks_tied_and_disjoint_boundaries() {
+        // rg0 [ts 1..3, keys 1..5]
+        // rg1 [ts 3..3, keys 5..8]  (tied ts=3, equal boundary key 5 <= 5 -> ordered)
+        // rg2 [ts 3..5, keys 9..12] (tied ts=3, strict boundary key 8 < 9 -> ordered)
+        // rg3 [ts 6..7, keys 1..2]  (disjoint ts 5 < 6, smaller key ok -> ordered)
+        // rg4 [ts 7..8, keys 1..9]  (tied ts=7, inverted boundary key 2 > 1 -> NOT ordered)
+        let bytes = build_dedup_sorted_meta(&[
+            (1, 3, 7, Some((&[1], &[5]))),
+            (3, 3, 7, Some((&[5], &[8]))),
+            (3, 5, 7, Some((&[9], &[12]))),
+            (6, 7, 7, Some((&[1], &[2]))),
+            (7, 8, 7, Some((&[1], &[9]))),
+        ]);
+        let reader = ParquetMetaReader::from_file_size(&bytes, bytes.len() as u64).unwrap();
+
+        assert!(is_row_group_range_dedup_key_ordered_impl(&reader, 0, 0, 7).unwrap());
+        assert!(is_row_group_range_dedup_key_ordered_impl(&reader, 0, 2, 7).unwrap());
+        assert!(is_row_group_range_dedup_key_ordered_impl(&reader, 0, 3, 7).unwrap());
+        assert!(!is_row_group_range_dedup_key_ordered_impl(&reader, 3, 4, 7).unwrap());
+        assert!(!is_row_group_range_dedup_key_ordered_impl(&reader, 0, 4, 7).unwrap());
+        assert!(!is_row_group_range_dedup_key_ordered_impl(&reader, 0, 2, 8).unwrap());
+        assert!(!is_row_group_range_dedup_key_ordered_impl(
+            &reader,
+            0,
+            2,
+            DEDUP_SORT_VERSION_UNSET
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn dedup_key_ordered_range_rejects_missing_keys_on_tied_boundary() {
+        let bytes = build_dedup_sorted_meta(&[(3, 3, 7, Some((&[1], &[5]))), (3, 3, 7, None)]);
+        let reader = ParquetMetaReader::from_file_size(&bytes, bytes.len() as u64).unwrap();
+        assert!(is_row_group_range_dedup_key_ordered_impl(&reader, 0, 0, 7).unwrap());
+        assert!(is_row_group_range_dedup_key_ordered_impl(&reader, 1, 1, 7).unwrap());
+        assert!(!is_row_group_range_dedup_key_ordered_impl(&reader, 0, 1, 7).unwrap());
     }
 }

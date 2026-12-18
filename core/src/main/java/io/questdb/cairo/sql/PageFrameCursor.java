@@ -63,6 +63,10 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      */
     void calculateSize(RecordCursor.Counter counter);
 
+    default void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+        calculateSize(counter);
+    }
+
     /**
      * Returns column mapping that bundles local (query) column indexes
      * and writer indexes (field_ids) for parquet column mapping.
@@ -106,12 +110,34 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      * Returns true when the cursor drops whole parquet row groups up front using pushed-down filter
      * conditions, so its iteration is not a 1:1 pass over the physical partition rows.
      * <p>
-     * The metadata-only skip fast path in {@code skipRows()} counts physical partition/row-group row
-     * counts; when pushdown pruning is active those counts overstate the rows the cursor actually
-     * yields (a fully non-matching row group contributes zero output rows but non-zero physical rows),
-     * so callers must fall back to a row-by-row skip. Defaults to false for cursors without pushdown.
+     * Partition-level metadata counts ({@link #size()} and {@link #calculateSize(RecordCursor.Counter)})
+     * include physical rows from pruned row groups, so callers must instead sum the frames
+     * {@link #next()} returns (pruning drops whole row groups and a frame never spans two, so every
+     * frame holds only rows the scan yields) and report an unknown upfront size. {@link #next(long)}
+     * itself respects pushdown pruning and never collapses a Parquet partition into a physical-row
+     * skip skeleton while a pushdown filter is active. Defaults to false for cursors without pushdown.
      */
     default boolean hasActivePushdownFilter() {
+        return false;
+    }
+
+    /**
+     * Returns true when a frame of this cursor can be custom: a frame with a non-zero
+     * {@link PageFrame#getPartitionFrameState()}. Such a frame has no readable raw page
+     * addresses; only {@link PageFrameMemoryPool} can materialize it. Zero-copy consumers,
+     * such as the parquet exporters, must read these cursors row by row.
+     */
+    default boolean hasCustomFrames() {
+        return false;
+    }
+
+    /**
+     * Returns true when this cursor may produce a frame whose row count is inexact, i.e.
+     * one that decodes to fewer rows than its declared span (see
+     * {@link PageFrame#isExactRowCount()}). Metadata-only shortcuts that trust declared
+     * spans (sizes, skipping, LIMIT clamps) must not be taken on such a cursor.
+     */
+    default boolean hasInexactFrames() {
         return false;
     }
 
@@ -148,6 +174,11 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      * This is a lightweight frame, which should be calculated purely from metadata, e.g. to avoid lifting any of the
      * table's data.
      * <p>
+     * A lightweight frame may span what a readable scan would cut into SEVERAL frames, as long as its row span stays
+     * within the skip target: the caller only charges the span against the skip. An implementation is free to collapse
+     * a whole run of about-to-be-discarded frames into one, and the native cursors do exactly that - a composite
+     * partition would otherwise hand the caller one frame per piece.
+     * <p>
      * When partition size is over the skip target, even partially - a fully populated object must be produced.
      *
      * @param skipTarget the number of rows user wants to skip over in a limit SQL query
@@ -156,6 +187,63 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
     @Nullable
     PageFrame next(long skipTarget);
 
+    /**
+     * Makes the page frames of the walks from the top ramp up to their regular size, for a reader
+     * that may stop after its first rows: the first frame holds at most {@code firstFrameRowCount}
+     * rows, and every frame after it at most the rows of the frames before it divided by the shared
+     * query worker count, until frames reach the size that they take without the ramp-up. A reader
+     * that stops early then waits only for small frames, while the frames of a long read grow
+     * geometrically to their regular size. A frame never holds more rows than it would without the
+     * ramp-up. The ramp-up does not resize the frames of Parquet partitions or the sub-frames that
+     * materialize a Delta partition window with late rows, but their rows count among the rows
+     * before. Opening the cursor again drops the ramp-up. Cursors that cannot split their frames
+     * ignore the call.
+     *
+     * @param firstFrameRowCount the rows of the first frame, greater than zero
+     */
+    default void rampUpFrameSizes(int firstFrameRowCount) {
+        // no-op by default
+    }
+
+    /**
+     * Same as {@link #rampUpFrameSizes(int)}, and when {@code isParquetPrefixCapped} is {@code true}
+     * also caps the leading Parquet row group's first frame to the remaining {@code firstFrameRowCount}
+     * prefix budget (only when the remaining rows in that row group exceed twice the budget, leaving
+     * the rest of the row group and every following row group uncut). Callers that pull a lazy local
+     * prefix before parallel dispatch (such as {@code AsyncFilteredRecordCursor#nextLocal}) opt in so
+     * a single large Parquet row group does not execute serially on one thread, while eager-dispatch
+     * callers (such as {@code AsyncTailWindowRecordCursor}) leave it {@code false}.
+     *
+     * @param firstFrameRowCount    the rows of the first frame, greater than zero
+     * @param isParquetPrefixCapped whether to cap the leading Parquet row group to the prefix budget
+     */
+    default void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+        rampUpFrameSizes(firstFrameRowCount);
+    }
+
+    /**
+     * Tells the cursor that the caller holds no pointer into the memory of any frame
+     * {@link #next(long)} has returned so far, the most recent one included, and never
+     * reads those frames again. A cursor that materializes frames into native memory it
+     * owns may then free that memory or reuse it for the frames it returns next.
+     * Partitions stay open: unlike {@link #releaseOpenPartitions()}, this does not unmap
+     * partition files, which the reader keeps or drops by its scan profile (see
+     * {@link #setScanProfile}).
+     * <p>
+     * A caller that reads frames one at a time and copies what it keeps, such as QWP
+     * egress, calls this before each {@link #next(long)}. A caller that collects frames
+     * before it reads them, such as the async page-frame sequences, must not call it.
+     */
+    default void releaseConsumedFrames() {
+        // no-op by default
+    }
+
+    /**
+     * Releases the partitions of every frame returned before the most recent one. The
+     * caller holds no pointer into the memory of those frames and never reads them again;
+     * it may still read the most recent frame. A cursor that materializes frames into
+     * native memory it owns frees the memory of those frames too.
+     */
     default void releaseOpenPartitions() {
         // no-op by default
     }
@@ -197,6 +285,24 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      * @return number of rows in all page frames
      */
     long size();
+
+    /**
+     * Returns a cheap O(1) row-count estimate from already-loaded metadata without opening
+     * partitions or binding Delta Runs, or -1 if unavailable. May over- or under-count on
+     * cold Delta tables; callers that need an exact count must use {@link #size()}.
+     */
+    default long sizeEstimate() {
+        return size();
+    }
+
+    /**
+     * Returns a row-count upper bound (never less than the rows yielded), or -1 if unavailable.
+     * May open Delta partition catalogs on cold Delta tables to include late Run rows, unlike
+     * {@link #sizeEstimate()} which stays O(1) on already-loaded metadata.
+     */
+    default long sizeUpperBound() {
+        return sizeEstimate();
+    }
 
     /**
      * @return true if cursor supports fast size calculation,

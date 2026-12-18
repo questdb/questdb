@@ -36,6 +36,7 @@ import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 
@@ -64,8 +65,11 @@ public class TestTrackedAllocatingFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         if (configuration.isDevModeEnabled()) {
-            return new Func(args.getQuick(0).getLong(null), sqlExecutionContext.getMemoryTracker());
+            final Function result = new Func(args.getQuick(0).getLong(null), sqlExecutionContext.getMemoryTracker());
+            Misc.freeObjList(args);
+            return result;
         }
+        Misc.freeObjList(args);
         return LongConstant.ZERO;
     }
 

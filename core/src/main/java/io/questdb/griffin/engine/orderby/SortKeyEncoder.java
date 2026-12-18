@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -164,6 +165,59 @@ public class SortKeyEncoder implements QuietCloseable {
         this.stringView = keyShape == KeyShape.STRING ? new DirectString() : null;
     }
 
+    /**
+     * Pre-sizes {@code entryMem} before scanning {@code baseCursor}.
+     * When {@code baseCursor.isSizeCheap()}, uses the exact {@code size()} and returns {@code false}
+     * if it exceeds {@code maxEntries} so the caller can fail fast before scanning. Otherwise tries
+     * the logical upper bound ({@code sizeUpperBound()}) first to avoid 2x doubling on cold Delta
+     * tables with late Runs, falling back to the O(1) {@code sizeEstimate()} if the upper bound
+     * exceeds {@code maxEntries} or fails to allocate under the memory limit.
+     */
+    static boolean presizeEntries(
+            RecordCursor baseCursor,
+            DirectLongList entryMem,
+            long maxEntries,
+            long longsPerEntry
+    ) {
+        if (baseCursor.isSizeCheap()) {
+            final long exactSize = baseCursor.size();
+            if (exactSize > maxEntries) {
+                return false;
+            }
+            if (exactSize > 0) {
+                entryMem.setCapacity(exactSize * longsPerEntry);
+            }
+            return true;
+        }
+        long failedHigh = Long.MAX_VALUE;
+        final long high = baseCursor.sizeUpperBound();
+        if (high > 0 && high <= maxEntries) {
+            try {
+                entryMem.setCapacity(high * longsPerEntry);
+                return true;
+            } catch (CairoException e) {
+                if (!e.isOutOfMemory()) {
+                    throw e;
+                }
+                failedHigh = high;
+            }
+        }
+        final long low = baseCursor.sizeEstimate();
+        if (low > 0 && low < failedHigh) {
+            final long target = Math.min(low, maxEntries);
+            if (target > 0) {
+                try {
+                    entryMem.setCapacity(target * longsPerEntry);
+                } catch (CairoException e) {
+                    if (!e.isOutOfMemory()) {
+                        throw e;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     public static void buildRankMap(SymbolTable symbolTable, DirectIntList rankMap) {
         buildRankMap(getStaticSymbolTable(symbolTable), rankMap);
     }
@@ -280,14 +334,15 @@ public class SortKeyEncoder implements QuietCloseable {
         return key < 0 ? 0 : ((DirectIntList) rankMap).get(key);
     }
 
-    public static void throwSortHeapOverflow(long maxEntryMemBytes) {
-        throw LimitOverflowException.instance()
+    public static void throwSortHeapOverflow(long maxEntryMemBytes, boolean isLightValueBound) {
+        final CairoException e = LimitOverflowException.instance()
                 .put("limit of ").put(maxEntryMemBytes)
                 .put(" memory exceeded in EncodedSort (raise ")
-                .put(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES.getPropertyPath())
-                .put(" or ")
-                .put(PropertyKey.CAIRO_SQL_SORT_LIGHT_VALUE_MAX_BYTES.getPropertyPath())
-                .put(')');
+                .put(PropertyKey.CAIRO_SQL_SORT_KEY_MAX_BYTES.getPropertyPath());
+        if (isLightValueBound) {
+            e.put(" or ").put(PropertyKey.CAIRO_SQL_SORT_LIGHT_VALUE_MAX_BYTES.getPropertyPath());
+        }
+        throw e.put(')');
     }
 
     @Override

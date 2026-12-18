@@ -33,6 +33,8 @@ import io.questdb.cairo.mv.MatViewRefreshJob;
 import io.questdb.cairo.mv.MatViewState;
 import io.questdb.cairo.mv.MatViewTimerJob;
 import io.questdb.cairo.wal.WalPurgeJob;
+import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.SqlParser;
 import io.questdb.client.Sender;
 import io.questdb.client.cutlass.line.LineSenderException;
 import io.questdb.client.cutlass.line.LineUdpSender;
@@ -41,7 +43,9 @@ import io.questdb.cutlass.http.processors.LineHttpProcessorState;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.WorkerPool;
 import io.questdb.network.Net;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.LongList;
+import io.questdb.std.Numbers;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.datetime.NanosecondClock;
 import io.questdb.std.datetime.microtime.Micros;
@@ -68,11 +72,20 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static io.questdb.cairo.wal.WalUtils.WAL_NAME_BASE;
+import static io.questdb.test.cairo.mv.MatViewPeriodRefreshTest.replaceRange;
 import static io.questdb.test.cairo.mv.MatViewTest.parseFloorPartialTimestamp;
 import static io.questdb.test.tools.TestUtils.assertContains;
 
 @RunWith(Parameterized.class)
 public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
+    private static final String[] PORTS_DISABLED_ENVS = {
+            PropertyKey.DEV_MODE_ENABLED.getEnvVarName(), "true",
+            PropertyKey.LINE_TCP_ENABLED.getEnvVarName(), "false",
+            PropertyKey.LINE_UDP_ENABLED.getEnvVarName(), "false",
+            PropertyKey.HTTP_MIN_ENABLED.getEnvVarName(), "false",
+            PropertyKey.HTTP_ENABLED.getEnvVarName(), "false",
+            PropertyKey.PG_ENABLED.getEnvVarName(), "false"
+    };
     private static final LogCapture capture = new LogCapture();
     private final TestTimestampType timestampType;
 
@@ -120,41 +133,18 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
 
     @NotNull
     private static TestServerMain startMainPortsDisabled() {
-        return startWithEnvVariables0(
-                PropertyKey.DEV_MODE_ENABLED.getEnvVarName(), "true",
-                PropertyKey.LINE_TCP_ENABLED.getEnvVarName(), "false",
-                PropertyKey.LINE_UDP_ENABLED.getEnvVarName(), "false",
-                PropertyKey.HTTP_MIN_ENABLED.getEnvVarName(), "false",
-                PropertyKey.HTTP_ENABLED.getEnvVarName(), "false",
-                PropertyKey.PG_ENABLED.getEnvVarName(), "false"
-        );
+        return startWithEnvVariables0(PORTS_DISABLED_ENVS);
     }
 
+    // The extra settings come after the ones that disable the ports, so they can override them.
     @NotNull
     private static TestServerMain startMainPortsDisabled(MicrosecondClock microsecondClock, String... extraEnvs) {
         assert extraEnvs.length % 2 == 0;
         ((MicrosTimestampDriver) (MicrosTimestampDriver.INSTANCE)).setTicker(microsecondClock);
         ((NanosTimestampDriver) (NanosTimestampDriver.INSTANCE)).setTicker((NanosecondClock) () -> NanosTimestampDriver.INSTANCE.fromMicros(microsecondClock.getTicks()));
 
-        final String[] disablePortsEnvs = new String[]{
-                PropertyKey.DEV_MODE_ENABLED.getEnvVarName(), "true",
-                PropertyKey.LINE_TCP_ENABLED.getEnvVarName(), "false",
-                PropertyKey.LINE_UDP_ENABLED.getEnvVarName(), "false",
-                PropertyKey.HTTP_MIN_ENABLED.getEnvVarName(), "false",
-                PropertyKey.HTTP_ENABLED.getEnvVarName(), "false",
-                PropertyKey.PG_ENABLED.getEnvVarName(), "false"
-        };
-
-        final String[] envs = new String[disablePortsEnvs.length + extraEnvs.length];
-        for (int i = 0; i < extraEnvs.length; i += 2) {
-            envs[i] = extraEnvs[i];
-            envs[i + 1] = extraEnvs[i + 1];
-        }
-        for (int i = disablePortsEnvs.length; i < envs.length; i += 2) {
-            envs[i] = disablePortsEnvs[i - disablePortsEnvs.length];
-            envs[i + 1] = disablePortsEnvs[i + 1 - disablePortsEnvs.length];
-        }
-
+        final String[] envs = Arrays.copyOf(PORTS_DISABLED_ENVS, PORTS_DISABLED_ENVS.length + extraEnvs.length);
+        System.arraycopy(extraEnvs, 0, envs, PORTS_DISABLED_ENVS.length, extraEnvs.length);
         return startWithEnvVariables0(microsecondClock, envs);
     }
 
@@ -208,10 +198,11 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
     }
 
     @Test
-    public void testBootLoadInvalidatesOnBaseTableTruncateInGap() throws Exception {
-        // The boot path (buildViewGraphs, forceCreateState=false) must invalidate a view whose base table
-        // was truncated in the unscanned WAL gap past its persisted last-refresh base txn -- the same way
-        // the promote-hydrate path does. All other tests cover only the promote-hydrate path.
+    public void testBootLoadKeepsViewValidOnBaseTableTruncateInGap() throws Exception {
+        // The boot path (buildViewGraphs, forceCreateState=false) loads a view whose base table was truncated in
+        // the unscanned WAL gap past its persisted last-refresh base txn as valid, as the promote-hydrate path
+        // does. The first refresh scans the gap: the TRUNCATE cut drops the interval of the 12:30 row written
+        // before the truncate, so the view keeps its 12:00 bucket and adds the 20:00 bucket written after it.
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain main1 = startMainPortsDisabled()) {
                 execute(main1, "create table b (sym symbol, val double, ts timestamp) timestamp(ts) partition by DAY WAL");
@@ -220,23 +211,31 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
                 try (var refreshJob = createMatViewRefreshJob(main1.getEngine())) {
                     drainWalAndMatViewQueues(refreshJob, main1.getEngine());
                 }
-                // Truncate + a later bucket; apply ONLY the base WAL, so the view stays stale-valid with the
-                // truncate sitting in the gap past its persisted last-refresh base txn.
+                // A row before the truncate, the truncate and a later bucket; apply ONLY the base WAL, so the view
+                // stays behind with the truncate sitting in the gap past its persisted last-refresh base txn.
+                execute(main1, "insert into b values ('a', 2.0, '2024-09-10T12:30')");
                 execute(main1, "truncate table b");
                 execute(main1, "insert into b values ('a', 9.0, '2024-09-10T20:00')");
                 drainWalQueue(main1.getEngine());
             }
 
-            // Restart: main2's boot runs buildViewGraphs over the on-disk state, sees the truncate in the
-            // gap, and invalidates the view with reason "truncate operation".
             try (final TestServerMain main2 = startMainPortsDisabled()) {
                 try (var refreshJob = createMatViewRefreshJob(main2.getEngine())) {
                     drainWalAndMatViewQueues(refreshJob, main2.getEngine());
                 }
                 assertSql(
                         main2,
-                        "view_status\tinvalidation_reason\ninvalid\ttruncate operation\n",
-                        "select view_status, invalidation_reason from materialized_views where view_name = 'bm'"
+                        "view_status\tinvalidation_reason\tcaught_up\nvalid\t\ttrue\n",
+                        "select view_status, invalidation_reason, refresh_base_table_txn = base_table_txn caught_up from materialized_views where view_name = 'bm'"
+                );
+                assertSql(
+                        main2,
+                        """
+                                ts\tcnt
+                                2024-09-10T12:00:00.000000Z\t1
+                                2024-09-10T20:00:00.000000Z\t1
+                                """,
+                        "bm order by ts"
                 );
             }
         });
@@ -329,6 +328,340 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
                                 cannot modify materialized view [view=price_1h]\r
                                 00\r
                                 """
+                );
+            }
+        });
+    }
+
+    // Regression: a pre-first-refresh backfill must survive a server restart even when max(base_ts)
+    // later retreats into the backfilled row's [R, R+LIMIT) window (see the in-memory variant
+    // testMatViewBackfillFrontierSurvivesBaseRetreatBeforeFirstRefresh in MatViewTest).
+    //
+    // Here max(base_ts) lands BETWEEN R and R+LIMIT after the drop, so REPLACE_RANGE.hi WOULD cover R
+    // if the boundary retreated. max(view_ts) cannot protect R because R IS the view's max (it is the
+    // only row), so the protection rests entirely on the backfillFrontier. Before the fix the frontier
+    // was in-memory only and reset to Long.MIN_VALUE on restart, letting the boundary slide back over R
+    // and a FULL refresh silently wipe it. The fix persists the frontier to the _mv.s state file (block
+    // type MAT_VIEW_STATE_FORMAT_EXTRA_FROZEN_MSG_TYPE) on the backfill apply path and restores it on
+    // restart, so the boundary stays pinned and R survives.
+    //
+    // The control variant testBackfillSurvivesBaseRetreatWithoutRestart runs the same sequence WITHOUT
+    // the restart; both must now agree that R survives.
+    @Test
+    public void testBackfillSurvivesBaseRetreatAcrossRestart() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TestMicroClock testClock = new TestMicroClock(parseFloorPartialTimestamp("2024-09-12T00:00:00.000000Z"));
+
+            // The frontier is advanced on the WAL apply path (reconstructBackfillFrontier) to the
+            // minimal protective anchor for the backfilled row: bucketEnd + LIMIT. R = 09-10T18:00
+            // (1h bucket end 09-10T19:00) + 2 days = 09-12T19:00. (The commit-time validator no
+            // longer advances it -- see testMatViewBackfillFrontierAdvancesOnApplyNotCommit.)
+            final long expectedFrontier = timestampType.getDriver().parseFloorLiteral("2024-09-12T19:00:00.000000Z");
+
+            try (final TestServerMain main1 = startMainPortsDisabled(testClock)) {
+                executeWithRewriteTimestamp(main1);
+
+                // THREE base rows; 09-12T12:00 is the intermediate row that becomes base_max after
+                // we drop 09-13.
+                execute(
+                        main1,
+                        "insert into base_price values('a', 5.0, '2024-09-10T12:00')" +
+                                ",('a', 7.0, '2024-09-12T12:00')" +
+                                ",('a', 9.0, '2024-09-13T12:00')"
+                );
+                execute(
+                        main1,
+                        "create materialized view price_1h refresh manual deferred as " +
+                                "select sym, last(price) as price, ts from base_price sample by 1h;"
+                );
+                execute(main1, "alter materialized view price_1h set refresh limit 2 days;");
+                drainWalQueue(main1.getEngine());
+
+                final TableToken viewToken = main1.getEngine().getTableTokenIfExists("price_1h");
+                Assert.assertNotNull(viewToken);
+                final MatViewState viewState = main1.getEngine().getMatViewStateStore().getViewState(viewToken);
+                Assert.assertNotNull(viewState);
+
+                // Pre-first-refresh window: do NOT refresh. Wall clock 09-13T12:30.
+                // anchor = min(max(base)=09-13T12:00, now) = 09-13T12:00; boundary = 09-11T12:00.
+                // Backfill R = 09-10T18:00 < 09-11T12:00 -> ACCEPTED (frozen). The apply path then
+                // records backfillFrontier = bucketEnd(09-10T19:00) + LIMIT(2d) = 09-12T19:00, the
+                // minimal anchor that keeps R frozen (boundary stays at-or-above R's bucket end).
+                testClock.micros.set(parseFloorPartialTimestamp("2024-09-13T12:30:00.000000Z"));
+                execute(main1, "insert into price_1h values('a', 1.0, '2024-09-10T18:00')");
+                drainWalQueue(main1.getEngine());
+
+                // R is present, and the frontier was recorded, BEFORE the restart.
+                assertSql(
+                        main1,
+                        replaceExpectedTimestamp("""
+                                sym\tprice\tts
+                                a\t1.0\t2024-09-10T18:00:00.000000Z
+                                """),
+                        "price_1h order by ts"
+                );
+                Assert.assertEquals(expectedFrontier, viewState.getBackfillFrontier());
+            }
+
+            // RESTART. The frontier is persisted to _mv.s and must be restored (no longer MIN_VALUE).
+            try (final TestServerMain main2 = startMainPortsDisabled(testClock)) {
+                final TableToken viewToken = main2.getEngine().getTableTokenIfExists("price_1h");
+                Assert.assertNotNull(viewToken);
+                final MatViewState viewState = main2.getEngine().getMatViewStateStore().getViewState(viewToken);
+                Assert.assertNotNull(viewState);
+                Assert.assertEquals("backfill frontier must be restored from _mv.s on restart", expectedFrontier, viewState.getBackfillFrontier());
+
+                // R is still present after restart (it lives in the view table on disk).
+                assertSql(
+                        main2,
+                        replaceExpectedTimestamp("""
+                                sym\tprice\tts
+                                a\t1.0\t2024-09-10T18:00:00.000000Z
+                                """),
+                        "price_1h order by ts"
+                );
+
+                // Drop 09-13 so max(base_ts) retreats to 09-12T12:00, which sits BETWEEN
+                // R=09-10T18:00 and R+2d=09-12T18:00.
+                execute(main2, "alter table base_price drop partition list '2024-09-13'");
+                drainWalQueue(main2.getEngine());
+
+                try (MatViewRefreshJob refreshJob = createMatViewRefreshJob(main2.getEngine())) {
+                    execute(main2, "refresh materialized view price_1h full;");
+                    drainWalAndMatViewQueues(refreshJob, main2.getEngine());
+                }
+
+                // VERDICT: R SURVIVES. The restored frontier (09-12T19:00) keeps the boundary at
+                // 09-10T19:00, the backfilled bucket's exclusive end, so REPLACE_RANGE never reaches R.
+                // 09-12 is recomputed from base; 09-13 is gone (its base partition was dropped). Crucially,
+                // NO base-derived row appears at 09-10T12:00 -- that would mean the boundary retreated and
+                // wiped the user's backfill.
+                assertSql(
+                        main2,
+                        replaceExpectedTimestamp("""
+                                sym\tprice\tts
+                                a\t1.0\t2024-09-10T18:00:00.000000Z
+                                a\t7.0\t2024-09-12T12:00:00.000000Z
+                                """),
+                        "price_1h order by ts"
+                );
+            }
+        });
+    }
+
+    // Crash-replay path: a backfill committed to the WAL but NOT yet applied (so the validator's
+    // in-memory frontier advance is lost on restart AND _mv.s was never updated) must have its
+    // frontier RECONSTRUCTED when the WAL is replayed on restart. This is the same code path a
+    // replica hits applying replicated backfills. The reload harness no-ops the WAL apply job, so
+    // leaving out drainWalQueue() before closing main1 faithfully simulates a crash between commit
+    // and apply. After restart the frontier starts at MIN (nothing persisted), and the replay must
+    // bring it back so the backfill survives a subsequent base-retreat + FULL refresh.
+    @Test
+    public void testBackfillFrontierReconstructedOnReplay() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TestMicroClock testClock = new TestMicroClock(parseFloorPartialTimestamp("2024-09-12T00:00:00.000000Z"));
+
+            try (final TestServerMain main1 = startMainPortsDisabled(testClock)) {
+                executeWithRewriteTimestamp(main1);
+                execute(
+                        main1,
+                        "insert into base_price values('a', 5.0, '2024-09-10T12:00')" +
+                                ",('a', 7.0, '2024-09-12T12:00')" +
+                                ",('a', 9.0, '2024-09-13T12:00')"
+                );
+                execute(
+                        main1,
+                        "create materialized view price_1h refresh manual deferred as " +
+                                "select sym, last(price) as price, ts from base_price sample by 1h;"
+                );
+                execute(main1, "alter materialized view price_1h set refresh limit 2 days;");
+                drainWalQueue(main1.getEngine());
+
+                // Backfill R = 09-10T18:00 (frozen below the 09-11T12:00 boundary). The INSERT commits
+                // to the WAL (validator accepts, advances main1's in-memory accepted-backfill frontier) but
+                // we deliberately DO NOT drainWalQueue -> the txn is never applied, so _mv.s is never
+                // updated. Closing main1 here = a crash between commit and apply.
+                testClock.micros.set(parseFloorPartialTimestamp("2024-09-13T12:30:00.000000Z"));
+                execute(main1, "insert into price_1h values('a', 1.0, '2024-09-10T18:00')");
+                // no drainWalQueue: simulate crash before apply
+            }
+
+            try (final TestServerMain main2 = startMainPortsDisabled(testClock)) {
+                final TableToken viewToken = main2.getEngine().getTableTokenIfExists("price_1h");
+                Assert.assertNotNull(viewToken);
+                final MatViewState viewState = main2.getEngine().getMatViewStateStore().getViewState(viewToken);
+                Assert.assertNotNull(viewState);
+
+                // Nothing was applied/persisted before the crash, so the frontier starts unset.
+                Assert.assertEquals("frontier must be unset before replay", Long.MIN_VALUE, viewState.getBackfillFrontier());
+
+                // Replay the pending WAL: this applies the backfill and must reconstruct the frontier
+                // from the applied txn (the validator does not run on replay).
+                drainWalQueue(main2.getEngine());
+                Assert.assertTrue(
+                        "frontier must be reconstructed from the replayed backfill",
+                        viewState.getBackfillFrontier() != Long.MIN_VALUE
+                );
+
+                // The backfilled row is now in the view.
+                assertSql(
+                        main2,
+                        replaceExpectedTimestamp("""
+                                sym\tprice\tts
+                                a\t1.0\t2024-09-10T18:00:00.000000Z
+                                """),
+                        "price_1h order by ts"
+                );
+
+                // Retreat max(base_ts) into [R, R+LIMIT) and FULL-refresh. Without the reconstructed
+                // frontier the boundary would slide back over R and wipe it.
+                execute(main2, "alter table base_price drop partition list '2024-09-13'");
+                drainWalQueue(main2.getEngine());
+                try (MatViewRefreshJob refreshJob = createMatViewRefreshJob(main2.getEngine())) {
+                    execute(main2, "refresh materialized view price_1h full;");
+                    drainWalAndMatViewQueues(refreshJob, main2.getEngine());
+                }
+
+                // R survives.
+                assertSql(
+                        main2,
+                        replaceExpectedTimestamp("""
+                                sym\tprice\tts
+                                a\t1.0\t2024-09-10T18:00:00.000000Z
+                                a\t7.0\t2024-09-12T12:00:00.000000Z
+                                """),
+                        "price_1h order by ts"
+                );
+            }
+        });
+    }
+
+    // A backfill accepted and sequenced, not applied when the server stops: the boot load seeds the accepted-backfill
+    // frontier from the view's unapplied WAL, so a refresh after the restart that runs before the view's WAL applies the
+    // backfill keeps its bucket, although the base's newest partition is gone and max(base_ts) moved back.
+    @Test
+    public void testBackfillSurvivesRestartBeforeApply() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TestMicroClock testClock = new TestMicroClock(parseFloorPartialTimestamp("2024-09-11T06:00:00.000000Z"));
+            // bucket end 09-10T12:00 + 1h
+            final long expectedFrontier = timestampType.getDriver().parseFloorLiteral("2024-09-10T13:00:00.000000Z");
+            try (final TestServerMain main1 = startMainPortsDisabled(testClock)) {
+                executeWithRewriteTimestamp(main1);
+                execute(
+                        main1,
+                        "insert into base_price values('a', 1.0, '2024-09-10T10:30')" +
+                                ",('a', 2.0, '2024-09-10T11:00')" +
+                                ",('a', 3.0, '2024-09-11T05:00')"
+                );
+                execute(
+                        main1,
+                        "create materialized view price_1h refresh manual deferred as " +
+                                "select sym, last(price) as price, ts from base_price sample by 1h;"
+                );
+                execute(main1, "alter materialized view price_1h set refresh limit 1 hour;");
+                drainWalQueue(main1.getEngine());
+                // the view's WAL keeps the backfill unapplied up to the stop
+                execute(main1, "alter materialized view price_1h suspend wal");
+                // floor: min(09-11T05:00, 09-11T06:00) - 1h = 09-11T04:00
+                execute(main1, "insert into price_1h values('b', 99.0, '2024-09-10T11:20')");
+                final MatViewState viewState = main1.getEngine().getMatViewStateStore().getViewState(main1.getEngine().verifyTableName("price_1h"));
+                Assert.assertEquals(expectedFrontier, viewState.getAcceptedBackfillFrontier());
+                execute(main1, "alter table base_price drop partition list '2024-09-11'");
+                drainWalQueue(main1.getEngine());
+            }
+
+            try (final TestServerMain main2 = startMainPortsDisabled(testClock)) {
+                final CairoEngine engine = main2.getEngine();
+                final MatViewState viewState = engine.getMatViewStateStore().getViewState(engine.verifyTableName("price_1h"));
+                Assert.assertEquals(expectedFrontier, viewState.getAcceptedBackfillFrontier());
+                Assert.assertEquals(Long.MIN_VALUE, viewState.getBackfillFrontier());
+                // the FULL anchors on max(base_ts) 09-10T11:00; the seeded frontier keeps its boundary at 12:00
+                try (MatViewRefreshJob refreshJob = createMatViewRefreshJob(engine)) {
+                    execute(main2, "refresh materialized view price_1h full;");
+                    drainMatViewQueue(refreshJob);
+                }
+                execute(main2, "alter materialized view price_1h resume wal");
+                drainWalQueue(engine);
+                assertSql(
+                        main2,
+                        replaceExpectedTimestamp("""
+                                sym\tprice\tts
+                                b\t99.0\t2024-09-10T11:20:00.000000Z
+                                """),
+                        "price_1h order by ts"
+                );
+                Assert.assertEquals(expectedFrontier, viewState.getBackfillFrontier());
+            }
+        });
+    }
+
+    // Control: identical sequence to testBackfillSurvivesBaseRetreatAcrossRestart but with NO restart,
+    // so the in-memory backfillFrontier stays alive. R must survive here too -- the across-restart test
+    // proves the persisted frontier reproduces this same outcome after a reload.
+    @Test
+    public void testBackfillSurvivesBaseRetreatWithoutRestart() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TestMicroClock testClock = new TestMicroClock(parseFloorPartialTimestamp("2024-09-12T00:00:00.000000Z"));
+            // Apply-path frontier = bucketEnd(09-10T19:00) + LIMIT(2d) = 09-12T19:00 (the minimal
+            // anchor that keeps R frozen); the commit-time validator no longer advances it.
+            final long expectedFrontier = timestampType.getDriver().parseFloorLiteral("2024-09-12T19:00:00.000000Z");
+
+            try (final TestServerMain main1 = startMainPortsDisabled(testClock)) {
+                executeWithRewriteTimestamp(main1);
+
+                execute(
+                        main1,
+                        "insert into base_price values('a', 5.0, '2024-09-10T12:00')" +
+                                ",('a', 7.0, '2024-09-12T12:00')" +
+                                ",('a', 9.0, '2024-09-13T12:00')"
+                );
+                execute(
+                        main1,
+                        "create materialized view price_1h refresh manual deferred as " +
+                                "select sym, last(price) as price, ts from base_price sample by 1h;"
+                );
+                execute(main1, "alter materialized view price_1h set refresh limit 2 days;");
+                drainWalQueue(main1.getEngine());
+
+                final TableToken viewToken = main1.getEngine().getTableTokenIfExists("price_1h");
+                Assert.assertNotNull(viewToken);
+                final MatViewState viewState = main1.getEngine().getMatViewStateStore().getViewState(viewToken);
+                Assert.assertNotNull(viewState);
+
+                testClock.micros.set(parseFloorPartialTimestamp("2024-09-13T12:30:00.000000Z"));
+                execute(main1, "insert into price_1h values('a', 1.0, '2024-09-10T18:00')");
+                drainWalQueue(main1.getEngine());
+
+                assertSql(
+                        main1,
+                        replaceExpectedTimestamp("""
+                                sym\tprice\tts
+                                a\t1.0\t2024-09-10T18:00:00.000000Z
+                                """),
+                        "price_1h order by ts"
+                );
+                Assert.assertEquals(expectedFrontier, viewState.getBackfillFrontier());
+
+                // Drop 09-13; frontier stays alive in memory (no restart).
+                execute(main1, "alter table base_price drop partition list '2024-09-13'");
+                drainWalQueue(main1.getEngine());
+                Assert.assertEquals(expectedFrontier, viewState.getBackfillFrontier());
+
+                try (MatViewRefreshJob refreshJob = createMatViewRefreshJob(main1.getEngine())) {
+                    execute(main1, "refresh materialized view price_1h full;");
+                    drainWalAndMatViewQueues(refreshJob, main1.getEngine());
+                }
+
+                // R survives: the live frontier (09-12T19:00) keeps the boundary at 09-10T19:00,
+                // the backfilled bucket's exclusive end, so REPLACE_RANGE never reaches R.
+                assertSql(
+                        main1,
+                        replaceExpectedTimestamp("""
+                                sym\tprice\tts
+                                a\t1.0\t2024-09-10T18:00:00.000000Z
+                                a\t7.0\t2024-09-12T12:00:00.000000Z
+                                """),
+                        "price_1h order by ts"
                 );
             }
         });
@@ -570,14 +903,28 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
                     drainWalAndMatViewQueues(refreshJob, main1.getEngine());
                 }
 
-                // apply WAL and remove WAL files
+                // apply WAL and remove WAL files. Under ADAPTIVE two things keep the WAL: the purge floor is
+                // held back to the last durable epoch, and the mat-view's WAL writer keeps its active segment
+                // locked. Do what production does when a table goes idle: close the writers (the graceful-close
+                // epoch advances durableEpochSeqTxn to the committed frontier) and release the WAL and view-WAL
+                // writers, which unlocks the segment. Do not call engine.clear() here: it resets the in-memory
+                // tracker's durableEpochSeqTxn to 0, which would hold the purge floor at 0.
                 drainWalQueue(main1.getEngine());
-                main1.getEngine().clear();
+                main1.getEngine().releaseAllWriters();
+                main1.getEngine().releaseAllWalWriters();
+                main1.getEngine().releaseAllViewWalWriters();
+                TableToken token = main1.getEngine().getTableTokenIfExists("price_1h");
+                if (main1.getEngine().getConfiguration().getCommitMode() == CommitMode.ADAPTIVE) {
+                    // The purge floor is the older of the two save points, which recovery falls back to; one more
+                    // save point at the applied cut moves the older one past the WAL.
+                    try (TableWriter writer = main1.getEngine().getWriter(token, "test")) {
+                        writer.advanceDurableEpoch(main1.getEngine().getConfiguration().getMicrosecondClock().getTicks() / 1000L);
+                    }
+                }
                 try (WalPurgeJob purgeJob = new WalPurgeJob(main1.getEngine())) {
                     purgeJob.drain(0);
                 }
                 // assert that WAL files are removed
-                TableToken token = main1.getEngine().getTableTokenIfExists("price_1h");
                 try (Path path = new Path()) {
                     CairoConfiguration configuration = main1.getEngine().getConfiguration();
                     path.of(configuration.getDbRoot()).concat(token).concat(WAL_NAME_BASE).put(1);
@@ -674,6 +1021,52 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
     }
 
     @Test
+    public void testMatViewsReloadOnServerStartUnreadableDefinitionFile() throws Exception {
+        // The view's _mv file is cut inside its header: the load skips the view, reading no definition and creating no
+        // state for it, while the other view loads.
+        TestUtils.assertMemoryLeak(() -> {
+            String viewDirName;
+            try (final TestServerMain main1 = startMainPortsDisabled()) {
+                executeWithRewriteTimestamp(main1);
+                createMatView(main1);
+                execute(main1, "create materialized view price_1d as (select sym, last(price) as price, ts from base_price sample by 1d) partition by month");
+                execute(main1, "insert into base_price values('gbpusd', 1.320, '2024-09-10T12:01')");
+                drainWalAndMatViewQueues(main1.getEngine());
+                viewDirName = main1.getEngine().verifyTableName("price_1h").getDirName();
+            }
+
+            final FilesFacade ff = TestFilesFacadeImpl.INSTANCE;
+            final long fd = ff.openRW(dbPath.trimTo(dbPathLen).concat(viewDirName).concat(MatViewDefinition.MAT_VIEW_DEFINITION_FILE_NAME).$(), CairoConfiguration.O_NONE);
+            Assert.assertTrue(fd > -1);
+            try {
+                Assert.assertTrue(ff.truncate(fd, 8));
+            } finally {
+                ff.close(fd);
+            }
+
+            try (final TestServerMain main2 = startMainPortsDisabled()) {
+                // the start loads the views before it returns: the intact view has its definition and state
+                final CairoEngine engine2 = main2.getEngine();
+                final TableToken intactToken = engine2.verifyTableName("price_1d");
+                Assert.assertNotNull(engine2.getDependentViewGraph().getViewDefinition(intactToken));
+                Assert.assertNotNull(engine2.getMatViewStateStore().getViewState(intactToken));
+                final TableToken unreadableToken = engine2.verifyTableName("price_1h");
+                Assert.assertNull(engine2.getDependentViewGraph().getViewDefinition(unreadableToken));
+                Assert.assertNull(engine2.getMatViewStateStore().getViewState(unreadableToken));
+                drainMatViewQueue(main2.getEngine());
+                assertSql(
+                        main2,
+                        """
+                                view_name
+                                price_1d
+                                """,
+                        "select view_name from materialized_views();"
+                );
+            }
+        });
+    }
+
+    @Test
     public void testMatViewsReloadOnServerStartInvalidState() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (final TestServerMain main1 = startMainPortsDisabled()) {
@@ -721,13 +1114,16 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
                     assertSql(main1, replaceExpectedTimestamp(expected), "select sym, last(price) as price, ts from base_price sample by 1h order by ts, sym");
                     assertSql(main1, replaceExpectedTimestamp(expected), "price_1h order by ts, sym");
 
-                    execute(main1, "truncate table base_price");
+                    // A base TRUNCATE no longer invalidates the view. A base rename still does, and renaming
+                    // the base back leaves the view invalid, with a base that FULL can rebuild it from.
+                    execute(main1, "rename table base_price to base_price_tmp");
+                    execute(main1, "rename table base_price_tmp to base_price");
                     drainWalAndMatViewQueues(refreshJob, main1.getEngine());
                     assertSql(
                             main1,
                             """
                                     view_name\tview_status\tinvalidation_reason
-                                    price_1h\tinvalid\ttruncate operation
+                                    price_1h\tinvalid\ttable rename operation
                                     """,
                             "select view_name, view_status, invalidation_reason from materialized_views()"
                     );
@@ -739,7 +1135,7 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
                         main2,
                         """
                                 view_name\tview_status\tinvalidation_reason
-                                price_1h\tinvalid\ttruncate operation
+                                price_1h\tinvalid\ttable rename operation
                                 """,
                         "select view_name, view_status, invalidation_reason from materialized_views()"
                 );
@@ -863,6 +1259,237 @@ public class MatViewReloadOnRestartTest extends AbstractBootstrapTest {
                                 price_1h\tinvalid
                                 """,
                         "select view_name, view_status from materialized_views();"
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testMatViewsReloadOnServerStartWithChangedAliasRules() throws Exception {
+        // QuestDB 8.x, and any release run with cairo.sql.column.alias.expression.enabled=false, names an
+        // unaliased avg(price) "avg". After a restart under the expression rules, the startup refresh compiles
+        // the stored query, which now names that column "avg(price)". The view keeps its columns and keeps
+        // refreshing, incrementally and in full.
+        TestUtils.assertMemoryLeak(() -> {
+            try (final TestServerMain main1 = startWithEnvVariables0(
+                    PropertyKey.DEV_MODE_ENABLED.getEnvVarName(), "true",
+                    PropertyKey.LINE_TCP_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.LINE_UDP_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.HTTP_MIN_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.HTTP_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.PG_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED.getEnvVarName(), "false"
+            )) {
+                executeWithRewriteTimestamp(main1);
+                execute(main1, "insert into base_price values('gbpusd', 1.5, '2024-09-10T12:01')");
+                // created the way versions before the explicit column name rules created it
+                SqlParser.setMatViewExplicitNamesCheckSkipped(true);
+                try {
+                    execute(main1, "create materialized view price_1d as (select ts, sym, avg(price) from base_price sample by 1d) partition by DAY");
+                } finally {
+                    SqlParser.setMatViewExplicitNamesCheckSkipped(false);
+                }
+                try (var refreshJob = createMatViewRefreshJob(main1.getEngine())) {
+                    drainWalAndMatViewQueues(refreshJob, main1.getEngine());
+                }
+                assertSql(main1, replaceExpectedTimestamp("ts\tsym\tavg\n2024-09-10T00:00:00.000000Z\tgbpusd\t1.5\n"), "price_1d");
+            }
+
+            try (final TestServerMain main2 = startWithEnvVariables0(
+                    PropertyKey.DEV_MODE_ENABLED.getEnvVarName(), "true",
+                    PropertyKey.LINE_TCP_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.LINE_UDP_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.HTTP_MIN_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.HTTP_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.PG_ENABLED.getEnvVarName(), "false",
+                    PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED.getEnvVarName(), "true"
+            )) {
+                try (var refreshJob = createMatViewRefreshJob(main2.getEngine())) {
+                    drainWalAndMatViewQueues(refreshJob, main2.getEngine());
+                    assertSql(
+                            main2,
+                            "view_status\tinvalidation_reason\nvalid\t\n",
+                            "select view_status, invalidation_reason from materialized_views where view_name = 'price_1d'"
+                    );
+
+                    execute(main2, "insert into base_price values('gbpusd', 2.5, '2024-09-11T12:01')");
+                    drainWalAndMatViewQueues(refreshJob, main2.getEngine());
+                    assertSql(
+                            main2,
+                            replaceExpectedTimestamp("ts\tsym\tavg\n2024-09-10T00:00:00.000000Z\tgbpusd\t1.5\n2024-09-11T00:00:00.000000Z\tgbpusd\t2.5\n"),
+                            "price_1d"
+                    );
+
+                    execute(main2, "refresh materialized view price_1d full");
+                    drainWalAndMatViewQueues(refreshJob, main2.getEngine());
+                    assertSql(
+                            main2,
+                            "view_status\tinvalidation_reason\nvalid\t\n",
+                            "select view_status, invalidation_reason from materialized_views where view_name = 'price_1d'"
+                    );
+                    assertSql(
+                            main2,
+                            replaceExpectedTimestamp("ts\tsym\tavg\n2024-09-10T00:00:00.000000Z\tgbpusd\t1.5\n2024-09-11T00:00:00.000000Z\tgbpusd\t2.5\n"),
+                            "price_1d"
+                    );
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPeriodMatViewRefreshesFromRecordedPeriodHiAfterRestart() throws Exception {
+        // The view records the end of the last complete period even though no base row lies before it. After a
+        // restart, the period refresh starts there and recomputes the bucket [04:00, 08:00) whose rows a range
+        // replace deleted before their period completed.
+        TestUtils.assertMemoryLeak(() -> {
+            // The 7h periods end at 05:00, 12:00 and 19:00 on 2022-01-02, and the 4h bucket [04:00, 08:00) crosses 05:00.
+            final TestMicroClock testClock = new TestMicroClock(parseFloorPartialTimestamp("2022-01-02T10:00:00.000000Z"));
+            final String viewSql = "select min(v) as min_v, max(v) as max_v, ts from base sample by 4h";
+            try (final TestServerMain main1 = startMainPortsDisabled(testClock)) {
+                execute(main1, "create table base (v int, ts " + timestampType.getTypeName() + ") timestamp(ts) partition by DAY WAL");
+                execute(main1, "create materialized view mv refresh immediate period (length 7h) as " + viewSql);
+                final CairoEngine engine1 = main1.getEngine();
+                final TimestampDriver driver = timestampType.getDriver();
+                try (var refreshJob = createMatViewRefreshJob(engine1)) {
+                    drainWalAndMatViewQueues(refreshJob, engine1);
+                    replaceRange(engine1, driver, "2022-01-02T00:13", "2022-01-02T17:00", 1, "2022-01-02T07:34", "2022-01-02T09:38");
+                    drainWalAndMatViewQueues(refreshJob, engine1);
+                    replaceRange(engine1, driver, "2022-01-02T05:24", "2022-01-02T22:12", 2, "2022-01-02T12:45");
+                    drainWalAndMatViewQueues(refreshJob, engine1);
+                }
+                assertSql(
+                        main1,
+                        replaceExpectedTimestamp("""
+                                min_v\tmax_v\tts
+                                1\t1\t2022-01-02T04:00:00.000000Z
+                                """),
+                        "mv"
+                );
+                assertSql(
+                        main1,
+                        """
+                                refresh_period_hi
+                                2022-01-02T05:00:00.000000Z
+                                """,
+                        "select refresh_period_hi from materialized_views()"
+                );
+            }
+
+            testClock.micros.set(parseFloorPartialTimestamp("2022-01-02T19:00:00.000000Z"));
+            try (final TestServerMain main2 = startMainPortsDisabled(testClock)) {
+                final CairoEngine engine2 = main2.getEngine();
+                try (var refreshJob = createMatViewRefreshJob(engine2)) {
+                    final MatViewTimerJob timerJob = new MatViewTimerJob(engine2);
+                    drainMatViewTimerQueue(timerJob);
+                    drainWalAndMatViewQueues(refreshJob, engine2);
+                }
+                final String expected = replaceExpectedTimestamp("""
+                        min_v\tmax_v\tts
+                        2\t2\t2022-01-02T12:00:00.000000Z
+                        """);
+                assertSql(main2, expected, "mv");
+                assertSql(main2, expected, viewSql);
+                assertSql(
+                        main2,
+                        """
+                                refresh_period_hi
+                                2022-01-02T19:00:00.000000Z
+                                """,
+                        "select refresh_period_hi from materialized_views()"
+                );
+            }
+        });
+    }
+
+    @Test
+    public void testPeriodMatViewRefreshesRowOnLastTickOfPeriodAfterUpgrade() throws Exception {
+        // Older releases record no period end while no base row lies in a complete period. After an upgrade, the first
+        // refresh starts at the base table's first row, which here lies on the last tick of a complete period.
+        TestUtils.assertMemoryLeak(() -> {
+            // The 7h periods end at 05:00, 12:00 and 19:00 on 2022-01-02.
+            final TestMicroClock testClock = new TestMicroClock(parseFloorPartialTimestamp("2022-01-02T10:00:00.000000Z"));
+            final String viewSql = "select min(v) as min_v, max(v) as max_v, ts from base sample by 1h";
+            final String lastTickBeforeNoon = ColumnType.isTimestampMicro(timestampType.getTimestampType())
+                    ? "2022-01-02T11:59:59.999999"
+                    : "2022-01-02T11:59:59.999999999";
+            try (final TestServerMain main1 = startMainPortsDisabled(testClock)) {
+                execute(main1, "create table base (v int, ts " + timestampType.getTypeName() + ") timestamp(ts) partition by DAY WAL");
+                execute(main1, "create materialized view mv refresh immediate period (length 7h) as " + viewSql);
+                final CairoEngine engine1 = main1.getEngine();
+                try (var refreshJob = createMatViewRefreshJob(engine1)) {
+                    drainWalAndMatViewQueues(refreshJob, engine1);
+                    // The row lies in the incomplete period, so the refresh of its transaction trims it.
+                    execute(main1, "insert into base values (1, '" + lastTickBeforeNoon + "')");
+                    drainWalAndMatViewQueues(refreshJob, engine1);
+                }
+                assertSql(main1, "min_v\tmax_v\tts\n", "mv");
+
+                // Write the state that an older release leaves behind: the base transaction refreshed, no period end.
+                final TableToken viewToken = engine1.verifyTableName("mv");
+                final MatViewState viewState = engine1.getMatViewStateStore().getViewState(viewToken);
+                try (WalWriter walWriter = engine1.getWalWriter(viewToken)) {
+                    walWriter.resetMatViewState(
+                            viewState.getLastRefreshBaseTxn(),
+                            viewState.getLastRefreshFinishTimestampUs(),
+                            false,
+                            null,
+                            Numbers.LONG_NULL,
+                            null,
+                            -1
+                    );
+                }
+                drainWalQueue(engine1);
+            }
+
+            // The period that ends at 12:00 is complete, and the one that ends at 19:00 is not.
+            testClock.micros.set(parseFloorPartialTimestamp("2022-01-02T12:30:00.000000Z"));
+            try (final TestServerMain main2 = startMainPortsDisabled(testClock)) {
+                final CairoEngine engine2 = main2.getEngine();
+                // base_table_txn reads the base table's txn tracker, which stays at -1 until CheckWalTransactionsJob
+                // first scans the table. The server runs that job on a worker thread that may not have run yet, so
+                // drainWalQueue() runs the scan on this thread. No WAL transaction is left to apply.
+                drainWalQueue(engine2);
+                assertSql(
+                        main2,
+                        """
+                                refresh_period_hi\trefresh_base_table_txn\tbase_table_txn
+                                \t1\t1
+                                """,
+                        "select refresh_period_hi, refresh_base_table_txn, base_table_txn from materialized_views()"
+                );
+                final String expected = replaceExpectedTimestamp("""
+                        min_v\tmax_v\tts
+                        1\t1\t2022-01-02T11:00:00.000000Z
+                        """);
+                try (var refreshJob = createMatViewRefreshJob(engine2)) {
+                    // The server start enqueued an incremental refresh of the view, and the period timer fires for 12:00.
+                    final MatViewTimerJob timerJob = new MatViewTimerJob(engine2);
+                    drainMatViewTimerQueue(timerJob);
+                    drainWalAndMatViewQueues(refreshJob, engine2);
+                    assertSql(main2, expected, "mv");
+                    assertSql(
+                            main2,
+                            """
+                                    refresh_period_hi
+                                    2022-01-02T12:00:00.000000Z
+                                    """,
+                            "select refresh_period_hi from materialized_views()"
+                    );
+
+                    testClock.micros.set(parseFloorPartialTimestamp("2022-01-02T19:00:00.000000Z"));
+                    drainMatViewTimerQueue(timerJob);
+                    drainWalAndMatViewQueues(refreshJob, engine2);
+                }
+                assertSql(main2, expected, "mv");
+                assertSql(main2, expected, viewSql);
+                assertSql(
+                        main2,
+                        """
+                                refresh_period_hi
+                                2022-01-02T19:00:00.000000Z
+                                """,
+                        "select refresh_period_hi from materialized_views()"
                 );
             }
         });

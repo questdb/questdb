@@ -39,6 +39,7 @@ import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.RuntimeConstFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryBoundRefFunction;
+import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
@@ -56,6 +57,7 @@ import io.questdb.griffin.engine.functions.cast.CastStrToDoubleArrayFunctionFact
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastStrToTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastStrToUuidFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastSymbolToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastUuidToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastUuidToVarcharFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastVarcharToDecimalFunctionFactory;
@@ -121,7 +123,9 @@ import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.engine.functions.eq.EqTimestampKeyFunctionFactory;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.ScalarSubQueryCompileCache;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
 import io.questdb.log.Log;
@@ -134,6 +138,7 @@ import io.questdb.std.GenericLexer;
 import io.questdb.std.IntList;
 import io.questdb.std.IntStack;
 import io.questdb.std.Long256Impl;
+import io.questdb.std.LowerCaseAsciiCharSequenceHashSet;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
@@ -144,6 +149,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayDeque;
+import java.util.IdentityHashMap;
 
 import static io.questdb.griffin.SqlKeywords.*;
 
@@ -154,6 +160,11 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     // order of values matters here, partial match must have greater value than fuzzy match
     private static final int MATCH_NO_MATCH = 0;
     private static final int MATCH_PARTIAL_MATCH = 2;
+    private static final LowerCaseAsciiCharSequenceHashSet NON_THROWING_UNARY_BINARY_FUNCS = new LowerCaseAsciiCharSequenceHashSet();
+    private static final LowerCaseAsciiCharSequenceHashSet NON_THROWING_UNARY_DATE_FUNCS = new LowerCaseAsciiCharSequenceHashSet();
+    private static final LowerCaseAsciiCharSequenceHashSet NON_THROWING_UNARY_NUMERIC_FUNCS = new LowerCaseAsciiCharSequenceHashSet();
+    private static final LowerCaseAsciiCharSequenceHashSet NON_THROWING_UNARY_STR_FUNCS = new LowerCaseAsciiCharSequenceHashSet();
+    private static final EqTimestampKeyFunctionFactory TIMESTAMP_KEY_EQ_FACTORY = new EqTimestampKeyFunctionFactory();
     private final CairoConfiguration configuration;
     private final SqlExecutionRequirements executionRequirements = new SqlExecutionRequirements();
     private final FunctionFactoryCache functionFactoryCache;
@@ -165,8 +176,19 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     private final IntStack positionStack = new IntStack();
     private final PostOrderTreeTraversalAlgo traverseAlgo = new PostOrderTreeTraversalAlgo();
     private final IntList undefinedVariables = new IntList();
+    // Scoped map of already-compiled owner sub-query factories that worker clones may borrow without
+    // recompiling their IQueryModel; nulled while recursively compiling an unborrowed sub-query.
+    private @Nullable IdentityHashMap<IQueryModel, RecordCursorFactory> borrowedSubQueryFactories;
     private boolean cursorFunctionInstantiated;
+    // Where the view metadata subquery check records requirements instead of rejecting them, or null, see
+    // deferViewMetadataChecks()
+    private SqlExecutionRequirements deferredViewMetadataRequirements;
     private int executionRequirementPosition = -1;
+    private boolean hasRuntimeConst;
+    private boolean hasThrowingConversion;
+    private boolean isLastFunctionNonThrowing;
+    private boolean isNonThrowing;
+    private boolean isTrackingNonThrowing;
     private String lastFunctionFactorySignature;
     private RecordMetadata metadata;
     private SqlCodeGenerator sqlCodeGenerator;
@@ -230,28 +252,35 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     }
 
     /**
-     * Does for a SHOW statement that lists objects or reads their metadata what
-     * {@code checkAndCreateFunction} does for a function that declares
-     * {@link SqlExecutionRequirements#DISCLOSES_OBJECTS}: checks the statement when the compile
-     * stores its result in a materialized or live view, and records it for the checks that run after
-     * the optimiser. The compiler creates the cursor of a SHOW statement directly, not through a
-     * function factory, so it reports the statement here, before it creates the cursor.
+     * Does for a SHOW statement what {@code checkAndCreateFunction} does for a function that
+     * declares the same {@link SqlExecutionRequirements}, e.g. a statement that lists objects or
+     * reads their metadata declares {@link SqlExecutionRequirements#DISCLOSES_OBJECTS}: checks the
+     * statement when the compile stores its result in a materialized or live view, and records it for
+     * the checks that run after the optimiser. The compiler creates the cursor of a SHOW statement
+     * directly, not through a function factory, so it reports the statement here, before it creates
+     * the cursor. Ordinary-view PIVOT IN subqueries also check their requirements here: they run
+     * while deriving metadata, including during detached recompilation.
      *
      * @param position         the position of the statement in the compiled SQL
      * @param statement        the statement, e.g. SHOW TABLES
+     * @param requirements     the requirements of the statement, see {@link SqlExecutionRequirements}
      * @param executionContext the context of the compile
-     * @throws SqlException when a materialized or live view may not store the result of the statement
+     * @throws SqlException when a stored view cannot use the statement in this position
      */
-    public void addObjectDisclosingStatement(
+    public void addStatementRequirements(
             int position,
             CharSequence statement,
+            int requirements,
             SqlExecutionContext executionContext
     ) throws SqlException {
         final int requirementPosition = executionRequirementPosition > -1 ? executionRequirementPosition : position;
         final SqlExecutionContext.TableFunctionView view = executionContext.getTableFunctionView();
+        if (executionContext.isViewMetadataSubquery()) {
+            checkViewMetadataSubquery(requirements, requirementPosition, statement, true);
+        }
         if (!executionContext.allowNonDeterministicFunctions()) {
             SqlExecutionRequirements.checkStoredView(
-                    SqlExecutionRequirements.DISCLOSES_OBJECTS,
+                    requirements,
                     requirementPosition,
                     statement,
                     true,
@@ -259,18 +288,25 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     executionContext
             );
         }
-        executionRequirements.add(SqlExecutionRequirements.DISCLOSES_OBJECTS, requirementPosition, statement, true, view);
+        executionRequirements.add(requirements, requirementPosition, statement, true, view);
     }
 
     @Override
     public void clear() {
         this.executionRequirements.clear();
         this.executionRequirementPosition = -1;
+        this.deferredViewMetadataRequirements = null;
         this.positionStack.clear();
         this.functionStack.clear();
         this.lastFunctionFactorySignature = null;
         this.sqlExecutionContext = null;
+        this.borrowedSubQueryFactories = null;
         this.cursorFunctionInstantiated = false;
+        this.hasRuntimeConst = false;
+        this.hasThrowingConversion = false;
+        this.isLastFunctionNonThrowing = false;
+        this.isNonThrowing = false;
+        this.isTrackingNonThrowing = false;
     }
 
     /**
@@ -280,6 +316,25 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
      */
     public String getLastFunctionFactorySignature() {
         return lastFunctionFactorySignature;
+    }
+
+    /**
+     * Reports whether the most recent {@link #parseFunction} call bound any node through an
+     * implicit conversion or explicit cast that can throw {@code ImplicitCastException} at runtime
+     * (for example widening {@code CHAR}/{@code STRING}/{@code VARCHAR}/{@code SYMBOL} to a
+     * numeric, temporal, {@code IPv4}, or {@code LONG256} operand, widening {@code TIMESTAMP} to
+     * {@code TIMESTAMP_NS}, or casting into/out of {@code DECIMAL}).
+     */
+    boolean hasThrowingConversion() {
+        return hasThrowingConversion;
+    }
+
+    @Nullable IdentityHashMap<IQueryModel, RecordCursorFactory> setBorrowedSubQueryFactories(
+            @Nullable IdentityHashMap<IQueryModel, RecordCursorFactory> borrowedSubQueryFactories
+    ) {
+        final IdentityHashMap<IQueryModel, RecordCursorFactory> prev = this.borrowedSubQueryFactories;
+        this.borrowedSubQueryFactories = borrowedSubQueryFactories;
+        return prev;
     }
 
     public Function createBindVariable(SqlExecutionContext sqlExecutionContext, int position, CharSequence name, int expressionType) throws SqlException {
@@ -399,43 +454,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        this.sqlExecutionContext = executionContext;
-        this.lastFunctionFactorySignature = null;
-
-        if (this.metadata != null) {
-            metadataStack.push(this.metadata);
-        }
-        try {
-            this.metadata = metadata;
-            if (node != null) {
-                node.reassociateConstants(configuration.getCairoSqlLegacyOperatorPrecedence());
-            }
-            try {
-                traverseAlgo.traverse(node, this);
-            } catch (Exception e) {
-                // Release parsed functions best-effort: keep closing the rest even if one close()
-                // throws, and fold close failures into e as suppressed instead of masking it.
-                for (int i = functionStack.size(); i > 0; i--) {
-                    Misc.free(functionStack.poll(), e);
-                }
-                positionStack.clear();
-                throw e;
-            }
-
-            final Function function = functionStack.poll();
-            positionStack.pop();
-            assert positionStack.size() == functionStack.size();
-            if (function != null && function.isConstant() && function.extendedOps() == null) {
-                return functionToConstant(function);
-            }
-            return function;
-        } finally {
-            if (metadataStack.isEmpty()) {
-                this.metadata = null;
-            } else {
-                this.metadata = metadataStack.poll();
-            }
-        }
+        return parseFunction(node, metadata, executionContext, false);
     }
 
     public void resetCursorFunctionInstantiated() {
@@ -455,7 +474,12 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     functionStack.push(createColumn(node.position, node.token, metadata));
                     break;
                 case ExpressionNode.BIND_VARIABLE:
-                    functionStack.push(createBindVariable0(node.position, node.token));
+                    hasRuntimeConst = true;
+                    final Function bindVar = createBindVariable0(node.position, node.token);
+                    if (isTrackingNonThrowing && ColumnType.isArray(bindVar.getType())) {
+                        isNonThrowing = false;
+                    }
+                    functionStack.push(bindVar);
                     break;
                 case ExpressionNode.MEMBER_ACCESS:
                     functionStack.push(new StrConstant(node.token));
@@ -465,10 +489,17 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     break;
                 case ExpressionNode.QUERY:
                     functionStack.push(createCursorFunction(node));
+                    // Scalar subqueries may be wrapped in BooleanSubQueryFunction (runtime constant).
+                    hasRuntimeConst = true;
+                    isNonThrowing = false;
                     break;
                 default:
                     // lookup zero arg function from symbol table
-                    functionStack.push(createFunction(node, null, null));
+                    final Function zeroArgFunc = createFunction(node, null, null);
+                    if (!hasRuntimeConst && zeroArgFunc != null && zeroArgFunc.isRuntimeConstant()) {
+                        hasRuntimeConst = true;
+                    }
+                    functionStack.push(zeroArgFunc);
                     break;
             }
         } else {
@@ -476,18 +507,18 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             mutableArgs.setPos(argCount);
             mutableArgPositions.clear();
             mutableArgPositions.setPos(argCount);
-            // The function about to be created is runtime constant iff every arg is constant or
-            // runtime constant and at least one is runtime constant (mirrors the function base
-            // classes). Used below to fold runtime-constant subtrees at boundaries only.
-            boolean allConstOrRuntimeConst = true;
-            boolean anyRuntimeConst = false;
+            boolean allArgsConst = true;
             for (int n = 0; n < argCount; n++) {
                 Function arg = functionStack.poll();
                 final int pos = positionStack.pop();
 
                 try {
-                    if (arg != null && arg.isConstant() && arg.extendedOps() == null && !(arg instanceof TypeConstant)) {
-                        arg = functionToConstant(arg);
+                    if (arg != null && arg.isConstant()) {
+                        if (arg.extendedOps() == null && !(arg instanceof TypeConstant)) {
+                            arg = functionToConstant(arg);
+                        }
+                    } else {
+                        allArgsConst = false;
                     }
                 } catch (Throwable th) {
                     // these args were already popped from functionStack.
@@ -505,29 +536,49 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     Misc.freeObjList(mutableArgs, ex);
                     throw ex;
                 }
-
-                final boolean argRuntimeConst = arg != null && arg.isRuntimeConstant();
-                if (arg == null || (!argRuntimeConst && !arg.isConstant())) {
-                    allConstOrRuntimeConst = false;
-                } else if (argRuntimeConst) {
-                    // a function is never both constant and runtime constant (see Function.isRuntimeConstant)
-                    anyRuntimeConst = true;
-                }
             }
-            // At a boundary (the new function is not runtime constant), each runtime-constant arg is
-            // a maximal runtime-constant subtree: wrap it so it evaluates once per cursor, not per
-            // row. Skipped when the parent is runtime constant, so only the topmost node is wrapped.
-            if (!(allConstOrRuntimeConst && anyRuntimeConst)) {
-                for (int n = 0; n < argCount; n++) {
-                    final Function arg = mutableArgs.getQuick(n);
-                    if (RuntimeConstFunction.isFoldable(arg)) {
-                        mutableArgs.setQuick(n, RuntimeConstFunction.newInstance(arg));
-                    }
-                }
+            if (hasRuntimeConst) {
+                RuntimeConstFunction.foldBoundaryArgs(mutableArgs, argCount);
             }
-            functionStack.push(createFunction(node, mutableArgs, mutableArgPositions));
+            final Function fn = createFunction(node, mutableArgs, mutableArgPositions);
+            if (!hasRuntimeConst
+                    && fn != null
+                    && (allArgsConst || !RuntimeConstFunction.isComposite(fn))
+                    && fn.isRuntimeConstant()) {
+                hasRuntimeConst = true;
+            }
+            functionStack.push(fn);
         }
         positionStack.push(node.position);
+    }
+
+    static boolean isFixedWidthIntOrLongType(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> true;
+            default -> false;
+        };
+    }
+
+    static boolean isFixedWidthNumericType(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG,
+                 ColumnType.FLOAT, ColumnType.DOUBLE -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Makes the functions and SHOW statements created from now on record their requirements in the given
+     * requirements when a PIVOT IN subquery that derives an ordinary view's metadata may not use them, see
+     * {@link SqlExecutionRequirements#checkViewMetadataSubquery(int, int, CharSequence, boolean)}, instead of
+     * rejecting them. Pass null to reject them again. The optimiser defers the check this way for the cursor
+     * factories of a sub-query nested in such a subquery, which runs only if the subquery's plan keeps it.
+     * Returns the requirements to pass back once the deferral ends.
+     */
+    @Nullable SqlExecutionRequirements deferViewMetadataChecks(@Nullable SqlExecutionRequirements requirements) {
+        final SqlExecutionRequirements previousRequirements = deferredViewMetadataRequirements;
+        deferredViewMetadataRequirements = requirements;
+        return previousRequirements;
     }
 
     /**
@@ -542,6 +593,33 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             executionRequirementPosition = position;
         }
         return previousPosition;
+    }
+
+    /**
+     * Returns the position the functions created now report their execution requirements at, or -1 when
+     * each reports its own, see {@link #enterExecutionRequirementPosition(int)}.
+     */
+    int getExecutionRequirementPosition() {
+        return executionRequirementPosition;
+    }
+
+    /**
+     * Reports whether the most recent {@link #parseFunctionTrackNonThrowing} call proved that its
+     * function tree cannot throw runtime conversion or domain errors ({@code ImplicitCastException},
+     * non-critical {@code CairoException}, etc.).
+     * Fail-closed: unrecognized functions, casts, conversions, subqueries, array operations, and
+     * untracked {@link #parseFunction} calls return {@code false}.
+     */
+    boolean isLastFunctionNonThrowing() {
+        return isLastFunctionNonThrowing;
+    }
+
+    Function parseFunctionTrackNonThrowing(
+            ExpressionNode node,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        return parseFunction(node, metadata, executionContext, true);
     }
 
     void restoreExecutionRequirementPosition(int position) {
@@ -721,6 +799,336 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         return ex;
     }
 
+    private static boolean isConstPatternMatchArgs(Function value, Function pattern) {
+        final int valType = value.getType();
+        final int patType = pattern.getType();
+        return ColumnType.isSymbolOrStringOrVarchar(valType)
+                && pattern.isConstant()
+                && (ColumnType.isSymbolOrStringOrVarchar(patType) || ColumnType.isChar(patType));
+    }
+
+    private static boolean isFixedWidthIntType(int type) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isNonThrowingBetweenArgs(Function a0, Function a1, Function a2) {
+        final int t0 = a0.getType();
+        final int t1 = a1.getType();
+        final int t2 = a2.getType();
+        if (isFixedWidthIntOrLongType(t0) && isFixedWidthIntOrLongType(t1) && isFixedWidthIntOrLongType(t2)) {
+            return true;
+        }
+        return (ColumnType.isTimestamp(t0) || t0 == ColumnType.DATE) && t1 == t0 && t2 == t0;
+    }
+
+    private static boolean isNonThrowingCall(CharSequence token, ObjList<Function> args, int argCount, boolean isCast) {
+        if (token == null || token.isEmpty() || argCount <= 0) {
+            return false;
+        }
+        if (isCast) {
+            if (argCount != 2) {
+                return false;
+            }
+            final int fromType = args.getQuick(0).getType();
+            final int toType = args.getQuick(1).getType();
+            if (ColumnType.isSymbolOrStringOrVarchar(fromType)) {
+                return isFixedWidthNumericType(toType)
+                        || toType == ColumnType.BOOLEAN
+                        || toType == ColumnType.STRING
+                        || toType == ColumnType.VARCHAR;
+            }
+            if (ColumnType.isChar(fromType)) {
+                return toType == ColumnType.STRING || toType == ColumnType.VARCHAR;
+            }
+            if (isFixedWidthNumericType(fromType)) {
+                return isFixedWidthNumericType(toType)
+                        || toType == ColumnType.STRING
+                        || toType == ColumnType.VARCHAR;
+            }
+            if (fromType == ColumnType.BOOLEAN || fromType == ColumnType.UUID || fromType == ColumnType.IPv4) {
+                return toType == ColumnType.STRING || toType == ColumnType.VARCHAR;
+            }
+            return false;
+        }
+        if (argCount == 2) {
+            final Function a0 = args.getQuick(0);
+            final Function a1 = args.getQuick(1);
+            final int t0 = a0.getType();
+            final int t1 = a1.getType();
+            final int len = token.length();
+            if (len == 1) {
+                return switch (token.charAt(0)) {
+                    case '=' -> isNonThrowingEqualityPair(a0, a1);
+                    case '<', '>' -> isNonThrowingComparisonPair(a0, a1);
+                    case '+' -> (isFixedWidthNumericType(t0) && isFixedWidthNumericType(t1))
+                            || (ColumnType.isTimestamp(t0) && isFixedWidthIntOrLongType(t1));
+                    case '-' -> (isFixedWidthNumericType(t0) && isFixedWidthNumericType(t1))
+                            || (ColumnType.isTimestamp(t0) && (isFixedWidthIntOrLongType(t1) || t1 == t0));
+                    case '*', '/', '%' -> isFixedWidthNumericType(t0) && isFixedWidthNumericType(t1);
+                    case '~' -> isConstPatternMatchArgs(a0, a1);
+                    default -> false;
+                };
+            }
+            if (len == 2) {
+                final char c0 = token.charAt(0);
+                final char c1 = token.charAt(1);
+                if ((c0 == '!' && c1 == '=') || (c0 == '<' && c1 == '>')) {
+                    return isNonThrowingEqualityPair(a0, a1);
+                }
+                if ((c0 == '<' || c0 == '>') && c1 == '=') {
+                    return isNonThrowingComparisonPair(a0, a1);
+                }
+                if (c0 == '!' && c1 == '~') {
+                    return isConstPatternMatchArgs(a0, a1);
+                }
+                if (c0 == '<' && c1 == '<') {
+                    return t0 == ColumnType.IPv4
+                            && a1.isConstant()
+                            && (ColumnType.isString(t1) || ColumnType.isVarchar(t1));
+                }
+                if (c0 == '>' && c1 == '>') {
+                    return t1 == ColumnType.IPv4
+                            && a0.isConstant()
+                            && (ColumnType.isString(t0) || ColumnType.isVarchar(t0));
+                }
+                if (SqlKeywords.isOrKeyword(token)) {
+                    return ColumnType.isBoolean(t0) && ColumnType.isBoolean(t1);
+                }
+                if (SqlKeywords.isInKeyword(token)) {
+                    return isNonThrowingInArgs(args, argCount);
+                }
+                return false;
+            }
+            if (SqlKeywords.isAndKeyword(token)) {
+                return ColumnType.isBoolean(t0) && ColumnType.isBoolean(t1);
+            }
+            if (SqlKeywords.isLikeKeyword(token) || Chars.equalsIgnoreCase(token, "ilike")) {
+                return isConstPatternMatchArgs(a0, a1);
+            }
+            if (SqlKeywords.isConcatKeyword(token)) {
+                return true;
+            }
+            if (Chars.equalsIgnoreCase(token, "date_trunc")) {
+                return a0.isConstant() && ColumnType.isString(t0) && ColumnType.isTimestamp(t1);
+            }
+            if (ColumnType.isSymbolOrStringOrVarchar(t0)) {
+                if (Chars.equalsIgnoreCase(token, "strpos")) {
+                    return ColumnType.isSymbolOrStringOrVarchar(t1) || ColumnType.isChar(t1);
+                }
+                if (Chars.equalsIgnoreCase(token, "position") || Chars.equalsIgnoreCase(token, "starts_with")) {
+                    return ColumnType.isSymbolOrStringOrVarchar(t1) || (a1.isConstant() && ColumnType.isChar(t1));
+                }
+                if (Chars.equalsIgnoreCase(token, "left") || Chars.equalsIgnoreCase(token, "right")) {
+                    return isFixedWidthIntType(t1);
+                }
+                if (Chars.equalsIgnoreCase(token, "to_timestamp") || Chars.equalsIgnoreCase(token, "to_timestamp_ns")) {
+                    return a1.isConstant() && ColumnType.isString(t1);
+                }
+            }
+            return false;
+        }
+        if (argCount == 1) {
+            final int t0 = args.getQuick(0).getType();
+            if (SqlKeywords.isNotKeyword(token)) {
+                return ColumnType.isBoolean(t0);
+            }
+            if (token.length() == 1 && token.charAt(0) == '-') {
+                return isFixedWidthNumericType(t0);
+            }
+            if (SqlKeywords.isConcatKeyword(token)) {
+                return true;
+            }
+            if (isFixedWidthNumericType(t0)) {
+                return NON_THROWING_UNARY_NUMERIC_FUNCS.contains(token);
+            }
+            if (ColumnType.isTimestamp(t0) || t0 == ColumnType.DATE) {
+                return NON_THROWING_UNARY_DATE_FUNCS.contains(token);
+            }
+            if (ColumnType.isSymbolOrStringOrVarchar(t0)) {
+                return NON_THROWING_UNARY_STR_FUNCS.contains(token);
+            }
+            if (t0 == ColumnType.BINARY) {
+                return NON_THROWING_UNARY_BINARY_FUNCS.contains(token);
+            }
+            return false;
+        }
+        if (SqlKeywords.isConcatKeyword(token)) {
+            return true;
+        }
+        if (SqlKeywords.isInKeyword(token)) {
+            return isNonThrowingInArgs(args, argCount);
+        }
+        if (argCount == 3) {
+            if (SqlKeywords.isBetweenKeyword(token)) {
+                return isNonThrowingBetweenArgs(args.getQuick(0), args.getQuick(1), args.getQuick(2));
+            }
+            if (Chars.equalsIgnoreCase(token, "substring")) {
+                final Function a0 = args.getQuick(0);
+                final Function a1 = args.getQuick(1);
+                final Function a2 = args.getQuick(2);
+                // Dynamic length can throw CairoException on negative values; SubStringFunctionFactory validates
+                // constant length at compile time.
+                return ColumnType.isSymbolOrStringOrVarchar(a0.getType())
+                        && isFixedWidthIntType(a1.getType())
+                        && a2.isConstant()
+                        && isFixedWidthIntType(a2.getType());
+            }
+            if (Chars.equalsIgnoreCase(token, "dateadd")) {
+                final Function a0 = args.getQuick(0);
+                final Function a1 = args.getQuick(1);
+                final Function a2 = args.getQuick(2);
+                // TimestampAddFunctionFactory validates constant period at compile time. Exclude 'M'
+                // because Micros.addMonths()/Nanos.addMonths() can overflow int month arithmetic and
+                // index out of bounds in DAYS_PER_MONTH on extreme strides.
+                return a0.isConstant()
+                        && ColumnType.isChar(a0.getType())
+                        && a0.getChar(null) != 'M'
+                        && isFixedWidthIntType(a1.getType())
+                        && ColumnType.isTimestamp(a2.getType());
+            }
+        }
+        return false;
+    }
+
+    private static boolean isNonThrowingComparisonPair(Function a0, Function a1) {
+        final int t0 = a0.getType();
+        final int t1 = a1.getType();
+        if (isFixedWidthNumericType(t0) && isFixedWidthNumericType(t1)) {
+            return true;
+        }
+        if (ColumnType.isSymbolOrStringOrVarchar(t0)) {
+            return ColumnType.isSymbolOrStringOrVarchar(t1) || (a1.isConstant() && ColumnType.isChar(t1));
+        }
+        if (ColumnType.isSymbolOrStringOrVarchar(t1)) {
+            return a0.isConstant() && ColumnType.isChar(t0);
+        }
+        if (ColumnType.isDecimal(t0) && ColumnType.isDecimal(t1)) {
+            return true;
+        }
+        if (t0 != t1) {
+            return false;
+        }
+        return ColumnType.isTimestamp(t0)
+                || t0 == ColumnType.DATE
+                || t0 == ColumnType.BOOLEAN
+                || t0 == ColumnType.CHAR
+                || t0 == ColumnType.UUID
+                || t0 == ColumnType.IPv4
+                || t0 == ColumnType.LONG256
+                || ColumnType.isGeoHash(t0);
+    }
+
+    private static boolean isNonThrowingEqualityPair(Function a0, Function a1) {
+        if (a0.isNullConstant() || a1.isNullConstant() || isNonThrowingComparisonPair(a0, a1)) {
+            return true;
+        }
+        final int t0 = a0.getType();
+        final int t1 = a1.getType();
+        // EqUuidStrFunctionFactory and EqIPv4StrFunctionFactory parse a constant STRING at compile time.
+        return ((t0 == ColumnType.UUID || t0 == ColumnType.IPv4) && a1.isConstant() && ColumnType.isString(t1))
+                || ((t1 == ColumnType.UUID || t1 == ColumnType.IPv4) && a0.isConstant() && ColumnType.isString(t0));
+    }
+
+    private static boolean isNonThrowingInArgs(ObjList<Function> args, int argCount) {
+        final int lhsType = args.getQuick(0).getType();
+        if (isFixedWidthNumericType(lhsType)) {
+            for (int i = 1; i < argCount; i++) {
+                final Function arg = args.getQuick(i);
+                if (!arg.isNullConstant() && !isFixedWidthNumericType(arg.getType())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (ColumnType.isSymbolOrStringOrVarchar(lhsType)) {
+            for (int i = 1; i < argCount; i++) {
+                final Function arg = args.getQuick(i);
+                final int t = arg.getType();
+                if (!arg.isNullConstant()
+                        && !ColumnType.isSymbolOrStringOrVarchar(t)
+                        && !(arg.isConstant() && ColumnType.isChar(t))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (lhsType == ColumnType.UUID
+                || lhsType == ColumnType.IPv4
+                || lhsType == ColumnType.CHAR
+                || ColumnType.isTimestamp(lhsType)
+                || lhsType == ColumnType.DATE) {
+            // InUuid/InIPv4/InChar/InTimestamp/InLong parse all-constant RHS lists at compile time.
+            for (int i = 1; i < argCount; i++) {
+                if (!args.getQuick(i).isConstant()) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // STRING ordering reads NULL <= NULL as true, CHAR ordering never holds for NULL. A NULL CHAR
+    // constant ordered against NULL or CHAR keeps the CHAR semantics that a CHAR column gets.
+    private static boolean isNullCharOrderedAgainstNullOrChar(ExpressionNode node, ObjList<Function> args, int argIdx) {
+        final CharSequence token = node.token;
+        if (!Chars.equals(token, "<") && !Chars.equals(token, "<=") && !Chars.equals(token, ">") && !Chars.equals(token, ">=")) {
+            return false;
+        }
+        if (args.getQuick(argIdx).getChar(null) != Numbers.CHAR_NULL) {
+            return false;
+        }
+        final int otherType = args.getQuick(1 - argIdx).getType();
+        return otherType == ColumnType.NULL || otherType == ColumnType.CHAR;
+    }
+
+    // The aggregates always compare keys, and a non-static symbol table may give one value several keys.
+    private static boolean isSymbolCastElidable(CharSequence name, CastSymbolToStrFunctionFactory.Func cast) {
+        if (SqlKeywords.isInKeyword(name) || Chars.equals(name, "<>all")) {
+            return true;
+        }
+        return (Chars.equalsIgnoreCase(name, "count_distinct") || Chars.equalsIgnoreCase(name, "string_distinct_agg"))
+                && ((SymbolFunction) cast.getArg()).isSymbolTableStatic();
+    }
+
+    private static boolean isThrowingExplicitCast(int fromType, int toType) {
+        if (fromType == toType || fromType == ColumnType.NULL) {
+            return false;
+        }
+        if (ColumnType.isChar(fromType)) {
+            return !ColumnType.isChar(toType) && !ColumnType.isSymbolOrStringOrVarchar(toType);
+        }
+        if (ColumnType.isDecimal(fromType) || ColumnType.isDecimal(toType)) {
+            return true;
+        }
+        return ColumnType.isTimestampMicro(fromType) && ColumnType.isTimestampNano(toType);
+    }
+
+    private static boolean isThrowingImplicitArgConversion(int argType, short sigArgTypeTag, boolean isConstant) {
+        final short argTypeTag = ColumnType.tagOf(argType);
+        if (argTypeTag == ColumnType.CHAR) {
+            return sigArgTypeTag != ColumnType.STRING
+                    && sigArgTypeTag != ColumnType.VARCHAR
+                    && sigArgTypeTag != ColumnType.SYMBOL
+                    && sigArgTypeTag != ColumnType.CHAR;
+        }
+        if (ColumnType.isSymbolOrStringOrVarchar(argType)) {
+            return switch (sigArgTypeTag) {
+                case ColumnType.TIMESTAMP, ColumnType.DATE -> !isConstant;
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG,
+                     ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.DECIMAL,
+                     ColumnType.IPv4, ColumnType.LONG256, ColumnType.UUID,
+                     ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
+                     ColumnType.GEOLONG, ColumnType.GEOHASH, ColumnType.CHAR -> true;
+                default -> false;
+            };
+        }
+        return false;
+    }
+
     private static long parseDate(CharSequence str, int position) throws SqlException {
         try {
             return MillisTimestampDriver.floor(str);
@@ -732,6 +1140,17 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     private static void putArgType(ObjList<Function> args, int i, SqlException ex) {
         Function arg = args.getQuick(i);
         ex.put(ColumnType.nameOf(arg.getType()));
+    }
+
+    /**
+     * Puts the converted argument in place of the original one. A conversion that produces a
+     * constant keeps nothing of the original, so this method closes the original.
+     */
+    private static void setConvertedArg(ObjList<Function> args, int index, Function original, Function converted) {
+        args.setQuick(index, converted);
+        if (converted != original && converted instanceof ConstantFunction) {
+            Misc.free(original);
+        }
     }
 
     private Function checkAndCreateFunction(
@@ -748,19 +1167,25 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         // definition of the view.
         final int requirementPosition = executionRequirementPosition > -1 ? executionRequirementPosition : position;
         final SqlExecutionContext.TableFunctionView view = sqlExecutionContext.getTableFunctionView();
-        if (factoryExecutionRequirements != SqlExecutionRequirements.NONE
-                && !sqlExecutionContext.allowNonDeterministicFunctions()) {
-            // The compile stores what the function returns in a materialized or live view, at CREATE or
-            // at refresh. Check before the function is created, a rejected one must not run at all.
+        if (factoryExecutionRequirements != SqlExecutionRequirements.NONE) {
+            // Check before creating the function, a rejected one must not run at all. A PIVOT IN subquery that
+            // derives an ordinary view's metadata rejects administrative functions, and a compile that stores
+            // what the function returns in a materialized or live view, at CREATE or at refresh, rejects
+            // administrative and catalogue functions alike.
             try {
-                SqlExecutionRequirements.checkStoredView(
-                        factoryExecutionRequirements,
-                        requirementPosition,
-                        node.token,
-                        false,
-                        view,
-                        sqlExecutionContext
-                );
+                if (sqlExecutionContext.isViewMetadataSubquery()) {
+                    checkViewMetadataSubquery(factoryExecutionRequirements, requirementPosition, node.token, false);
+                }
+                if (!sqlExecutionContext.allowNonDeterministicFunctions()) {
+                    SqlExecutionRequirements.checkStoredView(
+                            factoryExecutionRequirements,
+                            requirementPosition,
+                            node.token,
+                            false,
+                            view,
+                            sqlExecutionContext
+                    );
+                }
             } catch (Throwable th) {
                 Misc.freeObjList(args, th);
                 throw th;
@@ -769,7 +1194,9 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
 
         Function function;
         try {
-            LOG.debug().$("call ").$(node)
+            // Name only: the node prints its whole subtree, and every call in a nested
+            // expression logs, so the log would grow with the square of the expression.
+            LOG.debug().$("call ").$safe(node.token)
                     .$(" -> ").$safe(factory.getSignature())
                     .$("[factory=").$(factory)
                     .I$();
@@ -829,6 +1256,19 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         }
         lastFunctionFactorySignature = factory.getSignature();
         return function;
+    }
+
+    private void checkViewMetadataSubquery(
+            int requirements,
+            int position,
+            CharSequence name,
+            boolean isStatement
+    ) throws SqlException {
+        if (deferredViewMetadataRequirements != null) {
+            deferredViewMetadataRequirements.add(requirements, position, name, isStatement, null);
+        } else {
+            SqlExecutionRequirements.checkViewMetadataSubquery(requirements, position, name, isStatement);
+        }
     }
 
     private Function createBindVariable0(int position, CharSequence name) throws SqlException {
@@ -953,6 +1393,12 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             // pruning bound's single frozen value instead.
             return new ScalarSubQueryBoundRefFunction(scalarBoundHolder);
         }
+        if (borrowedSubQueryFactories != null) {
+            final RecordCursorFactory borrowed = borrowedSubQueryFactories.get(node.queryModel);
+            if (borrowed != null) {
+                return CursorFunction.borrowed(borrowed, node.queryModel);
+            }
+        }
         final ScalarSubQueryCompileCache compileCache = node.scalarBoundCompileCache;
         if (compileCache != null) {
             // This sub-query was already compiled as a speculative pruning bound that was then
@@ -969,6 +1415,8 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         sqlExecutionContext.pushTimestampRequiredFlag(false);
         boolean hasPushedWindowContext = false;
         final SqlExecutionContext.TableFunctionView previousView = sqlExecutionContext.getTableFunctionView();
+        final IdentityHashMap<IQueryModel, RecordCursorFactory> prevBorrowed = borrowedSubQueryFactories;
+        borrowedSubQueryFactories = null;
         try {
             // The sub-query reads table-name functions through the view it is written in, if any, see
             // ExpressionNode.tableFunctionView, whichever model the compile that reaches it belongs to.
@@ -979,7 +1427,10 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                 sqlExecutionContext.pushWindowContext();
                 hasPushedWindowContext = true;
             }
-            final CursorFunction function = new CursorFunction(sqlCodeGenerator.generate(node.queryModel, sqlExecutionContext));
+            final CursorFunction function = new CursorFunction(
+                    sqlCodeGenerator.generate(node.queryModel, sqlExecutionContext),
+                    node.queryModel
+            );
             // Reject only sub-queries reading a source outside the database. Genuinely
             // non-deterministic functions (now(), sysdate(), rnd_*) inside the sub-query are already
             // rejected while the sub-query is generated, by the guard above, which names the offending
@@ -1000,6 +1451,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             }
             return function;
         } finally {
+            borrowedSubQueryFactories = prevBorrowed;
             sqlExecutionContext.setTableFunctionView(previousView);
             if (hasPushedWindowContext) {
                 sqlExecutionContext.popWindowContext();
@@ -1087,12 +1539,19 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             @Transient ObjList<Function> args,
             @Transient IntList argPositions
     ) throws SqlException {
+        final int argCount = args == null ? 0 : args.size();
+        if (node.isJoinKeyEquality
+                && argCount == 2
+                && ColumnType.isTimestamp(args.getQuick(0).getType())
+                && ColumnType.isTimestamp(args.getQuick(1).getType())
+                && args.getQuick(0).getType() != args.getQuick(1).getType()) {
+            return checkAndCreateFunction(TIMESTAMP_KEY_EQ_FACTORY, args, argPositions, node, configuration);
+        }
+
         final ObjList<FunctionFactoryDescriptor> overload = functionFactoryCache.getOverloadList(node.token);
         if (overload == null) {
             throw invalidFunction(node, args);
         }
-
-        final int argCount = args == null ? 0 : args.size();
         FunctionFactory candidate = null;
         FunctionFactoryDescriptor candidateDescriptor = null;
         boolean candidateSigVarArgConst = false;
@@ -1113,6 +1572,14 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             // If this the cast into same type, return the first argument
             if (args.getQuick(0).getType() == castToType) {
                 return args.getQuick(0);
+            }
+
+            // A NULL constant casts to a NULL string, as a NULL value does at runtime. The casts
+            // to text fold a constant by formatting it, which would turn the NULL into its
+            // sentinel's text, such as 'NaN'.
+            if (arg0.isConstant() && arg0.isNullConstant() && ColumnType.isSymbolOrStringOrVarchar(castToType)) {
+                arg0.close();
+                return Constants.getNullConstant(castToType);
             }
 
             // We manually handle the float/double to decimal cast here to avoid precision loss
@@ -1160,10 +1627,24 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                 }
                 arg0.assignType(assignType, sqlExecutionContext.getBindVariableService());
                 if (assignType == castToType) {
+                    if (ColumnType.isArray(castToType)) {
+                        isNonThrowing = false;
+                    }
                     // Now that that type is assigned, we can return the first argument, no additional cast needed
                     return arg0;
                 }
             }
+        }
+
+        // These functions compare symbol keys directly, so the cast would only add per-row text hashing.
+        CastSymbolToStrFunctionFactory.Func elidedCast = null;
+        if (
+                argCount > 0
+                        && args.getQuick(0) instanceof CastSymbolToStrFunctionFactory.Func cast
+                        && isSymbolCastElidable(node.token, cast)
+        ) {
+            elidedCast = cast;
+            args.setQuick(0, cast.getArg());
         }
 
         undefinedVariables.clear();
@@ -1199,7 +1680,20 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             // this is no-arg function, match right away
             if (argCount == 0 && sigArgCount == 0) {
                 if (factory.isWindow() == isWindowContext || n == 1) {
-                    return checkAndCreateFunction(factory, args, argPositions, node, configuration);
+                    Function zeroArg = checkAndCreateFunction(factory, args, argPositions, node, configuration);
+                    if (isTrackingNonThrowing
+                            && isNonThrowing
+                            && !(zeroArg instanceof ConstantFunction)
+                            && !SqlKeywords.isNowKeyword(node.token)
+                            && !SqlKeywords.isNowNsKeyword(node.token)) {
+                        if (zeroArg != null && zeroArg.isConstant() && zeroArg.extendedOps() == null && !(zeroArg instanceof TypeConstant)) {
+                            zeroArg = functionToConstant(zeroArg);
+                        }
+                        if (!(zeroArg instanceof ConstantFunction)) {
+                            isNonThrowing = false;
+                        }
+                    }
+                    return zeroArg;
                 }
                 continue;
             }
@@ -1267,7 +1761,12 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     }
                     if (argIsArray) { // given the above checks, implies that sigIsArray is also true
                         short argElemTypeTag = ColumnType.decodeArrayElementType(argType);
+
                         if (sigArgTypeTag == argElemTypeTag) {
+                            match = mergeWithExactMatch(match);
+                            continue;
+                        } else if (ArrayConstant.isUntypedEmpty(arg) && sigArgTypeTag == ColumnType.DOUBLE) {
+                            // the ARRAY[] literal takes the DOUBLE[] type once this candidate wins
                             match = mergeWithExactMatch(match);
                             continue;
                         } else {
@@ -1281,7 +1780,8 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                                     sigArgTypeTag == ColumnType.STRING &&  // for both string and char, otherwise ? > 'a' matches char function even though
                                     factory.supportImplicitCastCharToStr() &&
                                     arg.isConstant() && // bind variable parameter might be a string and throw error during execution.
-                                    arg != CharTypeConstant.INSTANCE) ||   // Ignore type constant to keep cast(X as char) working
+                                    arg != CharTypeConstant.INSTANCE &&    // Ignore type constant to keep cast(X as char) working
+                                    !isNullCharOrderedAgainstNullOrChar(node, args, argIdx)) ||
                             (sigArgTypeTag == ColumnType.GEOHASH && ColumnType.isGeoHash(argType)) ||
                             (sigArgTypeTag == ColumnType.DECIMAL && ColumnType.isDecimal(argType))) {
                         match = mergeWithExactMatch(match);
@@ -1385,6 +1885,10 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         }
 
         if (candidate == null) {
+            if (elidedCast != null) {
+                // Errors name the type the user wrote; a retry below elides the cast again.
+                args.setQuick(0, elidedCast);
+            }
             // no signature match. A CURSOR argument may be a scalar boolean sub-query used in
             // boolean context (e.g. "a and (select b from x)"); coerce such arguments to
             // BOOLEAN and retry once. Coerced arguments are no longer CURSOR-typed, so the
@@ -1432,70 +1936,119 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                 }
             }
         }
-        // resolve previously UNDEFINED function types
-        for (int i = 0, n = undefinedVariables.size(); i < n; i++) {
-            final int pos = undefinedVariables.getQuick(i);
-            if (pos < candidateSigArgCount) {
-                // assign arguments based on the candidate function descriptor
-                int t = candidateDescriptor.getArgTypeWithFlags(pos);
-                final short sigArgType = FunctionFactoryDescriptor.toTypeTag(t);
-                final int argType;
-                if (FunctionFactoryDescriptor.isArray(t)) {
-                    // allow varchar array only if the element type in signature is varchar
-                    argType = ColumnType.encodeArrayTypeWithWeakDims(sigArgType, sigArgType != ColumnType.VARCHAR);
+        boolean hasArgThrowingConversion = false;
+        boolean hasWrappedNonConstDecimalArg = false;
+        // The arguments are off the function stack, so a failure to type or convert one closes
+        // them here, as the checks above do.
+        final boolean isCast;
+        try {
+            // resolve previously UNDEFINED function types
+            for (int i = 0, n = undefinedVariables.size(); i < n; i++) {
+                final int pos = undefinedVariables.getQuick(i);
+                if (pos < candidateSigArgCount) {
+                    // assign arguments based on the candidate function descriptor
+                    int t = candidateDescriptor.getArgTypeWithFlags(pos);
+                    final short sigArgType = FunctionFactoryDescriptor.toTypeTag(t);
+                    final int argType;
+                    if (FunctionFactoryDescriptor.isArray(t)) {
+                        // allow varchar array only if the element type in signature is varchar
+                        argType = ColumnType.encodeArrayTypeWithWeakDims(sigArgType, sigArgType != ColumnType.VARCHAR);
+                    } else {
+                        argType = sigArgType;
+                    }
+                    args.getQuick(pos).assignType(argType, sqlExecutionContext.getBindVariableService());
                 } else {
-                    argType = sigArgType;
+                    // in case of vararg it is possible that we have more undefined variables than args in the function descriptor,
+                    // assign type to all remaining undefined variables based on the preference of the candidate function factory
+                    int type = candidate.resolvePreferredVariadicType(argPositions.getQuick(pos), pos, args);
+                    args.getQuick(pos).assignType(type, sqlExecutionContext.getBindVariableService());
                 }
-                args.getQuick(pos).assignType(argType, sqlExecutionContext.getBindVariableService());
-            } else {
-                // in case of vararg it is possible that we have more undefined variables than args in the function descriptor,
-                // assign type to all remaining undefined variables based on the preference of the candidate function factory
-                int type = candidate.resolvePreferredVariadicType(argPositions.getQuick(pos), pos, args);
-                args.getQuick(pos).assignType(type, sqlExecutionContext.getBindVariableService());
             }
-        }
 
-        for (int k = 0; k < candidateSigArgCount; k++) {
-            final Function arg = args.getQuick(k);
-            final int sigArgType = candidateDescriptor.getArgTypeWithFlags(k);
-            final short sigArgTypeTag = FunctionFactoryDescriptor.toTypeTag(sigArgType);
-            final short argTypeTag = ColumnType.tagOf(arg.getType());
-
-            if (argTypeTag == ColumnType.DOUBLE && arg.isConstant() && Numbers.isNull(arg.getDouble(null))) {
-                // substitute NaNs with appropriate types
-                if (sigArgTypeTag == ColumnType.LONG) {
-                    args.setQuick(k, LongConstant.NULL);
-                } else if (sigArgTypeTag == ColumnType.INT) {
-                    args.setQuick(k, IntConstant.NULL);
+            isCast = SqlKeywords.isCastKeyword(node.token);
+            if (isCast && argCount == 2) {
+                final Function castArg = args.getQuick(0);
+                if (!castArg.isConstant() && isThrowingExplicitCast(castArg.getType(), args.getQuick(1).getType())) {
+                    hasThrowingConversion = true;
                 }
-            } else if ((argTypeTag == ColumnType.STRING || argTypeTag == ColumnType.SYMBOL || argTypeTag == ColumnType.VARCHAR) && arg.isConstant()) {
-                if (sigArgTypeTag == ColumnType.TIMESTAMP) {
-                    int position = argPositions.getQuick(k);
-                    CharSequence timestampStr = arg.getStrA(null);
-                    // Adaptive precision: prefer nano if the string has nanosecond precision
-                    int adaptiveType = getAdaptiveTimestampType(timestampStr, sigArgType);
-                    long timestamp = parseTimestamp(adaptiveType, timestampStr, position);
-                    args.set(k, TimestampConstant.newInstance(timestamp, adaptiveType));
-                } else if (sigArgTypeTag == ColumnType.DATE) {
-                    int position = argPositions.getQuick(k);
-                    long millis = parseDate(arg.getStrA(null), position);
-                    args.set(k, DateConstant.newInstance(millis));
-                }
-            } else if (argTypeTag == ColumnType.UUID && sigArgTypeTag == ColumnType.STRING) {
-                args.setQuick(k, new CastUuidToStrFunctionFactory.Func(arg));
-            } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.STRING) {
-                args.setQuick(k, new CastIPv4ToStrFunctionFactory.Func(arg));
-            } else if (argTypeTag == ColumnType.INTERVAL && sigArgTypeTag == ColumnType.STRING) {
-                args.setQuick(k, new CastIntervalToStrFunctionFactory.Func(arg));
-            } else if (argTypeTag == ColumnType.INT && sigArgTypeTag == ColumnType.DECIMAL) {
-                args.setQuick(k, CastIntToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
-            } else if (argTypeTag == ColumnType.LONG && sigArgTypeTag == ColumnType.DECIMAL) {
-                args.setQuick(k, CastLongToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext.getDecimal256()));
-            } else if (argTypeTag == ColumnType.SHORT && sigArgTypeTag == ColumnType.DECIMAL) {
-                args.setQuick(k, CastShortToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
-            } else if (argTypeTag == ColumnType.BYTE && sigArgTypeTag == ColumnType.DECIMAL) {
-                args.setQuick(k, CastByteToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext));
             }
+            for (int k = 0; k < candidateSigArgCount; k++) {
+                final Function arg = args.getQuick(k);
+                final int sigArgType = candidateDescriptor.getArgTypeWithFlags(k);
+                final short sigArgTypeTag = FunctionFactoryDescriptor.toTypeTag(sigArgType);
+                final short argTypeTag = ColumnType.tagOf(arg.getType());
+
+                if (!isCast
+                        && argTypeTag != sigArgTypeTag
+                        && argTypeTag != ColumnType.NULL
+                        && isThrowingImplicitArgConversion(arg.getType(), sigArgTypeTag, arg.isConstant())) {
+                    hasThrowingConversion = true;
+                    hasArgThrowingConversion = true;
+                }
+
+                if (ArrayConstant.isUntypedEmpty(arg) && FunctionFactoryDescriptor.isArray(sigArgType)) {
+                    // type the ARRAY[] literal the same way ARRAY[]::DOUBLE[] does
+                    arg.assignType(
+                            ColumnType.encodeArrayType(sigArgTypeTag, ColumnType.decodeArrayDimensionality(arg.getType())),
+                            sqlExecutionContext.getBindVariableService()
+                    );
+                } else if (argTypeTag == ColumnType.DOUBLE && arg.isConstant() && Numbers.isNull(arg.getDouble(null))) {
+                    // substitute NaNs with appropriate types
+                    if (sigArgTypeTag == ColumnType.LONG) {
+                        setConvertedArg(args, k, arg, LongConstant.NULL);
+                    } else if (sigArgTypeTag == ColumnType.INT) {
+                        setConvertedArg(args, k, arg, IntConstant.NULL);
+                    }
+                } else if ((argTypeTag == ColumnType.STRING || argTypeTag == ColumnType.SYMBOL || argTypeTag == ColumnType.VARCHAR) && arg.isConstant()) {
+                    if (sigArgTypeTag == ColumnType.TIMESTAMP) {
+                        int position = argPositions.getQuick(k);
+                        CharSequence timestampStr = arg.getStrA(null);
+                        // Adaptive precision: prefer nano if the string has nanosecond precision
+                        int adaptiveType = getAdaptiveTimestampType(timestampStr, sigArgType);
+                        long timestamp = parseTimestamp(adaptiveType, timestampStr, position);
+                        setConvertedArg(args, k, arg, TimestampConstant.newInstance(timestamp, adaptiveType));
+                    } else if (sigArgTypeTag == ColumnType.DATE) {
+                        int position = argPositions.getQuick(k);
+                        long millis = parseDate(arg.getStrA(null), position);
+                        setConvertedArg(args, k, arg, DateConstant.newInstance(millis));
+                    }
+                } else if (argTypeTag == ColumnType.UUID && sigArgTypeTag == ColumnType.STRING) {
+                    args.setQuick(k, new CastUuidToStrFunctionFactory.Func(arg));
+                } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.STRING) {
+                    args.setQuick(k, new CastIPv4ToStrFunctionFactory.Func(arg));
+                } else if (argTypeTag == ColumnType.IPv4 && sigArgTypeTag == ColumnType.VARCHAR) {
+                    args.setQuick(k, new CastIPv4ToVarcharFunctionFactory.Func(arg));
+                } else if (argTypeTag == ColumnType.INTERVAL && sigArgTypeTag == ColumnType.STRING) {
+                    args.setQuick(k, new CastIntervalToStrFunctionFactory.Func(arg));
+                } else if (argTypeTag == ColumnType.INT && sigArgTypeTag == ColumnType.DECIMAL) {
+                    final Function decimalCast = CastIntToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext);
+                    if (!(decimalCast instanceof ConstantFunction)) {
+                        hasWrappedNonConstDecimalArg = true;
+                    }
+                    setConvertedArg(args, k, arg, decimalCast);
+                } else if (argTypeTag == ColumnType.LONG && sigArgTypeTag == ColumnType.DECIMAL) {
+                    final Function decimalCast = CastLongToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext.getDecimal256());
+                    if (!(decimalCast instanceof ConstantFunction)) {
+                        hasWrappedNonConstDecimalArg = true;
+                    }
+                    setConvertedArg(args, k, arg, decimalCast);
+                } else if (argTypeTag == ColumnType.SHORT && sigArgTypeTag == ColumnType.DECIMAL) {
+                    final Function decimalCast = CastShortToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext);
+                    if (!(decimalCast instanceof ConstantFunction)) {
+                        hasWrappedNonConstDecimalArg = true;
+                    }
+                    setConvertedArg(args, k, arg, decimalCast);
+                } else if (argTypeTag == ColumnType.BYTE && sigArgTypeTag == ColumnType.DECIMAL) {
+                    final Function decimalCast = CastByteToDecimalFunctionFactory.newInstance(argPositions.getQuick(k), arg, sqlExecutionContext);
+                    if (!(decimalCast instanceof ConstantFunction)) {
+                        hasWrappedNonConstDecimalArg = true;
+                    }
+                    setConvertedArg(args, k, arg, decimalCast);
+                }
+            }
+        } catch (Throwable th) {
+            Misc.freeObjList(args, th);
+            throw th;
         }
         // An untyped NULL literal as the value argument of a polymorphic window function (lead, min,
         // sum, nth_value, ...) is ambiguous: it ties across every typed variant (NULL to any type has
@@ -1513,7 +2066,56 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             Misc.freeObjList(args, ex);
             throw ex;
         }
-        return checkAndCreateFunction(candidate, args, argPositions, node, configuration);
+        if (argCount == 2 && (Chars.equals(node.token, '<') || Chars.equals(node.token, '>'))) {
+            final Function a0 = args.getQuick(0);
+            final Function a1 = args.getQuick(1);
+            final int t0 = a0.getType();
+            final int t1 = a1.getType();
+            if ((t0 == ColumnType.IPv4 && ColumnType.isSymbolOrStringOrVarchar(t1) && !a1.isConstant())
+                    || (t1 == ColumnType.IPv4 && ColumnType.isSymbolOrStringOrVarchar(t0) && !a0.isConstant())
+                    || (ColumnType.isTimestampNano(t0) && ColumnType.isTimestampMicro(t1))
+                    || (ColumnType.isTimestampNano(t1) && ColumnType.isTimestampMicro(t0))) {
+                hasThrowingConversion = true;
+            }
+        }
+        boolean varArgHasChar = false;
+        boolean varArgHasStringy = false;
+        boolean varArgHasTimestampMicro = false;
+        if (candidateSigVarArg && candidateSigArgCount < argCount) {
+            for (int k = candidateSigArgCount; k < argCount; k++) {
+                final int argType = args.getQuick(k).getType();
+                if (ColumnType.isChar(argType)) {
+                    varArgHasChar = true;
+                } else if (ColumnType.isSymbolOrStringOrVarchar(argType)) {
+                    varArgHasStringy = true;
+                } else if (ColumnType.isTimestampMicro(argType)) {
+                    varArgHasTimestampMicro = true;
+                }
+            }
+        }
+        final boolean isCallNonThrowing = isTrackingNonThrowing
+                && isNonThrowing
+                && !hasArgThrowingConversion
+                && !hasWrappedNonConstDecimalArg
+                && isNonThrowingCall(node.token, args, argCount, isCast);
+        Function result = checkAndCreateFunction(candidate, args, argPositions, node, configuration);
+        if (isTrackingNonThrowing && isNonThrowing && !isCallNonThrowing && !(result instanceof ConstantFunction)) {
+            if (result != null && result.isConstant() && result.extendedOps() == null && !(result instanceof TypeConstant)) {
+                result = functionToConstant(result);
+            }
+            if (!(result instanceof ConstantFunction)) {
+                isNonThrowing = false;
+            }
+        }
+        if (result != null && !result.isConstant() && (varArgHasChar || varArgHasStringy || varArgHasTimestampMicro)) {
+            final int resultType = result.getType();
+            if ((varArgHasChar && SqlOptimiser.isThrowingInequalityOtherType(resultType, ColumnType.CHAR))
+                    || (varArgHasStringy && SqlOptimiser.isThrowingInequalityOtherType(resultType, ColumnType.STRING))
+                    || (varArgHasTimestampMicro && ColumnType.isTimestampNano(resultType))) {
+                hasThrowingConversion = true;
+            }
+        }
+        return result;
     }
 
     @Nullable
@@ -1916,6 +2518,81 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                   : match;
     }
 
+    private Function parseFunction(
+            ExpressionNode node,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            boolean isTracking
+    ) throws SqlException {
+        this.sqlExecutionContext = executionContext;
+        this.lastFunctionFactorySignature = null;
+        // A sub-query operand re-enters this method through createCursorFunction() while the outer
+        // traversal still holds its pending operands on the same stacks.
+        final int functionDepth = functionStack.size();
+        final int positionDepth = positionStack.size();
+        final boolean prevHasRuntimeConst = this.hasRuntimeConst;
+        final boolean prevHasThrowingConversion = this.hasThrowingConversion;
+        final boolean prevIsNonThrowing = this.isNonThrowing;
+        final boolean prevIsTrackingNonThrowing = this.isTrackingNonThrowing;
+        final boolean isReentrant = functionDepth > 0 || this.metadata != null;
+        this.hasRuntimeConst = false;
+        this.hasThrowingConversion = false;
+        this.isTrackingNonThrowing = isTracking;
+        this.isNonThrowing = isTracking;
+        this.isLastFunctionNonThrowing = false;
+
+        if (this.metadata != null) {
+            metadataStack.push(this.metadata);
+        }
+        try {
+            this.metadata = metadata;
+            if (node != null) {
+                node.reassociateConstants(configuration.getCairoSqlLegacyOperatorPrecedence());
+            }
+            try {
+                traverseAlgo.traverse(node, this);
+            } catch (Exception e) {
+                // Release the functions this call parsed best-effort: keep closing the rest even if one
+                // close() throws, and fold close failures into e as suppressed instead of masking it.
+                // Entries below the depths belong to the outer traversal. It frees them if the failure
+                // reaches it, and keeps parsing with them if a nested caller falls back instead.
+                for (int i = functionStack.size(); i > functionDepth; i--) {
+                    Misc.free(functionStack.poll(), e);
+                }
+                for (int i = positionStack.size(); i > positionDepth; i--) {
+                    positionStack.pop();
+                }
+                throw e;
+            }
+
+            final Function function = functionStack.poll();
+            positionStack.pop();
+            assert positionStack.size() == functionStack.size();
+            if (function != null && function.isConstant() && function.extendedOps() == null) {
+                final Function folded = functionToConstant(function);
+                if (isTracking && folded instanceof ConstantFunction) {
+                    this.isNonThrowing = true;
+                }
+                this.isLastFunctionNonThrowing = this.isNonThrowing;
+                return folded;
+            }
+            this.isLastFunctionNonThrowing = this.isNonThrowing;
+            return function;
+        } finally {
+            this.hasRuntimeConst = prevHasRuntimeConst;
+            this.isNonThrowing = prevIsNonThrowing;
+            this.isTrackingNonThrowing = prevIsTrackingNonThrowing;
+            if (isReentrant) {
+                this.hasThrowingConversion |= prevHasThrowingConversion;
+            }
+            if (metadataStack.isEmpty()) {
+                this.metadata = null;
+            } else {
+                this.metadata = metadataStack.poll();
+            }
+        }
+    }
+
     private Function parseIndexedParameter(int position, CharSequence name) throws SqlException {
         // get variable index from token
         try {
@@ -1944,5 +2621,36 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         FunctionFactoryCache.invalidFunctionNameChars.add(' ');
         FunctionFactoryCache.invalidFunctionNameChars.add('\"');
         FunctionFactoryCache.invalidFunctionNameChars.add('\'');
+        NON_THROWING_UNARY_BINARY_FUNCS.add("md5");
+        NON_THROWING_UNARY_BINARY_FUNCS.add("sha1");
+        NON_THROWING_UNARY_BINARY_FUNCS.add("sha256");
+        NON_THROWING_UNARY_BINARY_FUNCS.add("length");
+        NON_THROWING_UNARY_DATE_FUNCS.add("day");
+        NON_THROWING_UNARY_DATE_FUNCS.add("hour");
+        NON_THROWING_UNARY_DATE_FUNCS.add("minute");
+        NON_THROWING_UNARY_DATE_FUNCS.add("month");
+        NON_THROWING_UNARY_DATE_FUNCS.add("second");
+        NON_THROWING_UNARY_DATE_FUNCS.add("year");
+        NON_THROWING_UNARY_NUMERIC_FUNCS.add("abs");
+        NON_THROWING_UNARY_NUMERIC_FUNCS.add("ceil");
+        NON_THROWING_UNARY_NUMERIC_FUNCS.add("ceiling");
+        NON_THROWING_UNARY_NUMERIC_FUNCS.add("floor");
+        NON_THROWING_UNARY_NUMERIC_FUNCS.add("round");
+        NON_THROWING_UNARY_NUMERIC_FUNCS.add("sign");
+        NON_THROWING_UNARY_NUMERIC_FUNCS.add("sqrt");
+        NON_THROWING_UNARY_STR_FUNCS.add("md5");
+        NON_THROWING_UNARY_STR_FUNCS.add("sha1");
+        NON_THROWING_UNARY_STR_FUNCS.add("sha256");
+        NON_THROWING_UNARY_STR_FUNCS.add("lower");
+        NON_THROWING_UNARY_STR_FUNCS.add("to_lowercase");
+        NON_THROWING_UNARY_STR_FUNCS.add("upper");
+        NON_THROWING_UNARY_STR_FUNCS.add("to_uppercase");
+        NON_THROWING_UNARY_STR_FUNCS.add("trim");
+        NON_THROWING_UNARY_STR_FUNCS.add("ltrim");
+        NON_THROWING_UNARY_STR_FUNCS.add("rtrim");
+        NON_THROWING_UNARY_STR_FUNCS.add("length");
+        NON_THROWING_UNARY_STR_FUNCS.add("length_bytes");
+        NON_THROWING_UNARY_STR_FUNCS.add("to_timestamp");
+        NON_THROWING_UNARY_STR_FUNCS.add("to_timestamp_ns");
     }
 }

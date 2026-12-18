@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.Utf8Sequence;
@@ -59,8 +60,10 @@ public class StrPosVarcharFunctionFactory implements FunctionFactory {
         if (substrFunc.isConstant()) {
             Utf8Sequence substr = substrFunc.getVarcharA(null);
             if (substr == null) {
+                Misc.freeObjList(args);
                 return IntConstant.NULL;
             }
+            Misc.free(substrFunc);
             return new ConstFunc(args.getQuick(0), substr);
         }
         return new Func(args.getQuick(0), substrFunc);
@@ -79,6 +82,11 @@ public class StrPosVarcharFunctionFactory implements FunctionFactory {
         @Override
         public Function getArg() {
             return varcharFunc;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override
@@ -104,6 +112,11 @@ public class StrPosVarcharFunctionFactory implements FunctionFactory {
         public Func(Function strFunc, Function substrFunc) {
             this.strFunc = strFunc;
             this.substrFunc = substrFunc;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override

@@ -77,11 +77,11 @@ public class JsonExtractTypedFunctionFactory implements FunctionFactory {
         final Function path = args.getQuick(1);
 
         if (path.getType() != ColumnType.UNDEFINED && !path.isConstant() && !path.isRuntimeConstant()) {
-            Misc.freeObjList(args);
             throw SqlException.$(argPositions.getQuick(1), "constant or bind variable expected");
         }
 
-        final int targetType = parseTargetType(position, args.getQuick(2));
+        final Function targetTypeFunc = args.getQuick(2);
+        final int targetType = parseTargetType(position, targetTypeFunc);
         final int maxSize = configuration.getStrFunctionMaxBufferLength();
         // A json_extract expression carries exactly one value per row, so every read of it has to
         // derive from its declared width rather than parse the JSON again at the width being read.
@@ -94,24 +94,18 @@ public class JsonExtractTypedFunctionFactory implements FunctionFactory {
         // nanos, so a read at another width has to agree on a unit and not just on a number - is
         // answered the way DateFunction and TimestampFunction already answer it: the promoted read
         // scales the declared type's own value, LONG carrying the declared unit unchanged.
-        switch (ColumnType.tagOf(targetType)) {
-            case ColumnType.BOOLEAN:
-                return new JsonExtractBooleanFunction(targetType, json, path, maxSize);
-            case ColumnType.SHORT:
-                return new JsonExtractShortFunction(targetType, json, path, maxSize);
-            case ColumnType.INT:
-                return new JsonExtractIntFunction(targetType, json, path, maxSize);
-            case ColumnType.LONG:
-                return new JsonExtractLongFunction(targetType, json, path, maxSize);
-            case ColumnType.FLOAT:
-                return new JsonExtractFloatFunction(targetType, json, path, maxSize);
-            case ColumnType.DATE:
-                return new JsonExtractDateFunction(targetType, json, path, maxSize);
-            case ColumnType.TIMESTAMP:
-                return new JsonExtractTimestampFunction(targetType, json, path, maxSize);
-            default:
-                return new JsonExtractFunction(targetType, json, path, maxSize);
-        }
+        final Function result = switch (ColumnType.tagOf(targetType)) {
+            case ColumnType.BOOLEAN -> new JsonExtractBooleanFunction(targetType, json, path, maxSize);
+            case ColumnType.SHORT -> new JsonExtractShortFunction(targetType, json, path, maxSize);
+            case ColumnType.INT -> new JsonExtractIntFunction(targetType, json, path, maxSize);
+            case ColumnType.LONG -> new JsonExtractLongFunction(targetType, json, path, maxSize);
+            case ColumnType.FLOAT -> new JsonExtractFloatFunction(targetType, json, path, maxSize);
+            case ColumnType.DATE -> new JsonExtractDateFunction(targetType, json, path, maxSize);
+            case ColumnType.TIMESTAMP -> new JsonExtractTimestampFunction(targetType, json, path, maxSize);
+            default -> new JsonExtractFunction(targetType, json, path, maxSize);
+        };
+        Misc.free(targetTypeFunc);
+        return result;
     }
 
     private static int parseTargetType(int position, Function targetTypeFn) throws SqlException {

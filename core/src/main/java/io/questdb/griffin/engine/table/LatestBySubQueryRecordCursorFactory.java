@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.Record;
@@ -44,6 +45,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -96,6 +98,13 @@ public class LatestBySubQueryRecordCursorFactory extends AbstractTreeSetRecordCu
             close();
             throw th;
         }
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return (filter == null || filter.isStableWithinExecution())
+                && (recordCursorFactory == null || recordCursorFactory.isStableAcrossRewinds())
+                && partitionFrameCursorFactory.isStableWithinExecution();
     }
 
     @Override
@@ -182,6 +191,11 @@ public class LatestBySubQueryRecordCursorFactory extends AbstractTreeSetRecordCu
         }
 
         @Override
+        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+            delegate.collectFrameMemoryPools(out);
+        }
+
+        @Override
         public PageFrameCursor getPageFrameCursor() {
             return delegate.getPageFrameCursor();
         }
@@ -241,13 +255,33 @@ public class LatestBySubQueryRecordCursorFactory extends AbstractTreeSetRecordCu
         }
 
         @Override
+        public long resolveBaseRowId(long rowId) {
+            return delegate.resolveBaseRowId(rowId);
+        }
+
+        @Override
         public void setParquetDecodeHint(ParquetDecodeHint hint) {
             delegate.setParquetDecodeHint(hint);
         }
 
         @Override
+        public boolean isSizeCheap() {
+            return delegate == null || delegate.isSizeCheap();
+        }
+
+        @Override
         public long size() {
             return delegate.size();
+        }
+
+        @Override
+        public long sizeEstimate() {
+            return delegate != null ? delegate.sizeEstimate() : -1;
+        }
+
+        @Override
+        public long sizeUpperBound() {
+            return delegate != null ? delegate.sizeUpperBound() : -1;
         }
 
         @Override

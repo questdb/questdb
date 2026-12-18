@@ -57,6 +57,7 @@ import io.questdb.std.Decimals;
 import io.questdb.std.FiberLocal;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
@@ -116,6 +117,7 @@ public class LeastNumericFunctionFactory implements FunctionFactory {
             }
         }
         if (allNull) {
+            Misc.freeObjList(args);
             return NullConstant.NULL;
         }
 

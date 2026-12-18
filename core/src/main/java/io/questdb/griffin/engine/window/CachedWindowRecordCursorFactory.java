@@ -243,6 +243,12 @@ public class CachedWindowRecordCursorFactory extends AbstractRecordCursorFactory
         return windowMapGroups;
     }
 
+    // CachedWindowRecordCursor materializes every row into recordChain once and replays it on toTop().
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
     @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;
@@ -646,9 +652,11 @@ public class CachedWindowRecordCursorFactory extends AbstractRecordCursorFactory
                 }
             }
             Function.init(allFunctions, this, executionContext, null);
-            final long expectedRows = baseCursor.size();
-            for (int i = 0; i < orderedGroupCount; i++) {
-                sortBuffers.getQuick(i).of(this, expectedRows);
+            if (orderedGroupCount > 0) {
+                final long expectedRows = baseCursor.sizeEstimate();
+                for (int i = 0; i < orderedGroupCount; i++) {
+                    sortBuffers.getQuick(i).of(this, expectedRows);
+                }
             }
         }
 

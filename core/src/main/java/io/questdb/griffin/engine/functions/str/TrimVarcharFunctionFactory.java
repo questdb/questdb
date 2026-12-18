@@ -61,6 +61,7 @@ public class TrimVarcharFunctionFactory implements FunctionFactory {
             return new Func(args.getQuick(0), trimType());
         }
         if (arg.getStrA(null) == null) {
+            Misc.freeObjList(args);
             return VarcharConstant.NULL;
         }
         return new ConstFunc(args.getQuick(0), trimType());
@@ -94,6 +95,16 @@ public class TrimVarcharFunctionFactory implements FunctionFactory {
         @Override
         public Function getArg() {
             return arg;
+        }
+
+        @Override
+        public int getComplexity() {
+            return COMPLEXITY_NONE;
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_NONE;
         }
 
         @Override

@@ -102,6 +102,11 @@ public class SortedLightRecordCursorFactory extends AbstractRecordCursorFactory 
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         return base.isStableWithinExecution();
     }
@@ -121,6 +126,11 @@ public class SortedLightRecordCursorFactory extends AbstractRecordCursorFactory 
     @Override
     public int getScanDirection() {
         return SortedRecordCursorFactory.getScanDirection(sortColumnFilter);
+    }
+
+    @Override
+    public boolean hasTableScanTimestamp() {
+        return SortedRecordCursorFactory.hasTableScanTimestamp(getMetadata(), sortColumnFilter, base);
     }
 
     @Override

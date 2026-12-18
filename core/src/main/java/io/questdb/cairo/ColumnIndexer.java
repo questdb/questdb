@@ -33,6 +33,7 @@ import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
 
 
 public interface ColumnIndexer extends QuietCloseable {
@@ -79,6 +80,25 @@ public interface ColumnIndexer extends QuietCloseable {
             long partitionNameTxn
     );
 
+    /**
+     * Same as {@link #configureFollowerAndWriter(Path, CharSequence, long, MemoryMA, long, long, long)}, but lets the
+     * caller opt into skipping the underlying writer's key-file existence probe when it has already established the
+     * column had no data before this reopen's writer session began - see
+     * {@link IndexWriter#of(Path, CharSequence, long, long, long, boolean)}.
+     */
+    default void configureFollowerAndWriter(
+            Path path,
+            CharSequence name,
+            long columnNameTxn,
+            MemoryMA columnMem,
+            long columnTop,
+            long partitionTimestamp,
+            long partitionNameTxn,
+            boolean allowFreshIfMissing
+    ) {
+        configureFollowerAndWriter(path, name, columnNameTxn, columnMem, columnTop, partitionTimestamp, partitionNameTxn);
+    }
+
     void configureWriter(
             Path path,
             CharSequence name,
@@ -92,7 +112,17 @@ public interface ColumnIndexer extends QuietCloseable {
         close();
     }
 
-    void distress();
+    /**
+     * Marks the indexer broken by the failure that stopped it, whatever it is. The writer rethrows the
+     * failure once the parallel indexing of a commit finishes.
+     */
+    void distress(Throwable cause);
+
+    /**
+     * The failure that broke the indexer, or null while it works.
+     */
+    @Nullable
+    Throwable getDistressCause();
 
     long getFd();
 
@@ -101,8 +131,6 @@ public interface ColumnIndexer extends QuietCloseable {
     IndexWriter getWriter();
 
     void index(FilesFacade ff, long dataColumnFd, long loRow, long hiRow);
-
-    boolean isDistressed();
 
     /**
      * See {@link IndexWriter#mergeTentativeIntoActiveIfAny()}.
@@ -134,6 +162,12 @@ public interface ColumnIndexer extends QuietCloseable {
     }
 
     void releaseIndexWriter();
+
+    /**
+     * Releases the writer without persisting any of its own cached state to disk - no size-truncating close, and no
+     * best-effort seal either.
+     */
+    void releaseIndexWriterNoTruncate();
 
     void resetColumnTop();
 

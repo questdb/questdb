@@ -28,12 +28,16 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.MemoryTrackerWorkload;
+import io.questdb.std.ObjList;
 import io.questdb.std.PerQueryMemoryTracker;
 import io.questdb.std.PerQueryMemoryTrackerProvider;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
@@ -143,12 +147,192 @@ public class PerQueryMemoryTrackerTest {
     }
 
     @Test
+    public void testAllocationRetriesWhoeverFreedTheMemory() throws Exception {
+        // Two allocations past the limit at once: the reclaimer frees its memory for one, and the other finds nothing to
+        // free when it asks. The second must still try again, since the memory is free by then. The reclaimer here
+        // stands in for both: it frees nothing of its own and a block another thread held.
+        assertWithReclaimers(1024, (tracker, reclaimers) -> {
+            final long[] other = {Unsafe.malloc(600, MemoryTag.NATIVE_DEFAULT, tracker)};
+            final MemoryTracker.Reclaimer reclaimer = () -> other[0] = Unsafe.free(other[0], 600, MemoryTag.NATIVE_DEFAULT, tracker);
+            Assert.assertTrue(tracker.addReclaimer(reclaimer));
+            try {
+                final long ptr = Unsafe.malloc(500, MemoryTag.NATIVE_DEFAULT, tracker);
+                Assert.assertEquals(500, tracker.getUsed());
+                Unsafe.free(ptr, 500, MemoryTag.NATIVE_DEFAULT, tracker);
+            } finally {
+                tracker.removeReclaimer(reclaimer);
+                if (other[0] != 0) {
+                    Unsafe.free(other[0], 600, MemoryTag.NATIVE_DEFAULT, tracker);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAllocationWithinLimitAsksNoReclaimer() throws Exception {
+        assertWithReclaimers(1024, (tracker, reclaimers) -> {
+            final BlockReclaimer reclaimer = reclaimers.add(100);
+            final long ptr = Unsafe.malloc(200, MemoryTag.NATIVE_DEFAULT, tracker);
+            Assert.assertEquals(300, tracker.getUsed());
+            Assert.assertEquals(0, reclaimer.askCount);
+            Unsafe.free(ptr, 200, MemoryTag.NATIVE_DEFAULT, tracker);
+        });
+    }
+
+    @Test
     public void testFreeNullTrackerDegradesToGlobal() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             long ptr = Unsafe.malloc(64, MemoryTag.NATIVE_DEFAULT, null);
             Assert.assertNotEquals(0, ptr);
             long ret = Unsafe.free(ptr, 64, MemoryTag.NATIVE_DEFAULT, null);
             Assert.assertEquals(0, ret);
+        });
+    }
+
+    @Test
+    public void testGetAvailableBytesAcrossQueryGroupAndProcessLimits() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // 1) Unlimited plain tracker returns Long.MAX_VALUE.
+            try (PerQueryMemoryTrackerProvider provider = newProvider(0, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                try {
+                    Assert.assertEquals(Long.MAX_VALUE, t.getAvailableBytes());
+                } finally {
+                    t.close();
+                }
+            }
+
+            // 2) Limited plain tracker returns signed headroom, including negative deficit when used > limit.
+            try (PerQueryMemoryTrackerProvider provider = newProvider(1_024, 0, 0)) {
+                final MemoryTracker t = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                long ptr = 0;
+                try {
+                    Assert.assertEquals(1_024L, t.getAvailableBytes());
+                    ptr = Unsafe.malloc(600, MemoryTag.NATIVE_DEFAULT, t);
+                    Assert.assertEquals(424L, t.getAvailableBytes());
+                    Unsafe.putLongVolatile(t.nativeAddress() + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 400L);
+                    Assert.assertEquals(-200L, t.getAvailableBytes());
+                } finally {
+                    if (ptr != 0) {
+                        Unsafe.free(ptr, 600, MemoryTag.NATIVE_DEFAULT, t);
+                    }
+                    t.close();
+                }
+            }
+
+            // 3) Resource Group tracker with queryLimit == 0 enforces group and process headroom.
+            final long groupBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            final long processBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            Vect.memset(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
+            Vect.memset(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
+            final ResourceMemoryTestTracker rg = new ResourceMemoryTestTracker();
+            boolean isResourceMemoryConfigured = false;
+            try {
+                rg.bindResourceMemory(groupBlock, processBlock);
+                isResourceMemoryConfigured = true;
+                // All limits zero => Long.MAX_VALUE.
+                Assert.assertEquals(Long.MAX_VALUE, rg.getAvailableBytes());
+
+                // Group limit active with queryLimit == 0.
+                Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 10_000L);
+                Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_USED_OFFSET, 3_000L);
+                Assert.assertEquals(7_000L, rg.getAvailableBytes());
+
+                // Tighter process limit wins over group limit.
+                Unsafe.putLongVolatile(processBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 5_000L);
+                Unsafe.putLongVolatile(processBlock + Unsafe.MEMORY_TRACKER_USED_OFFSET, 4_200L);
+                Assert.assertEquals(800L, rg.getAvailableBytes());
+
+                // Tighter query limit wins over both group and process limits.
+                rg.updateLimit(groupBlock, 500L);
+                Assert.assertEquals(500L, rg.getAvailableBytes());
+
+                // Over-limit group usage yields negative signed headroom.
+                Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_USED_OFFSET, 11_500L);
+                Assert.assertEquals(-1_500L, rg.getAvailableBytes());
+
+                rg.detachAndClearResourceMemory();
+                isResourceMemoryConfigured = false;
+
+                // Destroyed tracker (nativeAddress == 0) safely returns Long.MAX_VALUE.
+                rg.destroy();
+                Assert.assertEquals(Long.MAX_VALUE, rg.getAvailableBytes());
+            } finally {
+                if (isResourceMemoryConfigured) {
+                    rg.detachAndClearResourceMemory();
+                }
+                if (rg.nativeAddress() != 0) {
+                    rg.destroy();
+                }
+                Unsafe.free(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+                Unsafe.free(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            }
+        });
+    }
+
+    @Test
+    public void testGetEffectiveLimit() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final long groupBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            final long processBlock = Unsafe.malloc(Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            Vect.memset(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
+            Vect.memset(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, 0);
+            final ResourceMemoryTestTracker tracker = new ResourceMemoryTestTracker();
+            boolean isResourceMemoryConfigured = false;
+            try {
+                // Plain OSS tracker returns its configured query limit (0 when unlimited or negative).
+                Assert.assertEquals(0L, tracker.getEffectiveLimit());
+                tracker.setLimit(-1L);
+                Assert.assertEquals(0L, tracker.getEffectiveLimit());
+                tracker.setLimit(4096L);
+                Assert.assertEquals(4096L, tracker.getEffectiveLimit());
+
+                // Resource Group tracker with all limits unset (UNLIMITED DEFAULT group) returns 0.
+                tracker.setLimit(0L);
+                tracker.bindResourceMemory(groupBlock, processBlock);
+                isResourceMemoryConfigured = true;
+                Assert.assertEquals(0L, tracker.getEffectiveLimit());
+
+                // Narrowest positive limit across query, group, and process scopes wins.
+                tracker.updateLimit(groupBlock, 10_000L);
+                Assert.assertEquals(10_000L, tracker.getEffectiveLimit());
+
+                Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 5_000L);
+                Unsafe.putLongVolatile(processBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 20_000L);
+                Assert.assertEquals(5_000L, tracker.getEffectiveLimit());
+
+                Unsafe.putLongVolatile(processBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 2_000L);
+                Assert.assertEquals(2_000L, tracker.getEffectiveLimit());
+
+                tracker.updateLimit(groupBlock, 1_000L);
+                Assert.assertEquals(1_000L, tracker.getEffectiveLimit());
+
+                // Query and group unlimited while process limit is active.
+                tracker.updateLimit(groupBlock, 0L);
+                Unsafe.putLongVolatile(groupBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 0L);
+                Assert.assertEquals(2_000L, tracker.getEffectiveLimit());
+
+                // Reset all scopes back to 0: returns 0 again.
+                Unsafe.putLongVolatile(processBlock + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, 0L);
+                Assert.assertEquals(0L, tracker.getEffectiveLimit());
+                tracker.updateLimit(groupBlock, 0L);
+
+                tracker.detachAndClearResourceMemory();
+                isResourceMemoryConfigured = false;
+
+                // Destroyed tracker (nativeAddress == 0) safely returns 0.
+                tracker.destroy();
+                Assert.assertEquals(0L, tracker.getEffectiveLimit());
+            } finally {
+                if (isResourceMemoryConfigured) {
+                    tracker.detachAndClearResourceMemory();
+                }
+                if (tracker.nativeAddress() != 0) {
+                    tracker.destroy();
+                }
+                Unsafe.free(groupBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+                Unsafe.free(processBlock, Unsafe.MEMORY_TRACKER_BLOCK_SIZE, MemoryTag.NATIVE_MEMORY_TRACKER);
+            }
         });
     }
 
@@ -360,6 +544,151 @@ public class PerQueryMemoryTrackerTest {
     }
 
     @Test
+    public void testReclaimerCapacity() throws Exception {
+        assertWithReclaimers(1024, (tracker, reclaimers) -> {
+            for (int i = 0; i < MemoryTracker.MAX_RECLAIMER_COUNT; i++) {
+                reclaimers.add(0);
+            }
+            Assert.assertEquals(MemoryTracker.MAX_RECLAIMER_COUNT, tracker.getReclaimerCount());
+            final BlockReclaimer extra = new BlockReclaimer(tracker, 0);
+            Assert.assertFalse(tracker.addReclaimer(extra));
+            tracker.removeReclaimer(reclaimers.get(3));
+            Assert.assertTrue(tracker.addReclaimer(extra));
+            Assert.assertEquals(MemoryTracker.MAX_RECLAIMER_COUNT, tracker.getReclaimerCount());
+            tracker.removeReclaimer(extra);
+        });
+    }
+
+    @Test
+    public void testReclaimerFreeingNothingLeavesLimitError() throws Exception {
+        assertWithReclaimers(1024, (tracker, reclaimers) -> {
+            final BlockReclaimer reclaimer = reclaimers.add(0);
+            final long ptr = Unsafe.malloc(600, MemoryTag.NATIVE_DEFAULT, tracker);
+            try {
+                Unsafe.malloc(500, MemoryTag.NATIVE_DEFAULT, tracker);
+                Assert.fail("expected the per-query limit to reject the allocation");
+            } catch (CairoException e) {
+                Assert.assertTrue(e.isOutOfMemory());
+                TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                TestUtils.assertContains(e.getFlyweightMessage(), "used=600");
+                TestUtils.assertContains(e.getFlyweightMessage(), "size=500");
+            }
+            Assert.assertEquals(1, reclaimer.askCount);
+            Assert.assertEquals(600, tracker.getUsed());
+            Unsafe.free(ptr, 600, MemoryTag.NATIVE_DEFAULT, tracker);
+        });
+    }
+
+    @Test
+    public void testReclaimerFreeingTooLittleLeavesLimitError() throws Exception {
+        assertWithReclaimers(1024, (tracker, reclaimers) -> {
+            final long ptr = Unsafe.malloc(600, MemoryTag.NATIVE_DEFAULT, tracker);
+            final BlockReclaimer reclaimer = reclaimers.add(300);
+            Assert.assertEquals(900, tracker.getUsed());
+            try {
+                Unsafe.malloc(500, MemoryTag.NATIVE_DEFAULT, tracker);
+                Assert.fail("expected the per-query limit to reject the allocation");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "used=600");
+                TestUtils.assertContains(e.getFlyweightMessage(), "size=500");
+            }
+            // The reclaimer freed its block, though the allocation did not fit after all.
+            Assert.assertEquals(1, reclaimer.askCount);
+            Assert.assertEquals(0, reclaimer.ptr);
+            Assert.assertEquals(600, tracker.getUsed());
+            Unsafe.free(ptr, 600, MemoryTag.NATIVE_DEFAULT, tracker);
+        });
+    }
+
+    @Test
+    public void testReclaimerFreesMemoryForReallocationPastLimit() throws Exception {
+        assertWithReclaimers(1024, (tracker, reclaimers) -> {
+            long ptr = Unsafe.malloc(300, MemoryTag.NATIVE_DEFAULT, tracker);
+            final BlockReclaimer reclaimer = reclaimers.add(600);
+            ptr = Unsafe.realloc(ptr, 300, 700, MemoryTag.NATIVE_DEFAULT, tracker);
+            Assert.assertEquals(700, tracker.getUsed());
+            Assert.assertEquals(1, reclaimer.askCount);
+            Unsafe.free(ptr, 700, MemoryTag.NATIVE_DEFAULT, tracker);
+        });
+    }
+
+    @Test
+    public void testReclaimersFreeMemoryForAllocationPastLimit() throws Exception {
+        assertWithReclaimers(1024, (tracker, reclaimers) -> {
+            final BlockReclaimer first = reclaimers.add(400);
+            final BlockReclaimer second = reclaimers.add(400);
+            // 800 + 500 passes the limit, and 500 needs both blocks gone: the tracker asks every reclaimer.
+            final long ptr = Unsafe.malloc(500, MemoryTag.NATIVE_DEFAULT, tracker);
+            Assert.assertEquals(500, tracker.getUsed());
+            Assert.assertEquals(1, first.askCount);
+            Assert.assertEquals(1, second.askCount);
+            Unsafe.free(ptr, 500, MemoryTag.NATIVE_DEFAULT, tracker);
+        });
+    }
+
+    @Test
+    public void testReleaseListenerSeesTrackerBeforePool() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (PerQueryMemoryTrackerProvider provider = newProvider(0, 0, 0)) {
+                final MemoryTracker tracker = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                final long ptr = Unsafe.malloc(256, MemoryTag.NATIVE_DEFAULT, tracker);
+                final ObjList<MemoryTracker> releasedTrackers = new ObjList<>();
+                final LongList usedAtRelease = new LongList();
+                final IntList pooledCountAtRelease = new IntList();
+                provider.setReleaseListener(released -> {
+                    releasedTrackers.add(released);
+                    usedAtRelease.add(released.getUsed());
+                    pooledCountAtRelease.add(provider.getPooledCount());
+                });
+
+                // The tracker goes back to its pool still charged. The listener sees it with its charge, before
+                // the pool holds it, so no other workload can have taken and reset it.
+                tracker.close();
+                Assert.assertEquals(1, releasedTrackers.size());
+                Assert.assertSame(tracker, releasedTrackers.getQuick(0));
+                Assert.assertEquals(256, usedAtRelease.getQuick(0));
+                Assert.assertEquals(0, pooledCountAtRelease.getQuick(0));
+                Assert.assertEquals(1, provider.getPooledCount());
+
+                // Credit the charge through the pooled tracker, so that the provider destroys a clean tracker.
+                Unsafe.free(ptr, 256, MemoryTag.NATIVE_DEFAULT, tracker);
+                Assert.assertEquals(0, tracker.getUsed());
+
+                // A cleared listener sees no further release, and the released tracker still goes back to its pool.
+                provider.setReleaseListener(null);
+                provider.acquire(SEC, 2, MemoryTrackerWorkload.QUERY).close();
+                Assert.assertEquals(1, releasedTrackers.size());
+                Assert.assertEquals(1, provider.getPooledCount());
+            }
+        });
+    }
+
+    @Test
+    public void testRemovedReclaimerIsNotAsked() throws Exception {
+        assertWithReclaimers(1024, (tracker, reclaimers) -> {
+            final BlockReclaimer reclaimer = reclaimers.add(600);
+            tracker.removeReclaimer(reclaimer);
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+            try {
+                Unsafe.malloc(500, MemoryTag.NATIVE_DEFAULT, tracker);
+                Assert.fail("expected the per-query limit to reject the allocation");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "used=600");
+            }
+            Assert.assertEquals(0, reclaimer.askCount);
+        });
+    }
+
+    @Test
+    public void testUnlimitedTrackerTakesNoReclaimer() throws Exception {
+        // No allocation passes a limit, so the tracker would never ask a reclaimer.
+        assertWithReclaimers(0, (tracker, reclaimers) -> {
+            Assert.assertFalse(tracker.addReclaimer(new BlockReclaimer(tracker, 0)));
+            Assert.assertEquals(0, tracker.getReclaimerCount());
+        });
+    }
+
+    @Test
     public void testUnlimitedTrackerNeverBreaches() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             try (PerQueryMemoryTrackerProvider provider = newProvider(0, 0, 0)) {
@@ -439,6 +768,21 @@ public class PerQueryMemoryTrackerTest {
         });
     }
 
+    private static void assertWithReclaimers(long limit, ReclaimerTest test) throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (PerQueryMemoryTrackerProvider provider = newProvider(limit, 0, 0)) {
+                final MemoryTracker tracker = provider.acquire(SEC, 1, MemoryTrackerWorkload.QUERY);
+                final Reclaimers reclaimers = new Reclaimers(tracker);
+                try {
+                    test.run(tracker, reclaimers);
+                } finally {
+                    reclaimers.close();
+                    tracker.close();
+                }
+            }
+        });
+    }
+
     private static PerQueryMemoryTrackerProvider newProvider(long queryLimit, long matViewRefreshLimit, long walApplyLimit) {
         return new PerQueryMemoryTrackerProvider(new LimitsConfiguration(queryLimit, matViewRefreshLimit, walApplyLimit));
     }
@@ -472,6 +816,101 @@ public class PerQueryMemoryTrackerTest {
         @Override
         public long getWalApplyMemoryLimitBytes() {
             return walApplyLimit;
+        }
+    }
+
+    @FunctionalInterface
+    private interface ReclaimerTest {
+        void run(MemoryTracker tracker, Reclaimers reclaimers) throws Exception;
+    }
+
+    // Holds a block charged to the tracker and frees it when the tracker asks.
+    private static final class BlockReclaimer implements MemoryTracker.Reclaimer {
+        private final long size;
+        private final MemoryTracker tracker;
+        private int askCount;
+        private long ptr;
+
+        private BlockReclaimer(MemoryTracker tracker, long size) {
+            this.tracker = tracker;
+            this.size = size;
+            this.ptr = size > 0 ? Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT, tracker) : 0;
+        }
+
+        @Override
+        public void reclaim() {
+            askCount++;
+            if (ptr != 0) {
+                ptr = Unsafe.free(ptr, size, MemoryTag.NATIVE_DEFAULT, tracker);
+            }
+        }
+    }
+
+    // The reclaimers a test registers, which it frees and removes at the end.
+    private static final class Reclaimers {
+        private final ObjList<BlockReclaimer> list = new ObjList<>();
+        private final MemoryTracker tracker;
+
+        private Reclaimers(MemoryTracker tracker) {
+            this.tracker = tracker;
+        }
+
+        private BlockReclaimer add(long size) {
+            final BlockReclaimer reclaimer = new BlockReclaimer(tracker, size);
+            list.add(reclaimer);
+            Assert.assertTrue(tracker.addReclaimer(reclaimer));
+            return reclaimer;
+        }
+
+        private void close() {
+            for (int i = 0, n = list.size(); i < n; i++) {
+                final BlockReclaimer reclaimer = list.getQuick(i);
+                tracker.removeReclaimer(reclaimer);
+                if (reclaimer.ptr != 0) {
+                    reclaimer.ptr = Unsafe.free(reclaimer.ptr, reclaimer.size, MemoryTag.NATIVE_DEFAULT, tracker);
+                }
+            }
+        }
+
+        private BlockReclaimer get(int index) {
+            return list.getQuick(index);
+        }
+    }
+
+    private static final class ResourceMemoryTestTracker extends MemoryTracker {
+        @Override
+        public void close() {
+        }
+
+        @Override
+        public long getQueryId() {
+            return 1L;
+        }
+
+        @Override
+        public MemoryTrackerWorkload getWorkload() {
+            return MemoryTrackerWorkload.QUERY;
+        }
+
+        void bindResourceMemory(long groupAddress, long processAddress) {
+            configureResourceMemory(groupAddress, processAddress);
+        }
+
+        void destroy() {
+            destroyNativeBlock();
+        }
+
+        void detachAndClearResourceMemory() {
+            closeResourceMemory();
+            clearResourceMemory();
+        }
+
+        void setLimit(long limit) {
+            Unsafe.putLongVolatile(nativeAddress() + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, limit);
+        }
+
+        void updateLimit(long groupAddress, long limit) {
+            updateResourceMemoryLimit(groupAddress, limit);
         }
     }
 }

@@ -42,7 +42,6 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
-import io.questdb.griffin.engine.functions.cast.CastToSymbolTable;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
@@ -50,6 +49,8 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
+
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.advanceRingIndex;
 
 class LeadLagSymbolFunctionFactoryHelper {
 
@@ -75,16 +76,12 @@ class LeadLagSymbolFunctionFactoryHelper {
         // Hold copies of values resolved through a table-less argument; see valueBOf()/valueOf().
         private final StringSink sinkA = new StringSink();
         private final StringSink sinkB = new StringSink();
-        // True when the argument hands out a CastToSymbolTable. The casts behind that table resolve
-        // keys to immutable Strings, so valueOf()/valueBOf() return them without copying.
-        private boolean isCastBacked;
         private NullIncludingSymbolTable staticSymbolTable;
         // Resolves keys through a symbol table this function owns rather than through the
         // argument. A non-cached dictionary keeps a single A/B pair of buffers per table, so
         // resolving through the argument's table would let the source column, or any other
         // function reading the same dictionary, overwrite this column's value. Stays null when
-        // the argument has no table to hand out (such as rnd_symbol(count, lo, hi, nullRate)) or
-        // hands out a CastToSymbolTable, a snapshot taken before the scan mints any keys.
+        // the argument has no table to hand out (such as rnd_symbol(count, lo, hi, nullRate)).
         private SymbolTable symbolTable;
         protected final SymbolFunction arg;
         protected final Function defaultValue;
@@ -103,7 +100,7 @@ class LeadLagSymbolFunctionFactoryHelper {
         @Override
         public void close() {
             staticSymbolTable = null;
-            symbolTable = Misc.freeIfCloseable(symbolTable);
+            freeSymbolTable();
             Misc.free(arg);
             Misc.free(defaultValue);
         }
@@ -151,12 +148,8 @@ class LeadLagSymbolFunctionFactoryHelper {
             if (defaultValue != null) {
                 defaultValue.init(symbolTableSource, executionContext);
             }
-            symbolTable = Misc.freeIfCloseable(symbolTable);
+            freeSymbolTable();
             symbolTable = arg.newSymbolTable();
-            isCastBacked = symbolTable instanceof CastToSymbolTable;
-            if (isCastBacked) {
-                symbolTable = null;
-            }
         }
 
         @Override
@@ -207,15 +200,13 @@ class LeadLagSymbolFunctionFactoryHelper {
         // rnd_symbol(count, lo, hi, nullRate), every lag()/lead() over the same source resolves
         // keys into the source's single A/B buffer pair. In l1 = trim(l2), trim() resolves l2
         // through the A buffer and overwrites the text l1 already returned, so copy into buffers
-        // we own. A cast-backed argument resolves keys to immutable Strings, which alias nothing,
-        // so return those as they are.
+        // we own.
         @Override
         public CharSequence valueBOf(int key) {
             if (symbolTable != null) {
                 return symbolTable.valueBOf(key);
             }
-            final CharSequence value = arg.valueBOf(key);
-            return isCastBacked ? value : copyOf(value, sinkB);
+            return copyOf(arg.valueBOf(key), sinkB);
         }
 
         @Override
@@ -223,8 +214,7 @@ class LeadLagSymbolFunctionFactoryHelper {
             if (symbolTable != null) {
                 return symbolTable.valueOf(key);
             }
-            final CharSequence value = arg.valueOf(key);
-            return isCastBacked ? value : copyOf(value, sinkA);
+            return copyOf(arg.valueOf(key), sinkA);
         }
 
         protected void toPlanArgs(PlanSink sink) {
@@ -239,6 +229,15 @@ class LeadLagSymbolFunctionFactoryHelper {
             if (ignoreNulls) {
                 sink.val(" ignore nulls");
             }
+        }
+
+        // A constant argument such as SymbolConstant serves as its own symbol table and hands
+        // itself out from newSymbolTable(); close() frees it as the argument.
+        private void freeSymbolTable() {
+            if (symbolTable != arg) {
+                Misc.freeIfCloseable(symbolTable);
+            }
+            symbolTable = null;
         }
     }
 
@@ -261,7 +260,7 @@ class LeadLagSymbolFunctionFactoryHelper {
         @Override
         public void computeNext(Record record) {
             if (computeNext0(record)) {
-                loIdx = (int) ((loIdx + 1) % offset);
+                loIdx = (int) advanceRingIndex(loIdx, offset);
                 count++;
             }
         }
@@ -366,12 +365,12 @@ class LeadLagSymbolFunctionFactoryHelper {
             }
 
             if (computeNext0(count, startOffset, firstIdx, record)) {
-                firstIdx++;
+                firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
 
             mapValue.putLong(0, startOffset);
-            mapValue.putLong(1, firstIdx % offset);
+            mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
 
@@ -436,7 +435,7 @@ class LeadLagSymbolFunctionFactoryHelper {
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             if (doPass1(record, recordOffset, spi)) {
-                loIdx = (int) ((loIdx + 1) % offset);
+                loIdx = (int) advanceRingIndex(loIdx, offset);
                 count++;
             }
         }
@@ -536,12 +535,12 @@ class LeadLagSymbolFunctionFactoryHelper {
             }
 
             if (doPass1(count, startOffset, firstIdx, record, recordOffset, spi)) {
-                firstIdx++;
+                firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
 
             mapValue.putLong(0, startOffset);
-            mapValue.putLong(1, firstIdx % offset);
+            mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
 

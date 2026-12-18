@@ -109,6 +109,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     framingMode == WindowExpression.FRAMING_RANGE,
                     partitionByRecord);
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
@@ -371,9 +372,18 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
         @Override
         public void accumulateWindowState(Record record, MapValue value) {
-            final double d = arg.getDouble(record);
-            if (Numbers.isFinite(d)) {
-                value.putDouble(windowStateSumSlot, value.getDouble(windowStateSumSlot) + d);
+            accumulateWindowState(record, value, arg.getDouble(record));
+        }
+
+        /**
+         * Absorbs an argument the caller already read: the group's pass-1 skip evaluates this same
+         * {@code arg}, so taking its value avoids a second read; see
+         * {@link io.questdb.griffin.engine.window.WindowMapState#computeNext(Record)}.
+         */
+        @Override
+        public void accumulateWindowState(Record record, MapValue value, double argument) {
+            if (Numbers.isFinite(argument)) {
+                value.putDouble(windowStateSumSlot, value.getDouble(windowStateSumSlot) + argument);
                 value.putLong(windowStateNonNullCountSlot, value.getLong(windowStateNonNullCountSlot) + 1);
             }
         }
@@ -659,12 +669,10 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 capacity = value.getLong(windowStateRingCapacitySlot);
                 firstIdx = value.getLong(windowStateRingIndexSlot);
 
-                long newFirstIdx = firstIdx;
-
                 if (frameLoBounded) {
                     // find new bottom border of range frame and remove unneeded elements
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             // if rangeHi < 0, some elements from the window can be not in the frame
@@ -673,14 +681,14 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                                 sum -= val;
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 // add new element if not null
                 if (Numbers.isFinite(d)) {
@@ -693,15 +701,16 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     }
 
                     // add element to buffer
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putDouble(slotOffset + Long.BYTES, d);
                     size++;
                 }
 
                 // find new top border of range frame and add new elements
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
@@ -709,27 +718,26 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                             double val = memory.getDouble(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             sum += val;
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             double val = memory.getDouble(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             sum += val;
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
             }
 
@@ -875,12 +883,10 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
-
                 if (frameLoBounded) {
                     // find new bottom border of range frame and remove unneeded elements
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             // if rangeHi < 0, some elements from the window can be not in the frame
@@ -889,14 +895,14 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                                 sum -= val;
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 // add new element if not null
                 if (Numbers.isFinite(d)) {
@@ -909,15 +915,16 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     }
 
                     // add element to buffer
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putDouble(slotOffset + Long.BYTES, d);
                     size++;
                 }
 
                 // find new top border of range frame and add new elements
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
@@ -925,27 +932,26 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                             double value = memory.getDouble(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             sum += value;
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             double val = memory.getDouble(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             sum += val;
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
 
                 if (frameSize != 0) {
@@ -1028,8 +1034,18 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             return true;
         }
 
+        /**
+         * False: {@link #markPartitionAlive} keeps no checkpoint dirty set.
+         */
         @Override
-        public void markPartitionAlive(Record record) {
+        public boolean isCheckpointDirtyTracked() {
+            return false;
+        }
+
+        @Override
+        public void markPartitionAlive(Record record, boolean isFirstCadenceTouch) {
+            // The flag goes unread: this override keeps no checkpoint dirty set, so every seal
+            // full-scans it.
             if (tombstoneValueIndex < 0 || tombstoneCount == 0) {
                 return;
             }
@@ -1328,7 +1344,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         // value and drops the value leaving the frame on the row that actually drops it, so that
         // value has to survive one row longer than the unfused ring keeps it. Only where the low
         // bound is bounded - with nothing ever leaving the frame there is nothing to defer.
-        private final int fusedRingSize;
+        private final long fusedRingSize;
         // holds fixed-size ring buffers of double values
         private final MemoryARW memory;
         // Deep copy of the partition-by key column types. The factory's
@@ -1371,7 +1387,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 frameLoBounded = false;
             }
             frameIncludesCurrentValue = rowsHi == 0;
-            fusedRingSize = bufferSize + (frameLoBounded ? 1 : 0);
+            fusedRingSize = (long) bufferSize + (frameLoBounded ? 1 : 0);
             fusedEnteringOffset = frameSize - 1 + (frameLoBounded ? 1 : 0);
 
             this.memory = memory;
@@ -1422,9 +1438,9 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 // could not fill, so this is the partition's first row and the ring is ours to
                 // allocate. NaN in every cell is "no value here yet", which the contribution
                 // predicate refuses exactly as it refuses a null argument.
-                ringOffset = memory.appendAddressFor((long) fusedRingSize * Double.BYTES) - memory.getPageAddress(0);
-                for (int i = 0; i < fusedRingSize; i++) {
-                    memory.putDouble(ringOffset + (long) i * Double.BYTES, Double.NaN);
+                ringOffset = memory.appendAddressFor(fusedRingSize * Double.BYTES) - memory.getPageAddress(0);
+                for (long i = 0; i < fusedRingSize; i++) {
+                    memory.putDouble(ringOffset + i * Double.BYTES, Double.NaN);
                 }
                 value.putLong(windowStateRingOffsetSlot, ringOffset);
                 loIdx = 0;
@@ -1551,7 +1567,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 startOffset = value.getLong(3);
 
                 //compute value using top frame element (that could be current or previous row)
-                double hiValue = frameIncludesCurrentValue ? d : memory.getDouble(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Double.BYTES);
+                double hiValue = frameIncludesCurrentValue ? d : memory.getDouble(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Double.BYTES);
                 if (Numbers.isFinite(hiValue)) {
                     count++;
                     sum += hiValue;
@@ -1579,7 +1595,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
             value.putDouble(0, sum);
             value.putLong(1, count);
-            value.putLong(2, (loIdx + 1) % bufferSize);
+            value.putLong(2, advanceRingIndex(loIdx, bufferSize));
             value.putLong(3, startOffset);//not necessary because it doesn't change
             memory.putDouble(startOffset + loIdx * Double.BYTES, d);
         }
@@ -1646,8 +1662,18 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             return true;
         }
 
+        /**
+         * False: {@link #markPartitionAlive} keeps no checkpoint dirty set.
+         */
         @Override
-        public void markPartitionAlive(Record record) {
+        public boolean isCheckpointDirtyTracked() {
+            return false;
+        }
+
+        @Override
+        public void markPartitionAlive(Record record, boolean isFirstCadenceTouch) {
+            // The flag goes unread: this override keeps no checkpoint dirty set, so every seal
+            // full-scans it.
             if (tombstoneValueIndex < 0 || tombstoneCount == 0) {
                 return;
             }
@@ -1899,12 +1925,10 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             long timestamp = record.getTimestamp(timestampIndex);
             double d = arg.getDouble(record);
 
-            long newFirstIdx = firstIdx;
-
             if (frameLoBounded) {
                 // find new bottom border of range frame and remove unneeded elements
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         // if rangeHi < 0, some elements from the window can be not in the frame
@@ -1913,14 +1937,14 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                             sum -= val;
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             // add new element if not null
             if (Numbers.isFinite(d)) {
@@ -1945,15 +1969,16 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 }
 
                 // add element to buffer
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDouble(slotOffset + Long.BYTES, d);
                 size++;
             }
 
             // find new top border of range frame and add new elements
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
@@ -1961,26 +1986,26 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                         double value = memory.getDouble(startOffset + idx * RECORD_SIZE + Long.BYTES);
                         sum += value;
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         double val = memory.getDouble(startOffset + idx * RECORD_SIZE + Long.BYTES);
                         sum += val;
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             if (frameSize != 0) {
                 avg = sum / frameSize;
@@ -2117,9 +2142,9 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             //compute value using top frame element (that could be current or previous row)
             double hiValue = d;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getDouble((long) ((loIdx + frameSize - 1) % bufferSize) * Double.BYTES);
+                hiValue = buffer.getDouble(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Double.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getDouble((long) (loIdx % bufferSize) * Double.BYTES);
+                hiValue = buffer.getDouble((long) loIdx * Double.BYTES);
             }
             if (Numbers.isFinite(hiValue)) {
                 sum += hiValue;
@@ -2145,7 +2170,7 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
             //overwrite oldest element
             buffer.putDouble((long) loIdx * Double.BYTES, d);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -2436,6 +2461,14 @@ public class AvgDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         @Override
         public int windowAccumulatorProjection() {
             return WindowAccumulatorProjection.PROJECTION_AVG;
+        }
+
+        /**
+         * The image is {@code (sum, nonNullCount)}; an unbounded frame start retains no rows.
+         */
+        @Override
+        public int checkpointStateFixedLength() {
+            return Double.BYTES + Long.BYTES;
         }
 
         @Override

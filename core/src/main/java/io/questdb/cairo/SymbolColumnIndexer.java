@@ -37,6 +37,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
 
 public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
 
@@ -45,7 +46,7 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
     private final IndexWriter writer;
     private long buffer;
     private long columnTop;
-    private volatile boolean distressed = false;
+    private volatile Throwable distressCause;
     private long fd = -1;
     private FilesFacade ff;
     @SuppressWarnings({"FieldCanBeLocal", "FieldMayBeFinal"})
@@ -122,9 +123,23 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
             long partitionTimestamp,
             long partitionNameTxn
     ) {
+        configureFollowerAndWriter(path, name, columnNameTxn, columnMem, columnTop, partitionTimestamp, partitionNameTxn, false);
+    }
+
+    @Override
+    public void configureFollowerAndWriter(
+            Path path,
+            CharSequence name,
+            long columnNameTxn,
+            MemoryMA columnMem,
+            long columnTop,
+            long partitionTimestamp,
+            long partitionNameTxn,
+            boolean allowFreshIfMissing
+    ) {
         this.columnTop = columnTop;
         try {
-            this.writer.of(path, name, columnNameTxn, partitionTimestamp, partitionNameTxn);
+            this.writer.of(path, name, columnNameTxn, partitionTimestamp, partitionNameTxn, allowFreshIfMissing);
             this.ff = columnMem.getFilesFacade();
             // we don't own the fd, it comes from column mem
             this.fd = columnMem.getFd();
@@ -164,8 +179,13 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
     }
 
     @Override
-    public void distress() {
-        distressed = true;
+    public void distress(Throwable cause) {
+        distressCause = cause;
+    }
+
+    @Override
+    public @Nullable Throwable getDistressCause() {
+        return distressCause;
     }
 
     @Override
@@ -185,33 +205,36 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
 
     @Override
     public void index(FilesFacade ff, long dataColumnFd, long loRow, long hiRow) {
+        // A commit with no net new rows (loRow == hiRow, e.g.
+        if (hiRow <= loRow) {
+            return;
+        }
         // while we may have to read column starting with zero offset
         // index values have to be adjusted to partition-level row id
         writer.rollbackConditionally(loRow);
 
         long lo = Math.max(loRow, columnTop);
-        int bufferCount = (int) (((hiRow - lo) * 4 - 1) / bufferSize + 1);
-        for (int i = 0; i < bufferCount; i++) {
-            long fileOffset = (lo - columnTop) * 4;
-            long bytesToRead = Math.min(bufferSize, (hiRow - lo) * 4);
-            long read = ff.read(dataColumnFd, buffer, bytesToRead, fileOffset);
-            if (read == -1) {
-                throw CairoException.critical(ff.errno()).put("could not read symbol column during indexing [fd=").put(dataColumnFd)
-                        .put(", fileOffset=").put(fileOffset)
-                        .put(", bytesToRead=").put(bytesToRead)
-                        .put(']');
-            }
-            long pHi = buffer + read;
-            for (long p = buffer; p < pHi; p += 4, lo++) {
-                writer.add(TableUtils.toIndexKey(Unsafe.getInt(p)), lo);
+        // An indexer configured with configureWriter (no live follower - see its own javadoc) never gets
+        // ff/dataColumnFd wired up, on the assumption that nothing indexes through it before a later
+        if (hiRow > lo) {
+            int bufferCount = (int) (((hiRow - lo) * 4 - 1) / bufferSize + 1);
+            for (int i = 0; i < bufferCount; i++) {
+                long fileOffset = (lo - columnTop) * 4;
+                long bytesToRead = Math.min(bufferSize, (hiRow - lo) * 4);
+                long read = ff.read(dataColumnFd, buffer, bytesToRead, fileOffset);
+                if (read == -1) {
+                    throw CairoException.critical(ff.errno()).put("could not read symbol column during indexing [fd=").put(dataColumnFd)
+                            .put(", fileOffset=").put(fileOffset)
+                            .put(", bytesToRead=").put(bytesToRead)
+                            .put(']');
+                }
+                long pHi = buffer + read;
+                for (long p = buffer; p < pHi; p += 4, lo++) {
+                    writer.add(TableUtils.toIndexKey(Unsafe.getInt(p)), lo);
+                }
             }
         }
         writer.setMaxValue(hiRow - 1);
-    }
-
-    @Override
-    public boolean isDistressed() {
-        return distressed;
     }
 
     @Override
@@ -247,6 +270,11 @@ public class SymbolColumnIndexer implements ColumnIndexer, Mutable {
 
     public void releaseIndexWriter() {
         Misc.free(writer);
+    }
+
+    @Override
+    public void releaseIndexWriterNoTruncate() {
+        writer.abandon();
     }
 
     @Override

@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -62,7 +63,11 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
     private final boolean heapCursorUsed;
     private final int indexDirection;
     private final int maxSymbolNotEqualsCount;
-    private final int orderDirection;
+    // Drives the cursorFactories sort and the plan's symbolOrder attribute. It keeps reading the
+    // withdrawn key-column claim on purpose: recalculateIncludedValues() sorts so that
+    // upsertRowCursorFactory() groups equal symbols, and the sort direction is plan-visible, so it
+    // must not follow followedOrderByAdvice() into "false".
+    private final boolean symbolOrderAsc;
     private PageFrameRecordCursorImpl cursor;
     private Function filter;
     private ObjList<Function> keyExcludedValueFunctions = new ObjList<>();
@@ -85,7 +90,7 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
             int maxSymbolNotEqualsCount
     ) {
         super(metadata, partitionFrameCursorFactory, columnIndexes, columnSizeShifts);
-        this.orderDirection = orderDirection;
+        this.symbolOrderAsc = (orderByKeyColumn || orderByTimestamp) && orderDirection == IQueryModel.ORDER_DIRECTION_ASCENDING;
         this.indexDirection = indexDirection;
         this.maxSymbolNotEqualsCount = maxSymbolNotEqualsCount;
         keyExcludedValueFunctions.addAll(keyValues);
@@ -112,7 +117,12 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
                     filter
             );
         }
-        this.followedOrderByAdvice = orderByKeyColumn || orderByTimestamp;
+        // SequentialRowCursorFactory rebuilds one cursor per key for the page frame it is handed and
+        // restarts at key 0 on the next frame, so an "ORDER BY key" claim would hold only while the
+        // scan produced a single frame. Only the timestamp claim survives frame concatenation: it
+        // forces HeapRowCursorFactory, which emits rows in row-id order within a frame, and the
+        // frames themselves arrive in timestamp order.
+        this.followedOrderByAdvice = orderByTimestamp;
 
         comparator = this::compareStrFunctions;
         comparatorDesc = this::compareStrFunctionsDesc;
@@ -129,6 +139,13 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
             return SCAN_DIRECTION_FORWARD;
         }
         return SCAN_DIRECTION_OTHER;
+    }
+
+    // The per-key index cursors walk forward, so the heap cursor merges the rows of an ascending frame in row id
+    // order, the one case getScanDirection() reports a forward scan for.
+    @Override
+    public boolean hasTableScanTimestamp() {
+        return isTimestampTableDesignated();
     }
 
     public void recalculateIncludedValues(PageFrameCursor pageFrameCursor) {
@@ -159,7 +176,7 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
             // sorting values makes no sense for heap row cursor
             if (!heapCursorUsed) {
                 // sorting here can produce order of cursorFactories different from one shown by explain command
-                if (followedOrderByAdvice && orderDirection == IQueryModel.ORDER_DIRECTION_ASCENDING) {
+                if (symbolOrderAsc) {
                     cursorFactories.sort(0, cursorFactoriesIdx[0], comparator);
                 } else {
                     cursorFactories.sort(0, cursorFactoriesIdx[0], comparatorDesc);
@@ -171,6 +188,13 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.isFunctionStableWithinExecution(filter)
+                && RecordCursorFactory.areFunctionsStableWithinExecution(keyExcludedValueFunctions)
+                && partitionFrameCursorFactory.isStableWithinExecution();
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;
     }
@@ -179,7 +203,7 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
     public void toPlan(PlanSink sink) {
         sink.type("FilterOnExcludedValues");
         if (!heapCursorUsed) { // sorting symbols makes no sense for heap factory
-            sink.meta("symbolOrder").val(followedOrderByAdvice && orderDirection == IQueryModel.ORDER_DIRECTION_ASCENDING ? "asc" : "desc");
+            sink.meta("symbolOrder").val(symbolOrderAsc ? "asc" : "desc");
         }
         sink.attr("symbolFilter").putBaseColumnName(columnIndex).val(" not in ").val(keyExcludedValueFunctions);
         sink.optAttr("filter", filter);
@@ -254,9 +278,10 @@ public class FilterOnExcludedValuesRecordCursorFactory extends AbstractPageFrame
         } catch (Throwable th) {
             failure = th;
         }
-        failure = Misc.freeBestEffort(failure, filter);
         failure = Misc.freeBestEffort(failure, rowCursorFactory);
+        // the cursor releases the filter's cursor state on close, so it closes before the filter
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, filter);
         failure = Misc.freeObjListBestEffort(failure, keyExcludedValueFunctions);
         CairoException.rethrowCleanupFailure(failure);
     }

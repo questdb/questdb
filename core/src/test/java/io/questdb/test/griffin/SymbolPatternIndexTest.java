@@ -25,6 +25,7 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.FullPartitionFrameCursorFactory;
 import io.questdb.cairo.GenericRecordMetadata;
@@ -49,6 +50,7 @@ import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.OrderByMnemonic;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -3063,6 +3065,278 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testBailoutDeepNestedSubQueryCompilesWithinLinearBudget() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE nest_idx (id INT, sym SYMBOL INDEX, tag SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO nest_idx " +
+                    "SELECT x::INT, 'S' || x, 'S' || x, CASE WHEN x <= 5 THEN 20 ELSE 5 END, " +
+                    "  timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) " +
+                    "FROM long_sequence(50)");
+
+            final int depth = 16;
+            final StringBuilder sql = new StringBuilder("SELECT count() FROM nest_idx WHERE sym LIKE 'S%' AND tag IN ");
+            final StringBuilder tail = new StringBuilder();
+            for (int d = 0; d < depth; d++) {
+                sql.append("(SELECT sym FROM nest_idx WHERE sym LIKE 'S%' AND tag IN ");
+                tail.append(')');
+            }
+            sql.append("(SELECT sym FROM nest_idx WHERE v > 10)").append(tail);
+
+            // A speculative level compiles its sub-query twice, so without the depth cap the compiles double per
+            // level. Past the cap's 4 levels, each deeper sub-query compiles 16 times, so the budget grows linearly.
+            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                compiler.setMaxSubQueryCompilesForTesting(16 * (depth + 2));
+                try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                    assertFactory(factory)
+                            .withContext(sqlExecutionContext)
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("count\n5\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBailoutRestoresSubQueryWhereAndLatestOnAcrossJoins() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a_idx (id INT, sym SYMBOL INDEX, tag SYMBOL, txt VARCHAR, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO a_idx " +
+                    "SELECT x::INT, " +
+                    "  CASE WHEN x <= 99 THEN 'S' || (x % 5) ELSE 'X0' END, " +
+                    "  'T' || x, 'ok', 'ok', " +
+                    "  timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) " +
+                    "FROM long_sequence(100)");
+
+            execute("CREATE TABLE b (k INT)");
+            execute("INSERT INTO b SELECT x::INT FROM long_sequence(100)");
+            execute("INSERT INTO b VALUES (200)");
+
+            execute("CREATE TABLE c (id INT, sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO c " +
+                    "SELECT x::INT, 'T' || x, CASE WHEN x <= 5 THEN 20 ELSE 5 END, " +
+                    "  timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) " +
+                    "FROM long_sequence(99)");
+
+            execute("CREATE TABLE c_lat (k SYMBOL, sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO c_lat " +
+                    "SELECT 'K' || x, 'T' || (10 + x), 5, timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) " +
+                    "FROM long_sequence(10)");
+            execute("INSERT INTO c_lat " +
+                    "SELECT 'K' || x, 'T' || x, CASE WHEN x <= 5 THEN 20 ELSE 5 END, timestamp_sequence('2024-01-02T00:00:00.000000Z', 1_000_000L) " +
+                    "FROM long_sequence(10)");
+
+            execute("CREATE TABLE c_ts (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO c_ts SELECT 'T' || x, 20, timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) FROM long_sequence(5)");
+            execute("INSERT INTO c_ts SELECT 'T' || (5 + x), 20, timestamp_sequence('2024-01-02T00:00:00.000000Z', 1_000_000L) FROM long_sequence(94)");
+
+            execute("CREATE TABLE c_bool (v INT, flag BOOLEAN)");
+            execute("INSERT INTO c_bool VALUES (1, true), (20, false)");
+
+            execute("CREATE TABLE c_scalar (v INT, lim INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO c_scalar VALUES (20, 99, '2024-01-01T00:00:00.000000Z'), (5, 5, '2024-01-02T00:00:00.000000Z')");
+
+            execute("CREATE VIEW v_filtered AS SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c WHERE c.v > 10)");
+
+            // CTE + RIGHT JOIN + IN(SELECT ... WHERE ...) + LIKE, verifying EXPLAIN retains filter: 10<v.
+            assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c WHERE c.v > 10)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .withPlanContaining("filter: 10<v")
+                    .returns("count\n5\n");
+
+            // LATEST ON only and WHERE + LATEST ON inside sub-query.
+            assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c_lat LATEST ON ts PARTITION BY k)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .withPlanContaining("LatestByDeferredListValuesFiltered")
+                    .returns("count\n10\n");
+
+            assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c_lat WHERE v > 10 LATEST ON ts PARTITION BY k)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .withPlanContaining("LatestByDeferredListValuesFiltered", "filter: 10<v")
+                    .returns("count\n5\n");
+
+            // FULL JOIN, derived table, view, ILIKE, regex, single-table (positive and negated), INNER, LEFT.
+            assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c WHERE c.v > 10)) " +
+                    "SELECT count() FROM filtered f FULL JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+            assertQuery("SELECT count() FROM (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c WHERE c.v > 10)) f " +
+                    "RIGHT JOIN b ON f.id = b.k WHERE f.sym ILIKE 's%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+            assertQuery("SELECT count() FROM v_filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym ~ '^S'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+            assertQuery("SELECT count() FROM a_idx WHERE sym LIKE 'S%' AND tag IN (SELECT sym FROM c WHERE c.v > 10)")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+            assertQuery("SELECT count() FROM a_idx WHERE sym NOT LIKE 'X%' AND tag IN (SELECT sym FROM c WHERE c.v > 10)")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+            assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c WHERE c.v > 10)) " +
+                    "SELECT count() FROM filtered f INNER JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+            assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c WHERE c.v > 10)) " +
+                    "SELECT count() FROM filtered f LEFT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+
+            // Bare boolean scalar sub-query and scalar sub-queries paired with non-thread-safe VARCHAR/STRING/SYMBOL predicates.
+            assertQuery("WITH filtered AS (SELECT id, sym FROM a_idx WHERE (SELECT flag FROM c_bool WHERE c_bool.v > 10 LIMIT 1)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n0\n");
+            assertQuery("WITH filtered AS (SELECT id, sym, txt FROM a_idx WHERE txt = 'ok' AND id <= (SELECT lim FROM c_scalar WHERE c_scalar.v <= 10 LIMIT 1)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+            assertQuery("WITH filtered AS (SELECT id, sym, s FROM a_idx WHERE s = 'ok' AND id <= (SELECT count() FROM c_scalar WHERE c_scalar.v <= 10)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n1\n");
+            assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag != 'NONE' AND id <= (SELECT max(lim) FROM c_scalar WHERE c_scalar.ts IN '2024-01-02' AND c_scalar.v = 5)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+
+            // Intrinsic timestamp + residual WHERE, nested sub-query, UNION ALL, table function, shared CTE, RIGHT JOIN inside sub-query, and BETWEEN (args).
+            assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c_ts WHERE c_ts.ts IN '2024-01-01' AND c_ts.v > 10)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+            assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c WHERE c.sym IN (SELECT sym FROM c_ts WHERE c_ts.ts IN '2024-01-01' AND c_ts.v > 10))) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+            assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c WHERE c.v > 10 UNION ALL SELECT sym FROM c WHERE c.id = 6)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n6\n");
+            assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT 'T' || x FROM long_sequence(99) WHERE x <= 5)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+            assertQuery("WITH s AS (SELECT sym, v FROM c WHERE v > 10), " +
+                    "filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM s)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k LEFT JOIN s s2 ON f.tag = s2.sym WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+            assertQuery("WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT c.sym FROM (SELECT id, sym, v FROM c) c RIGHT JOIN b b2 ON c.id = b2.k WHERE c.v > 10 AND regexp_replace(c.sym, 'T', 'X') LIKE 'X%')) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+            assertQuery("WITH filtered AS (SELECT id, sym, tag, ts FROM a_idx WHERE ts BETWEEN (SELECT ts FROM c WHERE id >= 2 ORDER BY ts ASC LIMIT 1) AND (SELECT ts FROM c WHERE id <= 6 ORDER BY ts DESC LIMIT 1) AND tag != 'NONE') " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("count\n5\n");
+
+            // Bind variables inside sub-query and outer pattern across repeated opens of one compiled factory.
+            final String bindSql = "WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c WHERE c.v > $1)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE $2";
+            bindVariableService.setInt(0, 10);
+            bindVariableService.setStr(1, "S%");
+            try (RecordCursorFactory factory = engine.select(bindSql, sqlExecutionContext)) {
+                Assert.assertEquals("count\n5\n", printFactory(factory));
+                bindVariableService.setInt(0, 1);
+                Assert.assertEquals("count\n99\n", printFactory(factory));
+                bindVariableService.setInt(0, 10);
+                bindVariableService.setStr(1, "S1");
+                Assert.assertEquals("count\n1\n", printFactory(factory));
+            }
+
+            // Thread-safe scalar sub-query residual must retain AdaptiveSymbolPattern without regressing.
+            assertQuery("WITH filtered AS (SELECT id, sym FROM a_idx WHERE id <= (SELECT max(id) FROM c WHERE c.v > 10)) " +
+                    "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .withPlanContaining("AdaptiveSymbolPattern")
+                    .returns("count\n5\n");
+        });
+    }
+
+    @Test
+    public void testBailoutSubQueryLatestOnMultiWorkerPool() throws Exception {
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new WorkerPool(() -> 4);
+            TestUtils.execute(
+                    pool,
+                    (testEngine, compiler, ctx) -> {
+                        testEngine.execute("CREATE TABLE a_idx (id INT, sym SYMBOL INDEX, tag SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                        testEngine.execute("INSERT INTO a_idx " +
+                                "SELECT x::INT, CASE WHEN x <= 99 THEN 'S' || (x % 5) ELSE 'X0' END, 'T' || x, " +
+                                "  timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) FROM long_sequence(100)", ctx);
+                        testEngine.execute("CREATE TABLE b (k INT)", ctx);
+                        testEngine.execute("INSERT INTO b SELECT x::INT FROM long_sequence(100)", ctx);
+                        testEngine.execute("CREATE TABLE c_lat (k SYMBOL, sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", ctx);
+                        testEngine.execute("INSERT INTO c_lat SELECT 'K' || x, 'T' || (10 + x), 5, timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000L) FROM long_sequence(10)", ctx);
+                        testEngine.execute("INSERT INTO c_lat SELECT 'K' || x, 'T' || x, CASE WHEN x <= 5 THEN 20 ELSE 5 END, timestamp_sequence('2024-01-02T00:00:00.000000Z', 1_000_000L) FROM long_sequence(10)", ctx);
+
+                        final String sql = "WITH filtered AS (SELECT id, sym, tag FROM a_idx WHERE tag IN (SELECT sym FROM c_lat WHERE v > 10 LATEST ON ts PARTITION BY k)) " +
+                                "SELECT count() FROM filtered f RIGHT JOIN b ON f.id = b.k WHERE f.sym LIKE 'S%'";
+                        for (int i = 0; i < 10; i++) {
+                            assertQuery(sql)
+                                    .withEngine(testEngine)
+                                    .withContext(ctx)
+                                    .noRandomAccess()
+                                    .expectSize()
+                                    .noLeakCheck()
+                                    .returns("count\n5\n");
+                        }
+                    },
+                    configuration,
+                    LOG
+            );
+        });
+    }
+
     // LIKE residuals own mutable matcher state and require one filter clone per worker.
     @Test
     public void testNonThreadSafeResidualPreservesParallelFilter() throws Exception {
@@ -3081,6 +3355,199 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
                     .withPlanContaining("Async Filter workers: 1")
                     .withPlanNotContaining("AdaptiveSymbolPattern")
                     .returns("sym\ttxt\naa\txxaZbyy\n");
+        });
+    }
+
+    // A residual that workers cannot share keeps the ordinary parallel filter, which pushes a LIMIT
+    // into the scan and reads backward for ORDER BY ts DESC LIMIT. The adaptive route ran such a
+    // residual on one thread on its index route, and under ORDER BY ts DESC LIMIT handed its filter to
+    // a top-K that reads the whole table. Every residual below keeps the even v; 'c' holds the
+    // multiples of 100 (1% of the table, under the 5% policy), 'b' the non-multiples of 10.
+    @Test
+    public void testNonThreadSafeResidualKeepsLimitedParallelFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL INDEX, side SYMBOL, s STRING, vc VARCHAR, ch CHAR, v LONG) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t SELECT
+                      timestamp_sequence('2024-01-01T00:00:00.000000Z', 400_000_000),
+                      CASE WHEN x % 100 = 0 THEN 'c' WHEN x % 10 = 0 THEN 'a' ELSE 'b' END,
+                      CASE WHEN x % 2 = 0 THEN 'buy' ELSE 'sell' END,
+                      CASE WHEN x % 2 = 0 THEN 'buy' ELSE 'sell' END,
+                      CASE WHEN x % 2 = 0 THEN 'buy' ELSE 'sell' END::VARCHAR,
+                      CASE WHEN x % 2 = 0 THEN 'b' ELSE 's' END::CHAR,
+                      x
+                    FROM long_sequence(1_000)""");
+
+            final String[] residuals = {
+                    "side = 'buy'",
+                    "s ~ 'uy'",
+                    "vc LIKE 'b%'",
+                    "ch = 'b'",
+                    // a CASE over a STRING column reads it through the column's sinks, so it stays unshareable
+                    "CASE WHEN v % 2 = 0 THEN s END = 'buy'",
+            };
+            final String[] patterns = {"c", "b"};
+            for (String residual : residuals) {
+                for (String pattern : patterns) {
+                    final String where = "SELECT v FROM t WHERE sym LIKE '" + pattern + "%' AND " + residual;
+                    assertQuery(where)
+                            .noLeakCheck()
+                            .withPlanContaining("Async Filter workers: 1", "Row forward scan")
+                            .withPlanNotContaining("AdaptiveSymbolPattern", "limit:")
+                            .returns(expectedEvenV(pattern, false, Integer.MAX_VALUE));
+                    assertQuery(where + " LIMIT 3")
+                            .noLeakCheck()
+                            .withPlanContaining("Async Filter workers: 1", "limit: 3", "Row forward scan")
+                            .withPlanNotContaining("AdaptiveSymbolPattern")
+                            .returns(expectedEvenV(pattern, false, 3));
+                    assertQuery(where + " ORDER BY ts DESC LIMIT 3")
+                            .noLeakCheck()
+                            .withPlanContaining("Async Filter workers: 1", "limit: 3", "Row backward scan")
+                            .withPlanNotContaining("AdaptiveSymbolPattern", "Top K")
+                            .returns(expectedEvenV(pattern, true, 3));
+                }
+            }
+
+            // control: residuals workers can share keep the adaptive route. CASE and the BOOLEAN casts
+            // take every value from an argument, so over constants they hold no state.
+            final String[] sharedResiduals = {
+                    "v % 2 = 0",
+                    "CASE WHEN v % 2 = 0 THEN 'buy' END = 'buy'",
+                    "CASE WHEN v % 2 = 0 THEN 'buy'::VARCHAR END = 'buy'",
+                    "CASE WHEN v % 2 = 0 THEN 'b' END = 'b'",
+                    "CASE v % 2 WHEN 0 THEN 'buy' END = 'buy'",
+                    "(v % 2 = 0)::STRING = 'true'",
+                    "(v % 2 = 0)::SYMBOL = 'true'",
+                    "(v % 2 = 0)::VARCHAR = 'true'",
+            };
+            for (String residual : sharedResiduals) {
+                assertQuery("SELECT v FROM t WHERE sym LIKE 'c%' AND " + residual + " LIMIT 3")
+                        .noLeakCheck()
+                        .withPlanContaining("AdaptiveSymbolPattern")
+                        .returns(expectedEvenV("c", false, 3));
+            }
+        });
+    }
+
+    // A string CASE holds no state, so the workers of the scan route share one instance, even when
+    // they read it as VARCHAR. A CASE that converted through a buffer of its own would miscount here.
+    @Test
+    public void testStringCaseResidualSharedByWorkers() throws Exception {
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new WorkerPool(() -> 4);
+            TestUtils.execute(
+                    pool,
+                    (testEngine, compiler, executionContext) -> {
+                        testEngine.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL INDEX, v LONG) TIMESTAMP(ts) PARTITION BY DAY", executionContext);
+                        testEngine.execute("""
+                                INSERT INTO t SELECT
+                                  timestamp_sequence('2024-01-01T00:00:00.000000Z', 10_000_000),
+                                  CASE WHEN x % 10 = 0 THEN 'a' ELSE 'b' END,
+                                  x
+                                FROM long_sequence(600_000)""", executionContext);
+
+                        // 'b' is 90% of the table, so the estimate picks the scan route. length_bytes()
+                        // reads the STRING CASE as VARCHAR.
+                        final String query = "SELECT v FROM t WHERE sym LIKE 'b%' AND length_bytes(CASE WHEN v % 3 = 0 THEN 'PNP' ELSE 'QQQQ' END) = 3";
+                        AdaptiveSymbolPatternRecordCursorFactory.resetTestCounters();
+                        try (
+                                RecordCursorFactory factory = compiler.compile(query, executionContext).getRecordCursorFactory();
+                                RecordCursor cursor = factory.getCursor(executionContext)
+                        ) {
+                            planSink.of(factory, executionContext);
+                            TestUtils.assertContains(planSink.getSink(), "AdaptiveSymbolPattern");
+                            TestUtils.assertContains(planSink.getSink(), "Async Filter workers: 4");
+                            long count = 0;
+                            while (cursor.hasNext()) {
+                                count++;
+                            }
+                            // the multiples of 3 up to 600_000 without the multiples of 30
+                            Assert.assertEquals(200_000 - 20_000, count);
+                        }
+                        Assert.assertTrue(AdaptiveSymbolPatternRecordCursorFactory.testScanInvocations.get() > 0);
+                    },
+                    configuration,
+                    LOG
+            );
+        });
+    }
+
+    // Parallel parents over a string CASE residual. Rows: 'c' holds the multiples of 100, 'b' the
+    // non-multiples of 10; the residual keeps the multiples of 3. Workers that shared one string CASE
+    // would miscount.
+    @Test
+    public void testStringCaseResidualUnderParallelParents() throws Exception {
+        assertMemoryLeak(() -> {
+            final WorkerPool pool = new WorkerPool(() -> 4);
+            TestUtils.execute(
+                    pool,
+                    (testEngine, compiler, executionContext) -> {
+                        testEngine.execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL INDEX, k SYMBOL, v LONG) TIMESTAMP(ts) PARTITION BY DAY", executionContext);
+                        testEngine.execute("""
+                                INSERT INTO t SELECT
+                                  timestamp_sequence('2024-01-01T00:00:00.000000Z', 10_000_000),
+                                  CASE WHEN x % 100 = 0 THEN 'c' WHEN x % 10 = 0 THEN 'a' ELSE 'b' END,
+                                  'k' || (x % 5),
+                                  x
+                                FROM long_sequence(600_000)""", executionContext);
+                        testEngine.execute("CREATE TABLE j AS (SELECT x v FROM long_sequence(600))", executionContext);
+
+                        final String residual = " AND length_bytes(CASE WHEN t.v % 3 = 0 THEN 'PNP' ELSE 'QQQQ' END) = 3";
+                        final String[][] cases = {
+                                // multiples of 300; multiples of 3 without the multiples of 30
+                                {"SELECT count() FROM t WHERE sym LIKE 'c%'" + residual, "count\n2000\n"},
+                                {"SELECT count() FROM t WHERE sym LIKE 'b%'" + residual, "count\n180000\n"},
+                                // every multiple of 100 is a multiple of 5
+                                {"SELECT k, count() FROM t WHERE sym LIKE 'c%'" + residual + " ORDER BY k", "k\tcount\nk0\t2000\n"},
+                                // of the 9 kept residues modulo 30, one is a multiple of 5 and two fall on each other key
+                                {
+                                        "SELECT k, count() FROM t WHERE sym LIKE 'b%'" + residual + " ORDER BY k",
+                                        "k\tcount\nk0\t20000\nk1\t40000\nk2\t40000\nk3\t40000\nk4\t40000\n"
+                                },
+                                // j holds 1..600
+                                {"SELECT count() FROM t JOIN j ON t.v = j.v WHERE sym LIKE 'c%'" + residual, "count\n2\n"},
+                                {"SELECT count() FROM t JOIN j ON t.v = j.v WHERE sym LIKE 'b%'" + residual, "count\n180\n"},
+                        };
+                        final StringSink sink = new StringSink();
+                        for (String[] c : cases) {
+                            // run twice: the second run reuses the worker clones
+                            try (RecordCursorFactory factory = compiler.compile(c[0], executionContext).getRecordCursorFactory()) {
+                                for (int i = 0; i < 2; i++) {
+                                    try (RecordCursor cursor = factory.getCursor(executionContext)) {
+                                        sink.clear();
+                                        CursorPrinter.println(factory.getMetadata(), sink);
+                                        final Record record = cursor.getRecord();
+                                        while (cursor.hasNext()) {
+                                            CursorPrinter.println(record, factory.getMetadata(), sink);
+                                        }
+                                        TestUtils.assertEquals(c[0], c[1], sink);
+                                    }
+                                }
+                            }
+                        }
+
+                        // a re-bound pattern reuses one compiled factory
+                        final String query = "SELECT v FROM t WHERE sym LIKE $1" + residual;
+                        executionContext.getBindVariableService().clear();
+                        executionContext.getBindVariableService().setStr(0, "b%");
+                        try (RecordCursorFactory factory = compiler.compile(query, executionContext).getRecordCursorFactory()) {
+                            final String[] patterns = {"b%", "c%", "b%"};
+                            final long[] counts = {180_000, 2_000, 180_000};
+                            for (int i = 0; i < patterns.length; i++) {
+                                executionContext.getBindVariableService().setStr(0, patterns[i]);
+                                try (RecordCursor cursor = factory.getCursor(executionContext)) {
+                                    long count = 0;
+                                    while (cursor.hasNext()) {
+                                        count++;
+                                    }
+                                    Assert.assertEquals(patterns[i], counts[i], count);
+                                }
+                            }
+                        }
+                    },
+                    configuration,
+                    LOG
+            );
         });
     }
 
@@ -3739,7 +4206,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
 
             assertQuery("SELECT /*+ no_symbol_pattern_index(t) */ ts, count() FROM t WHERE sym LIKE 'a%' SAMPLE BY 1d")
                     .noLeakCheck()
-                    .assertsPlanContaining("Async Group By");
+                    .assertsPlanContaining("Async Stream Group By");
             assertQuery("SELECT ts, count() FROM t WHERE sym LIKE 'a%' SAMPLE BY 1d")
                     .noLeakCheck()
                     .assertsPlanContaining("Async Group By");
@@ -3932,6 +4399,23 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
             }
         }
         return count;
+    }
+
+    // The v of testNonThreadSafeResidualKeepsLimitedParallelFilter's table, x = 1..1_000, that are even
+    // and whose sym starts with the pattern: 'c' for the multiples of 100, 'b' for the non-multiples of 10.
+    private static String expectedEvenV(String pattern, boolean isDescending, int limit) {
+        final StringSink sink = new StringSink();
+        sink.put("v\n");
+        int count = 0;
+        for (int i = 0; i < 1_000 && count < limit; i++) {
+            final int x = isDescending ? 1_000 - i : i + 1;
+            final String sym = x % 100 == 0 ? "c" : x % 10 == 0 ? "a" : "b";
+            if (x % 2 == 0 && sym.equals(pattern)) {
+                sink.put(x).put('\n');
+                count++;
+            }
+        }
+        return sink.toString();
     }
 
     private static IntList getAdaptiveEffectiveKeys(RecordCursorFactory factory) {
@@ -4278,7 +4762,7 @@ public class SymbolPatternIndexTest extends AbstractCairoTest {
         private boolean hasReleasedOwnResources;
 
         private ThrowingClosePartitionFrameCursorFactory(TableToken tableToken, RecordMetadata metadata) {
-            super(tableToken, TableUtils.ANY_TABLE_VERSION, metadata, PartitionFrameCursorFactory.ORDER_ASC, null, 0, false);
+            super(tableToken, TableUtils.ANY_TABLE_VERSION, metadata, PartitionFrameCursorFactory.ORDER_ASC, null, 0, false, false);
         }
 
         @Override

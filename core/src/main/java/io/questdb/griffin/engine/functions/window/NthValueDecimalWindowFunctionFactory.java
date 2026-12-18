@@ -131,7 +131,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         if (rowsHi < rowsLo) {
             boolean isRange = windowContext.getFramingMode() == WindowExpression.FRAMING_RANGE;
             VirtualRecord partitionByRecord = windowContext.getPartitionByRecord();
-            return switch (tag) {
+            final Function result = switch (tag) {
                 case ColumnType.DECIMAL8 ->
                         new Decimal8NullFunction(args.get(0), NAME, rowsLo, rowsHi, isRange, partitionByRecord, argType);
                 case ColumnType.DECIMAL16 ->
@@ -145,9 +145,11 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 default ->
                         new Decimal256NullFunction(args.get(0), NAME, rowsLo, rowsHi, isRange, partitionByRecord, argType);
             };
+            Misc.free(nFunc);
+            return result;
         }
 
-        return switch (tag) {
+        final Function result = switch (tag) {
             case ColumnType.DECIMAL8 -> newInstanceDecimal8(position, args, configuration, windowContext, n, argType);
             case ColumnType.DECIMAL16 -> newInstanceDecimal16(position, args, configuration, windowContext, n, argType);
             case ColumnType.DECIMAL32 -> newInstanceDecimal32(position, args, configuration, windowContext, n, argType);
@@ -159,6 +161,8 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             default ->
                     throw SqlException.$(argPositions.getQuick(0), "nth_value is not yet implemented for ").put(ColumnType.nameOf(tag));
         };
+        Misc.free(nFunc);
+        return result;
     }
 
     private Function newInstanceDecimal128(
@@ -171,14 +175,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -336,14 +333,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -501,14 +491,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -666,14 +649,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -832,14 +808,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
 
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -997,14 +966,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
     ) throws SqlException {
         long rowsLo = windowContext.getRowsLo();
         long rowsHi = windowContext.getRowsHi();
-        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
-            if (rowsLo != Long.MIN_VALUE && Math.abs(rowsLo) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsLoKindPos(), "frame start exceeds maximum supported size");
-            }
-            if (rowsHi != Long.MAX_VALUE && Math.abs(rowsHi) > Integer.MAX_VALUE) {
-                throw SqlException.$(windowContext.getRowsHiKindPos(), "frame end exceeds maximum supported size");
-            }
-        }
+        validateRowsBounds(windowContext);
 
         int framingMode = windowContext.getFramingMode();
         RecordSink partitionBySink = windowContext.getPartitionBySink();
@@ -1445,28 +1407,27 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 firstIdx = mapValue.getLong(4);
 
                 if (!frameLoBounded && frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     memory.getDecimal128(startOffset + nthIdx * RECORD_SIZE + Long.BYTES, nthValue);
                     return;
                 }
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, nn = size; i < nn; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (size == capacity) {
                     memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
@@ -1475,27 +1436,30 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     startOffset = memoryDesc.startOffset;
                     firstIdx = memoryDesc.firstIdx;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDecimal128(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHigh(), scratch.getLow());
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDecimal128(slotOffset + Long.BYTES, scratch.getHigh(), scratch.getLow());
                 size++;
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -1503,7 +1467,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 }
 
                 if (frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     memory.getDecimal128(startOffset + nthIdx * RECORD_SIZE + Long.BYTES, nthValue);
                 } else {
                     nthValue.ofRawNull();
@@ -1881,10 +1845,10 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameSize > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         memory.getDecimal128(startOffset + nthIdx * Decimal128.BYTES, nthValue);
                     } else if (n == currentFrameSize + 1) {
                         nthValue.copyFrom(scratch);
@@ -1893,7 +1857,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } else {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         memory.getDecimal128(startOffset + nthIdx * Decimal128.BYTES, nthValue);
                     } else {
                         nthValue.ofRawNull();
@@ -1904,7 +1868,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             count = Math.min(count + 1, bufferSize);
-            mapValue.putLong(0, (loIdx + 1) % bufferSize);
+            mapValue.putLong(0, advanceRingIndex(loIdx, bufferSize));
             mapValue.putLong(2, count);
             memory.putDecimal128(startOffset + loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
         }
@@ -2227,31 +2191,29 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void computeNext(Record record) {
             if (!frameLoBounded && frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 memory.getDecimal128(startOffset + nthIdx * RECORD_SIZE + Long.BYTES, nthValue);
                 return;
             }
 
             long timestamp = record.getTimestamp(timestampIndex);
             arg.getDecimal128(record, scratch);
-            long newFirstIdx = firstIdx;
-
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (size == capacity) {
                 memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
@@ -2260,27 +2222,30 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 startOffset = memoryDesc.startOffset;
                 firstIdx = memoryDesc.firstIdx;
             }
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putDecimal128(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHigh(), scratch.getLow());
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putDecimal128(slotOffset + Long.BYTES, scratch.getHigh(), scratch.getLow());
             size++;
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -2288,7 +2253,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 memory.getDecimal128(startOffset + nthIdx * RECORD_SIZE + Long.BYTES, nthValue);
             } else {
                 nthValue.ofRawNull();
@@ -2424,10 +2389,10 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         buffer.getDecimal128(nthIdx * Decimal128.BYTES, nthValue);
                     } else if (n == currentFrameElements + 1) {
                         nthValue.copyFrom(scratch);
@@ -2436,7 +2401,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } else {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         buffer.getDecimal128(nthIdx * Decimal128.BYTES, nthValue);
                     } else {
                         nthValue.ofRawNull();
@@ -2448,7 +2413,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
             count = Math.min(count + 1, bufferSize);
             buffer.putDecimal128((long) loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -3238,28 +3203,27 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 firstIdx = mapValue.getLong(4);
 
                 if (!frameLoBounded && frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     nthValue = memory.getShort(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                     return;
                 }
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, nn = size; i < nn; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (size == capacity) {
                     memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
@@ -3268,27 +3232,30 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     startOffset = memoryDesc.startOffset;
                     firstIdx = memoryDesc.firstIdx;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putShort(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, s);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putShort(slotOffset + Long.BYTES, s);
                 size++;
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -3296,7 +3263,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 }
 
                 if (frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     nthValue = memory.getShort(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                 } else {
                     nthValue = Decimals.DECIMAL16_NULL;
@@ -3663,10 +3630,10 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameSize > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = memory.getShort(startOffset + nthIdx * Short.BYTES);
                     } else if (n == currentFrameSize + 1) {
                         nthValue = s;
@@ -3675,7 +3642,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } else {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = memory.getShort(startOffset + nthIdx * Short.BYTES);
                     } else {
                         nthValue = Decimals.DECIMAL16_NULL;
@@ -3686,7 +3653,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             count = Math.min(count + 1, bufferSize);
-            mapValue.putLong(0, (loIdx + 1) % bufferSize);
+            mapValue.putLong(0, advanceRingIndex(loIdx, bufferSize));
             mapValue.putLong(2, count);
             memory.putShort(startOffset + loIdx * Short.BYTES, s);
         }
@@ -3999,31 +3966,29 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void computeNext(Record record) {
             if (!frameLoBounded && frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 nthValue = memory.getShort(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                 return;
             }
 
             long timestamp = record.getTimestamp(timestampIndex);
             short s = arg.getDecimal16(record);
-            long newFirstIdx = firstIdx;
-
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (size == capacity) {
                 memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
@@ -4032,27 +3997,30 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 startOffset = memoryDesc.startOffset;
                 firstIdx = memoryDesc.firstIdx;
             }
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putShort(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, s);
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putShort(slotOffset + Long.BYTES, s);
             size++;
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -4060,7 +4028,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 nthValue = memory.getShort(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
             } else {
                 nthValue = Decimals.DECIMAL16_NULL;
@@ -4193,10 +4161,10 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = buffer.getShort(nthIdx * Short.BYTES);
                     } else if (n == currentFrameElements + 1) {
                         nthValue = s;
@@ -4205,7 +4173,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } else {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = buffer.getShort(nthIdx * Short.BYTES);
                     } else {
                         nthValue = Decimals.DECIMAL16_NULL;
@@ -4217,7 +4185,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
             count = Math.min(count + 1, bufferSize);
             buffer.putShort((long) loIdx * Short.BYTES, s);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -5004,28 +4972,27 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 firstIdx = mapValue.getLong(4);
 
                 if (!frameLoBounded && frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     memory.getDecimal256(startOffset + nthIdx * RECORD_SIZE + Long.BYTES, nthValue);
                     return;
                 }
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, nn = size; i < nn; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (size == capacity) {
                     memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
@@ -5034,27 +5001,30 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     startOffset = memoryDesc.startOffset;
                     firstIdx = memoryDesc.firstIdx;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDecimal256(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDecimal256(slotOffset + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
                 size++;
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -5062,7 +5032,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 }
 
                 if (frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     memory.getDecimal256(startOffset + nthIdx * RECORD_SIZE + Long.BYTES, nthValue);
                 } else {
                     nthValue.ofRawNull();
@@ -5444,10 +5414,10 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameSize > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         memory.getDecimal256(startOffset + nthIdx * Decimal256.BYTES, nthValue);
                     } else if (n == currentFrameSize + 1) {
                         nthValue.copyRaw(scratch);
@@ -5456,7 +5426,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } else {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         memory.getDecimal256(startOffset + nthIdx * Decimal256.BYTES, nthValue);
                     } else {
                         nthValue.ofRawNull();
@@ -5467,7 +5437,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             count = Math.min(count + 1, bufferSize);
-            mapValue.putLong(0, (loIdx + 1) % bufferSize);
+            mapValue.putLong(0, advanceRingIndex(loIdx, bufferSize));
             mapValue.putLong(2, count);
             memory.putDecimal256(startOffset + loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
         }
@@ -5794,31 +5764,29 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void computeNext(Record record) {
             if (!frameLoBounded && frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 memory.getDecimal256(startOffset + nthIdx * RECORD_SIZE + Long.BYTES, nthValue);
                 return;
             }
 
             long timestamp = record.getTimestamp(timestampIndex);
             arg.getDecimal256(record, scratch);
-            long newFirstIdx = firstIdx;
-
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (size == capacity) {
                 memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
@@ -5827,27 +5795,30 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 startOffset = memoryDesc.startOffset;
                 firstIdx = memoryDesc.firstIdx;
             }
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putDecimal256(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putDecimal256(slotOffset + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
             size++;
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -5855,7 +5826,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 memory.getDecimal256(startOffset + nthIdx * RECORD_SIZE + Long.BYTES, nthValue);
             } else {
                 nthValue.ofRawNull();
@@ -5994,10 +5965,10 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         buffer.getDecimal256(nthIdx * Decimal256.BYTES, nthValue);
                     } else if (n == currentFrameElements + 1) {
                         nthValue.copyRaw(scratch);
@@ -6006,7 +5977,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } else {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         buffer.getDecimal256(nthIdx * Decimal256.BYTES, nthValue);
                     } else {
                         nthValue.ofRawNull();
@@ -6018,7 +5989,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
             count = Math.min(count + 1, bufferSize);
             buffer.putDecimal256((long) loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -6818,28 +6789,27 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 firstIdx = mapValue.getLong(4);
 
                 if (!frameLoBounded && frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     nthValue = memory.getInt(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                     return;
                 }
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, nn = size; i < nn; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (size == capacity) {
                     memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
@@ -6848,27 +6818,30 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     startOffset = memoryDesc.startOffset;
                     firstIdx = memoryDesc.firstIdx;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putInt(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, v);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putInt(slotOffset + Long.BYTES, v);
                 size++;
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -6876,7 +6849,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 }
 
                 if (frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     nthValue = memory.getInt(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                 } else {
                     nthValue = Decimals.DECIMAL32_NULL;
@@ -7243,10 +7216,10 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameSize > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = memory.getInt(startOffset + nthIdx * Integer.BYTES);
                     } else if (n == currentFrameSize + 1) {
                         nthValue = v;
@@ -7255,7 +7228,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } else {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = memory.getInt(startOffset + nthIdx * Integer.BYTES);
                     } else {
                         nthValue = Decimals.DECIMAL32_NULL;
@@ -7266,7 +7239,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             count = Math.min(count + 1, bufferSize);
-            mapValue.putLong(0, (loIdx + 1) % bufferSize);
+            mapValue.putLong(0, advanceRingIndex(loIdx, bufferSize));
             mapValue.putLong(2, count);
             memory.putInt(startOffset + loIdx * Integer.BYTES, v);
         }
@@ -7579,31 +7552,29 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void computeNext(Record record) {
             if (!frameLoBounded && frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 nthValue = memory.getInt(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                 return;
             }
 
             long timestamp = record.getTimestamp(timestampIndex);
             int v = arg.getDecimal32(record);
-            long newFirstIdx = firstIdx;
-
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (size == capacity) {
                 memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
@@ -7612,27 +7583,30 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 startOffset = memoryDesc.startOffset;
                 firstIdx = memoryDesc.firstIdx;
             }
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putInt(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, v);
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putInt(slotOffset + Long.BYTES, v);
             size++;
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -7640,7 +7614,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 nthValue = memory.getInt(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
             } else {
                 nthValue = Decimals.DECIMAL32_NULL;
@@ -7773,10 +7747,10 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = buffer.getInt(nthIdx * Integer.BYTES);
                     } else if (n == currentFrameElements + 1) {
                         nthValue = v;
@@ -7785,7 +7759,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } else {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = buffer.getInt(nthIdx * Integer.BYTES);
                     } else {
                         nthValue = Decimals.DECIMAL32_NULL;
@@ -7797,7 +7771,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
             count = Math.min(count + 1, bufferSize);
             buffer.putInt((long) loIdx * Integer.BYTES, v);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -8564,28 +8538,27 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 firstIdx = mapValue.getLong(4);
 
                 if (!frameLoBounded && frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     nthValue = memory.getLong(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                     return;
                 }
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, nn = size; i < nn; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (size == capacity) {
                     memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
@@ -8594,27 +8567,30 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     startOffset = memoryDesc.startOffset;
                     firstIdx = memoryDesc.firstIdx;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putLong(slotOffset + Long.BYTES, d);
                 size++;
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -8622,7 +8598,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 }
 
                 if (frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     nthValue = memory.getLong(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                 } else {
                     nthValue = Decimals.DECIMAL64_NULL;
@@ -8989,10 +8965,10 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameSize > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = memory.getLong(startOffset + nthIdx * Long.BYTES);
                     } else if (n == currentFrameSize + 1) {
                         nthValue = d;
@@ -9001,7 +8977,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } else {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = memory.getLong(startOffset + nthIdx * Long.BYTES);
                     } else {
                         nthValue = Decimals.DECIMAL64_NULL;
@@ -9012,7 +8988,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             count = Math.min(count + 1, bufferSize);
-            mapValue.putLong(0, (loIdx + 1) % bufferSize);
+            mapValue.putLong(0, advanceRingIndex(loIdx, bufferSize));
             mapValue.putLong(2, count);
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
@@ -9325,31 +9301,29 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void computeNext(Record record) {
             if (!frameLoBounded && frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 nthValue = memory.getLong(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                 return;
             }
 
             long timestamp = record.getTimestamp(timestampIndex);
             long d = arg.getDecimal64(record);
-            long newFirstIdx = firstIdx;
-
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (size == capacity) {
                 memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
@@ -9358,27 +9332,30 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 startOffset = memoryDesc.startOffset;
                 firstIdx = memoryDesc.firstIdx;
             }
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putLong(slotOffset + Long.BYTES, d);
             size++;
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -9386,7 +9363,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 nthValue = memory.getLong(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
             } else {
                 nthValue = Decimals.DECIMAL64_NULL;
@@ -9519,10 +9496,10 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = buffer.getLong(nthIdx * Long.BYTES);
                     } else if (n == currentFrameElements + 1) {
                         nthValue = d;
@@ -9531,7 +9508,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } else {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = buffer.getLong(nthIdx * Long.BYTES);
                     } else {
                         nthValue = Decimals.DECIMAL64_NULL;
@@ -9543,7 +9520,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
             count = Math.min(count + 1, bufferSize);
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -10309,28 +10286,27 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 firstIdx = mapValue.getLong(4);
 
                 if (!frameLoBounded && frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     nthValue = memory.getByte(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                     return;
                 }
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, nn = size; i < nn; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (size == capacity) {
                     memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
@@ -10339,27 +10315,30 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     startOffset = memoryDesc.startOffset;
                     firstIdx = memoryDesc.firstIdx;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putByte(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, b);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putByte(slotOffset + Long.BYTES, b);
                 size++;
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -10367,7 +10346,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 }
 
                 if (frameSize >= n) {
-                    long nthIdx = (firstIdx + n - 1) % capacity;
+                    long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                     nthValue = memory.getByte(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                 } else {
                     nthValue = Decimals.DECIMAL8_NULL;
@@ -10734,10 +10713,10 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameSize > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex(loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = memory.getByte(startOffset + nthIdx * Byte.BYTES);
                     } else if (n == currentFrameSize + 1) {
                         nthValue = b;
@@ -10746,7 +10725,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } else {
                     if (n <= currentFrameSize) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = memory.getByte(startOffset + nthIdx * Byte.BYTES);
                     } else {
                         nthValue = Decimals.DECIMAL8_NULL;
@@ -10757,7 +10736,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             count = Math.min(count + 1, bufferSize);
-            mapValue.putLong(0, (loIdx + 1) % bufferSize);
+            mapValue.putLong(0, advanceRingIndex(loIdx, bufferSize));
             mapValue.putLong(2, count);
             memory.putByte(startOffset + loIdx * Byte.BYTES, b);
         }
@@ -11070,31 +11049,29 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
         @Override
         public void computeNext(Record record) {
             if (!frameLoBounded && frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 nthValue = memory.getByte(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
                 return;
             }
 
             long timestamp = record.getTimestamp(timestampIndex);
             byte b = arg.getDecimal8(record);
-            long newFirstIdx = firstIdx;
-
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (size == capacity) {
                 memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
@@ -11103,27 +11080,30 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                 startOffset = memoryDesc.startOffset;
                 firstIdx = memoryDesc.firstIdx;
             }
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putByte(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, b);
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putByte(slotOffset + Long.BYTES, b);
             size++;
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, nn = size; i < nn; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -11131,7 +11111,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (frameSize >= n) {
-                long nthIdx = (firstIdx + n - 1) % capacity;
+                long nthIdx = wrapRingIndex(firstIdx + n - 1, capacity);
                 nthValue = memory.getByte(startOffset + nthIdx * RECORD_SIZE + Long.BYTES);
             } else {
                 nthValue = Decimals.DECIMAL8_NULL;
@@ -11264,10 +11244,10 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
             }
 
             if (currentFrameElements > 0 || (count == 0 && frameIncludesCurrentValue)) {
-                long frameStartIdx = (loIdx + bufferSize - effectiveCount) % bufferSize;
+                long frameStartIdx = wrapRingIndex((long) loIdx + bufferSize - effectiveCount, bufferSize);
                 if (frameIncludesCurrentValue) {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = buffer.getByte(nthIdx * Byte.BYTES);
                     } else if (n == currentFrameElements + 1) {
                         nthValue = b;
@@ -11276,7 +11256,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
                     }
                 } else {
                     if (n <= currentFrameElements) {
-                        long nthIdx = (frameStartIdx + n - 1) % bufferSize;
+                        long nthIdx = wrapRingIndex(frameStartIdx + n - 1, bufferSize);
                         nthValue = buffer.getByte(nthIdx * Byte.BYTES);
                     } else {
                         nthValue = Decimals.DECIMAL8_NULL;
@@ -11288,7 +11268,7 @@ public class NthValueDecimalWindowFunctionFactory extends AbstractWindowFunction
 
             count = Math.min(count + 1, bufferSize);
             buffer.putByte((long) loIdx * Byte.BYTES, b);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

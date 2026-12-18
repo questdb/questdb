@@ -26,6 +26,7 @@ package io.questdb.cairo;
 
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.Os;
 import io.questdb.std.str.CharSink;
@@ -90,6 +91,19 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     // reconstruction. Distinct from LV_FILE_VERSION_UNSUPPORTED, which covers
     // required state and does surface to the operator.
     public static final int LV_CHECKPOINT_TIMELINE_INVALID = LV_FILE_VERSION_UNSUPPORTED - 1;
+    // A reader found the version-selected _txn area torn under a version word that held still: a crash made
+    // part of the last commit's _txn write durable. The table writer rolls back to the intact previous
+    // transaction when it opens the table, which is how the engine repairs a non-WAL table on read.
+    public static final int TXN_LIVE_AREA_TORN = LV_CHECKPOINT_TIMELINE_INVALID - 1;
+    // A reader found that _cv cannot serve the column version an intact _txn record names: a crash tore its
+    // live area, or left the whole file behind _txn. The table writer continues from the previous transaction
+    // when that is safe and refuses to open otherwise; the engine repairs the table on read by opening it.
+    public static final int CV_TORN = TXN_LIVE_AREA_TORN - 1;
+    // A live-view checkpoint timeline declares a format version this build does not implement.
+    // Unlike LV_CHECKPOINT_TIMELINE_INVALID, a rebuild cannot clear it, so the view blocks with
+    // everything intact rather than resetting.
+    public static final int LV_CHECKPOINT_FORMAT_BLOCKED = CV_TORN - 1;
+    public static final int DELTA_BLOCK_REPLAY_REQUIRED = LV_CHECKPOINT_FORMAT_BLOCKED - 1;
     public static final int NON_CRITICAL = -1;
     // Single source of truth for the write-refusal message a read-only node emits. Both a static
     // read-only OSS instance and an enterprise node acting as a read-only replica reach this
@@ -109,9 +123,12 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     private static final int FLAG_PREFERENCES_OUT_OF_DATE_ERROR = 1 << 7;
     private static final int FLAG_READ_ONLY_ACCESS_REFUSAL = 1 << 8;
     private static final int FLAG_SCHEMA_MISMATCH = 1 << 9;
+    private static final int FLAG_DATA_SYNC_FAILURE = 1 << 10;
+    private static final int FLAG_MANAGED_ZONE_REFUSAL = 1 << 11;
     protected final StringSink message = new StringSink();
     protected final StringSink nativeBacktrace = new StringSink();
     protected int errno;
+    private String dataSyncOperation;
     private int flags;
     private int interruptionReason;
     private int messagePosition;
@@ -122,6 +139,67 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     public static CairoException critical(int errno) {
         return instance(errno);
+    }
+
+    public static CairoException cvTorn() {
+        return critical(CV_TORN);
+    }
+
+    /**
+     * A failed flush ({@code fsync}, {@code fdatasync}, {@code syncfs}, {@code sync_file_range}, a synchronous
+     * {@code msync}, {@code sync}) of a file through {@code ff}, the one way Java code raises one. The failure is
+     * recorded where it is created: every live engine whose files facade is {@code ff} is told at once and stops if
+     * its commit mode requires it, so a path that later drops, counts or wraps the exception cannot lose the stop.
+     */
+    public static CairoException dataSyncFailure(FilesFacade ff, int errno, String operation, CharSequence message) {
+        return dataSyncFailure(ff, null, errno, operation, message);
+    }
+
+    /**
+     * {@link #dataSyncFailure(FilesFacade, int, String, CharSequence)} for a flush of the file or directory at
+     * {@code path}, or null when it is not known. The path names the file in the message and, when engines share
+     * {@code ff}, picks the engine whose roots hold it.
+     */
+    public static CairoException dataSyncFailure(FilesFacade ff, @Nullable CharSequence path, int errno, String operation, CharSequence message) {
+        final CairoException exception = dataSyncFailureCarry(errno, operation).put(message);
+        if (path != null) {
+            exception.put(" [path=").put(path).put(']');
+        }
+        CairoEngine.recordDataSyncFailure(ff, path, exception);
+        return exception;
+    }
+
+    /**
+     * A failed flush that {@link #dataSyncFailure(FilesFacade, int, String, CharSequence)} already recorded, raised
+     * again by the code that carries it: a task failure the writer rethrows, the sequencer's fenced frontier. It
+     * does not tell the engines again.
+     */
+    public static CairoException dataSyncFailureCarry(int errno, String operation) {
+        CairoException exception = critical(errno);
+        exception.dataSyncOperation = operation;
+        exception.flags |= FLAG_DATA_SYNC_FAILURE;
+        return exception;
+    }
+
+    /**
+     * A failed flush of {@code fd}: the message names the descriptor and, where the OS can tell, the file.
+     */
+    public static CairoException dataSyncFailureOfFd(FilesFacade ff, long fd, int errno, String operation, CharSequence message) {
+        return dataSyncFailure(ff, Files.findPathOfFd(fd), errno, operation, message + " [fd=" + fd + ']');
+    }
+
+    /**
+     * A failed flush ({@code msync}) of the memory mapped at {@code address}: the message names the file where the
+     * OS can tell.
+     */
+    public static CairoException dataSyncFailureOfMapping(FilesFacade ff, long address, int errno, String operation, CharSequence message) {
+        return dataSyncFailure(ff, Files.findPathOfMapping(address), errno, operation, message);
+    }
+
+    public static CairoException deltaBlockReplayRequired(TableToken tableToken) {
+        return critical(DELTA_BLOCK_REPLAY_REQUIRED)
+                .put("delta replay straddled committed catalog, retrying 1 by 1 [dirName=").put(tableToken.getDirName())
+                .put(", tableName=").put(tableToken.getTableName()).put(']');
     }
 
     public static CairoException detachedColumnMetadataMismatch(int columnIndex, CharSequence columnName, CharSequence attribute) {
@@ -175,6 +253,16 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
         return t instanceof CairoException && ((CairoException) t).isOutOfMemory();
     }
 
+    public static boolean isDataSyncFailure(Throwable t) {
+        while (t != null) {
+            if (t instanceof CairoException cairoException && cairoException.isDataSyncFailure()) {
+                return true;
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
     /**
      * Raised when a value cannot be stored because its UTF-8 is malformed. Every such site uses
      * this factory, so {@link #isMalformedUtf8()} is correct by construction.
@@ -185,6 +273,24 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     public static CairoException malformedUtf8(@NotNull Utf8Sequence value) {
         return malformedUtf8().put("invalid UTF8 in value for ").put(value);
+    }
+
+    /**
+     * The refusal of materialized view backfill rows whose bucket ends past the view's frozen-zone boundary.
+     * Refreshes, base rows, the clock and the unlock of a running refresh move the boundary without user action, so
+     * a later write of rows with the same timestamps can pass. It is also the refusal of a write into a view without
+     * REFRESH LIMIT while an ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT waits in the view's WAL: the whole view is
+     * managed until the WAL apply installs the limit, without user action. Protocol layers answer it as a write the
+     * client retries: QWP as an unmarked non-critical refusal (STATUS_WRITE_ERROR), except once the unacked frame or
+     * deferred group already committed materialized view rows (where QWP answers STATUS_SCHEMA_MISMATCH so retries do
+     * not duplicate those frozen-zone rows), ILP/HTTP with 503, and ILP/TCP
+     * logs it as a refused write, not as a server fault. A view row without a designated timestamp takes the server's
+     * time, past the boundary at every write: QWP refuses it before this check with the {@link #schemaMismatch()}
+     * marker, while ILP refuses it with {@code LineProtocolException.matViewRowWithoutTimestamp}. Every such site uses
+     * this factory, so {@link #isManagedZoneRefusal()} is correct by construction.
+     */
+    public static CairoException managedZoneRefusal() {
+        return nonCritical().setManagedZoneRefusal();
     }
 
     public static CairoException matViewDoesNotExist(CharSequence matViewName) {
@@ -300,9 +406,12 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
      * A non-critical error raised BECAUSE the frame's own content is
      * fundamentally incompatible with what it names: the wire value's type,
      * shape or precision does not fit the target column (an unsupported type
-     * coercion, a geohash precision mismatch), or the named target is not a
+     * coercion, a geohash precision mismatch), the named target is not a
      * writable table at all (a view, materialized view or live view, or a
-     * non-WAL table on a WAL-only ingestion path). The
+     * non-WAL table on a WAL-only ingestion path), or the target refuses the
+     * value (a designated timestamp out of bounds, a materialized view
+     * backfill row without a designated timestamp, which takes the server's
+     * time past the view's frozen zone). The
      * refusal is DETERMINISTIC under byte-identical replay -- the same bytes
      * produce the same rejection every time -- so protocol layers that must
      * tell a permanent data error apart from a transient write refusal (the
@@ -334,6 +443,12 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
                 .put(']');
     }
 
+    public static CairoException tableSuspended(CharSequence tableName) {
+        return critical(TABLE_SUSPENDED)
+                .put("table is suspended [tableName=").put(tableName)
+                .put(']');
+    }
+
     public static CairoException tableSuspended(TableToken tableToken) {
         return critical(TABLE_SUSPENDED)
                 .put("table is suspended [dirName=").put(tableToken.getDirName())
@@ -347,6 +462,10 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
                 .put(", tableName=").put(tableToken.getTableName()).put(']');
     }
 
+    public static CairoException txnLiveAreaTorn() {
+        return critical(TXN_LIVE_AREA_TORN);
+    }
+
     public static CairoException viewDoesNotExist(CharSequence viewName) {
         return critical(VIEW_DOES_NOT_EXIST).put("view does not exist [view=").put(viewName).put(']');
     }
@@ -358,6 +477,10 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     @Override
     public CharSequence getFlyweightMessage() {
         return message;
+    }
+
+    public String getDataSyncOperation() {
+        return dataSyncOperation;
     }
 
     public int getInterruptionReason() {
@@ -409,6 +532,18 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
                 && errno != TABLE_DOES_NOT_EXIST;
     }
 
+    public boolean isCvTorn() {
+        return errno == CV_TORN;
+    }
+
+    public boolean isDataSyncFailure() {
+        return (flags & FLAG_DATA_SYNC_FAILURE) != 0;
+    }
+
+    public boolean isDeltaBlockReplayError() {
+        return errno == DELTA_BLOCK_REPLAY_REQUIRED;
+    }
+
     public boolean isFileCannotRead() {
         return Files.isErrnoFileCannotRead(errno);
     }
@@ -431,6 +566,15 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
      */
     public boolean isMalformedUtf8() {
         return (flags & FLAG_MALFORMED_UTF8) != 0;
+    }
+
+    /**
+     * Whether this refusal is of materialized view backfill rows past the view's frozen-zone boundary, or of a write
+     * into a view whose REFRESH LIMIT waits in its WAL (set only by {@link #managedZoneRefusal()}). Implies the error is
+     * non-critical, and that a later write of the same rows can pass once the boundary moves on or the limit applies.
+     */
+    public boolean isManagedZoneRefusal() {
+        return (flags & FLAG_MANAGED_ZONE_REFUSAL) != 0;
     }
 
     public boolean isMetadataValidation() {
@@ -484,6 +628,10 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     public boolean isTableSuspended() {
         return errno == TABLE_SUSPENDED;
+    }
+
+    public boolean isTxnLiveAreaTorn() {
+        return errno == TXN_LIVE_AREA_TORN;
     }
 
     // logged and skipped by WAL applying code
@@ -658,6 +806,11 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
         return this;
     }
 
+    private CairoException setManagedZoneRefusal() {
+        this.flags |= FLAG_MANAGED_ZONE_REFUSAL;
+        return this;
+    }
+
     private CairoException setPreferencesOutOfDateError() {
         this.flags |= FLAG_PREFERENCES_OUT_OF_DATE_ERROR;
         return this;
@@ -682,6 +835,7 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
         // are belt-and-suspenders. They are load-bearing for subclasses that still recycle a pooled
         // flyweight through this method (e.g. LineProtocolException via ThreadLocal): without a full
         // reset a stale flag would leak onto the next exception built on the same flyweight.
+        dataSyncOperation = null;
         flags = 0;
         interruptionReason = SqlExecutionCircuitBreaker.STATE_OK;
         messagePosition = 0;

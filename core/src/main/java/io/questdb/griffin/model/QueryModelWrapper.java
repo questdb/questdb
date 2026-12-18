@@ -46,7 +46,8 @@ import org.jetbrains.annotations.NotNull;
  * identifies the shared group. The optimizer skips wrapped models during
  * optimization. Getter methods delegate to the underlying model; all mutation
  * methods throw {@link UnsupportedOperationException} to prevent accidental
- * modification of the shared delegate.
+ * modification of the shared delegate, except {@link #setViewNameExpr}, which
+ * leaves the delegate as it is.
  */
 public class QueryModelWrapper implements IQueryModel {
     public static final WrapperFactory FACTORY = new WrapperFactory();
@@ -94,6 +95,61 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public boolean addField(QueryColumn column) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void addFullJoinCoalescedTag(CharSequence name, ExpressionNode masterExpr, ExpressionNode slaveExpr) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void clearFullJoinCoalescedTags() {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public int getFullJoinCoalescedTagCount() {
+        return delegate.getFullJoinCoalescedTagCount();
+    }
+
+    @Override
+    public int getFullJoinCoalescedTagIndex(CharSequence name) {
+        return delegate.getFullJoinCoalescedTagIndex(name);
+    }
+
+    @Override
+    public ExpressionNode getFullJoinTagMasterExpr(int index) {
+        return delegate.getFullJoinTagMasterExpr(index);
+    }
+
+    @Override
+    public CharSequence getFullJoinTagName(int index) {
+        return delegate.getFullJoinTagName(index);
+    }
+
+    @Override
+    public ExpressionNode getFullJoinTagSlaveExpr(int index) {
+        return delegate.getFullJoinTagSlaveExpr(index);
+    }
+
+    @Override
+    public boolean hasFullJoinCoalescedTags() {
+        return delegate.hasFullJoinCoalescedTags();
+    }
+
+    @Override
+    public boolean isFullJoinCoalescedTag(CharSequence name) {
+        return delegate.isFullJoinCoalescedTag(name);
+    }
+
+    @Override
+    public void moveFullJoinCoalescedTagsFrom(IQueryModel source) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setFullJoinTagSlaveExpr(int index, ExpressionNode slaveExpr) {
         throw new UnsupportedOperationException();
     }
 
@@ -314,6 +370,21 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public ExpressionNode getConditionalScanFilter() {
+        return delegate.getConditionalScanFilter();
+    }
+
+    @Override
+    public int getConditionalScanMaxWhereOrder() {
+        return delegate.getConditionalScanMaxWhereOrder();
+    }
+
+    @Override
+    public int getConditionalScanMinWhereOrder() {
+        return delegate.getConditionalScanMinWhereOrder();
+    }
+
+    @Override
     public ExpressionNode getConstWhereClause() {
         return delegate.getConstWhereClause();
     }
@@ -338,8 +409,23 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public ExpressionNode getExpiryViewNameExpr() {
+        return delegate.getExpiryViewNameExpr();
+    }
+
+    @Override
+    public ObjList<ExpressionNode> getExpiryWindowPartitionBy() {
+        return delegate.getExpiryWindowPartitionBy();
+    }
+
+    @Override
     public ObjList<ExpressionNode> getExpressionModels() {
         return delegate.getExpressionModels();
+    }
+
+    @Override
+    public ExpressionNode getFillBucketKey() {
+        return delegate.getFillBucketKey();
     }
 
     @Override
@@ -375,6 +461,21 @@ public class QueryModelWrapper implements IQueryModel {
     @Override
     public ObjList<ExpressionNode> getGroupBy() {
         return delegate.getGroupBy();
+    }
+
+    @Override
+    public int getGroupByPosition() {
+        return delegate.getGroupByPosition();
+    }
+
+    @Override
+    public ObjList<CharSequence> getGroupingKeyAliases() {
+        return delegate.getGroupingKeyAliases();
+    }
+
+    @Override
+    public ObjList<IntList> getGroupingSets() {
+        return delegate.getGroupingSets();
     }
 
     @Override
@@ -817,6 +918,11 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public boolean hasGroupingSets() {
+        return delegate.hasGroupingSets();
+    }
+
+    @Override
     public boolean hasSharedRefs() {
         return false;
     }
@@ -843,8 +949,14 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public boolean isConditionalNullExtensionMatched() {
+        return delegate.isConditionalNullExtensionMatched();
+    }
+
+    // A shared wrapper is read-only; LateralJoinRewriter decorrelates its delegate at the owning site.
+    @Override
     public boolean isCorrelatedAtDepth(int depth) {
-        return delegate.isCorrelatedAtDepth(depth);
+        return false;
     }
 
     @Override
@@ -863,8 +975,28 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public boolean isExpiryKeepFilter() {
+        return delegate.isExpiryKeepFilter();
+    }
+
+    @Override
+    public boolean isExpiryStructuralPolicy() {
+        return delegate.isExpiryStructuralPolicy();
+    }
+
+    @Override
+    public boolean isExpiryWindowBarrier() {
+        return delegate.isExpiryWindowBarrier();
+    }
+
+    @Override
     public boolean isForceBackwardScan() {
         return delegate.isForceBackwardScan();
+    }
+
+    @Override
+    public boolean isImpliedKeyOuterJoin() {
+        return delegate.isImpliedKeyOuterJoin();
     }
 
     @Override
@@ -875,6 +1007,16 @@ public class QueryModelWrapper implements IQueryModel {
     @Override
     public boolean isLateralCountCoalesceRequired() {
         return delegate.isLateralCountCoalesceRequired();
+    }
+
+    @Override
+    public boolean isMasterNullRejected() {
+        return delegate.isMasterNullRejected();
+    }
+
+    @Override
+    public boolean isMovableAfterOuterJoins() {
+        return delegate.isMovableAfterOuterJoins();
     }
 
     @Override
@@ -890,6 +1032,11 @@ public class QueryModelWrapper implements IQueryModel {
     @Override
     public boolean isOrderDescendingByDesignatedTimestampOnly() {
         return delegate.isOrderDescendingByDesignatedTimestampOnly();
+    }
+
+    @Override
+    public boolean isOuterRefJoinChecked() {
+        return delegate.isOuterRefJoinChecked();
     }
 
     @Override
@@ -910,6 +1057,11 @@ public class QueryModelWrapper implements IQueryModel {
     @Override
     public boolean isPivotGroupByColumnHasNoAlias() {
         return delegate.isPivotGroupByColumnHasNoAlias();
+    }
+
+    @Override
+    public boolean isScalarExpiryRead() {
+        return delegate.isScalarExpiryRead();
     }
 
     @Override
@@ -950,6 +1102,11 @@ public class QueryModelWrapper implements IQueryModel {
     @Override
     public boolean isUpdate() {
         return delegate.isUpdate();
+    }
+
+    @Override
+    public boolean isWrittenInView() {
+        return delegate.isWrittenInView();
     }
 
     @Override
@@ -1079,6 +1236,21 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public void setConditionalNullExtensionMatched(boolean conditionalNullExtensionMatched) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setConditionalScanFilter(ExpressionNode conditionalScanFilter) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setConditionalScanWhereOrder(int minWhereOrder, int maxWhereOrder) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void setConstWhereClause(ExpressionNode constWhereClause) {
         throw new UnsupportedOperationException();
     }
@@ -1099,6 +1271,31 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public void setExplicitTimestamp(boolean explicitTimestamp) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setExpiryKeepFilter(boolean isExpiryKeepFilter) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setExpiryStructuralPolicy(boolean isExpiryStructuralPolicy) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setExpiryViewNameExpr(ExpressionNode expiryViewNameExpr) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setExpiryWindowBarrier(boolean isExpiryWindowBarrier) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setFillBucketKey(ExpressionNode fillBucketKey) {
         throw new UnsupportedOperationException();
     }
 
@@ -1193,6 +1390,16 @@ public class QueryModelWrapper implements IQueryModel {
     }
 
     @Override
+    public void setGroupByPosition(int groupByPosition) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setImpliedKeyOuterJoin(boolean impliedKeyOuterJoin) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void setMetadataVersion(long metadataVersion) {
         throw new UnsupportedOperationException();
     }
@@ -1204,6 +1411,16 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public void setModelType(int modelType) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setMasterNullRejected(boolean masterNullRejected) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setMovableAfterOuterJoins(boolean movableAfterOuterJoins) {
         throw new UnsupportedOperationException();
     }
 
@@ -1244,6 +1461,11 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public void setOuterJoinExpressionClause(ExpressionNode outerJoinExpressionClause) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setOuterRefJoinChecked(boolean isOuterRefJoinChecked) {
         throw new UnsupportedOperationException();
     }
 
@@ -1289,6 +1511,11 @@ public class QueryModelWrapper implements IQueryModel {
 
     @Override
     public void setSampleByTimezoneName(ExpressionNode sampleByTimezoneName) {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setScalarExpiryRead(boolean isScalarExpiryRead) {
         throw new UnsupportedOperationException();
     }
 
@@ -1392,14 +1619,36 @@ public class QueryModelWrapper implements IQueryModel {
         throw new UnsupportedOperationException();
     }
 
+    /**
+     * Takes no view name. The view a model reads through cascades from the model that holds it, see
+     * {@link QueryModel#setViewNameExpr}, and reaches the delegate through the place that holds the delegate itself,
+     * which sits in the same view as every wrapper of it, so a cascade that reaches the wrapper leaves the delegate
+     * as it is. It does not walk the delegate again either: the models that nested LATERAL joins share are reached
+     * along a number of paths that grows exponentially with the depth of the joins.
+     */
     @Override
     public void setViewNameExpr(ExpressionNode viewNameExpr) {
-        throw new UnsupportedOperationException();
+        assert delegate.getViewNameExpr() == null || delegate.getViewNameExpr() == viewNameExpr : "a shared model reads through one view";
     }
 
     @Override
     public void setWhereClause(ExpressionNode whereClause) {
         throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void setWrittenInView(boolean isWrittenInView) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Takes the delegate's factory. The wrapper rejects {@link #setTableNameFunction}, so the
+     * default take operation, which clears the slot through that setter, has to route the whole
+     * operation to the delegate that owns the field.
+     */
+    @Override
+    public RecordCursorFactory takeTableNameFunction() {
+        return delegate.takeTableNameFunction();
     }
 
     @Override

@@ -66,7 +66,6 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.engine.join.AbstractAsOfJoinFastRecordCursor.scaleTimestamp;
 
@@ -89,8 +88,6 @@ public class MultiHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
             @NotNull JoinRecordMetadata horizonJoinMetadata,
             @NotNull RecordCursorFactory masterFactory,
             @NotNull ObjList<HorizonJoinSlaveState> slaveStates,
-            @Nullable Class<RecordSink> @NotNull [] masterAsOfJoinMapSinkClasses,
-            @Nullable Class<RecordSink> @NotNull [] slaveAsOfJoinMapSinkClasses,
             long @NotNull [] offsets,
             int masterTimestampColumnIndex,
             @NotNull ObjList<GroupByFunction> groupByFunctions,
@@ -114,8 +111,8 @@ public class MultiHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
             ObjList<RecordSink> masterAsOfJoinMapSinks = new ObjList<>(slaveStates.size());
             ObjList<RecordSink> slaveAsOfJoinMapSinks = new ObjList<>(slaveStates.size());
             for (int i = 0; i < slaveStates.size(); i++) {
-                masterAsOfJoinMapSinks.add(masterAsOfJoinMapSinkClasses[i] != null ? RecordSinkFactory.getInstance(masterAsOfJoinMapSinkClasses[i], null, null, null, null, null, null, null) : null);
-                slaveAsOfJoinMapSinks.add(slaveAsOfJoinMapSinkClasses[i] != null ? RecordSinkFactory.getInstance(slaveAsOfJoinMapSinkClasses[i], null, null, null, null, null, null, null) : null);
+                masterAsOfJoinMapSinks.add(slaveStates.getQuick(i).newMasterAsOfJoinMapSink());
+                slaveAsOfJoinMapSinks.add(slaveStates.getQuick(i).newSlaveAsOfJoinMapSink());
             }
 
             this.cursor = new MultiHorizonJoinRecordCursor(
@@ -187,6 +184,9 @@ public class MultiHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
             final HorizonJoinSlaveState state = slaveStates.getQuick(i);
             if (state.getFilter() != null) {
                 sink.attr("slave filter").val(state.getFilter(), state.getFactory());
+            }
+            if (state.hasSharedKeyCheck()) {
+                sink.attr("sharedKeyCheck").val(true);
             }
             sink.child(state.getFactory());
         }
@@ -349,7 +349,8 @@ public class MultiHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
                             bwdScanMinGap,
                             bwdScanSwitchFactor,
                             ss.getFilter(),
-                            ss.getAsOfJoinKeyTypes()
+                            ss.getAsOfJoinKeyTypes(),
+                            ss.getSharedKeyCheckTemplate()
                     ));
                 }
                 this.isOpen = false;
@@ -369,27 +370,29 @@ public class MultiHorizonJoinRecordCursorFactory extends AbstractRecordCursorFac
         public void close() {
             if (isOpen) {
                 isOpen = false;
-                Throwable cleanupFailure = null;
-                try {
-                    masterCursor = Misc.free(masterCursor);
-                    // freeObjList nulls the freed slots, so a reopen-breach re-close finds null instead of a stale freed cursor.
-                    Misc.freeObjList(slaveCursors);
-                    mapCursor = Misc.free(mapCursor);
-                    Misc.free(dataMap);
-                    Misc.clearObjList(groupByFunctions);
-                    Misc.free(groupByAllocator);
-                    Misc.freeObjListAndKeepObjects(asOfJoinMaps);
-                    Misc.freeObjListAndKeepObjects(timeFrameHelpers);
-                    Misc.freeObjListAndKeepObjects(symbolTranslatingRecords);
-                    Misc.free(horizonIterator);
-                } catch (Throwable th) {
-                    cleanupFailure = th;
-                }
+                final RecordCursor master = masterCursor;
+                masterCursor = null;
+                final MapRecordCursor map = mapCursor;
+                mapCursor = null;
+                Throwable cleanupFailure = Misc.freeBestEffort(null, master);
+                // freeObjListBestEffort nulls the freed slots, so a reopen-breach re-close finds null instead of a stale freed cursor.
+                cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, slaveCursors);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, map);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, dataMap);
+                cleanupFailure = Misc.clearObjListBestEffort(cleanupFailure, groupByFunctions);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, groupByAllocator);
+                cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, asOfJoinMaps);
+                cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, timeFrameHelpers);
+                cleanupFailure = Misc.freeObjListAndKeepObjectsBestEffort(cleanupFailure, symbolTranslatingRecords);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, horizonIterator);
                 final int count = initializedSlaveFilterCount;
                 initializedSlaveFilterCount = 0;
                 for (int s = 0; s < count; s++) {
                     cleanupFailure = slaveStates.getQuick(s).cursorClosed(cleanupFailure);
                 }
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, keyFunctions);
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, recordFunctions);
+                cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, groupByFunctions);
                 CairoException.rethrowCleanupFailure(cleanupFailure);
             }
         }

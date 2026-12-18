@@ -28,6 +28,7 @@ package io.questdb.test.std;
 import io.questdb.std.LowerCaseCharSequenceIntHashMap;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.FlyweightCharSequence;
 import io.questdb.std.str.StringSink;
 import org.junit.Assert;
 import org.junit.Test;
@@ -76,6 +77,62 @@ public class LowerCaseCharSequenceIntHashMapTest {
         Assert.assertEquals(2, keys.size());
         Assert.assertEquals("a", keys.get(0));
         Assert.assertEquals("Bb", keys.get(1));
+    }
+
+    @Test
+    public void testPutImmutableAt() {
+        final LowerCaseCharSequenceIntHashMap map = new LowerCaseCharSequenceIntHashMap(16);
+
+        // Non-String CharSequence keys are stored by exact reference without allocating Strings.
+        final FlyweightCharSequence k1 = new FlyweightCharSequence().of("Tbl.Col_A");
+        final FlyweightCharSequence k2 = new FlyweightCharSequence().of("Tbl.Col_\u00C9");
+
+        int idx1 = map.keyIndex(k1);
+        Assert.assertTrue(idx1 >= 0);
+        Assert.assertTrue(map.putImmutableAt(idx1, k1, 10));
+
+        int idx2 = map.keyIndex(k2);
+        Assert.assertTrue(idx2 >= 0);
+        Assert.assertTrue(map.putImmutableAt(idx2, k2, 20));
+
+        Assert.assertEquals(2, map.size());
+        Assert.assertEquals(10, map.get("tbl.col_a"));
+        Assert.assertEquals(20, map.get("TBL.COL_\u00E9"));
+        Assert.assertSame(k1, map.keys().getQuick(0));
+        Assert.assertSame(k2, map.keys().getQuick(1));
+
+        // Updating an existing slot returns false and preserves size and original key instance.
+        int existingIdx = map.keyIndex("TBL.COL_A");
+        Assert.assertTrue(existingIdx < 0);
+        Assert.assertFalse(map.putImmutableAt(existingIdx, "TBL.COL_A", 99));
+        Assert.assertEquals(2, map.size());
+        Assert.assertEquals(99, map.get("tbl.col_a"));
+        Assert.assertSame(k1, map.keys().getQuick(0));
+
+        // Rehash across capacity growth preserves exact key references and case-insensitive lookup.
+        final int n = 128;
+        final ObjList<FlyweightCharSequence> keys = new ObjList<>(n);
+        for (int i = 0; i < n; i++) {
+            final FlyweightCharSequence key = new FlyweightCharSequence().of("T.C" + i);
+            keys.add(key);
+            final int idx = map.keyIndex(key);
+            Assert.assertTrue(idx >= 0);
+            Assert.assertTrue(map.putImmutableAt(idx, key, 1_000 + i));
+        }
+        Assert.assertEquals(2 + n, map.size());
+        for (int i = 0; i < n; i++) {
+            Assert.assertEquals(1_000 + i, map.get("t.c" + i));
+            Assert.assertSame(keys.getQuick(i), map.keys().getQuick(2 + i));
+        }
+
+        // Removal and clear work cleanly after putImmutableAt.
+        Assert.assertEquals(99, map.removeEntry("tbl.col_a"));
+        Assert.assertEquals(-1, map.get("Tbl.Col_A"));
+        Assert.assertEquals(1 + n, map.size());
+
+        map.clear();
+        Assert.assertEquals(0, map.size());
+        Assert.assertEquals(-1, map.get("t.c0"));
     }
 
     @Test

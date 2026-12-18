@@ -37,6 +37,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.LogCapture;
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -53,6 +54,8 @@ import java.util.concurrent.TimeUnit;
 public class QwpUdpMalformedTest extends AbstractCairoTest {
 
     private static final int LOCALHOST = Net.parseIPv4("127.0.0.1");
+    // A character of each multibyte UTF-8 length.
+    private static final String MULTIBYTE_NAME = "qwp_\u00e9\u20ac\ud83d\ude80";
     private static final int PORT = 19_002;
     private static final QwpUdpReceiverConfiguration NO_AUTO_CREATE_CONF = new DefaultQwpUdpReceiverConfiguration() {
         @Override
@@ -107,6 +110,25 @@ public class QwpUdpMalformedTest extends AbstractCairoTest {
             params.add(new Object[]{"recvmmsg", (ReceiverFactory) LinuxMMQwpUdpReceiver::new});
         }
         return params;
+    }
+
+    @Test
+    public void testAutoCreateDisabledLogsMultibyteTableNameIntact() throws Exception {
+        assertMemoryLeak(() -> {
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try (QwpUdpReceiver receiver = receiverFactory.create(NO_AUTO_CREATE_CONF, engine)) {
+                sendValidRow(MULTIBYTE_NAME, 1L, 1_000_000L);
+                drainReceiver(receiver, 1);
+
+                Assert.assertEquals(1, receiver.getProcessedCount());
+                Assert.assertEquals(0, receiver.getTotalDroppedCount());
+                capture.drain();
+                capture.assertLogged("failed to get table update details for: " + MULTIBYTE_NAME);
+            } finally {
+                capture.stop();
+            }
+        });
     }
 
     @Test
@@ -443,6 +465,25 @@ public class QwpUdpMalformedTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNonWalTableWithMultibyteNameLogsItIntact() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE \"" + MULTIBYTE_NAME + "\" (id LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try (QwpUdpReceiver receiver = receiverFactory.create(RCVR_CONF, engine)) {
+                sendValidRow(MULTIBYTE_NAME, 1L, 1_000_000L);
+                drainReceiver(receiver, 1);
+
+                Assert.assertEquals(1, receiver.getTotalDroppedCount());
+                capture.drain();
+                capture.assertLogged("dropping datagram, table update details unavailable: cannot insert into non-WAL table: " + MULTIBYTE_NAME);
+            } finally {
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
     public void testOutOfOrderTimestampsBothIngested() throws Exception {
         assertMemoryLeak(() -> {
             try (QwpUdpReceiver receiver = receiverFactory.create(RCVR_CONF, engine)) {
@@ -549,6 +590,30 @@ public class QwpUdpMalformedTest extends AbstractCairoTest {
             assertQuery("SELECT count() FROM random_test")
                     .noLeakCheck()
                     .returnsOnce("count\n1\n");
+        });
+    }
+
+    @Test
+    public void testStringIntoIntColumnLogsMultibyteColumnNameIntact() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE str_into_int (\"" + MULTIBYTE_NAME + "\" INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            try (QwpUdpReceiver receiver = receiverFactory.create(RCVR_CONF, engine)) {
+                try (QwpUdpSender sender = newSender()) {
+                    sender.table("str_into_int")
+                            .stringColumn(MULTIBYTE_NAME, "x")
+                            .at(1_000_000L, ChronoUnit.MICROS);
+                    sender.flush();
+                }
+                drainReceiver(receiver, 1);
+
+                Assert.assertEquals(1, receiver.getDroppedParseErrorCount());
+                capture.drain();
+                capture.assertLogged("datagram processing error: cannot parse INT from string [value=x, column=" + MULTIBYTE_NAME + ']');
+            } finally {
+                capture.stop();
+            }
         });
     }
 

@@ -36,6 +36,7 @@ import io.questdb.network.NetworkError;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
+import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
@@ -351,6 +352,77 @@ public class PageFrameReduceTaskTest extends AbstractTest {
                 NumericException ne = (NumericException) re;
                 Assert.assertEquals(17, ne.getPosition());
                 TestUtils.assertContains(ne.getFlyweightMessage(), "integer constant expected");
+            } finally {
+                Misc.free(task);
+            }
+        });
+    }
+
+    @Test
+    public void testDeferredErrorAndImmediateOverride() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+            PageFrameReduceTask task = new PageFrameReduceTask(configuration, MemoryTag.NATIVE_DEFAULT);
+            try {
+                Assert.assertFalse(task.hasError());
+                Assert.assertFalse(task.hasImmediateError());
+                Assert.assertFalse(task.hasDeferredFrameError());
+
+                task.setDeferredError(CairoException.nonCritical().position(9).put("incompatible shapes"));
+                Assert.assertTrue(task.hasError());
+                Assert.assertFalse(task.hasImmediateError());
+                Assert.assertTrue(task.hasDeferredFrameError());
+                CairoException deferred = (CairoException) task.buildError();
+                Assert.assertFalse(deferred.isCritical());
+                Assert.assertEquals(9, deferred.getPosition());
+                TestUtils.assertContains(deferred.getFlyweightMessage(), "incompatible shapes");
+
+                task.setDeferredError(ImplicitCastException.instance().position(15).put("bad cast"));
+                Assert.assertFalse(task.hasImmediateError());
+                Assert.assertTrue(task.hasDeferredFrameError());
+                RuntimeException castErr = task.buildError();
+                Assert.assertTrue(castErr instanceof ImplicitCastException);
+                Assert.assertEquals(15, ((ImplicitCastException) castErr).getPosition());
+                TestUtils.assertContains(castErr.getMessage(), "bad cast");
+                TestUtils.assertNotContains(castErr.getMessage(), "incompatible shapes");
+
+                task.setDeferredError(NumericException.instance().position(21).put("bad number"));
+                Assert.assertFalse(task.hasImmediateError());
+                Assert.assertTrue(task.hasDeferredFrameError());
+                RuntimeException numErr = task.buildError();
+                Assert.assertTrue(numErr instanceof NumericException);
+                Assert.assertEquals(21, ((NumericException) numErr).getPosition());
+                TestUtils.assertContains(numErr.getMessage(), "bad number");
+
+                // An immediate error (e.g. OOM after a deferred row error) must replace the deferred
+                // message cleanly and promote the task to an immediate error.
+                task.setErrorMsg(CairoException.nonCritical().setOutOfMemory(true).put("out of memory"));
+                Assert.assertTrue(task.hasError());
+                Assert.assertTrue(task.hasImmediateError());
+                Assert.assertFalse(task.hasDeferredFrameError());
+                CairoException oom = (CairoException) task.buildError();
+                Assert.assertTrue(oom.isOutOfMemory());
+                TestUtils.assertContains(oom.getFlyweightMessage(), "out of memory");
+                TestUtils.assertNotContains(oom.getFlyweightMessage(), "bad number");
+            } finally {
+                Misc.free(task);
+            }
+        });
+    }
+
+    @Test
+    public void testSubFrameRowsAreLazy() throws Exception {
+        // Only a run of several sub-frames fills the accumulated rows, so an idle task holds no list.
+        TestUtils.assertMemoryLeak(() -> {
+            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+            final long expected = Long.BYTES * (configuration.getPageFrameReduceRowIdListCapacity()
+                    + 2L * configuration.getPageFrameReduceColumnListCapacity());
+            final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD);
+            PageFrameReduceTask task = new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD);
+            try {
+                Assert.assertEquals(expected, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - before);
+                task.clear();
+                Assert.assertEquals(expected, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_OFFLOAD) - before);
             } finally {
                 Misc.free(task);
             }

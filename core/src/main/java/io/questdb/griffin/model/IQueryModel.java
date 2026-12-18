@@ -105,7 +105,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     String SUB_QUERY_ALIAS_PREFIX = "_xQdbA";
 
     /**
-     * Recursively clones the current value of whereClause for the model and its sub-models into the backupWhereClause field.
+     * Recursively clones the current value of whereClause for the model and its sub-models into the
+     * backupWhereClause field, preserving any backup already recorded on a model.
      */
     static void backupWhereClause(final ObjectPool<ExpressionNode> pool, final IQueryModel model) {
         IQueryModel current = model;
@@ -122,7 +123,11 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
                     backupWhereClause(pool, m);
                 }
             }
-            current.setBackupWhereClause(ExpressionNode.deepClone(pool, current.getWhereClause()));
+            final ExpressionNode where = current.getWhereClause();
+            if (where != null && current.getBackupWhereClause() == null) {
+                current.setBackupWhereClause(ExpressionNode.deepClone(pool, where));
+                walkWhereSubQueries(pool, where, false, 0);
+            }
             current = current.getNestedModel();
         }
     }
@@ -171,8 +176,71 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
                     restoreWhereClause(pool, m);
                 }
             }
-            current.setWhereClause(ExpressionNode.deepClone(pool, current.getBackupWhereClause()));
+            final ExpressionNode backup = current.getBackupWhereClause();
+            current.setWhereClause(ExpressionNode.deepClone(pool, backup));
+            if (backup != null) {
+                walkWhereSubQueries(pool, backup, true, 0);
+            }
             current = current.getNestedModel();
+        }
+    }
+
+    private static void walkWhereSubQueries(
+            final ObjectPool<ExpressionNode> pool,
+            final ExpressionNode node,
+            final boolean isRestore,
+            final int depth
+    ) {
+        if (depth >= ExpressionNode.ITERATIVE_TRAVERSAL_DEPTH) {
+            walkWhereSubQueriesIterative(pool, node, isRestore);
+            return;
+        }
+        if (node.queryModel != null) {
+            if (isRestore) {
+                restoreWhereClause(pool, node.queryModel);
+            } else {
+                backupWhereClause(pool, node.queryModel);
+            }
+        }
+        final int nextDepth = depth + 1;
+        if (node.lhs != null) {
+            walkWhereSubQueries(pool, node.lhs, isRestore, nextDepth);
+        }
+        if (node.rhs != null) {
+            walkWhereSubQueries(pool, node.rhs, isRestore, nextDepth);
+        }
+        for (int i = 0, n = node.args.size(); i < n; i++) {
+            walkWhereSubQueries(pool, node.args.getQuick(i), isRestore, nextDepth);
+        }
+    }
+
+    private static void walkWhereSubQueriesIterative(
+            final ObjectPool<ExpressionNode> pool,
+            final ExpressionNode root,
+            final boolean isRestore
+    ) {
+        final ObjList<ExpressionNode> stack = new ObjList<>();
+        stack.add(root);
+        while (stack.size() > 0) {
+            final int top = stack.size() - 1;
+            final ExpressionNode n = stack.getQuick(top);
+            stack.setPos(top);
+            if (n.queryModel != null) {
+                if (isRestore) {
+                    restoreWhereClause(pool, n.queryModel);
+                } else {
+                    backupWhereClause(pool, n.queryModel);
+                }
+            }
+            if (n.lhs != null) {
+                stack.add(n.lhs);
+            }
+            if (n.rhs != null) {
+                stack.add(n.rhs);
+            }
+            for (int i = 0, size = n.args.size(); i < size; i++) {
+                stack.add(n.args.getQuick(i));
+            }
         }
     }
 
@@ -191,6 +259,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void addExpressionModel(ExpressionNode node);
 
     boolean addField(QueryColumn column);
+
+    void addFullJoinCoalescedTag(CharSequence name, ExpressionNode masterExpr, ExpressionNode slaveExpr);
 
     void addGroupBy(ExpressionNode node);
 
@@ -225,6 +295,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     boolean allowsNestedColumnsChange();
 
     void clearColumnMapStructs();
+
+    void clearFullJoinCoalescedTags();
 
     void clearOrderBy();
 
@@ -276,6 +348,12 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     ObjList<QueryColumn> getColumns();
 
+    ExpressionNode getConditionalScanFilter();
+
+    int getConditionalScanMaxWhereOrder();
+
+    int getConditionalScanMinWhereOrder();
+
     ExpressionNode getConstWhereClause();
 
     ObjList<LowerCaseCharSequenceIntHashMap> getCorrelatedColumns();
@@ -284,7 +362,19 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     IntHashSet getDependencies();
 
+    /**
+     * The materialized view this model reads through its EXPIRE ROWS policy, as the caller wrote it: the
+     * view name at the position of its reference. The parser sets it on the model that held the reference
+     * when it rewrites that reference into the keep-filter sub-query, so code generation can name the view
+     * when the rewritten read cannot serve an operator that needs a plain table. Null for any other model.
+     */
+    ExpressionNode getExpiryViewNameExpr();
+
+    ObjList<ExpressionNode> getExpiryWindowPartitionBy();
+
     ObjList<ExpressionNode> getExpressionModels();
+
+    ExpressionNode getFillBucketKey();
 
     ExpressionNode getFillFrom();
 
@@ -299,6 +389,12 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     ObjList<ExpressionNode> getFillValues();
 
     ObjList<ExpressionNode> getGroupBy();
+
+    int getGroupByPosition();
+
+    ObjList<CharSequence> getGroupingKeyAliases();
+
+    ObjList<IntList> getGroupingSets();
 
     LowerCaseCharSequenceObjHashMap<CharSequence> getHints();
 
@@ -477,6 +573,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     boolean hasExplicitTimestamp();
 
+    boolean hasGroupingSets();
+
     boolean hasSharedRefs();
 
     boolean hasTimestampOffset();
@@ -487,6 +585,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     boolean isCacheable();
 
+    boolean isConditionalNullExtensionMatched();
+
     boolean isCorrelatedAtDepth(int depth);
 
     boolean isCteModel();
@@ -495,7 +595,30 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     boolean isExplicitTimestamp();
 
+    /**
+     * True for the query block the parser builds to hold a row-expiry keep-filter, i.e.
+     * {@code SELECT * FROM "t" WHERE NOT (<predicate>)}. {@code SqlOptimiser.optimiseBooleanNot} leaves
+     * such a block's WHERE alone; see {@code SqlParser.keepFilterWhereText} for why the NOT has to stay.
+     */
+    boolean isExpiryKeepFilter();
+
+    /**
+     * True on the model that carries {@link #getExpiryViewNameExpr()} when the view's EXPIRE ROWS policy is a
+     * KEEP or window-function policy (see {@code RowExpiryUtil.isStructuralPolicy}). Such a policy decides
+     * each row against the other rows of the view, so its read has no per-row filter that a join could
+     * take off and apply on its own.
+     */
+    boolean isExpiryStructuralPolicy();
+
+    boolean isExpiryWindowBarrier();
+
     boolean isForceBackwardScan();
+
+    // True for a LEFT, RIGHT or FULL outer join whose JoinContext holds only implied equalities promoted
+    // from a later INNER join or WHERE predicate, see SqlOptimiser.attachImpliedOuterJoinKeys(). The hash
+    // outer join cursor matches pairs on those keys and decides NULL extension from the written ON clause
+    // alone, emitting a NULL-extended row only when it also satisfies the implied keys.
+    boolean isImpliedKeyOuterJoin();
 
     boolean isLateralCountCoalesceRequired();
 
@@ -510,11 +633,27 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
      */
     ExpressionNode getLateralCountCoalesceGuard();
 
+    // True for a master-nulling join (RIGHT/FULL) whose master-side NULL-extended rows are guaranteed
+    // rejected by a stable WHERE conjunct anchored at or after this join.
+    boolean isMasterNullRejected();
+
+    // True for a LEFT join without join keys that may run after the RIGHT and FULL joins with join keys
+    // written after it, see SqlOptimiser.constrainRightAndFullJoinsAfterPrefix(). Run there, it returns a
+    // row that such a join NULL-extends once, with NULL in its own columns, see OuterJoinNullCheck.
+    boolean isMovableAfterOuterJoins();
+
     boolean isNestedModelIsSubQuery();
 
     boolean isOptimisable();
 
     boolean isOrderDescendingByDesignatedTimestampOnly();
+
+    // True for the join that LateralJoinRewriter inserts for the outer references of a LATERAL sub-query
+    // when it keeps that join ahead of a RIGHT/FULL join because an ON clause reads the outer row, and the
+    // level joins no correlated sub-query. The rewriter then checks that a filter drops the rows that each
+    // RIGHT/FULL join after it NULL-extends, so the order as written is exact, see
+    // SqlOptimiser.hasUncheckedLateralOuterRefBeforeRightOrFullJoin().
+    boolean isOuterRefJoinChecked();
 
     boolean isOuterRefWildcardExcluded();
 
@@ -523,6 +662,12 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     boolean isPivot();
 
     boolean isPivotGroupByColumnHasNoAlias();
+
+    /**
+     * True only for the physical table read that the parser introduces for a scalar EXPIRE ROWS policy.
+     * Unlike isExpiryKeepFilter(), this also covers timestamp predicates eligible for interval pruning.
+     */
+    boolean isScalarExpiryRead();
 
     boolean isSelectTranslation();
 
@@ -539,6 +684,17 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     boolean isUnnestOrdinality();
 
     boolean isUpdate();
+
+    /**
+     * Whether the parser parsed the model from the text of a view the statement reads, rather than from the
+     * statement's own text, see {@link #setWrittenInView}. A sub-query of an expression the text of a view writes
+     * reads its tables through the view, as the FROM clause of the view does, see
+     * {@code SqlOptimiser.optimiseExpressionModels()}. One the statement writes, or a value the statement declares
+     * gives to a variable the view reads in an expression, reads them as the principal that runs the statement. A
+     * value the view reads as a table, with {@code FROM @v}, becomes a source of the text of the view, and reads its
+     * tables through the view, as it does in the FROM clause of the view.
+     */
+    boolean isWrittenInView();
 
     void makeCorrelatedAtDepth(int depth, int flags);
 
@@ -588,6 +744,12 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     void setCacheable(boolean b);
 
+    void setConditionalNullExtensionMatched(boolean conditionalNullExtensionMatched);
+
+    void setConditionalScanFilter(ExpressionNode conditionalScanFilter);
+
+    void setConditionalScanWhereOrder(int minWhereOrder, int maxWhereOrder);
+
     void setConstWhereClause(ExpressionNode constWhereClause);
 
     void setContext(JoinContext context);
@@ -595,6 +757,16 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void setDistinct(boolean distinct);
 
     void setExplicitTimestamp(boolean explicitTimestamp);
+
+    void setExpiryKeepFilter(boolean isExpiryKeepFilter);
+
+    void setExpiryStructuralPolicy(boolean isExpiryStructuralPolicy);
+
+    void setExpiryViewNameExpr(ExpressionNode expiryViewNameExpr);
+
+    void setExpiryWindowBarrier(boolean isExpiryWindowBarrier);
+
+    void setFillBucketKey(ExpressionNode fillBucketKey);
 
     void setFillFrom(ExpressionNode fillFrom);
 
@@ -609,6 +781,10 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void setFillValues(ObjList<ExpressionNode> fillValues);
 
     void setForceBackwardScan(boolean forceBackwardScan);
+
+    void setGroupByPosition(int groupByPosition);
+
+    void setImpliedKeyOuterJoin(boolean impliedKeyOuterJoin);
 
     void setIsCteModel(boolean isCteModel);
 
@@ -632,11 +808,15 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
 
     void setLimitPosition(int limitPosition);
 
+    void setMasterNullRejected(boolean masterNullRejected);
+
     void setMetadataVersion(long metadataVersion);
 
     void setModelPosition(int modelPosition);
 
     void setModelType(int modelType);
+
+    void setMovableAfterOuterJoins(boolean movableAfterOuterJoins);
 
     void setNestedModel(IQueryModel nestedModel);
 
@@ -653,6 +833,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void setOriginatingViewNameExpr(ExpressionNode originatingViewNameExpr);
 
     void setOuterJoinExpressionClause(ExpressionNode outerJoinExpressionClause);
+
+    void setOuterRefJoinChecked(boolean isOuterRefJoinChecked);
 
     void setOuterRefWildcardExcluded(boolean isOuterRefWildcardExcluded);
 
@@ -671,6 +853,8 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void setSampleByOffset(ExpressionNode sampleByOffset);
 
     void setSampleByTimezoneName(ExpressionNode sampleByTimezoneName);
+
+    void setScalarExpiryRead(boolean isScalarExpiryRead);
 
     void setSelectModelType(int selectModelType);
 
@@ -715,6 +899,44 @@ public interface IQueryModel extends Mutable, ExecutionModel, AliasTranslator, S
     void setViewNameExpr(ExpressionNode viewNameExpr);
 
     void setWhereClause(ExpressionNode whereClause);
+
+    int getFullJoinCoalescedTagCount();
+
+    int getFullJoinCoalescedTagIndex(CharSequence name);
+
+    ExpressionNode getFullJoinTagMasterExpr(int index);
+
+    CharSequence getFullJoinTagName(int index);
+
+    ExpressionNode getFullJoinTagSlaveExpr(int index);
+
+    boolean hasFullJoinCoalescedTags();
+
+    boolean isFullJoinCoalescedTag(CharSequence name);
+
+    void moveFullJoinCoalescedTagsFrom(IQueryModel source);
+
+    void setFullJoinTagSlaveExpr(int index, ExpressionNode slaveExpr);
+
+    void setWrittenInView(boolean isWrittenInView);
+
+    /**
+     * Detaches the table-name function this model owns and hands it to the caller. A non-null
+     * {@link #getTableNameFunction()} means the current compiler attempt still owns the factory,
+     * so code generation takes it here when ownership moves to a returned or enclosing
+     * {@link RecordCursorFactory}. The slot is empty afterwards, which keeps any later cleanup
+     * sweep from closing a factory the caller now owns.
+     * <p>
+     * The getter stays available for optimiser metadata inspection; only ownership transfer goes
+     * through this method.
+     *
+     * @return the factory this model owned, or null when it owns none
+     */
+    default RecordCursorFactory takeTableNameFunction() {
+        final RecordCursorFactory tableNameFunction = getTableNameFunction();
+        setTableNameFunction(null);
+        return tableNameFunction;
+    }
 
     void toSink0(CharSink<?> sink, boolean joinSlave, boolean showOrderBy);
 

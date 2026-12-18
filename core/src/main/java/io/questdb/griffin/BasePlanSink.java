@@ -81,6 +81,11 @@ public abstract class BasePlanSink implements PlanSink {
     }
 
     @Override
+    public RecordMetadata getMetadata() {
+        return metadata;
+    }
+
+    @Override
     public int getOrder() {
         return order;
     }
@@ -246,6 +251,22 @@ public abstract class BasePlanSink implements PlanSink {
     public PlanSink valInterval(Interval interval, int intervalType) {
         interval.toSink(sink, intervalType);
         return this;
+    }
+
+    // Renders a child of the current plan node. A child factory names its own columns, also when it
+    // is the scalar sub-query of a function that the enclosing factory renders under the metadata
+    // of another record, see setMetadata().
+    protected void childToPlan(Plannable p) {
+        if (p instanceof RecordCursorFactory factory) {
+            final RecordMetadata enclosingMetadata = metadata;
+            metadata = null;
+            factoryStack.push(factory);
+            factory.toPlan(this);
+            factoryStack.pop();
+            metadata = enclosingMetadata;
+        } else {
+            p.toPlan(this);
+        }
     }
 
     protected static class EscapingStringSink extends StringSink {

@@ -71,10 +71,12 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
                             // LIKE '%' case
                             final NegatableBooleanFunction notNullFunc = new EqVarcharFunctionFactory.NullCheckFunc(value);
                             notNullFunc.setNegated();
+                            Misc.free(pattern);
                             return notNullFunc;
                         } else if (likeSeq.charAt(0) == '%') {
                             // LIKE/ILIKE '%abc' case
                             final CharSequence subPattern = likeSeq.subSequence(1, len);
+                            Misc.free(pattern);
                             if (isCaseInsensitive()) {
                                 if (Chars.isAscii(subPattern)) {
                                     return new ConstIEndsWithAsciiFunction(value, subPattern);
@@ -87,6 +89,7 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
                         } else if (likeSeq.charAt(len - 1) == '%') {
                             // LIKE/ILIKE 'abc%' case
                             final CharSequence subPattern = likeSeq.subSequence(0, len - 1);
+                            Misc.free(pattern);
                             if (isCaseInsensitive()) {
                                 if (Chars.isAscii(subPattern)) {
                                     return new ConstIStartsWithAsciiFunction(value, subPattern);
@@ -102,10 +105,12 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
                             // LIKE '%%' case
                             final NegatableBooleanFunction notNullFunc = new EqVarcharFunctionFactory.NullCheckFunc(value);
                             notNullFunc.setNegated();
+                            Misc.free(pattern);
                             return notNullFunc;
                         } else if (likeSeq.charAt(0) == '%' && likeSeq.charAt(len - 1) == '%') {
                             // LIKE/ILIKE '%abc%' case
                             final CharSequence subPattern = likeSeq.subSequence(1, len - 1);
+                            Misc.free(pattern);
                             if (isCaseInsensitive()) {
                                 if (Chars.isAscii(subPattern)) {
                                     return new ConstIContainsAsciiFunction(value, subPattern);
@@ -130,11 +135,14 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
                     flags |= Pattern.CASE_INSENSITIVE;
                     p = p.toLowerCase();
                 }
-                return new AbstractLikeStrFunctionFactory.ConstLikeStrFunction(
+                final Function result = new AbstractLikeStrFunctionFactory.ConstLikeStrFunction(
                         value,
                         Pattern.compile(p, flags).matcher("")
                 );
+                Misc.free(pattern);
+                return result;
             }
+            Misc.freeObjList(args);
             return BooleanConstant.FALSE;
         }
 
@@ -261,6 +269,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         }
 
         @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
             sink.val(value);
             sink.val(" like ");
@@ -317,6 +330,11 @@ public abstract class AbstractLikeVarcharFunctionFactory implements FunctionFact
         public boolean getBool(Record rec) {
             Utf8Sequence us = value.getVarcharA(rec);
             return us != null && Utf8s.containsLowerCaseAscii(us, pattern);
+        }
+
+        @Override
+        public int getOwnComplexity() {
+            return COMPLEXITY_STRING_OP;
         }
 
         @Override

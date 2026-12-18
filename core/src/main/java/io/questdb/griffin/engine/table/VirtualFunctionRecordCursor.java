@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -89,6 +90,13 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
     }
 
     @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        if (baseCursor != null) {
+            baseCursor.collectFrameMemoryPools(out);
+        }
+    }
+
+    @Override
     public void expectLimitedIteration() {
         baseCursor.expectLimitedIteration();
     }
@@ -137,6 +145,11 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
     }
 
     @Override
+    public boolean isKnownEmpty() {
+        return baseCursor.isKnownEmpty();
+    }
+
+    @Override
     public void longTopK(DirectLongLongSortedList list, int columnIndex) {
         final int baseColumnIndex = getLongTopKColumnIndex(columnIndex);
         assert baseColumnIndex != -1;
@@ -174,6 +187,11 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
     }
 
     @Override
+    public long resolveBaseRowId(long rowId) {
+        return baseCursor != null ? baseCursor.resolveBaseRowId(rowId) : rowId;
+    }
+
+    @Override
     public void setParquetDecodeHint(ParquetDecodeHint hint) {
         if (baseCursor != null) {
             baseCursor.setParquetDecodeHint(hint);
@@ -188,9 +206,36 @@ public class VirtualFunctionRecordCursor implements RecordCursor {
     }
 
     @Override
+    public void cancelTailWindow() {
+        if (baseCursor != null) {
+            baseCursor.cancelTailWindow();
+        }
+    }
+
+    @Override
+    public long getTailWindowOriginalSize() {
+        return baseCursor != null ? baseCursor.getTailWindowOriginalSize() : -1;
+    }
+
+    @Override
+    public boolean isSizeCheap() {
+        return baseCursor == null || baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         assert baseCursor != null;
         return baseCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return baseCursor != null ? baseCursor.sizeEstimate() : -1;
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return baseCursor != null ? baseCursor.sizeUpperBound() : -1;
     }
 
     @Override

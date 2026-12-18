@@ -46,6 +46,8 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.MetadataService;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.log.LogRecord;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.BitSet;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -184,6 +186,16 @@ public class TableUpdateDetails implements Closeable {
         }
     }
 
+    /**
+     * Throws when this entry's identity may not insert into the table, the check every
+     * commit of the entry's rows runs. QWP also runs it when a table joins a commit batch.
+     */
+    public void authorizeCommit() {
+        if (ownSecurityContext != null) {
+            ownSecurityContext.authorizeInsert(tableToken);
+        }
+    }
+
     @Override
     public void close() {
         synchronized (this) {
@@ -218,7 +230,7 @@ public class TableUpdateDetails implements Closeable {
                     }
                 } catch (CairoException ex) {
                     if (!ex.isTableDropped()) {
-                        LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex=").$((Throwable) ex).I$();
+                        putCommitFailure(LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex="), ex).I$();
                     }
                 } catch (Throwable ex) {
                     LOG.error().$("cannot commit writer transaction, rolling back before releasing it [table=").$(tableToken).$(",ex=").$(ex).I$();
@@ -285,6 +297,32 @@ public class TableUpdateDetails implements Closeable {
         }
     }
 
+    /**
+     * {@link #commit(boolean)} without lag for a caller that already holds the role-switch
+     * read lock and checked {@link CairoEngine#isReadOnlyMode()} under it, as a QWP commit
+     * batch does once for all its tables: the role cannot change while the lock is held, so
+     * this skips the lock and the re-check. It also skips the renamed-table check that marks
+     * this entry's writer in error, which only the commit loops of the table caches act on.
+     * The writer holds rows to commit, as a commit batch's table always does. Authorizes the
+     * commit and reports a failure like {@code commit(false)}.
+     */
+    public void commitUnderRoleSwitchFence() throws CommitFailedException {
+        assert SuspensionScope.hasAnyRoleSwitchLock() : "the caller must hold the role-switch read lock";
+        assert writerAPI.getUncommittedRowCount() > 0 : "a fenced commit has no rows to commit";
+        try {
+            authorizeCommit();
+            writerAPI.commit();
+        } catch (CairoException ex) {
+            if (!ex.isTableDropped()) {
+                handleCommitException(ex);
+            }
+            throw CommitFailedException.instance(ex, ex.isTableDropped());
+        } catch (Throwable ex) {
+            handleCommitException(ex);
+            throw CommitFailedException.instance(ex, false);
+        }
+    }
+
     public long getEventsProcessedSinceReshuffle() {
         return eventsProcessedSinceReshuffle;
     }
@@ -307,6 +345,18 @@ public class TableUpdateDetails implements Closeable {
 
     public int getWalId() {
         return writerAPI != null ? writerAPI.getWalId() : -1;
+    }
+
+    /**
+     * The uncommitted row count at which {@link #commitIfMaxUncommittedRowsCountReached()}
+     * commits. Callers that must keep the commit from firing compare against this value,
+     * never a configuration value of their own.
+     */
+    public long getMetaMaxUncommittedRows() {
+        if (metadataService != null) {
+            return metadataService.getMetaMaxUncommittedRows();
+        }
+        return defaultMaxUncommittedRows;
     }
 
     public MillisecondClock getMillisecondClock() {
@@ -436,22 +486,22 @@ public class TableUpdateDetails implements Closeable {
         this.tableToken = tableToken;
     }
 
-    private void authorizeCommit() {
-        if (ownSecurityContext != null) {
-            ownSecurityContext.authorizeInsert(tableToken);
-        }
+    protected CairoEngine getEngine() {
+        return engine;
     }
 
-    private long getMetaMaxUncommittedRows() {
-        if (metadataService != null) {
-            return metadataService.getMetaMaxUncommittedRows();
+    // A clean row refusal is the sender's bad data: the record takes its message alone. Any other failure takes its stack
+    // trace too.
+    private static LogRecord putCommitFailure(LogRecord record, Throwable ex) {
+        if (isCleanRowRefusal(ex)) {
+            return record.$safe(((CairoException) ex).getFlyweightMessage());
         }
-        return defaultMaxUncommittedRows;
+        return record.$(ex);
     }
 
     private void handleCommitException(Throwable ex) {
         setWriterInError();
-        LOG.error().$("could not commit [table=").$(tableToken).$(", e=").$(ex).I$();
+        putCommitFailure(LOG.error().$("could not commit [table=").$(tableToken).$(", e="), ex).I$();
         try {
             writerAPI.rollback();
         } catch (Throwable th) {
@@ -506,6 +556,19 @@ public class TableUpdateDetails implements Closeable {
 
         // Tick after commit.
         tick();
+    }
+
+    /**
+     * Whether a commit failed only because the table refused the sender's rows, and WalWriter rolled them back: a
+     * materialized view refuses a backfill row past its frozen zone, every row once its REFRESH LIMIT is gone, and
+     * every row while a new limit waits in its WAL. That is the sender's bad data. When the rollback fails, WalWriter
+     * attaches the fault to the refusal as suppressed, and the writer is distressed, which is a server fault, so a
+     * refusal that carries a suppressed failure is not a clean one.
+     */
+    static boolean isCleanRowRefusal(Throwable ex) {
+        return ex instanceof CairoException e
+                && (e.isSchemaMismatch() || e.isManagedZoneRefusal())
+                && e.getSuppressed().length == 0;
     }
 
     ThreadLocalDetails getThreadLocalDetails(int workerId) {

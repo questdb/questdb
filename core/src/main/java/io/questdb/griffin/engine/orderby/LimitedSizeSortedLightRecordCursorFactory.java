@@ -37,6 +37,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.RecordComparator;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.Misc;
@@ -51,6 +52,7 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
     private final RecordComparator comparator;
     private final CairoConfiguration configuration;
     private final Function hiFunction;
+    private final int limitPosition;
     private final Function loFunction;
     private final ObjList<DirectIntList> rankMaps;
     private final ListColumnFilter sortColumnFilter;
@@ -72,6 +74,7 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
             RecordComparator comparator,
             Function loFunc,
             @Nullable Function hiFunc,
+            int limitPosition,
             ListColumnFilter sortColumnFilter,
             int timestampIndex // index of timestamp that base record cursor is already sorted on
     ) {
@@ -79,6 +82,7 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
         this.base = base;
         this.loFunction = loFunc;
         this.hiFunction = hiFunc;
+        this.limitPosition = limitPosition;
         this.configuration = configuration;
         this.comparator = comparator;
         this.sortColumnFilter = sortColumnFilter;
@@ -102,6 +106,13 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
             return true;
         }
         return base.isNonDeterministic();
+    }
+
+    @Override
+    public boolean isStableAcrossRewinds() {
+        return RecordCursorFactory.isFunctionStableWithinExecution(loFunction)
+                && RecordCursorFactory.isFunctionStableWithinExecution(hiFunction)
+                && base.isStableAcrossRewinds();
     }
 
     @Override
@@ -137,6 +148,11 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
     @Override
     public int getScanDirection() {
         return SortedRecordCursorFactory.getScanDirection(sortColumnFilter);
+    }
+
+    @Override
+    public boolean hasTableScanTimestamp() {
+        return SortedRecordCursorFactory.hasTableScanTimestamp(getMetadata(), sortColumnFilter, base);
     }
 
     @Override
@@ -211,9 +227,22 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
     }
 
     private void computeLimits(RecordCursor baseCursor, SqlExecutionContext executionContext) throws SqlException {
-        loFunction.init(baseCursor, executionContext);
-        if (hiFunction != null) {
-            hiFunction.init(baseCursor, executionContext);
+        long lo;
+        final long rawHi;
+        // computeLimits() reads the limit functions once per execution, so it releases their
+        // cursor state as soon as it has their values
+        try {
+            loFunction.init(baseCursor, executionContext);
+            if (hiFunction != null) {
+                hiFunction.init(baseCursor, executionContext);
+            }
+            lo = loFunction.getLong(null);
+            rawHi = hiFunction != null ? hiFunction.getLong(null) : 0;
+        } finally {
+            loFunction.cursorClosed();
+            if (hiFunction != null) {
+                hiFunction.cursorClosed();
+            }
         }
 
         this.skipFirst = 0;
@@ -221,7 +250,6 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
         this.limit = 0;
         this.isFirstN = false;
 
-        long lo = loFunction.getLong(null);
         if (lo < 0 && hiFunction == null) {
             // last N rows
             // lo is negative, -5 for example
@@ -235,11 +263,8 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
             this.limit = lo;
         } else {
             // at this stage we also have 'hi'
-            long hi = hiFunction.getLong(null);
-            // NULL lo with a non-NULL hi means "from the start"; NULL,NULL stays raw so lo == hi yields empty.
-            if (lo == Numbers.LONG_NULL && hi != Numbers.LONG_NULL) {
-                lo = 0;
-            }
+            long hi = rawHi;
+            lo = LimitRecordCursorFactory.resolveLo(lo, hi, limitPosition);
             if (lo < 0) {
                 // right, here we are looking for something like -10,-5 five rows away from tail
                 if (lo == hi) {
@@ -297,6 +322,8 @@ public class LimitedSizeSortedLightRecordCursorFactory extends AbstractRecordCur
         this.cursor = null;
         Throwable failure = Misc.freeBestEffort(null, base);
         failure = Misc.freeBestEffort(failure, cursor);
+        failure = Misc.freeBestEffort(failure, loFunction);
+        failure = Misc.freeBestEffort(failure, hiFunction);
         CairoException.rethrowCleanupFailure(failure);
     }
 }

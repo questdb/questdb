@@ -31,11 +31,13 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.MetadataCacheWriter;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.NanosTimestampDriver;
+import io.questdb.cairo.O3PartitionPurgeJob;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableReader;
@@ -54,9 +56,11 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
+import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
+import io.questdb.cairo.wal.ViewWalWriter;
 import io.questdb.cairo.wal.WalLocker;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
@@ -65,15 +69,20 @@ import io.questdb.griffin.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.catalogue.DumpThreadStacksFunctionFactory;
 import io.questdb.griffin.engine.functions.rnd.SharedRandom;
 import io.questdb.griffin.engine.ops.AlterOperation;
 import io.questdb.griffin.engine.ops.AlterOperationBuilder;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SCSequence;
 import io.questdb.mp.SOCountDownLatch;
+import io.questdb.mp.WorkerPool;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
@@ -82,10 +91,13 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.IOURingFacade;
 import io.questdb.std.IOURingFacadeImpl;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
+import io.questdb.std.LowerCaseCharSequenceObjHashMap;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
+import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.RostiAllocFacade;
 import io.questdb.std.Unsafe;
@@ -106,6 +118,8 @@ import io.questdb.test.cairo.Overrides;
 import io.questdb.test.cairo.TableModel;
 import io.questdb.test.griffin.engine.join.AsOfJoinTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.griffin.CustomisableRunnable;
+import io.questdb.test.tools.CompositePartitionRandomiser;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -150,6 +164,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
     protected static String inputRoot = null;
     protected static String inputWorkRoot = null;
     protected static IOURingFacade ioURingFacade = IOURingFacadeImpl.INSTANCE;
+    protected static boolean isCompositePartitionRandomisationEnabled;
     protected static MessageBus messageBus;
     protected static QuestDBTestNode node1;
     protected static ObjList<QuestDBTestNode> nodes = new ObjList<>();
@@ -245,7 +260,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     public static void executeWithRewriteTimestamp(CharSequence sqlText, String timestampType) throws SqlException {
         sqlText = sqlText.toString().replaceAll("#TIMESTAMP", timestampType);
-        engine.execute(sqlText, sqlExecutionContext);
+        execute(sqlText, sqlExecutionContext);
     }
 
     //ignores:
@@ -433,8 +448,20 @@ public abstract class AbstractCairoTest extends AbstractTest {
     @Before
     public void setUp() {
         super.setUp();
+        // A fuzz test class runs under its own commit mode - see AbstractTest.fuzzCommitModeRule. Set for every
+        // test, since tearDown clears the overrides, and ahead of the test so a mode the test pins still wins.
+        final String fuzzCommitMode = Overrides.getFuzzCommitMode();
+        if (fuzzCommitMode != null) {
+            forEachNode(node -> {
+                if (!node.getConfigurationOverrides().isPropertySet(PropertyKey.CAIRO_COMMIT_MODE)) {
+                    node.getConfigurationOverrides().setProperty(PropertyKey.CAIRO_COMMIT_MODE, fuzzCommitMode);
+                }
+            });
+        }
         previousSuspensionMode = SuspensionScope.enter(SuspensionScope.Mode.BLOCKING);
         SharedRandom.RANDOM.set(new Rnd());
+        isCompositePartitionRandomisationEnabled = false;
+        CompositePartitionRandomiser.clear();
         engine.getViewStateStore().clear();
         forEachNode(QuestDBTestNode::setUpCairo);
         engine.resetNameRegistryMemory();
@@ -455,6 +482,8 @@ public abstract class AbstractCairoTest extends AbstractTest {
         sqlExecutionContext.setJitMode(classJitMode);
         sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
         sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+        sqlExecutionContext.setParallelHashJoinGroupByEnabled(configuration.isSqlParallelHashJoinGroupByEnabled());
+        sqlExecutionContext.setStreamGroupByEnabled(configuration.isSqlStreamGroupByEnabled());
         sqlExecutionContext.setParallelTopKEnabled(configuration.isSqlParallelTopKEnabled());
         sqlExecutionContext.setParallelWindowJoinEnabled(configuration.isSqlParallelWindowJoinEnabled());
         sqlExecutionContext.setParallelHorizonJoinEnabled(configuration.isSqlParallelHorizonJoinEnabled());
@@ -487,6 +516,8 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     @After
     public void tearDown() throws Exception {
+        // a test that failed half-way must not leave the next test's CREATE MATERIALIZED VIEW without the rules
+        SqlParser.setMatViewExplicitNamesCheckSkipped(false);
         try {
             tearDown(true);
             super.tearDown();
@@ -503,6 +534,14 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     private static TestCairoEngineFactory getEngineFactory() {
         return engineFactory != null ? engineFactory : CairoEngine::new;
+    }
+
+    // the modification time of a file created now
+    private static long stampFileTime(FilesFacade ff, Path path) {
+        Assert.assertTrue(ff.touch(path.$()));
+        final long time = ff.getLastModified(path.$());
+        Assert.assertTrue(ff.removeQuiet(path.$()));
+        return time;
     }
 
     private static String txnToString(
@@ -700,8 +739,16 @@ public abstract class AbstractCairoTest extends AbstractTest {
     protected static void assertMemoryLeak(@Nullable FilesFacade ff, TestUtils.LeakProneCode code) throws Exception {
         final FilesFacade ff2 = ff;
         final FilesFacade ffBefore = AbstractCairoTest.ff;
+        // The engine's pooled frame columns capture the FilesFacade they were built with and outlive the test, so a
+        // facade installed here must get a pool of its own, or a column built under an earlier test's facade flushes
+        // through that one: a crash model then never sees the flush and rolls the file back. The same the other way
+        // round once the facade is taken away, so no later test writes through this one.
+        final boolean swapsFilesFacade = ff2 != ffBefore;
         TestUtils.assertMemoryLeak(() -> {
             AbstractCairoTest.ff = ff2;
+            if (swapsFilesFacade) {
+                forEachNode(node -> node.getEngine().resetFrameFactory());
+            }
             Throwable th1 = null;
             try {
                 try {
@@ -731,6 +778,9 @@ public abstract class AbstractCairoTest extends AbstractTest {
                     });
                     forEachNode(node -> node.getEngine().clear());
                     AbstractCairoTest.ff = ffBefore;
+                    if (swapsFilesFacade) {
+                        forEachNode(node -> node.getEngine().resetFrameFactory());
+                    }
                     if (!leakSink.isEmpty()) {
                         final AssertionError leakErr = new AssertionError(
                                 "test leaked unreleased resources " + leakSink
@@ -783,6 +833,24 @@ public abstract class AbstractCairoTest extends AbstractTest {
     protected static void assertTooComplexToParseMessage(CharSequence message, String spentPart, long max) {
         TestUtils.assertContains(message, "statement is too complex to parse [" + spentPart + '=');
         TestUtils.assertContains(message, ", max=" + max + ']');
+    }
+
+    /**
+     * Waits until a file written now gets a later modification time than every file written before the call. File
+     * times move in ticks of the kernel clock, 4 ms on many Linux kernels, so two writes a moment apart can get the
+     * same time. A test that moves the clock past a wait that the code under test measures against file times calls
+     * this as well: the real time that the move stands for would have moved the file times on.
+     */
+    protected static void awaitFileTimeTick() {
+        final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+        try (Path path = new Path()) {
+            path.of(temp.getRoot().getAbsolutePath()).concat("file-time-probe").$();
+            final long start = stampFileTime(ff, path);
+            // a files facade that reports no times gives the code under test none to compare
+            while (start > 0 && stampFileTime(ff, path) <= start) {
+                Os.sleep(1);
+            }
+        }
     }
 
     protected static void configOverrideRostiAllocFacade(RostiAllocFacade rostiAllocFacade) {
@@ -855,16 +923,74 @@ public abstract class AbstractCairoTest extends AbstractTest {
         }
     }
 
+    /**
+     * Opts this test out of composite partition randomisation, for a test whose assertions the
+     * round-trip cannot be made compatible with - one that renames, drops or swaps the table it
+     * asserts on, say, where the transaction the round-trip commits cannot be subtracted back out
+     * by a single per-table offset. Call it from the test body.
+     */
+    protected static void disableCompositePartitionRandomisation() {
+        isCompositePartitionRandomisationEnabled = false;
+        // Put WAL back the way the test-harness default has it. The sweep is what drains the WAL
+        // queue, so leaving WAL tables on with the sweep off would hand the test tables whose rows
+        // are still sitting in the WAL.
+        setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, "false");
+    }
+
+    /**
+     * Gives every WAL table this test creates a genuine composite partition, with no change
+     * to the table's logical content - see {@link CompositePartitionRandomiser}. Also turns
+     * on the two settings the round-trip needs: WAL tables, because REPLACE RANGE only
+     * exists on that path, and merge-append, because that is what leaves a cut range as
+     * pieces rather than a whole-partition rewrite. Call it from {@code setUp()}, after
+     * {@code super.setUp()}.
+     */
+    protected static void enableCompositePartitionRandomisation() {
+        isCompositePartitionRandomisationEnabled = true;
+        setProperty(PropertyKey.CAIRO_WAL_ENABLED_DEFAULT, "true");
+        setProperty(PropertyKey.CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED, "true");
+    }
+
+    /**
+     * Flips a 50% coin over {@link #enableCompositePartitionRandomisation()}.
+     */
+    protected static void enableCompositePartitionRandomisation(Rnd rnd) {
+        if (rnd.nextBoolean()) {
+            enableCompositePartitionRandomisation();
+        }
+    }
+
+    /**
+     * Encodes the first partition of the table into the Parquet file {@code fileName} in the db root, replacing a
+     * file of that name. {@code read_parquet()} finds the file when the test sets {@code inputRoot} to {@code root}.
+     */
+    protected static void encodeTable(CharSequence tableName, CharSequence fileName) {
+        try (
+                Path path = new Path();
+                PartitionDescriptor descriptor = new PartitionDescriptor();
+                TableReader reader = engine.getReader(tableName)
+        ) {
+            path.of(root).concat(fileName);
+            engine.getConfiguration().getFilesFacade().remove(path.$());
+            PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
+            PartitionEncoder.encode(descriptor, path);
+            Assert.assertTrue(Files.exists(path.$()));
+        }
+    }
+
     protected static void execute(CharSequence sqlText) throws SqlException {
         engine.execute(sqlText, sqlExecutionContext);
+        randomiseCompositePartitions(sqlExecutionContext, sqlText);
     }
 
     protected static void execute(CharSequence sqlText, SqlExecutionContext sqlExecutionContext) throws SqlException {
         engine.execute(sqlText, sqlExecutionContext);
+        randomiseCompositePartitions(sqlExecutionContext, sqlText);
     }
 
     protected static void execute(CharSequence sqlText, SqlExecutionContext sqlExecutionContext, @Nullable SCSequence eventSubSeq) throws SqlException {
         engine.execute(sqlText, sqlExecutionContext, eventSubSeq);
+        randomiseCompositePartitions(sqlExecutionContext, sqlText);
     }
 
     protected static void execute(SqlCompiler compiler, CharSequence ddl) throws SqlException {
@@ -873,12 +999,45 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     protected static void execute(SqlCompiler compiler, CharSequence sqlText, SqlExecutionContext sqlExecutionContext) throws SqlException {
         CairoEngine.execute(compiler, sqlText, sqlExecutionContext, null);
+        randomiseCompositePartitions(sqlExecutionContext, sqlText);
     }
 
     protected static void execute(CharSequence ddlSql, SqlExecutionContext sqlExecutionContext, boolean fullFatJoins) throws SqlException {
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             compiler.setFullFatJoins(fullFatJoins);
             execute(compiler, ddlSql, sqlExecutionContext);
+        }
+    }
+
+    /**
+     * Runs a statement, typically CREATE MATERIALIZED VIEW, without the explicit column name rules that CREATE
+     * MATERIALIZED VIEW applies, the way versions before the rules ran it: the view's SQL may rely on generated
+     * column names and call zero-argument functions without parentheses.
+     */
+    protected static void executeWithoutExplicitNamesCheck(CharSequence sqlText) throws SqlException {
+        SqlParser.setMatViewExplicitNamesCheckSkipped(true);
+        try {
+            execute(sqlText);
+        } finally {
+            SqlParser.setMatViewExplicitNamesCheckSkipped(false);
+        }
+    }
+
+    /**
+     * Runs {@code runnable} on its own ad-hoc {@link CairoEngine} bound to {@code pool}, same as a
+     * plain {@link TestUtils#execute} call, except the shared engine's table-registry lock is
+     * released first so the ad-hoc engine can create WAL tables of its own (the registry lock is
+     * otherwise held for the whole class's lifetime, and a second engine without it can open and
+     * query existing tables fine but fails on CREATE TABLE with "table registry is not locked").
+     * Restores the shared engine's own view of the registry afterward, so later code in the same
+     * test - and {@code @After} teardown - see whatever the ad-hoc engine created.
+     */
+    protected static void executeWithPool(WorkerPool pool, CustomisableRunnable runnable) throws Exception {
+        engine.closeNameRegistry();
+        try {
+            TestUtils.execute(pool, runnable, configuration, LOG);
+        } finally {
+            engine.reloadTableNames();
         }
     }
 
@@ -915,6 +1074,24 @@ public abstract class AbstractCairoTest extends AbstractTest {
 
     protected static TableWriter getWriter(TableToken tt) {
         return engine.getWriter(tt, "testing");
+    }
+
+    /**
+     * A session that checked the name before another session took it: its statements see no table, view or
+     * materialized view of the name, and run into what holds the name when they create it.
+     */
+    protected static SqlExecutionContextImpl newContextMissing(CharSequence tableName) {
+        return new SqlExecutionContextImpl(engine, 1) {
+            @Override
+            public int getTableStatus(Path path, CharSequence name) {
+                return Chars.equalsIgnoreCase(name, tableName) ? TableUtils.TABLE_DOES_NOT_EXIST : super.getTableStatus(path, name);
+            }
+
+            @Override
+            public TableToken getTableTokenIfExists(CharSequence name) {
+                return Chars.equalsIgnoreCase(name, tableName) ? null : super.getTableTokenIfExists(name);
+            }
+        }.with(sqlExecutionContext.getSecurityContext(), bindVariableService);
     }
 
     protected static QuestDBTestNode newNode(int nodeId) {
@@ -967,6 +1144,47 @@ public abstract class AbstractCairoTest extends AbstractTest {
         }
     }
 
+    /**
+     * Sweeps {@code engine}, whichever engine that is - {@link QueryAssertion} may carry its own.
+     */
+    protected static void randomiseCompositePartitions(CairoEngine engine, SqlExecutionContext executionContext) {
+        if (isCompositePartitionRandomisationEnabled) {
+            CompositePartitionRandomiser.sweep(engine, executionContext);
+        }
+    }
+
+    protected static void randomiseCompositePartitions(SqlExecutionContext executionContext, CharSequence sqlText) {
+        if (isCompositePartitionRandomisationEnabled) {
+            CompositePartitionRandomiser.sweepAfter(engine, executionContext, sqlText);
+        }
+    }
+
+    // Gives the view the definition an earlier release recorded: its SQL with the dependencies, each "table" or
+    // "table:column,...", in the format version of such a definition, which has no version block, see
+    // ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL. An upgrade keeps the definition as it is. The WAL event
+    // of the definition carries the version, and its apply records the definition as a replica does, see
+    // ApplyWal2TableJob.
+    protected static void recordEarlierReleaseViewDefinition(String viewName, String... dependencies) {
+        final LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencyMap = new LowerCaseCharSequenceObjHashMap<>();
+        for (String dependency : dependencies) {
+            final int colon = dependency.indexOf(':');
+            final LowerCaseCharSequenceHashSet columns = new LowerCaseCharSequenceHashSet();
+            if (colon > -1) {
+                for (String column : dependency.substring(colon + 1).split(",")) {
+                    columns.add(column);
+                }
+            }
+            dependencyMap.put(colon > -1 ? dependency.substring(0, colon) : dependency, columns);
+        }
+        final TableToken viewToken = engine.verifyTableName(viewName);
+        final ViewDefinition current = engine.getViewGraph().getViewDefinition(viewToken);
+        Assert.assertNotNull(viewName, current);
+        try (ViewWalWriter walWriter = engine.getViewWalWriter(viewToken)) {
+            walWriter.replaceViewDefinition(current.getViewSql(), dependencyMap, ViewDefinition.VIEW_DEFINITION_FORMAT_VERSION_INITIAL);
+        }
+        drainWalAndViewQueues();
+    }
+
     protected static void releaseInactive(CairoEngine engine) {
         engine.releaseInactive();
         engine.releaseInactiveTableSequencers();
@@ -978,6 +1196,30 @@ public abstract class AbstractCairoTest extends AbstractTest {
         engine.getMemoryTrackerProvider().clear();
         Assert.assertEquals("busy writer count", 0, engine.getBusyWriterCount());
         Assert.assertEquals("busy reader count", 0, engine.getBusyReaderCount());
+    }
+
+    /**
+     * Lets partition housekeeping that deletes or shortens files (MAKE-PLAIN, a retired geometry generation's
+     * purge, a superseded directory's removal) run now, whatever commit mode the suite runs under. Under
+     * ADAPTIVE those steps wait until no save point names the files, a superseded directory until neither
+     * save-point generation lists it, so this takes two save points on the table and then drains the partition
+     * purge job, which is where an enrolled writer sends a directory it could not remove inline; under every
+     * other mode it does nothing, and the test asserts what master wrote it to assert. Call it before draining
+     * a purge job of your own or asserting that a compaction ran. A fold that only appends needs no save point.
+     * A table without WAL never enrols in ADAPTIVE and takes no save point, so for it this does nothing either.
+     */
+    protected static void releaseSavePointHolds(CharSequence tableName) {
+        if (engine.getResolvedCommitMode() != CommitMode.ADAPTIVE || !engine.verifyTableName(tableName).isWal()) {
+            return;
+        }
+        try (TableWriter writer = getWriter(tableName)) {
+            for (int i = 0; i < 2; i++) {
+                writer.advanceDurableEpoch(engine.getConfiguration().getMicrosecondClock().getTicks() / 1000L);
+            }
+        }
+        try (O3PartitionPurgeJob purgeJob = new O3PartitionPurgeJob(engine, 1)) {
+            purgeJob.drain(0);
+        }
     }
 
     protected static void replicate(String tableName, String wal, QuestDBTestNode srcNode, QuestDBTestNode dstNode) {
@@ -1086,6 +1328,25 @@ public abstract class AbstractCairoTest extends AbstractTest {
     }
 
     /**
+     * Asserts a query whose ORDER BY references a hidden key, such as an expression over a column
+     * that the select list does not output, together with the wrappers over it: {@code SELECT *}
+     * returns the query's rows, and {@link #assertRowCountInWrappersNoLeakCheck} checks the wrappers
+     * that drop the ORDER BY. The row count comes from the lines of {@code expected}, less the header.
+     * Every assertion skips the leak check, so the caller wraps this in {@code assertMemoryLeak()}.
+     */
+    protected void assertOrderByHiddenKeyNoLeakCheck(String sql, String expected, boolean isSizeKnown) throws Exception {
+        assertQuery(sql)
+                .noLeakCheck()
+                .expectSize(isSizeKnown)
+                .returns(expected);
+        assertQuery("SELECT * FROM (" + sql + ")")
+                .noLeakCheck()
+                .expectSize(isSizeKnown)
+                .returns(expected);
+        assertRowCountInWrappersNoLeakCheck(sql, expected.chars().filter(c -> c == '\n').count() - 1);
+    }
+
+    /**
      * Entry point for the fluent query-assertion builder. The expected output is supplied to the
      * terminal step ({@link QueryAssertion#returns}, {@link QueryAssertion#returnsRecords},
      * {@link QueryAssertion#fails}), so every chain reads as query -&gt; options -&gt; expectation:
@@ -1104,6 +1365,25 @@ public abstract class AbstractCairoTest extends AbstractTest {
      */
     protected QueryAssertion assertQuery(CharSequence query) {
         return new QueryAssertion(engine, sqlExecutionContext, this::prepareForQueryAssertion, query);
+    }
+
+    /**
+     * Asserts that {@code count()} over the query returns {@code rowCount}, and {@code count()} over
+     * the UNION ALL of the query with itself returns twice that. Both wrappers drop the query's
+     * ORDER BY, so a hidden ORDER BY key that splits the query's groups must still split them there.
+     * Both assertions skip the leak check, so the caller wraps this in {@code assertMemoryLeak()}.
+     */
+    protected void assertRowCountInWrappersNoLeakCheck(String sql, long rowCount) throws Exception {
+        assertQuery("SELECT count() FROM (" + sql + ")")
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("count\n" + rowCount + "\n");
+        assertQuery("SELECT count() FROM ((" + sql + ") UNION ALL (" + sql + "))")
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("count\n" + 2 * rowCount + "\n");
     }
 
     protected File assertSegmentExistence(boolean expectExists, String tableName, int walId, int segmentId) {
@@ -1277,6 +1557,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
         FACTORY_TAGS[MemoryTag.NATIVE_OFFLOAD] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_SAMPLE_BY_LONG_LIST] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_TABLE_READER] = false;
+        FACTORY_TAGS[MemoryTag.NATIVE_SYMBOL_CACHE] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_TABLE_WRITER] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_IMPORT] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_PARALLEL_IMPORT] = false;

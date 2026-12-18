@@ -36,6 +36,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Interval;
 import io.questdb.std.Long256;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Utf8Sequence;
@@ -50,6 +51,7 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     int COMPLEXITY_CAST = 3;
     int COMPLEXITY_COLUMN = 1;
     int COMPLEXITY_GEO = 30;
+    int COMPLEXITY_HASH = 50;
     int COMPLEXITY_JSON = 80;
     int COMPLEXITY_MAX = 10_000;
     int COMPLEXITY_NONE = 0;
@@ -72,6 +74,42 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
         for (int i = 0, n = functions.size(); i < n; i++) {
             functions.getQuick(i).cursorClosed();
         }
+    }
+
+    /**
+     * Calls {@link #cursorClosed()} on the function while keeping multi-resource cleanup
+     * best-effort: a failure joins the given failure chain instead of propagating, so the rest of
+     * the caller's cleanup still runs. The first failure becomes the primary and later ones attach
+     * to it as suppressed. This is the cursorClosed() counterpart of
+     * {@link Misc#freeBestEffort(Throwable, Closeable)}.
+     */
+    static @Nullable Throwable cursorClosedBestEffort(@Nullable Throwable primary, @Nullable Function function) {
+        if (function == null) {
+            return primary;
+        }
+        try {
+            function.cursorClosed();
+            return primary;
+        } catch (Throwable th) {
+            return Misc.foldCleanupFailure(primary, th);
+        }
+    }
+
+    /**
+     * Calls {@link #cursorClosed()} on every non-null function in the list, adding failures to the
+     * given chain the way {@link #cursorClosedBestEffort(Throwable, Function)} does, so a failing
+     * function does not keep the later ones from releasing their state.
+     */
+    static @Nullable Throwable cursorClosedBestEffort(
+            @Nullable Throwable primary,
+            @Nullable ObjList<? extends Function> functions
+    ) {
+        if (functions != null) {
+            for (int i = 0, n = functions.size(); i < n; i++) {
+                primary = cursorClosedBestEffort(primary, functions.getQuick(i));
+            }
+        }
+        return primary;
     }
 
     /**
@@ -124,6 +162,15 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
         }
     }
 
+    static void releaseOversizedBuffers(ObjList<? extends Function> functions, long maxBytes) {
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            final Function fn = functions.getQuick(i);
+            if (fn != null) {
+                fn.releaseOversizedBuffers(maxBytes);
+            }
+        }
+    }
+
     default void assignType(int type, BindVariableService bindVariableService) throws SqlException {
         throw new UnsupportedOperationException();
     }
@@ -148,6 +195,16 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     }
 
     default int getComplexity() {
+        return getOwnComplexity();
+    }
+
+    /**
+     * Returns this node's own per-row execution complexity excluding its children.
+     * Composite functions ({@code UnaryFunction}, {@code BinaryFunction}, etc.) should override
+     * this method rather than {@link #getComplexity()} so per-node cost can be inspected in O(1)
+     * without recomputing or saturating subtree sums.
+     */
+    default int getOwnComplexity() {
         return COMPLEXITY_COLUMN;
     }
 
@@ -342,6 +399,11 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * <p>
      * Note: A false result does not guarantee that the functions are different - it just means
      * equivalence could not be determined through this best-effort comparison.
+     * <p>
+     * A function is equivalent only to itself unless it overrides this method. An override must
+     * compare everything the function's value depends on: its class, its arguments, and state of
+     * its own, such as a constant it holds in a field or the keys of a CASE. Arguments alone do not
+     * tell {@code abs(x)} from {@code -x}.
      *
      * @param obj the function to compare with
      * @return true if the functions are definitely equivalent, false if they may or may not be equivalent.
@@ -351,12 +413,13 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
     }
 
     /**
-     * Returns true if this function is non-deterministic.
+     * Returns true if this function is non-deterministic. Random functions are
+     * non-deterministic by default.
      *
      * @return true if non-deterministic
      */
     default boolean isNonDeterministic() {
-        return false;
+        return isRandom();
     }
 
     default boolean isNullConstant() {
@@ -403,15 +466,16 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
      * runs. Genuinely traversal-unstable functions ({@code rnd_*}, {@code systimestamp()},
      * {@code sysdate()}) re-sample on every call and must report false.
      * <p>
-     * The default derives from {@link #isNonDeterministic()}: deterministic implies stable,
-     * and non-deterministic functions are assumed unstable unless they override this method
-     * with a proof of within-execution stability. Consumers must treat {@code false} as
-     * "stability not proven", never as a licence to re-evaluate.
+     * The default derives from {@link #isNonDeterministic()} and {@link #isRandom()}:
+     * deterministic, non-random functions imply stability, while non-deterministic or random
+     * functions are assumed unstable unless they override this method with a proof of
+     * within-execution stability. Consumers must treat {@code false} as "stability not proven",
+     * never as a licence to re-evaluate.
      *
      * @return true if the value cannot change within a single query execution
      */
     default boolean isStableWithinExecution() {
-        return !isNonDeterministic();
+        return !isNonDeterministic() && !isRandom();
     }
 
     /**
@@ -438,7 +502,25 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
         return getType() == ColumnType.UNDEFINED;
     }
 
+    /**
+     * Marks this function as safe for per-worker clones to share without recompiling its
+     * underlying resource (for example, a sub-query cursor factory). Consumers call this only when
+     * the owner instance evaluates the function during {@code init()} and donates the evaluated
+     * result to worker clones through {@link #offerStateTo(Function)}.
+     */
+    default void markShareableWithWorkers() {
+    }
+
     default void offerStateTo(Function that) {
+    }
+
+    /**
+     * Releases oversized scratch buffers retained by this function and its children whose
+     * capacity exceeds {@code maxBytes}, while keeping initialized execution state and any
+     * bound {@link io.questdb.std.MemoryTracker} attached so subsequent rows and frames
+     * keep running without re-initializing.
+     */
+    default void releaseOversizedBuffers(long maxBytes) {
     }
 
     /**

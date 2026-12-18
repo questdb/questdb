@@ -353,8 +353,10 @@ public class QueryAssertion {
 
     /**
      * Force full-fat (non-optimized) join execution. Supports {@link #timestamp},
-     * {@link #expectSize}, {@link #noRandomAccess} and the {@link #fails}/{@link #failsWith}
-     * terminals. Not supported together with {@link #ddl} on the {@link #fails} path.
+     * {@link #expectSize}, {@link #noRandomAccess}, the plan assertions {@link #withPlan},
+     * {@link #withPlanContaining} and {@link #withPlanNotContaining}, which then EXPLAIN the full-fat
+     * plan, and the {@link #fails}/{@link #failsWith} terminals. Not supported together with
+     * {@link #ddl} on the {@link #fails} path.
      */
     public QueryAssertion fullFatJoins() {
         return fullFatJoins(true);
@@ -691,8 +693,8 @@ public class QueryAssertion {
 
     /**
      * Also assert the query's execution plan (EXPLAIN output) matches {@code expectedPlan} exactly.
-     * Honors {@link #noLeakCheck()}; cannot be combined with {@link #fullFatJoins()} or
-     * {@link #withCompiler}.
+     * Honors {@link #noLeakCheck()} and {@link #fullFatJoins()}, under which the EXPLAIN compiles with
+     * full-fat joins; cannot be combined with {@link #withCompiler}.
      */
     public QueryAssertion withPlan(CharSequence expectedPlan) {
         this.expectedPlan = expectedPlan;
@@ -701,8 +703,8 @@ public class QueryAssertion {
 
     /**
      * Also assert the query's execution plan (EXPLAIN output) contains every one of {@code fragments}.
-     * Honors {@link #noLeakCheck()}; cannot be combined with {@link #fullFatJoins()} or
-     * {@link #withCompiler}.
+     * Honors {@link #noLeakCheck()} and {@link #fullFatJoins()}, under which the EXPLAIN compiles with
+     * full-fat joins; cannot be combined with {@link #withCompiler}.
      */
     public QueryAssertion withPlanContaining(CharSequence... fragments) {
         final ObjList<CharSequence> list = new ObjList<>(fragments.length);
@@ -717,8 +719,9 @@ public class QueryAssertion {
 
     /**
      * Also assert the query's execution plan (EXPLAIN output) contains NONE of {@code fragments}.
-     * The negative counterpart of {@link #withPlanContaining}. Honors {@link #noLeakCheck()}; cannot
-     * be combined with {@link #fullFatJoins()} or {@link #withCompiler}.
+     * The negative counterpart of {@link #withPlanContaining}. Honors {@link #noLeakCheck()} and
+     * {@link #fullFatJoins()}, under which the EXPLAIN compiles with full-fat joins; cannot be combined
+     * with {@link #withCompiler}.
      */
     public QueryAssertion withPlanNotContaining(CharSequence... fragments) {
         final ObjList<CharSequence> list = new ObjList<>(fragments.length);
@@ -823,6 +826,9 @@ public class QueryAssertion {
         // registered query is returned to the pool (not freed) and would
         // otherwise trip the leak checker as a retained native block.
         engine.getMemoryTrackerProvider().clear();
+        // A composite-partition O3 commit returns its frames to the engine's frame pool rather
+        // than freeing them; drain the pool so the pooled frames do not trip the leak checker.
+        engine.getFrameFactory().clear();
         Assert.assertEquals("busy writer count", 0, engine.getBusyWriterCount());
         Assert.assertEquals("busy reader count", 0, engine.getBusyReaderCount());
     }
@@ -1048,7 +1054,8 @@ public class QueryAssertion {
         if (countingCircuitBreaker != null && countingCircuitBreaker.getCheckCount() == 0) {
             Assert.fail("expected the cursor to check the execution context's circuit breaker at least once, " +
                     "but it never did, so the query is not cancellable " +
-                    "(remove .expectCircuitBreakerChecks() if this cursor legitimately performs no checks)");
+                    "(remove .expectCircuitBreakerChecks() if this cursor legitimately performs no checks) [query=`" +
+                    query + "`]");
         }
     }
 
@@ -1794,6 +1801,8 @@ public class QueryAssertion {
                             } else {
                                 TestUtils.assertEquals(a, b);
                                 Assert.assertEquals(a.size(), record.getVarcharSize(i));
+                                TestUtils.assertPtrCompliance(a);
+                                TestUtils.assertPtrCompliance(b);
                             }
                             break;
                         }
@@ -1861,52 +1870,37 @@ public class QueryAssertion {
             return;
         }
         runPrepareHook();
-        if (expectedPlan != null || planFragments != null || planFragmentsAbsent != null) {
-            if (fullFatJoins || compiler != null) {
-                throw new IllegalStateException("withPlan(...)/withPlanContaining(...)/withPlanNotContaining(...) cannot be combined with fullFatJoins()/withCompiler()");
-            }
-            final CharSequence exactPlan = expectedPlan;
-            final ObjList<CharSequence> fragments = planFragments;
-            final ObjList<CharSequence> absentFragments = planFragmentsAbsent;
-            final TestUtils.LeakProneCode body = () -> {
-                runDdl();
-                assertReturns(expected, expected2);
-                if (exactPlan != null) {
-                    assertExactPlan(exactPlan);
-                }
-                if (fragments != null) {
-                    assertPlanContains(fragments);
-                }
-                if (absentFragments != null) {
-                    assertPlanNotContains(absentFragments);
-                }
-            };
-            if (leakCheck) {
-                assertMemoryLeak(body);
-            } else {
-                body.run();
-            }
-            return;
+        final boolean isPlanAsserted = expectedPlan != null || planFragments != null || planFragmentsAbsent != null;
+        if (isPlanAsserted && compiler != null) {
+            throw new IllegalStateException("withPlan(...)/withPlanContaining(...)/withPlanNotContaining(...) cannot be combined with withCompiler()");
         }
-        if (fullFatJoins || compiler != null) {
-            if (ddl2 != null || sizeCanBeVariable) {
-                throw new IllegalStateException("fullFatJoins()/withCompiler() supports only ddl()/timestamp()/expectSize()/noRandomAccess()");
-            }
-            if (leakCheck) {
-                assertMemoryLeak(() -> assertViaFactoryCursor(expected));
-            } else {
+        final boolean isFactoryCursorAsserted = fullFatJoins || compiler != null;
+        if (isFactoryCursorAsserted && (ddl2 != null || sizeCanBeVariable)) {
+            throw new IllegalStateException("fullFatJoins()/withCompiler() cannot be combined with mutateWith()/sizeMayVary()");
+        }
+        final TestUtils.LeakProneCode body = () -> {
+            if (isFactoryCursorAsserted) {
                 assertViaFactoryCursor(expected);
-            }
-            return;
-        }
-        if (leakCheck) {
-            assertMemoryLeak(() -> {
+            } else {
                 runDdl();
                 assertReturns(expected, expected2);
-            });
+            }
+            // selectPlanFactory() compiles the EXPLAIN with full-fat joins under fullFatJoins(), so the
+            // plan describes the factory that assertViaFactoryCursor() asserted
+            if (expectedPlan != null) {
+                assertExactPlan(expectedPlan);
+            }
+            if (planFragments != null) {
+                assertPlanContains(planFragments);
+            }
+            if (planFragmentsAbsent != null) {
+                assertPlanNotContains(planFragmentsAbsent);
+            }
+        };
+        if (leakCheck) {
+            assertMemoryLeak(body);
         } else {
-            runDdl();
-            assertReturns(expected, expected2);
+            body.run();
         }
     }
 
@@ -1916,6 +1910,9 @@ public class QueryAssertion {
             try {
                 engine.execute(ddl, context);
                 runDdlMore();
+                // Drain for the same reason runDdl() does: a WAL table's rows sit in the WAL until
+                // applied, and a query over an empty table does not reach the failure under test.
+                drainWalQueue(engine);
                 assertThrows(errorPos, contains, false);
                 Assert.assertEquals(0, engine.getBusyReaderCount());
                 Assert.assertEquals(0, engine.getBusyWriterCount());
@@ -2099,7 +2096,16 @@ public class QueryAssertion {
     }
 
     private RecordCursorFactory selectPlanFactory(CharSequence explainSql) throws SqlException {
-        return compiler != null ? CairoEngine.select(compiler, explainSql, context) : engine.select(explainSql, context);
+        if (compiler != null) {
+            return CairoEngine.select(compiler, explainSql, context);
+        }
+        if (fullFatJoins) {
+            try (SqlCompiler fullFatCompiler = engine.getSqlCompiler()) {
+                fullFatCompiler.setFullFatJoins(true);
+                return CairoEngine.select(fullFatCompiler, explainSql, context);
+            }
+        }
+        return engine.select(explainSql, context);
     }
 
     protected static void dumpMemoryUsage() {
@@ -2118,6 +2124,7 @@ public class QueryAssertion {
         FACTORY_TAGS[MemoryTag.NATIVE_OFFLOAD] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_SAMPLE_BY_LONG_LIST] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_TABLE_READER] = false;
+        FACTORY_TAGS[MemoryTag.NATIVE_SYMBOL_CACHE] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_TABLE_WRITER] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_IMPORT] = false;
         FACTORY_TAGS[MemoryTag.NATIVE_PARALLEL_IMPORT] = false;

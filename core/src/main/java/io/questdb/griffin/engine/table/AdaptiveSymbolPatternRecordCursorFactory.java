@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.table;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
@@ -33,8 +34,10 @@ import io.questdb.cairo.idx.AbstractPostingIndexReader;
 import io.questdb.cairo.idx.BitmapIndexFwdReader;
 import io.questdb.cairo.idx.IndexFwdNullReader;
 import io.questdb.cairo.idx.IndexReader;
+import io.questdb.cairo.idx.SourceRowCursor;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
@@ -43,6 +46,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.RowCursor;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -55,6 +59,7 @@ import io.questdb.griffin.engine.functions.regex.SymbolKeySetProvider;
 import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.jit.CompiledFilter;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -220,6 +225,8 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
     private final RecordCursorFactory coveringDelegate;
     private final PartitionFrameCursorFactory dfcFactory;
     private final IntList effectiveKeys;
+    // Scratch for estimate(): the (fileLo, fileHi) index row ranges of the frame being costed.
+    private final LongList estimateRanges = new LongList();
     private final RecordCursorFactory indexDelegate;
     private final int indexReaderColumnIndex;
     // Non-null only in self-filtering mode. Owns nothing: the filter belongs to the scan delegate and
@@ -245,7 +252,9 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
     // The one partition-frame factory every delegate opens against, so the cursor the estimate ran on
     // can be handed to the delegate instead of the delegate acquiring a second reader.
     private final NonOwningPartitionFrameCursorFactory sharedFrameFactory;
+    private final SourceRowCountCursor sourceRowCountCursor = new SourceRowCountCursor();
     private final SymbolTableSourceMapper symbolTableSourceMapper;
+    private int[] estimateIndexKeys;
     // Set by halfClose(). Marks that a parent took the scan delegate's base and the prepared filter,
     // so _close() must free neither them nor anything halfClose() already freed.
     private boolean isFilterStolen;
@@ -468,6 +477,16 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         CairoException.rethrowCleanupFailure(failure);
     }
 
+    // Each open hands out the rows of one delegate, so the answer must hold for every delegate it could open, as
+    // getScanDirection()'s does.
+    @Override
+    public boolean hasTableScanTimestamp() {
+        final int timestampIndex = getMetadata().getTimestampIndex();
+        return hasDelegateTableScanTimestamp(indexDelegate, timestampIndex)
+                && hasDelegateTableScanTimestamp(scanDelegate, timestampIndex)
+                && (coveringDelegate == null || hasDelegateTableScanTimestamp(coveringDelegate, timestampIndex));
+    }
+
     @Override
     public boolean recordCursorSupportsRandomAccess() {
         // Same reasoning as getScanDirection(): the answer must hold for every delegate the runtime
@@ -540,6 +559,10 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         return false;
     }
 
+    private static boolean hasDelegateTableScanTimestamp(RecordCursorFactory delegate, int timestampIndex) {
+        return delegate.getMetadata().getTimestampIndex() == timestampIndex && delegate.hasTableScanTimestamp();
+    }
+
     private boolean buildEffectiveKeys(SymbolTableSource symbolTableSource, boolean isProbeCapApplied) {
         final IntList matched = patternFilter.getMatchedSymbolKeys();
         effectiveKeys.clear();
@@ -575,7 +598,7 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         return true;
     }
 
-    private boolean estimate(PartitionFrameCursor frameCursor) {
+    private boolean estimate(PartitionFrameCursor frameCursor, SqlExecutionCircuitBreaker circuitBreaker) {
         if (effectiveKeys.size() == 0) {
             return true;
         }
@@ -585,14 +608,21 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
             return false;
         }
 
-        // A cursor confined to designated-timestamp intervals answers size() with -1 rather than
-        // counting rows it has not walked yet (AbstractIntervalPartitionFrameCursor.size()), and
-        // that is the shape every time-filtered query takes. Reading -1 as "reject" kept the index
-        // route dark on exactly the queries whose row set is already narrowed to where it wins, so
-        // the denominator comes from the frames instead - they carry the selected row count and the
-        // loop below walks them anyway. calculateSize() would answer it too, but it re-walks every
-        // partition in the interval, a second pass this loop does not need.
-        final long totalRows = frameCursor.size();
+        // Apply the frame cap in O(1) before sizing so wide cold Delta tables reject without
+        // touching any partition catalog. Both full-scan and interval cursors report this bound
+        // from metadata already resolved at open.
+        if (frameCursor.getFrameCountUpperBound() > maxEstimateProbes) {
+            return false;
+        }
+
+        // A cursor confined to designated-timestamp intervals answers sizeEstimate() with -1
+        // rather than counting rows it has not walked yet, and that is the shape every
+        // time-filtered query takes. Reading -1 as "reject" kept the index route dark on
+        // exactly the queries whose row set is already narrowed to where it wins, so the
+        // denominator comes from the frames instead - they carry the selected row count and
+        // the loop below walks them anyway. Using sizeEstimate() avoids opening cold Delta
+        // partition catalogs for an admission heuristic that only needs an approximate scale.
+        final long totalRows = frameCursor.sizeEstimate();
         final boolean isTotalRowsKnown = totalRows >= 0;
         // Recomputed per frame while the total is unknown. The running denominator only ever
         // under-estimates the final one, so the admission test below can reject a run of matches
@@ -600,36 +630,7 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         // would have rejected.
         long maxIndexRows = isTotalRowsKnown ? Math.max(1, totalRows / maxRowShareDivisor) : 1;
         final TableReader tableReader = frameCursor.getTableReader();
-        // The frame cap in O(1), for the cursors whose partition count bounds their frame count.
-        // size() >= 0 is exactly that signal: a cursor that can state its row count off reader
-        // metadata is walking whole partitions, and it yields one frame per NON-EMPTY partition
-        // (FullFwdPartitionFrameCursor.next()), so the reader's partition count bounds it. Walking
-        // to find that out reaches the same verdict -- the loop below rejects at frame
-        // maxEstimateProbes + 1 -- so this skips the walk without moving the route. The one
-        // divergence is a table with enough empty partitions to bring the frame count back under
-        // the cap, and that can only arise on a table whose partition count is already past the
-        // cap, where the fallback is the answer the cap exists to give.
-        // An interval cursor is deliberately excluded: its frames are the partitions IN RANGE, and
-        // the total partition count does not bound those usefully -- a one-day filter on a
-        // three-year table walks a single frame, which is the shape the index route wins on. It
-        // gets the equivalent check below, against a bound from its own culled ranges.
         if (isTotalRowsKnown && tableReader.getPartitionCount() > maxEstimateProbes) {
-            return false;
-        }
-        // The frame cap for the interval cursors the check above excludes, in O(intervals x log
-        // partitions). Their frame count is invisible to reader metadata alone, and walking to
-        // find it made a time filter spanning more partitions than the cap pay the whole probe --
-        // up to maxEstimateProbes index-reader opens and key counts -- only to discard it on the
-        // frame after the cap, on every execution of a cached plan. The cursor already culled its
-        // intervals against the partition list at open, so it bounds its frames from that same
-        // metadata: at most one frame per overlapping (interval, partition) pair. The bound never
-        // under-counts, so this rejects exactly the walks the loop below would reject at frame
-        // maxEstimateProbes + 1. Pairs over partitions the walk would find empty over-count, which
-        // can only send a borderline run to the fallback scan -- the same divergence, in the same
-        // direction, the empty-partition corner above accepts. Strict greater-than, mirroring the
-        // loop: a bound of exactly maxEstimateProbes still walks and may admit. The loop's own cap
-        // stays as the backstop for any cursor that answers -1 (unknown).
-        if (!isTotalRowsKnown && frameCursor.getFrameCountUpperBound() > maxEstimateProbes) {
             return false;
         }
         long matchedRows = 0;
@@ -646,6 +647,7 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         int remainingBlockHops = maxEstimateProbes;
         PartitionFrame frame;
         while ((frame = frameCursor.next()) != null) {
+            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
             if (isEstimatorCounterEnabled) {
                 testEstimatorFramesWalked.incrementAndGet();
             }
@@ -659,10 +661,94 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
             );
             final long rowLo = frame.getRowLo();
             final long rowHiExclusive = frame.getRowHi();
-            final long callerHiInclusive = rowHiExclusive - 1;
             if (!isTotalRowsKnown) {
                 selectedRows += rowHiExclusive - rowLo;
                 maxIndexRows = Math.max(1, selectedRows / maxRowShareDivisor);
+            }
+            final int effectiveKeyCount = effectiveKeys.size();
+            if (effectiveKeyCount > 0
+                    && !(reader instanceof AbstractPostingIndexReader)
+                    && !(reader instanceof BitmapIndexFwdReader)
+                    && !(reader instanceof IndexFwdNullReader)) {
+                // A Delta reader hides its POSTING base from the per-reader instanceof guard below.
+                if (coveringDelegate == null && IndexType.isPosting(
+                        tableReader.getMetadata().getColumnIndexType(indexReaderColumnIndex))) {
+                    return false;
+                }
+                if (estimateIndexKeys == null || estimateIndexKeys.length < effectiveKeyCount) {
+                    estimateIndexKeys = new int[effectiveKeyCount];
+                }
+                for (int i = 0; i < effectiveKeyCount; i++) {
+                    estimateIndexKeys[i] = TableUtils.toIndexKey(effectiveKeys.getQuick(i));
+                }
+                final long remainingMatches = maxIndexRows - matchedRows;
+                final int remainingProbes = maxEstimateProbes - traversedIndexEntries;
+                final long estimated = reader.estimateMatches(
+                        estimateIndexKeys,
+                        effectiveKeyCount,
+                        frame.getTimestampLo(),
+                        frame.getTimestampHi(),
+                        remainingMatches,
+                        remainingBlockHops,
+                        remainingProbes,
+                        circuitBreaker
+                );
+                if (estimated == AbstractPostingIndexReader.ESTIMATE_REJECT) {
+                    return false;
+                }
+                if (estimated != Numbers.LONG_NULL) {
+                    remainingBlockHops -= reader.getLastEstimateBlockHops();
+                    final int probesUsed = reader.getLastEstimateProbes();
+                    traversedIndexEntries += probesUsed;
+                    if (isEstimatorCounterEnabled && probesUsed > 0) {
+                        testEstimatorIndexEntryReads.addAndGet(probesUsed);
+                    }
+                    matchedRows += estimated;
+                    if (matchedRows > maxIndexRows) {
+                        return false;
+                    }
+                    continue;
+                }
+                final SourceRowCursor sourceCursor = reader.getSourceRowCursor(
+                        estimateIndexKeys,
+                        effectiveKeyCount,
+                        null,
+                        frame.getTimestampLo(),
+                        frame.getTimestampHi(),
+                        circuitBreaker
+                );
+                if (sourceCursor != null) {
+                    try (sourceCursor) {
+                        while (sourceCursor.hasNext()) {
+                            circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                            if (traversedIndexEntries >= maxEstimateProbes) {
+                                return false;
+                            }
+                            sourceCursor.nextOrdinal();
+                            matchedRows++;
+                            traversedIndexEntries++;
+                            if (isEstimatorCounterEnabled) {
+                                testEstimatorIndexEntryReads.incrementAndGet();
+                            }
+                            if (matchedRows > maxIndexRows) {
+                                return false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            // The row ranges to ask the INDEX about.
+            estimateRanges.clear();
+            if (tableReader.getTxFile().isPartitionComposite(frame.getPartitionIndex())) {
+                tableReader.getGeometry().collectPieceFileRanges(frame.getPartitionIndex(), rowLo, rowHiExclusive, estimateRanges);
+            } else if (frame.getPartitionFormat() == PartitionFormat.PARQUET
+                    && frame.getParquetMetaDecoder() != null
+                    && frame.getParquetMetaDecoder().metadata().hasIndexRowMap()) {
+                // An in-place O3 update moved row groups to other index rows.
+                frame.getParquetMetaDecoder().metadata().collectIndexRowRanges(rowLo, rowHiExclusive, estimateRanges);
+            } else {
+                estimateRanges.add(rowLo, rowHiExclusive);
             }
             // Reset per frame, deliberately - unlike remainingBlockHops above. This counter bounds
             // cheap constant-cost key probes; sharing it across frames would let partition count
@@ -674,71 +760,106 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
                     return false;
                 }
                 final int indexKey = TableUtils.toIndexKey(effectiveKeys.getQuick(i));
-                long count = Numbers.LONG_NULL;
-                if (reader instanceof AbstractPostingIndexReader posting) {
-                    // SymbolPatternIndexRecordCursorFactory is a bitmap-row-cursor delegate. POSTING
-                    // readers are executable only through the covering delegate; admitting one in
-                    // self-filtering mode would hand absolute posting row ids to bitmap frame logic.
-                    if (coveringDelegate == null) {
+                long keyCount = 0;
+                for (int r = 0, rn = estimateRanges.size(); r < rn; r += 2) {
+                    final long rangeLo = estimateRanges.getQuick(r);
+                    final long rangeHiInclusive = estimateRanges.getQuick(r + 1) - 1;
+                    long count = Numbers.LONG_NULL;
+                    if (reader instanceof AbstractPostingIndexReader posting) {
+                        // SymbolPatternIndexRecordCursorFactory is a bitmap-row-cursor delegate. POSTING
+                        // readers are executable only through the covering delegate; admitting one in
+                        // self-filtering mode would hand absolute posting row ids to bitmap frame logic.
+                        if (coveringDelegate == null) {
+                            return false;
+                        }
+                        final long entryMax = posting.getEntryMaxValue();
+                        final long clampedMax = entryMax >= 0
+                                ? Math.min(rangeHiInclusive, entryMax)
+                                : rangeHiInclusive;
+                        count = posting.estimateMatchesClamped(indexKey, rangeLo, rangeHiInclusive, clampedMax);
+                    } else if (reader instanceof BitmapIndexFwdReader bitmap) {
+                        // SYMBOL INDEX without an explicit type builds a bitmap index, so this is the
+                        // default shape. countMatchesInRange() answers the same question from the key
+                        // entry and two block seeks; without it every open of a broad pattern walked
+                        // index entries up to the whole maxIndexRows budget before rejecting the route.
+                        // Those seeks hop a linked chain, so a frame narrowed to the middle of a hot
+                        // key's posting list makes them cross the whole chain -- cost that grows with the
+                        // partition while the frame stays put. The shared budget caps the hops across
+                        // the whole estimate, and a key that runs it out rejects the route below rather
+                        // than paying the crossing.
+                        count = bitmap.countMatchesInRange(indexKey, rangeLo, rangeHiInclusive, remainingBlockHops);
+                        remainingBlockHops -= bitmap.getLastRangeCountBlockHops();
+                    } else if (reader instanceof IndexFwdNullReader nullReader) {
+                        count = nullReader.estimateMatches(indexKey, rangeLo, rangeHiInclusive);
+                    }
+                    if (count == AbstractPostingIndexReader.ESTIMATE_REJECT) {
+                        // Two readers ask for the same treatment. A genuinely clipped legacy EF blob has
+                        // no bounded rank metadata, and a bitmap range that sits deeper into the posting
+                        // chain than the probe budget reaches has no bounded exact count either. Reject
+                        // both without disguising them as a generic unknown that would spend the fallback
+                        // cursor budget -- and, for the bitmap, position a cursor over the same chain.
                         return false;
                     }
-                    final long entryMax = posting.getEntryMaxValue();
-                    final long clampedMax = entryMax >= 0
-                            ? Math.min(callerHiInclusive, entryMax)
-                            : callerHiInclusive;
-                    count = posting.estimateMatchesClamped(indexKey, rowLo, callerHiInclusive, clampedMax);
-                } else if (reader instanceof BitmapIndexFwdReader bitmap) {
-                    // SYMBOL INDEX without an explicit type builds a bitmap index, so this is the
-                    // default shape. countMatchesInRange() answers the same question from the key
-                    // entry and two block seeks; without it every open of a broad pattern walked
-                    // index entries up to the whole maxIndexRows budget before rejecting the route.
-                    // Those seeks hop a linked chain, so a frame narrowed to the middle of a hot
-                    // key's posting list makes them cross the whole chain -- cost that grows with the
-                    // partition while the frame stays put. The shared budget caps the hops across
-                    // the whole estimate, and a key that runs it out rejects the route below rather
-                    // than paying the crossing.
-                    count = bitmap.countMatchesInRange(indexKey, rowLo, callerHiInclusive, remainingBlockHops);
-                    remainingBlockHops -= bitmap.getLastRangeCountBlockHops();
-                } else if (reader instanceof IndexFwdNullReader nullReader) {
-                    count = nullReader.estimateMatches(indexKey, rowLo, callerHiInclusive);
-                }
-                if (count == AbstractPostingIndexReader.ESTIMATE_REJECT) {
-                    // Two readers ask for the same treatment. A genuinely clipped legacy EF blob has
-                    // no bounded rank metadata, and a bitmap range that sits deeper into the posting
-                    // chain than the probe budget reaches has no bounded exact count either. Reject
-                    // both without disguising them as a generic unknown that would spend the fallback
-                    // cursor budget -- and, for the bitmap, position a cursor over the same chain.
-                    return false;
-                }
-                if (count == Numbers.LONG_NULL) {
-                    // A mixed/unsealed generation cannot supply an exact metadata count. One traversal
-                    // budget spans the whole estimate, so neither row share nor table size can make the
-                    // fallback read more than maxEstimateProbes index entries before selecting the scan.
-                    count = 0;
-                    try (RowCursor rowCursor = reader.getCursor(indexKey, rowLo, callerHiInclusive)) {
-                        while (rowCursor.hasNext()) {
-                            if (traversedIndexEntries >= maxEstimateProbes) {
-                                return false;
-                            }
-                            rowCursor.next();
-                            count++;
-                            traversedIndexEntries++;
-                            if (isEstimatorCounterEnabled) {
-                                testEstimatorIndexEntryReads.incrementAndGet();
-                            }
-                            if (matchedRows + count > maxIndexRows) {
-                                return false;
+                    if (count == Numbers.LONG_NULL) {
+                        // A Delta reader hides its POSTING base from the guard above.
+                        if (coveringDelegate == null && IndexType.isPosting(
+                                tableReader.getMetadata().getColumnIndexType(indexReaderColumnIndex))) {
+                            return false;
+                        }
+                        // A mixed/unsealed generation cannot supply an exact metadata count. One traversal
+                        // budget spans the whole estimate, so neither row share nor table size can make the
+                        // fallback read more than maxEstimateProbes index entries before selecting the scan.
+                        count = 0;
+                        try (RowCursor rowCursor = openCountCursor(reader, indexKey, frame, rangeLo, rangeHiInclusive, circuitBreaker)) {
+                            while (rowCursor.hasNext()) {
+                                circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                                if (traversedIndexEntries >= maxEstimateProbes) {
+                                    return false;
+                                }
+                                rowCursor.next();
+                                count++;
+                                traversedIndexEntries++;
+                                if (isEstimatorCounterEnabled) {
+                                    testEstimatorIndexEntryReads.incrementAndGet();
+                                }
+                                if (matchedRows + keyCount + count > maxIndexRows) {
+                                    return false;
+                                }
                             }
                         }
                     }
+                    keyCount += count;
                 }
-                matchedRows += count;
+                matchedRows += keyCount;
                 if (matchedRows > maxIndexRows) {
                     return false;
                 }
             }
         }
         return true;
+    }
+
+    // Without page-frame memory, a Delta reader cannot return data-row ids. The estimate counts its
+    // source rows over the frame's timestamp range instead, as the covering delegate reads them.
+    private RowCursor openCountCursor(
+            IndexReader reader,
+            int indexKey,
+            PartitionFrame frame,
+            long rangeLo,
+            long rangeHi,
+            SqlExecutionCircuitBreaker circuitBreaker
+    ) {
+        final SourceRowCursor sourceCursor = reader.getSourceRowCursor(
+                indexKey,
+                null,
+                frame.getTimestampLo(),
+                frame.getTimestampHi(),
+                circuitBreaker
+        );
+        if (sourceCursor != null) {
+            return sourceRowCountCursor.of(sourceCursor);
+        }
+        return reader.getCursor(indexKey, rangeLo, rangeHi);
     }
 
     /**
@@ -752,7 +873,8 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
         final PartitionFrameCursor frameCursor = dfcFactory.getCursor(executionContext, columnIndexes, order);
         final boolean isSelective;
         try {
-            isSelective = prepareKeysFor(frameCursor, executionContext, true) && estimate(frameCursor);
+            isSelective = prepareKeysFor(frameCursor, executionContext, true)
+                    && estimate(frameCursor, executionContext.getCircuitBreaker());
         } catch (Throwable th) {
             Misc.free(frameCursor);
             throw th;
@@ -1034,8 +1156,16 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
             return providerExpression;
         }
 
+        public Function getProviderFunction() {
+            return providerFunction;
+        }
+
         public ExpressionNode getResidualExpression() {
             return residualExpression;
+        }
+
+        public @Nullable Function getResidualFilter() {
+            return residualFilter;
         }
 
         public int getSymbolColumnIndex() {
@@ -1107,6 +1237,31 @@ public class AdaptiveSymbolPatternRecordCursorFactory extends AbstractRecordCurs
             }
         }
 
+    }
+
+    // Feeds a source-row cursor to the estimate's row-counting loop.
+    private static final class SourceRowCountCursor implements RowCursor {
+        private SourceRowCursor cursor;
+
+        @Override
+        public void close() {
+            cursor = Misc.free(cursor);
+        }
+
+        @Override
+        public boolean hasNext() {
+            return cursor.hasNext();
+        }
+
+        @Override
+        public long next() {
+            return cursor.nextOrdinal();
+        }
+
+        private SourceRowCountCursor of(SourceRowCursor cursor) {
+            this.cursor = cursor;
+            return this;
+        }
     }
 
     private static final class SymbolTableSourceMapper implements SymbolTableSource {

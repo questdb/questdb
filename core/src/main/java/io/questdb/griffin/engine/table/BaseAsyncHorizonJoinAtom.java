@@ -29,7 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
-import io.questdb.cairo.RecordSinkFactory;
+import io.questdb.cairo.RecordSinkTemplate;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.SingleColumnType;
 import io.questdb.cairo.map.Map;
@@ -112,6 +112,7 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
     // Per-worker symbol translating records for integer-based symbol key comparison.
     // Null when there are no symbol columns in the ASOF join key.
     protected final ObjList<SymbolTranslatingRecord> perWorkerSymbolTranslatingRecords;
+    private final boolean hasSharedKeyCheck;
     private final HorizonJoinSymbolTableSource horizonJoinSymbolTableSource;
     private boolean isSlaveFilterInitialized;
     private @Nullable Function ownerSlaveFilter;
@@ -124,11 +125,12 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
             int masterTimestampColumnIndex,
             long @NotNull [] offsets,
             @Nullable ColumnTypes asOfJoinKeyTypes,
-            @Nullable Class<RecordSink> masterAsOfJoinMapSinkClass,
-            @Nullable Class<RecordSink> slaveAsOfJoinMapSinkClass,
+            @Nullable RecordSinkTemplate masterAsOfJoinMapSinkTemplate,
+            @Nullable RecordSinkTemplate slaveAsOfJoinMapSinkTemplate,
             int masterColumnCount,
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices,
+            @Nullable HorizonJoinSharedKeyCheckTemplate sharedKeyCheckTemplate,
             int @NotNull [] columnSources,
             int @NotNull [] columnIndexes,
             @NotNull ObjList<GroupByFunction> ownerGroupByFunctions,
@@ -137,7 +139,7 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
             long slaveTsScale,
             int workerCount
     ) {
-        assert slaveFactory.supportsTimeFrameCursor();
+        assert slaveFactory.supportsConcurrentTimeFrameCursor();
         assert resources.getPerWorkerFilters() == null || resources.getPerWorkerFilters().size() == workerCount;
 
         // Adopt the worker function views before configuration or allocation can fail. The
@@ -148,6 +150,7 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
         this.perWorkerGroupByFunctions = resources.takePerWorkerGroupByFunctions();
         assert perWorkerGroupByFunctions == null || perWorkerGroupByFunctions.size() == workerCount;
 
+        this.hasSharedKeyCheck = sharedKeyCheckTemplate != null;
         try {
             this.bwdScanAbsoluteThreshold = configuration.getSqlHorizonJoinBwdScanAbsoluteThreshold();
             this.bwdScanMinGap = configuration.getSqlHorizonJoinBwdScanMinGap();
@@ -166,15 +169,18 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
                     0L, // owner memory pool budget (single-buffer effective behavior)
                     0L  // per-worker memory pool budget
             );
-            // Per-worker ASOF join map sinks (each worker needs its own sink for thread safety with DECIMAL types)
-            if (masterAsOfJoinMapSinkClass != null || slaveAsOfJoinMapSinkClass != null) {
-                this.ownerMasterAsOfJoinMapSink = RecordSinkFactory.getInstance(masterAsOfJoinMapSinkClass, null, null, null, null, null, null, null);
-                this.ownerSlaveAsOfJoinMapSink = RecordSinkFactory.getInstance(slaveAsOfJoinMapSinkClass, null, null, null, null, null, null, null);
+            // Per-worker ASOF join map sinks (each worker needs its own sink for thread safety with DECIMAL types).
+            // The join keys decide whether the join is keyed; the templates build a LoopingRecordSink
+            // when class generation declined.
+            if (asOfJoinKeyTypes != null) {
+                assert masterAsOfJoinMapSinkTemplate != null && slaveAsOfJoinMapSinkTemplate != null;
+                this.ownerMasterAsOfJoinMapSink = masterAsOfJoinMapSinkTemplate.newInstance();
+                this.ownerSlaveAsOfJoinMapSink = slaveAsOfJoinMapSinkTemplate.newInstance();
                 this.perWorkerMasterAsOfJoinMapSinks = new ObjList<>(workerCount);
                 this.perWorkerSlaveAsOfJoinMapSinks = new ObjList<>(workerCount);
                 for (int i = 0; i < workerCount; i++) {
-                    perWorkerMasterAsOfJoinMapSinks.add(RecordSinkFactory.getInstance(masterAsOfJoinMapSinkClass, null, null, null, null, null, null, null));
-                    perWorkerSlaveAsOfJoinMapSinks.add(RecordSinkFactory.getInstance(slaveAsOfJoinMapSinkClass, null, null, null, null, null, null, null));
+                    perWorkerMasterAsOfJoinMapSinks.add(masterAsOfJoinMapSinkTemplate.newInstance());
+                    perWorkerSlaveAsOfJoinMapSinks.add(slaveAsOfJoinMapSinkTemplate.newInstance());
                 }
             } else {
                 this.ownerMasterAsOfJoinMapSink = null;
@@ -200,7 +206,8 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
                     bwdScanMinGap,
                     bwdScanSwitchFactor,
                     ownerSlaveFilter,
-                    asOfJoinKeyTypes
+                    asOfJoinKeyTypes,
+                    sharedKeyCheckTemplate
             );
             this.perWorkerSlaveTimeFrameCursors = new ObjList<>(workerCount);
             this.perWorkerSlaveTimeFrameHelpers = new ObjList<>(workerCount);
@@ -214,7 +221,8 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
                         bwdScanMinGap,
                         bwdScanSwitchFactor,
                         perWorkerSlaveFilters == null ? ownerSlaveFilter : perWorkerSlaveFilters.getQuick(i),
-                        asOfJoinKeyTypes
+                        asOfJoinKeyTypes,
+                        sharedKeyCheckTemplate
                 ));
             }
 
@@ -239,7 +247,7 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
                 this.ownerSymbolTranslatingRecord = new SymbolTranslatingRecord(configuration, masterColumnCount, masterSymbolKeyColumnIndices, slaveSymbolKeyColumnIndices);
                 this.perWorkerSymbolTranslatingRecords = new ObjList<>(workerCount);
                 for (int i = 0; i < workerCount; i++) {
-                    perWorkerSymbolTranslatingRecords.add(new SymbolTranslatingRecord(configuration, masterColumnCount, masterSymbolKeyColumnIndices, slaveSymbolKeyColumnIndices));
+                    perWorkerSymbolTranslatingRecords.add(new SymbolTranslatingRecord(ownerSymbolTranslatingRecord));
                 }
             } else {
                 this.ownerSymbolTranslatingRecord = null;
@@ -342,6 +350,10 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
                 }
             }
         }
+        // The page frame sequence clears the atom only once no task runs, so no worker still reads
+        // the aggregates here.
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, ownerGroupByFunctions);
+        cleanupFailure = PerWorkerFunctionList.cursorClosedEachBestEffort(cleanupFailure, perWorkerGroupByFunctions);
         memoryTracker = null;
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
@@ -518,6 +530,10 @@ public abstract class BaseAsyncHorizonJoinAtom implements StatefulAtom, PerWorke
             return ownerSlaveTimeFrameHelper;
         }
         return perWorkerSlaveTimeFrameHelpers.getQuick(slotId);
+    }
+
+    public boolean hasSharedKeyCheck() {
+        return hasSharedKeyCheck;
     }
 
     @Override

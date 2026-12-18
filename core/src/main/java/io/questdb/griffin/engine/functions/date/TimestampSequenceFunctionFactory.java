@@ -34,7 +34,9 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
+import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -62,15 +64,17 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         if (arg.isConstant()) {
             final long start = MicrosTimestampDriver.INSTANCE.from(arg.getTimestamp(null), arg.getType());
             if (start == Numbers.LONG_NULL) {
+                Misc.freeObjList(args);
                 return MicrosTimestampDriver.INSTANCE.getTimestampConstantNull();
             }
+            Misc.free(arg);
             return new TimestampSequenceFunctionFactory.TimestampSequenceFunction(NAME, start, args.getQuick(1), timestampType);
         } else {
             return new TimestampSequenceFunctionFactory.TimestampSequenceVariableFunction(NAME, args.getQuick(0), args.getQuick(1), timestampType);
         }
     }
 
-    public static class TimestampSequenceFunction extends TimestampFunction {
+    public static class TimestampSequenceFunction extends TimestampFunction implements UnaryFunction {
         private final Function longIncrement;
         private final String name;
         private final long start;
@@ -82,6 +86,21 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
             this.next = start;
             this.longIncrement = longIncrement;
             this.name = name;
+        }
+
+        @Override
+        public void close() {
+            Misc.free(longIncrement);
+        }
+
+        @Override
+        public void cursorClosed() {
+            longIncrement.cursorClosed();
+        }
+
+        @Override
+        public Function getArg() {
+            return longIncrement;
         }
 
         @Override
@@ -98,8 +117,33 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isEquivalentTo(Function other) {
+            return this == other;
+        }
+
+        @Override
         public boolean isNonDeterministic() {
             return true;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return false;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
         }
 
         @Override
@@ -120,10 +164,11 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         @Override
         public void toTop() {
             next = start;
+            longIncrement.toTop();
         }
     }
 
-    public static final class TimestampSequenceVariableFunction extends TimestampFunction {
+    public static final class TimestampSequenceVariableFunction extends TimestampFunction implements BinaryFunction {
         private final Function longIncrement;
         private final String name;
         private final Function start;
@@ -144,6 +189,22 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void cursorClosed() {
+            start.cursorClosed();
+            longIncrement.cursorClosed();
+        }
+
+        @Override
+        public Function getLeft() {
+            return start;
+        }
+
+        @Override
+        public Function getRight() {
+            return longIncrement;
+        }
+
+        @Override
         public long getTimestamp(Record rec) {
             final long result = next;
             next += longIncrement.getLong(rec);
@@ -158,8 +219,33 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isEquivalentTo(Function other) {
+            return this == other;
+        }
+
+        @Override
         public boolean isNonDeterministic() {
             return true;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return false;
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return false;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
         }
 
         @Override
@@ -175,6 +261,8 @@ public class TimestampSequenceFunctionFactory implements FunctionFactory {
         @Override
         public void toTop() {
             next = 0;
+            start.toTop();
+            longIncrement.toTop();
         }
     }
 }

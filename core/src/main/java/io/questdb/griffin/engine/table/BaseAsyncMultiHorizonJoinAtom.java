@@ -29,7 +29,6 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
-import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.SingleColumnType;
 import io.questdb.cairo.map.Map;
@@ -123,8 +122,6 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
             @NotNull CairoConfiguration configuration,
             @NotNull ObjList<HorizonJoinSlaveState> slaveStates,
             @Nullable ColumnTypes[] perSlaveAsOfJoinKeyTypes,
-            @Nullable Class<RecordSink> @NotNull [] masterAsOfJoinMapSinkClasses,
-            @Nullable Class<RecordSink> @NotNull [] slaveAsOfJoinMapSinkClasses,
             int masterTimestampColumnIndex,
             long @NotNull [] offsets,
             int @NotNull [] columnSources,
@@ -180,20 +177,13 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
                 perWorkerSlaveAsOfJoinSinks.add(new ObjList<>(slaveCount));
             }
             for (int s = 0; s < slaveCount; s++) {
-                if (masterAsOfJoinMapSinkClasses[s] != null) {
-                    ownerMasterAsOfJoinSinks.add(RecordSinkFactory.getInstance(masterAsOfJoinMapSinkClasses[s], null, null, null, null, null, null, null));
-                    ownerSlaveAsOfJoinSinks.add(RecordSinkFactory.getInstance(slaveAsOfJoinMapSinkClasses[s], null, null, null, null, null, null, null));
-                    for (int w = 0; w < workerCount; w++) {
-                        perWorkerMasterAsOfJoinSinks.getQuick(w).add(RecordSinkFactory.getInstance(masterAsOfJoinMapSinkClasses[s], null, null, null, null, null, null, null));
-                        perWorkerSlaveAsOfJoinSinks.getQuick(w).add(RecordSinkFactory.getInstance(slaveAsOfJoinMapSinkClasses[s], null, null, null, null, null, null, null));
-                    }
-                } else {
-                    ownerMasterAsOfJoinSinks.add(null);
-                    ownerSlaveAsOfJoinSinks.add(null);
-                    for (int w = 0; w < workerCount; w++) {
-                        perWorkerMasterAsOfJoinSinks.getQuick(w).add(null);
-                        perWorkerSlaveAsOfJoinSinks.getQuick(w).add(null);
-                    }
+                // null sinks for a slave without join keys
+                final HorizonJoinSlaveState slaveState = slaveStates.getQuick(s);
+                ownerMasterAsOfJoinSinks.add(slaveState.newMasterAsOfJoinMapSink());
+                ownerSlaveAsOfJoinSinks.add(slaveState.newSlaveAsOfJoinMapSink());
+                for (int w = 0; w < workerCount; w++) {
+                    perWorkerMasterAsOfJoinSinks.getQuick(w).add(slaveState.newMasterAsOfJoinMapSink());
+                    perWorkerSlaveAsOfJoinSinks.getQuick(w).add(slaveState.newSlaveAsOfJoinMapSink());
                 }
             }
 
@@ -205,6 +195,7 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
             this.perWorkerSlaveTimeFrameHelpers = new ObjList<>(workerCount * slaveCount);
             for (int s = 0; s < slaveCount; s++) {
                 HorizonJoinSlaveState state = slaveStates.getQuick(s);
+                assert state.getFactory().supportsConcurrentTimeFrameCursor();
                 ownerSlaveTimeFrameCursors.add(state.getFactory().newTimeFrameCursor());
                 ownerSlaveTimeFrameHelpers.add(new HorizonJoinTimeFrameHelper(
                         configuration,
@@ -214,7 +205,8 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
                         bwdScanMinGap,
                         bwdScanSwitchFactor,
                         state.getFilter(),
-                        state.getAsOfJoinKeyTypes()
+                        state.getAsOfJoinKeyTypes(),
+                        state.getSharedKeyCheckTemplate()
                 ));
             }
             // Per-worker flat lists use worker-major order so that element at
@@ -231,7 +223,8 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
                             bwdScanMinGap,
                             bwdScanSwitchFactor,
                             state.getPerWorkerFilters() == null ? state.getFilter() : state.getPerWorkerFilters().getQuick(w),
-                            state.getAsOfJoinKeyTypes()
+                            state.getAsOfJoinKeyTypes(),
+                            state.getSharedKeyCheckTemplate()
                     ));
                 }
             }
@@ -280,14 +273,9 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
             // Worker-major order: index = slotId * slaveCount + slaveIndex
             for (int w = 0; w < workerCount; w++) {
                 for (int s = 0; s < slaveCount; s++) {
-                    HorizonJoinSlaveState state = slaveStates.getQuick(s);
-                    if (state.getMasterSymbolKeyColumnIndices() != null) {
-                        perWorkerSymbolTranslatingRecords.add(new SymbolTranslatingRecord(
-                                configuration,
-                                state.getMasterColumnCount(),
-                                state.getMasterSymbolKeyColumnIndices(),
-                                state.getSlaveSymbolKeyColumnIndices()
-                        ));
+                    SymbolTranslatingRecord ownerRecord = ownerSymbolTranslatingRecords.getQuick(s);
+                    if (ownerRecord != null) {
+                        perWorkerSymbolTranslatingRecords.add(new SymbolTranslatingRecord(ownerRecord));
                     } else {
                         perWorkerSymbolTranslatingRecords.add(null);
                     }
@@ -396,6 +384,10 @@ public abstract class BaseAsyncMultiHorizonJoinAtom implements StatefulAtom, Per
         for (int s = 0; s < count; s++) {
             cleanupFailure = slaveStates.getQuick(s).cursorClosed(cleanupFailure);
         }
+        // The page frame sequence clears the atom only once no task runs, so no worker still reads
+        // the aggregates here.
+        cleanupFailure = Function.cursorClosedBestEffort(cleanupFailure, ownerGroupByFunctions);
+        cleanupFailure = PerWorkerFunctionList.cursorClosedEachBestEffort(cleanupFailure, perWorkerGroupByFunctions);
         memoryTracker = null;
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }

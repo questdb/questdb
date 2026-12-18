@@ -25,9 +25,11 @@
 package io.questdb.griffin.engine.functions.eq;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
@@ -39,6 +41,8 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 public class EqSymFunctionFactory implements FunctionFactory {
 
@@ -77,6 +81,7 @@ public class EqSymFunctionFactory implements FunctionFactory {
         // Lookup hash table for lazy matching key caching
         private final DirectIntIntHashMap lookupCache;
         private StaticSymbolTable leftTable;
+        private SymbolTable leftView;
         private StaticSymbolTable rightTable;
 
         public Func(Function left, Function right) {
@@ -89,6 +94,7 @@ public class EqSymFunctionFactory implements FunctionFactory {
         public void close() {
             super.close();
             Misc.free(lookupCache);
+            leftView = Misc.freeIfCloseable(leftView);
         }
 
         @Override
@@ -105,32 +111,43 @@ public class EqSymFunctionFactory implements FunctionFactory {
             final int leftKey = left.getInt(rec);
             final int rightKey = right.getInt(rec);
 
+            // NULL matches only NULL. Don't consult the right table's null flag: an outer join
+            // null-extends rows of a table that stores no NULL, including an empty table, and
+            // lag()/lead() mint a NULL key for a missing neighbor.
+            if (leftKey == StaticSymbolTable.VALUE_IS_NULL) {
+                return negated != (rightKey == StaticSymbolTable.VALUE_IS_NULL);
+            }
+
             // take the key + 1, so that zero is not possible
             final long index = lookupCache.keyIndex(leftKey + 1);
             final int matchingRightKey;
             if (index < 0) {
                 matchingRightKey = lookupCache.valueAt(index);
             } else {
-                if (leftKey != StaticSymbolTable.VALUE_IS_NULL) {
-                    final CharSequence leftSym = leftTable.valueOf(leftKey);
-                    matchingRightKey = rightTable.keyOf(leftSym);
-                } else {
-                    // NULL matches NULL no matter what rightTable.containsNullValue() says. That flag
-                    // describes the stored dictionary only; an outer join's null record and
-                    // lag()/lead() for a missing neighbor mint VALUE_IS_NULL on their own. A right
-                    // side that never emits NULL cannot match this key anyway.
-                    matchingRightKey = StaticSymbolTable.VALUE_IS_NULL;
-                }
+                final CharSequence leftSym = leftView != null ? leftView.valueOfOnce(leftKey) : leftTable.valueOf(leftKey);
+                matchingRightKey = rightTable.keyOf(leftSym);
                 lookupCache.putAt(index, leftKey + 1, matchingRightKey);
             }
 
             return negated != (rightKey == matchingRightKey);
         }
 
+        /**
+         * Returns the view that this function reads left values through.
+         */
+        @TestOnly
+        public @Nullable SymbolTable getLeftView() {
+            return leftView;
+        }
+
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
             this.leftTable = ((SymbolFunction) left).getStaticSymbolTable();
+            if (!SymbolMapReaderImpl.isViewOfSameReader(leftView, leftTable)) {
+                leftView = Misc.freeIfCloseable(leftView);
+                leftView = ((SymbolFunction) left).newSymbolTable();
+            }
             this.rightTable = ((SymbolFunction) right).getStaticSymbolTable();
             lookupCache.restoreInitialCapacity();
         }

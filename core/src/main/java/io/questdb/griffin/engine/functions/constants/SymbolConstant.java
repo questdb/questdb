@@ -114,6 +114,12 @@ public class SymbolConstant extends SymbolFunction implements ConstantFunction {
         return false;
     }
 
+    // A constant serves every getter from immutable state.
+    @Override
+    public boolean isThreadSafe() {
+        return true;
+    }
+
     @Override
     public @Nullable SymbolTable newSymbolTable() {
         return this;

@@ -35,13 +35,17 @@ import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.file.ReadableBlock;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.vm.Vm;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.datetime.DateLocaleFactory;
@@ -64,6 +68,10 @@ public class MatViewDefinition implements Mutable {
     // Timer refresh means that the mat view is refreshed on time intervals.
     public static final int REFRESH_TYPE_TIMER = 1;
     private static final Log LOG = LogFactory.getLog(MatViewDefinition.class);
+    // Not persisted, parsed from matViewSql on first use, see getBareSelectNames(). Null until then, and after a
+    // parse that failed. Written by the WAL apply job of the view's base table, one thread at a time, and never
+    // changed once set, so a volatile reference to the set is enough. Setting the SQL resets it.
+    private volatile LowerCaseCharSequenceHashSet bareSelectNames;
     private String baseTableName;
     private TimestampDriver baseTableTimestampDriver;
     private int baseTableTimestampType = ColumnType.UNDEFINED;
@@ -72,11 +80,15 @@ public class MatViewDefinition implements Mutable {
     private long fixedOffset;
     private String matViewSql;
     private volatile TableToken matViewToken;
+    // When true, this is a non-aggregating "passthrough" view (e.g. SELECT * FROM base) with no SAMPLE BY;
+    // samplingInterval/samplingIntervalUnit then set the granularity that refresh ranges round out to, not an
+    // aggregation bucket.
+    private boolean passthrough;
     private int periodDelay;
     private char periodDelayUnit;
     private int periodLength;
     private char periodLengthUnit;
-    // Not persisted, parsed from periodLength and periodLengthUnit.
+    // Not persisted, parsed from periodLength and periodLengthUnit, in microseconds.
     // Access must be synchronized as this object is not thread-safe.
     private TimestampSampler periodSampler;
     private int refreshLimitHoursOrMonths;
@@ -85,6 +97,9 @@ public class MatViewDefinition implements Mutable {
     private @Nullable TimeZoneRules rules;
     private long samplingInterval;
     private char samplingIntervalUnit;
+    // Not persisted. The view WAL sequencer txn of the MAT_VIEW_DEFINITION event that installed matViewSql,
+    // or -1 before any ALTER MATERIALIZED VIEW ... AS has applied in this process.
+    private long sqlDefinitionSeqTxn = -1;
     private @Nullable String timeZone;
     private @Nullable String timeZoneOffset;
     private int timerInterval;
@@ -96,6 +111,11 @@ public class MatViewDefinition implements Mutable {
     // Not persisted, parsed from samplingInterval and samplingIntervalUnit.
     // Access must be synchronized as this object is not thread-safe.
     private TimestampSampler timestampSampler;
+    // Not persisted. The bucket sampler of the view's grid that the WAL apply of the view builds on the first user
+    // backfill it applies under this definition, see ApplyWal2TableJob.reconstructBackfillFrontier(). Only that apply
+    // uses it, and it holds the view's writer, so one thread at a time; other threads build their own, since a
+    // RefreshGridSampler rewrites its iterator on every call. Setting the grid resets it.
+    private @Nullable TimestampSampler walApplyBucketSampler;
 
     public static void append(@NotNull MatViewDefinition matViewDefinition, @NotNull AppendableBlock block) {
         final int refreshTypeRaw = encodeRefreshTypeAndDeferred(matViewDefinition.refreshType, matViewDefinition.deferred);
@@ -128,6 +148,7 @@ public class MatViewDefinition implements Mutable {
         block.putChar(matViewDefinition.periodLengthUnit);
         block.putInt(matViewDefinition.periodDelay);
         block.putChar(matViewDefinition.periodDelayUnit);
+        block.putBool(matViewDefinition.passthrough);
     }
 
     public static void readFrom(
@@ -181,11 +202,14 @@ public class MatViewDefinition implements Mutable {
         timeZone = null;
         timeZoneOffset = null;
         timestampSampler = null;
+        walApplyBucketSampler = null;
         fixedOffset = 0;
         refreshType = -1;
         deferred = false;
         samplingInterval = 0;
         samplingIntervalUnit = 0;
+        sqlDefinitionSeqTxn = -1;
+        passthrough = false;
         refreshLimitHoursOrMonths = 0;
         timerInterval = 0;
         timerUnit = 0;
@@ -198,6 +222,39 @@ public class MatViewDefinition implements Mutable {
         periodDelayUnit = 0;
         baseTableTimestampDriver = null;
         baseTableTimestampType = ColumnType.UNDEFINED;
+    }
+
+    /**
+     * Returns the bare select-list names of the view's own SQL text, see
+     * {@link SqlCompiler#collectMatViewBareSelectNames}, compared case-insensitively. The first call parses the SQL
+     * and keeps the names on the definition until its SQL changes. A passthrough view's refresh reads every bare name
+     * as a column, so no column change can switch one, and its set is empty.
+     *
+     * @param engine           the engine to parse the SQL with
+     * @param executionContext the context to parse the SQL with
+     * @return the names, or null when the SQL does not parse, so that the next call parses it again
+     */
+    public @Nullable LowerCaseCharSequenceHashSet getBareSelectNames(
+            @NotNull CairoEngine engine,
+            @NotNull SqlExecutionContext executionContext
+    ) {
+        LowerCaseCharSequenceHashSet names = bareSelectNames;
+        if (names != null) {
+            return names;
+        }
+        names = new LowerCaseCharSequenceHashSet();
+        if (!passthrough) {
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                compiler.collectMatViewBareSelectNames(this, executionContext, names);
+            } catch (SqlException | CairoException | TableReferenceOutOfDateException e) {
+                LOG.info().$("could not parse materialized view SQL to find its bare select-list names [view=").$(matViewToken)
+                        .$(", error=").$safe(e.getFlyweightMessage())
+                        .I$();
+                return null;
+            }
+        }
+        bareSelectNames = names;
+        return names;
     }
 
     public String getBaseTableName() {
@@ -262,6 +319,14 @@ public class MatViewDefinition implements Mutable {
         return samplingIntervalUnit;
     }
 
+    public long getSqlDefinitionSeqTxn() {
+        return sqlDefinitionSeqTxn;
+    }
+
+    public boolean isPassthrough() {
+        return passthrough;
+    }
+
     public @Nullable String getTimeZone() {
         return timeZone;
     }
@@ -298,6 +363,10 @@ public class MatViewDefinition implements Mutable {
         return rules;
     }
 
+    public @Nullable TimestampSampler getWalApplyBucketSampler() {
+        return walApplyBucketSampler;
+    }
+
     public void init(
             int refreshType,
             boolean deferred,
@@ -317,7 +386,8 @@ public class MatViewDefinition implements Mutable {
             int periodLength,
             char periodLengthUnit,
             int periodDelay,
-            char periodDelayUnit
+            char periodDelayUnit,
+            boolean passthrough
     ) {
         initDefinition(
                 refreshType,
@@ -340,7 +410,8 @@ public class MatViewDefinition implements Mutable {
                 periodLength,
                 periodLengthUnit,
                 periodDelay,
-                periodDelayUnit
+                periodDelayUnit,
+                passthrough
         );
     }
 
@@ -351,10 +422,15 @@ public class MatViewDefinition implements Mutable {
     @TestOnly
     public void setMatViewSqlForTesting(String matViewSql) {
         this.matViewSql = matViewSql;
+        this.bareSelectNames = null;
     }
 
     public void setPeriodSampler(TimestampSampler periodSampler) {
         this.periodSampler = periodSampler;
+    }
+
+    public void setWalApplyBucketSampler(@Nullable TimestampSampler walApplyBucketSampler) {
+        this.walApplyBucketSampler = walApplyBucketSampler;
     }
 
     public MatViewDefinition updateRefreshLimit(int refreshLimitHoursOrMonths) {
@@ -378,8 +454,10 @@ public class MatViewDefinition implements Mutable {
                 periodLength,
                 periodLengthUnit,
                 periodDelay,
-                periodDelayUnit
+                periodDelayUnit,
+                passthrough
         );
+        newDefinition.sqlDefinitionSeqTxn = this.sqlDefinitionSeqTxn;
         return newDefinition;
     }
 
@@ -414,8 +492,45 @@ public class MatViewDefinition implements Mutable {
                 periodLength,
                 periodLengthUnit,
                 periodDelay,
-                periodDelayUnit
+                periodDelayUnit,
+                passthrough
         );
+        newDefinition.sqlDefinitionSeqTxn = this.sqlDefinitionSeqTxn;
+        return newDefinition;
+    }
+
+    /**
+     * Returns the definition that {@code ALTER MATERIALIZED VIEW ... AS} leaves: this one with the base table name and
+     * the SQL text replaced. The SAMPLE BY grid, time zone and offset stay, since the statement accepts only a SQL that
+     * keeps them, and so do the refresh settings and the passthrough flag. The base table's designated timestamp type
+     * is the view's, which the statement requires of a new base, so the caller passes the view's own and never opens
+     * the base table, which may be gone by then.
+     */
+    public MatViewDefinition updateSql(@NotNull String baseTableName, @NotNull String matViewSql, int baseTableTimestampType, long sqlDefinitionSeqTxn) {
+        final MatViewDefinition newDefinition = new MatViewDefinition();
+        newDefinition.init(
+                refreshType,
+                deferred,
+                baseTableTimestampType,
+                matViewToken,
+                matViewSql,
+                baseTableName,
+                samplingInterval,
+                samplingIntervalUnit,
+                timeZone,
+                timeZoneOffset,
+                refreshLimitHoursOrMonths,
+                timerInterval,
+                timerUnit,
+                timerStartUs,
+                timerTimeZone,
+                periodLength,
+                periodLengthUnit,
+                periodDelay,
+                periodDelayUnit,
+                passthrough
+        );
+        newDefinition.sqlDefinitionSeqTxn = sqlDefinitionSeqTxn;
         return newDefinition;
     }
 
@@ -440,8 +555,10 @@ public class MatViewDefinition implements Mutable {
                 periodLength,
                 periodLengthUnit,
                 periodDelay,
-                periodDelayUnit
+                periodDelayUnit,
+                passthrough
         );
+        newDefinition.sqlDefinitionSeqTxn = this.sqlDefinitionSeqTxn;
         return newDefinition;
     }
 
@@ -568,6 +685,14 @@ public class MatViewDefinition implements Mutable {
         offset += Integer.BYTES;
 
         final char periodDelayUnit = block.getChar(offset);
+        offset += Character.BYTES;
+
+        // Backwards compatible: _mv extra blocks written before passthrough views existed do not
+        // carry this flag, so default to false when the block ends here.
+        boolean passthrough = false;
+        if (offset < block.length()) {
+            passthrough = block.getBool(offset);
+        }
 
         destDefinition.initDefinitionExtra(
                 refreshLimitHoursOrMonths,
@@ -578,7 +703,8 @@ public class MatViewDefinition implements Mutable {
                 periodLength,
                 periodLengthUnit,
                 periodDelay,
-                periodDelayUnit
+                periodDelayUnit,
+                passthrough
         );
     }
 
@@ -598,13 +724,18 @@ public class MatViewDefinition implements Mutable {
         this.deferred = deferred;
         this.matViewToken = matViewToken;
         this.matViewSql = matViewSql;
+        // the names come from the SQL, parsed anew on first use
+        this.bareSelectNames = null;
         this.baseTableName = baseTableName;
+        this.sqlDefinitionSeqTxn = -1;
         this.samplingInterval = samplingInterval;
         this.samplingIntervalUnit = samplingIntervalUnit;
         this.timeZone = timeZone;
         this.timeZoneOffset = timeZoneOffset;
         this.baseTableTimestampType = timestampType;
         this.baseTableTimestampDriver = ColumnType.getTimestampDriver(baseTableTimestampType);
+        // the sampler of the grid set below is built anew on first use
+        this.walApplyBucketSampler = null;
 
         try {
             this.timestampSampler = TimestampSamplerFactory.getInstance(
@@ -644,8 +775,10 @@ public class MatViewDefinition implements Mutable {
             int periodLength,
             char periodLengthUnit,
             int periodDelay,
-            char periodDelayUnit
+            char periodDelayUnit,
+            boolean passthrough
     ) {
+        this.passthrough = passthrough;
         this.refreshLimitHoursOrMonths = refreshLimitHoursOrMonths;
         this.timerInterval = timerInterval;
         this.timerUnit = timerUnit;

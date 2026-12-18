@@ -52,6 +52,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.PerWorkerLocks;
+import io.questdb.griffin.engine.groupby.SharedCursorOwnership;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.MCSequence;
@@ -68,7 +69,6 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
-import io.questdb.std.Os;
 import io.questdb.std.Rosti;
 import io.questdb.std.RostiAllocFacade;
 import io.questdb.std.Transient;
@@ -82,8 +82,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
 public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
+    // Capacity that hash tables shrink to after execution and that idle worker-copy plans start with.
+    // 16 is the minimum size usable on arm.
+    public static final int ROSTI_MINIMIZED_SIZE = 16;
     private final static Log LOG = LogFactory.getLog(GroupByRecordCursorFactory.class);
-    private final static int ROSTI_MINIMIZED_SIZE = 16; // 16 is the minimum size usable on arm
 
     private final AsyncQueryErrorState aggregateError = new AsyncQueryErrorState();
     private final RostiRecordCursor cursor;
@@ -103,6 +105,8 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
     private RecordCursorFactory base;
     private ObjList<PageFrameMemoryPool> frameMemoryPools; // per worker pools
     private long[] pRosti;
+    // who holds the owner state that a shared cursor opened, created with the first shared cursor
+    private SharedCursorOwnership sharedCursorOwnership;
     private ObjList<RostiSharedCursor> sharedCursors;
     private ObjList<VectorAggregateFunction> vafList;
 
@@ -112,6 +116,41 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
             RecordCursorFactory base,
             RecordMetadata metadata,
             @Transient ColumnTypes columnTypes,
+            int workerCount,
+            @Transient ObjList<VectorAggregateFunction> vafList,
+            int keyColumnIndexInBase,
+            int keyColumnIndexInThisCursor,
+            @Transient @Nullable IntList symbolTableSkewIndex
+    ) {
+        this(
+                engine,
+                configuration,
+                base,
+                metadata,
+                columnTypes,
+                configuration.getGroupByMapCapacity(),
+                workerCount,
+                vafList,
+                keyColumnIndexInBase,
+                keyColumnIndexInThisCursor,
+                symbolTableSkewIndex
+        );
+    }
+
+    /**
+     * @param rostiCapacity capacity each worker's hash table starts with: the configured one
+     *                      ({@link CairoConfiguration#getGroupByMapCapacity()}) for a plan that
+     *                      runs, {@link #ROSTI_MINIMIZED_SIZE} for one that never does, such as the
+     *                      plan of a sub-query in a per-worker copy of a function, which takes the
+     *                      sub-query's result over from the function it copies
+     */
+    public GroupByRecordCursorFactory(
+            CairoEngine engine,
+            CairoConfiguration configuration,
+            RecordCursorFactory base,
+            RecordMetadata metadata,
+            @Transient ColumnTypes columnTypes,
+            int rostiCapacity,
             int workerCount,
             @Transient ObjList<VectorAggregateFunction> vafList,
             int keyColumnIndexInBase,
@@ -142,7 +181,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
             this.vafList.addAll(vafList);
             raf = configuration.getRostiAllocFacade();
             for (int i = 0; i < workerCount; i++) {
-                long ptr = raf.alloc(columnTypes, configuration.getGroupByMapCapacity());
+                long ptr = raf.alloc(columnTypes, rostiCapacity);
                 if (ptr == 0) {
                     for (int k = i - 1; k > -1; k--) {
                         raf.free(pRosti[k]);
@@ -225,42 +264,49 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        return base.isStableAcrossRewinds();
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         return base.isStableWithinExecution();
     }
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        aggregateError.clear();
-        oomCounter.set(0);
-        // clear maps
-        for (int i = 0, n = pRosti.length; i < n; i++) {
-            raf.clear(pRosti[i]);
+        if (sharedCursorOwnership != null && sharedCursorOwnership.claimPrimary()) {
+            // A shared consumer opened before this primary in the current execution and already
+            // opened the owner state, which its symbol tables point into. Hand it over as is.
+            cursor.toTop();
+            return cursor;
         }
-        // clear state of aggregate functions
-        for (int i = 0, n = vafList.size(); i < n; i++) {
-            vafList.getQuick(i).clear();
+        openOwner(executionContext);
+        if (sharedCursorOwnership != null) {
+            sharedCursorOwnership.markPrimaryOpen();
         }
-        final PageFrameCursor pageFrameCursor = base.getPageFrameCursor(executionContext, ORDER_ASC);
-        return cursor.of(
-                base.getMetadata(),
-                pageFrameCursor,
-                executionContext.getMessageBus(),
-                executionContext.getCircuitBreaker(),
-                executionContext.getMemoryTracker()
-        );
+        return cursor;
     }
 
     @Override
-    public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) {
+    public RecordCursor getSharedCursor(SqlExecutionContext executionContext, int sharedId) throws SqlException {
+        final boolean isOwnerOpenedHere = cursor.frameCursor == null;
         if (sharedCursors == null) {
             sharedCursors = new ObjList<>();
+            sharedCursorOwnership = new SharedCursorOwnership(cursor, !isOwnerOpenedHere);
         }
         int idx = sharedId - 1;
         RostiSharedCursor shared = sharedCursors.getQuiet(idx);
         if (shared == null) {
-            shared = new RostiSharedCursor();
+            shared = new RostiSharedCursor(sharedCursorOwnership.newHolder());
             sharedCursors.extendAndSet(idx, shared);
+        }
+        // The shared cursor serves the symbol tables of the owner's page frame cursor, and its
+        // parent reads them while it opens, possibly before the primary opens (a hash join opens its
+        // build side first). The owner state must therefore exist now: open it here when the primary
+        // has not.
+        if (isOwnerOpenedHere) {
+            openOwner(executionContext);
         }
         shared.of();
         return shared;
@@ -360,14 +406,44 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                     }
                     reclaimed++;
                 } else {
-                    Os.pause();
+                    ownerLoop.pause();
                 }
             } else if (!ownerLoop.awaitProgressWhileDraining(isOwnerTripped)) {
-                Os.pause();
+                ownerLoop.pause();
             }
-            mergedCount = doneLatch.getCount();
+            mergedCount = -doneLatch.getCount();
         }
         return reclaimed;
+    }
+
+    private RostiRecordCursor openOwner(SqlExecutionContext executionContext) throws SqlException {
+        aggregateError.clear();
+        oomCounter.set(0);
+        // clear maps
+        for (int i = 0, n = pRosti.length; i < n; i++) {
+            raf.clear(pRosti[i]);
+        }
+        // clear state of aggregate functions
+        for (int i = 0, n = vafList.size(); i < n; i++) {
+            vafList.getQuick(i).clear();
+        }
+        final PageFrameCursor pageFrameCursor = base.getPageFrameCursor(executionContext, ORDER_ASC);
+        try {
+            return cursor.of(
+                    base.getMetadata(),
+                    pageFrameCursor,
+                    executionContext.getMessageBus(),
+                    executionContext.getCircuitBreaker(),
+                    executionContext.getMemoryTracker()
+            );
+        } catch (Throwable th) {
+            // of() adopts the page frame cursor before it reopens the address cache, which can breach the
+            // memory limit: close the half-open owner state, so that getSharedCursor() of the next
+            // execution does not take it for open
+            cursor.close();
+            Misc.free(pageFrameCursor);
+            throw th;
+        }
     }
 
     private void resetRostiMemorySize() {
@@ -380,6 +456,15 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
     @Override
     protected void _close() {
+        // Release the owner state while the maps that its close() resets still exist: a caller that never closed a
+        // cursor of the factory left it open, and nothing else frees the page frame address cache.
+        Throwable failure = null;
+        if (sharedCursorOwnership != null) {
+            sharedCursorOwnership.clear();
+        }
+        if (cursor != null) {
+            failure = Misc.freeBestEffort(null, cursor);
+        }
         final RecordCursorFactory base = this.base;
         this.base = null;
         final ObjList<PageFrameMemoryPool> frameMemoryPools = this.frameMemoryPools;
@@ -391,7 +476,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         final ObjList<VectorAggregateFunction> vafList = this.vafList;
         this.vafList = null;
 
-        Throwable failure = Misc.freeObjListAndKeepObjectsBestEffort(null, frameMemoryPools);
+        failure = Misc.freeObjListAndKeepObjectsBestEffort(failure, frameMemoryPools);
         failure = Misc.freeObjListBestEffort(failure, vafList);
         if (pRosti != null) {
             for (int i = 0, n = pRosti.length; i < n; i++) {
@@ -455,6 +540,9 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
+            if (sharedCursorOwnership != null && !sharedCursorOwnership.releasePrimary()) {
+                return;
+            }
             Misc.free(frameAddressCache);
             frameCursor = Misc.free(frameCursor);
             raf.reset(pRostiBig, ROSTI_MINIMIZED_SIZE);
@@ -528,7 +616,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
             this.frameCursor = frameCursor;
             this.bus = bus;
             this.circuitBreaker = circuitBreaker;
-            frameAddressCache.of(metadata, frameCursor.getColumnMapping(), frameCursor.isExternal());
+            frameAddressCache.of(metadata, frameCursor);
             for (int i = 0; i < workerCount; i++) {
                 final PageFrameMemoryPool pool = frameMemoryPools.getQuick(i);
                 pool.setMemoryTracker(memoryTracker);
@@ -591,7 +679,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
             int ownCount = 0;
             int reclaimed = 0;
             int total = 0;
-            int mergedCount = 0; // used for work stealing decisions
+            int mergedCount = 0; // positive completed-task count; the latch counts down from zero
 
             final Worker worker = Worker.current();
             final int workerId = worker != null ? worker.getWorkerId() % workerCount : -1;
@@ -642,13 +730,14 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                         }
 
                         while (true) {
+                            ownerLoop.observeProgress();
                             if (aggregateError.hasError()) {
                                 break dispatch;
                             }
-                            ownerLoop.observeProgress();
                             long cursor = pubSeq.next();
                             if (cursor < 0) {
-                                if (workStealingStrategy.shouldSteal(mergedCount)) {
+                                mergedCount = -doneLatch.getCount();
+                                if (mergedCount == queuedCount || workStealingStrategy.shouldSteal(mergedCount)) {
                                     ownerLoop.checkBeforeHelping();
                                     VectorAggregateEntry.aggregateUnsafe(
                                             workerId,
@@ -666,13 +755,12 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
                                     );
                                     ownCount++;
                                     total++;
-                                    mergedCount = doneLatch.getCount();
+                                    mergedCount = -doneLatch.getCount();
                                     break;
                                 }
                                 if (!ownerLoop.awaitProgress()) {
-                                    Os.pause();
+                                    ownerLoop.pause();
                                 }
-                                mergedCount = doneLatch.getCount();
                             } else {
                                 final VectorAggregateEntry entry = entryPool.next();
                                 entry.of(
@@ -986,6 +1074,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     private class RostiSharedCursor implements RecordCursor {
+        private final SharedCursorOwnership.Holder ownerHolder;
         private final RostiRecordCursor.RostiRecord record;
         private long count;
         private long ctrl;
@@ -996,7 +1085,8 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
         private long size;
         private long slots;
 
-        RostiSharedCursor() {
+        RostiSharedCursor(SharedCursorOwnership.Holder ownerHolder) {
+            this.ownerHolder = ownerHolder;
             this.record = cursor.new RostiRecord(cursor.columnCount);
         }
 
@@ -1011,6 +1101,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         @Override
         public void close() {
+            ownerHolder.release();
         }
 
         @Override
@@ -1109,6 +1200,7 @@ public class GroupByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         void of() {
             isBuilt = false;
+            ownerHolder.hold();
         }
     }
 }

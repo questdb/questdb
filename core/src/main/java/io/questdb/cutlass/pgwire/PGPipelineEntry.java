@@ -44,6 +44,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
@@ -54,6 +55,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
+import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.griffin.engine.functions.bind.ArrayBindVariable;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
@@ -196,7 +198,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     // SELECT or EXPLAIN
     private RecordCursorFactory factory = null;
     private int msgBindParameterValueCount;
-    private short msgBindSelectFormatCodeCount = 0;
+    private int msgBindSelectFormatCodeCount = 0;
     private Utf8String namedPortal;
     private Utf8String namedStatement;
     private Operation operation = null;
@@ -205,7 +207,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private boolean outResendRecordHeader = true;
     private int outResendResumePoint = -1; // -1 indicates header not sent yet, 0+ is byte/element offset
     private long parameterValueArenaHi;
-    private long parameterValueArenaLo;
     private long parameterValueArenaPtr = 0;
     private PGPipelineEntry parentPreparedStatementPipelineEntry;
     private boolean portal = false;
@@ -213,6 +214,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     // not to be confused with prepared statements that come on the
     // PostgresSQL wire.
     private Utf8Sequence preparedStatementNameToDeallocate;
+    private SqlExecutionResources queryExecutionResources;
     private MemoryTracker queryMemoryTracker;
     // the select cache scope of the principal the statement was parsed for, see SelectCacheKey
     private CharSequence selectCacheScope = null;
@@ -284,10 +286,18 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         }
 
         if (tas != null) {
-            // close cursor in case it is open
-            cursor = Misc.free(cursor);
-            queryCancellation.clear();
-            queryMemoryTracker = null;
+            // Close the cursor in case it is open, and end the execution owner before the factory goes
+            // back to the shared cache. Ending the owner releases the execution's resources, which
+            // include state of the factory's functions, and another connection can take the factory
+            // from the cache as soon as it is there. A connection that closes with an open cursor
+            // gets here with its owner still running.
+            try {
+                closeSuspendedCursor();
+            } catch (Throwable th) {
+                // close() frees the factory, which tas holds too
+                LOG.error().$("could not end SQL execution, not caching its plan [error=").$(th).I$();
+                return;
+            }
             // make sure factory is not released when the pipeline entry is closed
             factory = null;
             // we don't have to use immutable string since ConcurrentAssociativeCache does it when needed
@@ -361,7 +371,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         outResendRecordHeader = true;
         if (parameterValueArenaPtr != 0) {
             parameterValueArenaPtr = Unsafe.free(parameterValueArenaPtr, parameterValueArenaHi - parameterValueArenaPtr, MemoryTag.NATIVE_PGW_PIPELINE);
-            // no need to set lo and hi to 0, as they are not used after the pointer is freed
+            parameterValueArenaHi = 0;
         }
         parentPreparedStatementPipelineEntry = null;
         portal = false;
@@ -370,6 +380,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         preparedStatementNameToDeallocate = null;
         queryCancellation.clear();
         queryMemoryTracker = null;
+        queryExecutionResources = null;
         selectCacheScope = null;
         sqlAffectedRowCount = 0;
         endSqlExecutionOwner();
@@ -404,6 +415,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         outResendResumePoint = -1;
         queryCancellation.clear();
         queryMemoryTracker = null;
+        queryExecutionResources = null;
         stateSuspended = false;
         endSqlExecutionOwner();
     }
@@ -464,6 +476,15 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 throw kaput().put((Throwable) CairoException.readOnlyAccess());
             }
             try {
+                // The loop below commits one table at a time and undoes none, so a materialized view whose commit
+                // refuses the transaction's rows would refuse them after the tables ahead of it committed. Run the
+                // check the view's commit runs on every pending writer first, so that a refusal fails COMMIT before
+                // any table commits. The check does nothing on writers without a pre-commit validator.
+                for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
+                    if (pendingWriter.value instanceof WalWriter walWriter) {
+                        walWriter.validateUncommittedUserRows();
+                    }
+                }
                 for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
                     final TableWriterAPI w = pendingWriter.value;
                     if (w != null) {
@@ -588,6 +609,10 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         return sqlType;
     }
 
+    public int getUnsignedShort(long address, long msgLimit, CharSequence errorMessage) throws PGMessageProcessingException {
+        return Short.toUnsignedInt(getShort(address, msgLimit, errorMessage));
+    }
+
     public boolean isError() {
         return error;
     }
@@ -610,98 +635,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     public boolean isStateExec() {
         return stateExec;
-    }
-
-    public void msgBindCopyParameterFormatCodes(
-            long lo,
-            long msgLimit,
-            short parameterFormatCodeCount,
-            short parameterValueCount
-    ) throws PGMessageProcessingException {
-        this.msgBindParameterValueCount = parameterValueCount;
-
-        // Format codes pertain the parameter values sent in the same "bind" message.
-        // When parameterFormatCodeCount is 1, it means all values are sent either all text or all binary. Any other
-        // value for the parameterFormatCodeCount assumes that format is defined per value (doh). When
-        // we have more formats than values - we ignore extra formats quietly. On other hand,
-        // when we receive fewer formats than values - we assume that remaining values are
-        // send by the client as string.
-
-        // this would set all codes to 0 (in the bitset)
-        this.msgBindParameterFormatCodes.clear();
-        if (parameterFormatCodeCount > 0) {
-            if (parameterFormatCodeCount == 1) {
-                // all are the same
-                short code = getShort(lo, msgLimit, "could not read parameter formats");
-                // all binary? when string (0) - leave the bitset unset
-                if (code == 1) {
-                    // set all bits, indicating binary
-                    for (int i = 0; i < parameterValueCount; i++) {
-                        this.msgBindParameterFormatCodes.set(i);
-                    }
-                }
-            } else {
-                // Process all formats provided by the client. Should the client provide fewer
-                // formats than the value count, we will assume the rest is string.
-                if (lo + Short.BYTES * parameterFormatCodeCount <= msgLimit) {
-                    for (int i = 0; i < parameterFormatCodeCount; i++) {
-                        if (getShortUnsafe(lo + i * Short.BYTES) == 1) {
-                            this.msgBindParameterFormatCodes.set(i);
-                        }
-                    }
-                } else {
-                    throw kaput().put("invalid format code count [value=").put(parameterFormatCodeCount).put(']');
-                }
-            }
-        }
-    }
-
-    public long msgBindCopyParameterValuesArea(long lo, long msgLimit) throws PGMessageProcessingException {
-        long valueAreaSize = msgBindComputeParameterValueAreaSize(lo, msgLimit);
-        if (valueAreaSize > 0) {
-            long sz = Numbers.ceilPow2(valueAreaSize);
-            if (parameterValueArenaPtr == 0) {
-                parameterValueArenaPtr = Unsafe.malloc(sz, MemoryTag.NATIVE_PGW_PIPELINE);
-                parameterValueArenaLo = parameterValueArenaPtr;
-                parameterValueArenaHi = parameterValueArenaPtr + sz;
-            } else if (parameterValueArenaHi - parameterValueArenaPtr < valueAreaSize) {
-                parameterValueArenaPtr = Unsafe.realloc(
-                        parameterValueArenaPtr, parameterValueArenaHi - parameterValueArenaPtr,
-                        sz, MemoryTag.NATIVE_PGW_PIPELINE
-                );
-                parameterValueArenaLo = parameterValueArenaPtr;
-                parameterValueArenaHi = parameterValueArenaPtr + sz;
-            }
-            long len = Math.min(valueAreaSize, msgLimit);
-            Vect.memcpy(parameterValueArenaLo, lo, len);
-            if (len < valueAreaSize) {
-                parameterValueArenaLo += len;
-                // todo: create "receive" state machine in the context, so that client messages can be split
-                //       across multiple recv buffers
-                throw PGMessageProcessingException.INSTANCE;
-            } else {
-                parameterValueArenaLo = parameterValueArenaPtr;
-            }
-        }
-        return lo + valueAreaSize;
-    }
-
-    public void msgBindCopySelectFormatCodes(long lo, short selectFormatCodeCount) {
-        // Select format codes are switches between binary and text representation of the
-        // result set. They are only applicable to the result set and SQLs that compile into a factory.
-        msgBindSelectFormatCodes.clear();
-        msgBindSelectFormatCodeCount = selectFormatCodeCount;
-        // Note: use hasResultSet() instead of "factory != null" because when a prepared statement
-        // is reused via copyIfExecuted(), the new entry has factory=null (copyOf doesn't copy it),
-        // but sqlType is copied correctly. The factory will be set later during execution.
-        if (hasResultSet() && selectFormatCodeCount > 0) {
-            for (int i = 0; i < selectFormatCodeCount; i++) {
-                if (getShortUnsafe(lo) == 1) {
-                    msgBindSelectFormatCodes.set(i);
-                }
-                lo += Short.BYTES;
-            }
-        }
     }
 
     // return transaction state
@@ -845,7 +778,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         msgParseParameterTypeOIDs.addAll(that.msgParseParameterTypeOIDs);
     }
 
-    public void msgParseCopyParameterTypesFromMsg(long lo, short parameterTypeCount) {
+    public void msgParseCopyParameterTypesFromMsg(long lo, int parameterTypeCount) {
         msgParseParameterTypeOIDs.setPos(parameterTypeCount);
         for (int i = 0; i < parameterTypeCount; i++) {
             msgParseParameterTypeOIDs.setQuick(i, Unsafe.getInt(lo + i * 4L));
@@ -975,6 +908,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                     cursor = Misc.free(cursor);
                     queryCancellation.clear();
                     queryMemoryTracker = null;
+                    queryExecutionResources = null;
                     stateSuspended = false;
                     outCommandComplete(utf8Sink, sqlReturnRowCount);
                     break;
@@ -1305,6 +1239,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 assert outResendCursorRecord;
                 sqlExecutionContext.setCancelledFlag(queryCancellation);
                 sqlExecutionContext.setMemoryTracker(queryMemoryTracker);
+                sqlExecutionContext.setExecutionResources(queryExecutionResources);
                 try {
                     outRecord(sqlExecutionContext, utf8Sink, cursor.getRecord(), factory.getMetadata().getColumnCount());
                 } catch (PGMessageProcessingException e) {
@@ -1658,21 +1593,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         return PGMessageProcessingException.instance(this);
     }
 
-    private long msgBindComputeParameterValueAreaSize(long lo, long msgLimit) throws PGMessageProcessingException {
-        if (msgBindParameterValueCount > 0) {
-            long l = lo;
-            for (int j = 0; j < msgBindParameterValueCount; j++) {
-                final int valueSize = getInt(lo, msgLimit, "malformed bind variable");
-                lo += Integer.BYTES;
-                if (valueSize > 0) {
-                    lo += valueSize;
-                }
-            }
-            return lo - l;
-        }
-        return 0;
-    }
-
     private void msgExecuteDDL(
             SqlExecutionContext sqlExecutionContext,
             int transactionState,
@@ -1958,12 +1878,15 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         }
     }
 
-    // outCursor() re-installs queryCancellation and queryMemoryTracker on the context before every
-    // row batch, so every site that opens a cursor must capture them here.
+    // outCursor() re-installs queryCancellation, queryMemoryTracker and queryExecutionResources on the
+    // context before every row batch, so every site that opens a cursor must capture them here. Sibling
+    // portals share the context, and a cursor that initializes a function on its first read must register
+    // that function with its own execution, not with the portal opened after it.
     private void openCursor(SqlExecutionContext sqlExecutionContext) throws SqlException {
         cursor = factory.getCursor(sqlExecutionContext);
         sqlExecutionContext.getCircuitBreaker().copyCancelledFlagTo(queryCancellation);
         queryMemoryTracker = sqlExecutionContext.getMemoryTracker();
+        queryExecutionResources = sqlExecutionContext.getExecutionResources();
     }
 
     private void outColBinArr(PGResponseSink utf8Sink, Record record, int columnIndex, int columnType)
@@ -2515,6 +2438,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private void outCursor(SqlExecutionContext sqlExecutionContext, PGResponseSink utf8Sink, int columnCount) {
         sqlExecutionContext.setCancelledFlag(queryCancellation);
         sqlExecutionContext.setMemoryTracker(queryMemoryTracker);
+        sqlExecutionContext.setExecutionResources(queryExecutionResources);
         if (!sqlExecutionContext.getCircuitBreaker().isTimerSet()) {
             sqlExecutionContext.getCircuitBreaker().resetTimer();
         }
@@ -3629,6 +3553,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         //                      parameter values.
 
         // Considering all the above, we are performing a 3-way merge of the existing states.
+        sqlExecutionContext.awaitPageFrameSequences();
         final BindVariableService bindVariableService = sqlExecutionContext.getBindVariableService();
         bindVariableService.clear();
         long lo = parameterValueArenaPtr;
@@ -3820,6 +3745,109 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         return error || stateSync != SYNC_PARSE || stateParse || stateBind || stateDesc != SYNC_DESC_NONE || stateExec || stateClosed;
     }
 
+    long msgBindComputeParameterValueAreaSize(long lo, long msgLimit, int parameterValueCount) throws PGMessageProcessingException {
+        if (parameterValueCount > 0) {
+            long l = lo;
+            for (int j = 0; j < parameterValueCount; j++) {
+                final int valueSize = getInt(lo, msgLimit, "malformed bind variable");
+                lo += Integer.BYTES;
+                if (valueSize < -1) {
+                    throw kaput()
+                            .put("invalid bind variable value size [variableIndex=").put(j)
+                            .put(", valueSize=").put(valueSize).put(']');
+                }
+                if (valueSize > 0) {
+                    if (valueSize > msgLimit - lo) {
+                        throw kaput()
+                                .put("bind variable value is beyond the message limit [variableIndex=").put(j)
+                                .put(", valueSize=").put(valueSize).put(']');
+                    }
+                    lo += valueSize;
+                }
+            }
+            return lo - l;
+        }
+        return 0;
+    }
+
+    // Caller (PGConnectionContext.processBind) validates bounds against msgLimit before calling.
+    void msgBindCopyParameterFormatCodes(
+            long lo,
+            long msgLimit,
+            int parameterFormatCodeCount,
+            int parameterValueCount
+    ) {
+        // Format codes pertain the parameter values sent in the same "bind" message.
+        // When parameterFormatCodeCount is 1, it means all values are sent either all text or all binary. Any other
+        // value for the parameterFormatCodeCount assumes that format is defined per value (doh). When
+        // we have more formats than values - we ignore extra formats quietly. On other hand,
+        // when we receive fewer formats than values - we assume that remaining values are
+        // send by the client as string.
+
+        // this would set all codes to 0 (in the bitset)
+        this.msgBindParameterFormatCodes.clear();
+        if (parameterFormatCodeCount > 0) {
+            assert lo + (long) parameterFormatCodeCount * Short.BYTES <= msgLimit;
+            if (parameterFormatCodeCount == 1) {
+                // all are the same; when string (0) - leave the bitset unset
+                if (getShortUnsafe(lo) == 1) {
+                    // set all bits, indicating binary
+                    for (int i = 0; i < parameterValueCount; i++) {
+                        this.msgBindParameterFormatCodes.set(i);
+                    }
+                }
+            } else {
+                // Process all formats provided by the client. Should the client provide fewer
+                // formats than the value count, we will assume the rest is string.
+                for (int i = 0; i < parameterFormatCodeCount; i++) {
+                    if (getShortUnsafe(lo + (long) i * Short.BYTES) == 1) {
+                        this.msgBindParameterFormatCodes.set(i);
+                    }
+                }
+            }
+        }
+    }
+
+    // Caller (PGConnectionContext.processBind) validates valueAreaSize against msgLimit before calling.
+    void msgBindCopyParameterValuesArea(long lo, long msgLimit, long valueAreaSize, int parameterValueCount) {
+        if (valueAreaSize > 0) {
+            assert valueAreaSize <= msgLimit - lo;
+            long sz = Numbers.ceilPow2(valueAreaSize);
+            if (parameterValueArenaPtr == 0) {
+                parameterValueArenaPtr = Unsafe.malloc(sz, MemoryTag.NATIVE_PGW_PIPELINE);
+                parameterValueArenaHi = parameterValueArenaPtr + sz;
+            } else if (parameterValueArenaHi - parameterValueArenaPtr < valueAreaSize) {
+                parameterValueArenaPtr = Unsafe.realloc(
+                        parameterValueArenaPtr, parameterValueArenaHi - parameterValueArenaPtr,
+                        sz, MemoryTag.NATIVE_PGW_PIPELINE
+                );
+                parameterValueArenaHi = parameterValueArenaPtr + sz;
+            }
+            Vect.memcpy(parameterValueArenaPtr, lo, valueAreaSize);
+        }
+        this.msgBindParameterValueCount = parameterValueCount;
+    }
+
+    // Caller (PGConnectionContext.processBind) validates selectFormatCodeCount against msgLimit before calling.
+    void msgBindCopySelectFormatCodes(long lo, long msgLimit, int selectFormatCodeCount) {
+        // Select format codes are switches between binary and text representation of the
+        // result set. They are only applicable to the result set and SQLs that compile into a factory.
+        assert (long) selectFormatCodeCount * Short.BYTES <= msgLimit - lo;
+        msgBindSelectFormatCodes.clear();
+        msgBindSelectFormatCodeCount = selectFormatCodeCount;
+        // Note: use hasResultSet() instead of "factory != null" because when a prepared statement
+        // is reused via copyIfExecuted(), the new entry has factory=null (copyOf doesn't copy it),
+        // but sqlType is copied correctly. The factory will be set later during execution.
+        if (hasResultSet() && selectFormatCodeCount > 0) {
+            for (int i = 0; i < selectFormatCodeCount; i++) {
+                if (getShortUnsafe(lo) == 1) {
+                    msgBindSelectFormatCodes.set(i);
+                }
+                lo += Short.BYTES;
+            }
+        }
+    }
+
     // When we pick up SQL (insert or select) from cache we have to check that the SQL was compiled with
     // the same PostgresSQL parameter types that were supplied when SQL was cached. When the parameter types
     // are different we will have to recompile the SQL.
@@ -3828,7 +3856,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     // to cache the SQL and 0 parameters to retrieve SQL from cache - this is a match.
     // It is irrelevant which types were defined by the SQL compiler. We are assuming that same SQL text will
     // produce the same parameter definitions for every compilation.
-    boolean msgParseReconcileParameterTypes(short parameterTypeCount, TypeContainer typeContainer) {
+    boolean msgParseReconcileParameterTypes(int parameterTypeCount, TypeContainer typeContainer) {
         final IntList cachedTypes = typeContainer.getPgInParameterTypeOIDs();
         final int cachedTypeCount = cachedTypes.size();
         if (parameterTypeCount != cachedTypeCount) {
@@ -3848,8 +3876,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     boolean msgParseReconcileParameterTypes(TypeContainer typeContainer) {
-        assert msgParseParameterTypeOIDs.size() <= Short.MAX_VALUE;
-        return msgParseReconcileParameterTypes((short) msgParseParameterTypeOIDs.size(), typeContainer);
+        return msgParseReconcileParameterTypes(msgParseParameterTypeOIDs.size(), typeContainer);
     }
 
     void populateBindingServiceForExec(

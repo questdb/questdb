@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -33,6 +34,7 @@ import io.questdb.std.DirectLongLongSortedList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 class SelectedRecordCursor implements RecordCursor {
@@ -60,6 +62,11 @@ class SelectedRecordCursor implements RecordCursor {
     @Override
     public void close() {
         baseCursor = Misc.free(baseCursor);
+    }
+
+    @Override
+    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+        baseCursor.collectFrameMemoryPools(out);
     }
 
     @Override
@@ -91,6 +98,11 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
+    public boolean isKnownEmpty() {
+        return baseCursor.isKnownEmpty();
+    }
+
+    @Override
     public void longTopK(DirectLongLongSortedList list, int columnIndex) {
         baseCursor.longTopK(list, columnCrossIndex.getQuick(columnIndex));
     }
@@ -108,6 +120,11 @@ class SelectedRecordCursor implements RecordCursor {
     @Override
     public void recordAt(Record record, long atRowId) {
         baseCursor.recordAt(((SelectedRecord) record).getBaseRecord(), atRowId);
+    }
+
+    @Override
+    public long resolveBaseRowId(long rowId) {
+        return baseCursor.resolveBaseRowId(rowId);
     }
 
     @Override
@@ -138,8 +155,33 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
+    public void cancelTailWindow() {
+        baseCursor.cancelTailWindow();
+    }
+
+    @Override
+    public long getTailWindowOriginalSize() {
+        return baseCursor.getTailWindowOriginalSize();
+    }
+
+    @Override
+    public boolean isSizeCheap() {
+        return baseCursor.isSizeCheap();
+    }
+
+    @Override
     public long size() {
         return baseCursor.size();
+    }
+
+    @Override
+    public long sizeEstimate() {
+        return baseCursor.sizeEstimate();
+    }
+
+    @Override
+    public long sizeUpperBound() {
+        return baseCursor.sizeUpperBound();
     }
 
     @Override

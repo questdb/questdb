@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.catalogue;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -35,6 +36,8 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8StringSink;
 
 public class SessionUserFunctionFactory implements FunctionFactory {
 
@@ -63,6 +66,9 @@ public class SessionUserFunctionFactory implements FunctionFactory {
 
     static class SessionUserFunction extends StrFunction {
         private CharSequence sessionPrincipal;
+        // init() fills the sink before execution starts. The getters only read it, so parallel
+        // workers can share this instance and the query resolves the identity once.
+        private final Utf8StringSink utf8Principal = new Utf8StringSink();
 
         @Override
         public CharSequence getStrA(Record rec) {
@@ -75,11 +81,30 @@ public class SessionUserFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public Utf8Sequence getVarcharA(Record rec) {
+            return sessionPrincipal != null ? utf8Principal : null;
+        }
+
+        @Override
+        public Utf8Sequence getVarcharB(Record rec) {
+            return sessionPrincipal != null ? utf8Principal : null;
+        }
+
+        @Override
+        public int getVarcharSize(Record rec) {
+            return sessionPrincipal != null ? utf8Principal.size() : TableUtils.NULL_LEN;
+        }
+
+        @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             super.init(symbolTableSource, executionContext);
             // Resolve once per cursor rather than once per row -- see CurrentUserFunction.init(). The session
             // principal is invariant for a connection, so it certainly cannot change mid-traversal.
             sessionPrincipal = executionContext.getSecurityContext().getSessionPrincipal();
+            utf8Principal.clear();
+            if (sessionPrincipal != null) {
+                utf8Principal.put(sessionPrincipal);
+            }
         }
 
         @Override

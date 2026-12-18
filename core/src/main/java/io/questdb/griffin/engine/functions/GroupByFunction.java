@@ -31,6 +31,9 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.std.Decimal128;
@@ -66,7 +69,7 @@ public interface GroupByFunction extends Function, Mutable {
      * This method:
      * <ul>
      *     <li>runs without a preceding {@link #computeFirst(MapValue, Record, long)} invocation;</li>
-     *     <li>is not followed by {@link #merge(MapValue, MapValue)};</li>
+     *     <li>may be followed by {@link #merge(MapValue, MapValue)} in parallel execution;</li>
      *     <li>is used only when {@link #supportsBatchComputation()} returns {@code true}.</li>
      * </ul>
      *
@@ -150,7 +153,12 @@ public interface GroupByFunction extends Function, Mutable {
             record.setRowIndex(rowIndex);
             mapValue.of(baseValueAddr + valueOffset);
             if (isNew) {
-                computeFirst(mapValue, record, baseRowId + rowIndex);
+                try {
+                    computeFirst(mapValue, record, baseRowId + rowIndex);
+                } catch (Throwable th) {
+                    setEmpty(mapValue);
+                    throw th;
+                }
             } else {
                 computeNext(mapValue, record, baseRowId + rowIndex);
             }
@@ -177,6 +185,14 @@ public interface GroupByFunction extends Function, Mutable {
      * @param rowId    row id; the value may be different from record.getRowId()
      */
     void computeNext(MapValue mapValue, Record record, long rowId);
+
+    /**
+     * Releases cursor-scoped state that {@link #initShared} acquired for a shared consumer clone.
+     * The default implementation is a no-op because shared clones never evaluate or initialize
+     * their input argument expressions.
+     */
+    default void cursorClosedShared() {
+    }
 
     /**
      * Returns true if the aggregate function's value is already calculation
@@ -256,6 +272,48 @@ public interface GroupByFunction extends Function, Mutable {
     int getValueIndex();
 
     /**
+     * Returns true only when all three of the following hold:
+     * <ul>
+     *     <li>the function is BOOLEAN-, DOUBLE- or LONG-typed;</li>
+     *     <li>after {@link #setEmpty(MapValue)}, the getter for that type ({@code getBool(mapValue)},
+     *     {@code getDouble(mapValue)} or {@code getLong(mapValue)}) reports a value other than NULL,
+     *     which is false for BOOLEAN and NaN for DOUBLE;</li>
+     *     <li>that getter reads only the map value: no {@code init()}, no allocator, no other state.</li>
+     * </ul>
+     * A WINDOW JOIN with a constant-false join filter reads that value once at compile time,
+     * without aggregating any row, and reports it for every master row. A function whose empty
+     * group reports a non-NULL value must override this method, e.g. count() reports 0 and
+     * isOrdered() reports true. Functions that store a pointer but report NULL over an empty
+     * group, such as percentile_disc, must not.
+     *
+     * @return true if the empty group reports a non-NULL BOOLEAN, DOUBLE or LONG readable from the
+     * map value alone
+     */
+    default boolean hasNonNullEmptyValue() {
+        return false;
+    }
+
+    /**
+     * Initializes a shared consumer clone (previously wired via {@link #initSharedFrom}) for the
+     * current execution after {@code primary} has initialized for that execution.
+     * <p>
+     * Most aggregates read only the owner's materialized map value or shared container and never
+     * evaluate their input argument expressions on a shared clone, so the default implementation
+     * is a no-op. Overrides bind only the post-init state their getters read, such as symbol table
+     * views or runtime-constant percentile parameters.
+     *
+     * @param primary           the owner function instance already initialized for this execution
+     * @param symbolTableSource the owner's symbol table source for this execution
+     * @param executionContext  the current SQL execution context
+     */
+    default void initShared(
+            GroupByFunction primary,
+            SymbolTableSource symbolTableSource,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+    }
+
+    /**
      * Called on a shared cursor's GroupByFunction to initialize it from the primary
      * (computation) instance. The default implementation copies the value index.
      * Functions that store auxiliary data internally (e.g., StringAggGroupByFunction
@@ -322,6 +380,14 @@ public interface GroupByFunction extends Function, Mutable {
 
     default boolean isScalar() {
         return true;
+    }
+
+    /**
+     * All per-group state is stored in the MapValue. After copying or merging it,
+     * the source state can be reused or released immediately.
+     */
+    default boolean isStateSelfContained() {
+        return false;
     }
 
     /**
@@ -442,5 +508,13 @@ public interface GroupByFunction extends Function, Mutable {
     @Override
     default boolean supportsParallelism() {
         return false;
+    }
+
+    /**
+     * Rewinds cursor-scoped state that {@link #initShared} initialized for a shared consumer clone.
+     * The default implementation is a no-op because shared clones never evaluate or initialize
+     * their input argument expressions.
+     */
+    default void toTopShared() {
     }
 }

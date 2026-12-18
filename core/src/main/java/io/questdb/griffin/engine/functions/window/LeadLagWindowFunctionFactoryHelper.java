@@ -56,6 +56,8 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.advanceRingIndex;
+
 public class LeadLagWindowFunctionFactoryHelper {
 
     public static final ArrayColumnTypes LAG_COLUMN_TYPES;
@@ -82,8 +84,9 @@ public class LeadLagWindowFunctionFactoryHelper {
         }
 
         long offset = 1;
+        Function offsetFunc = null;
         if (args.size() >= 2) {
-            final Function offsetFunc = args.getQuick(1);
+            offsetFunc = args.getQuick(1);
             if (!offsetFunc.isConstant()) {
                 throw SqlException.$(argPositions.getQuick(1), "offset must be a constant");
             }
@@ -105,8 +108,11 @@ public class LeadLagWindowFunctionFactoryHelper {
         }
 
         if (offset == 0) {
-            return lagCurrentRowConstructor.newFunction(windowContext.getPartitionByRecord(), args.get(0),
+            final Function result = lagCurrentRowConstructor.newFunction(windowContext.getPartitionByRecord(), args.get(0),
                     LeadLagWindowFunctionFactoryHelper.LAG_NAME, windowContext.isIgnoreNulls());
+            Misc.free(offsetFunc);
+            Misc.free(defaultValue);
+            return result;
         }
 
         if (windowContext.getPartitionByRecord() != null) {
@@ -125,7 +131,7 @@ public class LeadLagWindowFunctionFactoryHelper {
                         configuration.getSqlWindowStoreMaxPages(), MemoryTag.NATIVE_CIRCULAR_BUFFER
                 );
 
-                return lagOverPartitionConstructor.newFunction(map,
+                final Function result = lagOverPartitionConstructor.newFunction(map,
                         windowContext.getPartitionByRecord(),
                         windowContext.getPartitionBySink(),
                         mem,
@@ -135,6 +141,8 @@ public class LeadLagWindowFunctionFactoryHelper {
                         offset,
                         partitionByKeyTypes,
                         liveView);
+                Misc.free(offsetFunc);
+                return result;
             } catch (Throwable th) {
                 Misc.free(map);
                 Misc.free(mem);
@@ -149,7 +157,9 @@ public class LeadLagWindowFunctionFactoryHelper {
                     configuration.getSqlWindowStoreMaxPages(),
                     MemoryTag.NATIVE_CIRCULAR_BUFFER
             );
-            return LagConstructor.newFunction(args.get(0), defaultValue, offset, mem, windowContext.isIgnoreNulls());
+            final Function result = LagConstructor.newFunction(args.get(0), defaultValue, offset, mem, windowContext.isIgnoreNulls());
+            Misc.free(offsetFunc);
+            return result;
         } catch (Throwable th) {
             Misc.free(mem);
             throw th;
@@ -211,7 +221,7 @@ public class LeadLagWindowFunctionFactoryHelper {
         @Override
         public void computeNext(Record record) {
             if (computeNext0(record)) {
-                loIdx = (int) ((loIdx + 1) % offset);
+                loIdx = (int) advanceRingIndex(loIdx, offset);
                 count++;
             }
         }
@@ -385,11 +395,11 @@ public class LeadLagWindowFunctionFactoryHelper {
             }
 
             if (computeNext0(count, offset, startOffset, firstIdx, record)) {
-                firstIdx++;
+                firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
             mapValue.putLong(0, startOffset);
-            mapValue.putLong(1, firstIdx % offset);
+            mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
 
@@ -448,6 +458,15 @@ public class LeadLagWindowFunctionFactoryHelper {
             if (defaultValue != null) {
                 defaultValue.init(symbolTableSource, executionContext);
             }
+        }
+
+        /**
+         * False: lag supplies no {@code newCompactionScratch()}, so the ANCHOR window's
+         * dispatch builds it no dirty set and every seal images its whole map.
+         */
+        @Override
+        public boolean isCheckpointDirtyTracked() {
+            return false;
         }
 
         @Override
@@ -663,7 +682,7 @@ public class LeadLagWindowFunctionFactoryHelper {
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             if (doPass1(record, recordOffset, spi)) {
-                loIdx = (int) ((loIdx + 1) % offset);
+                loIdx = (int) advanceRingIndex(loIdx, offset);
                 count++;
             }
         }
@@ -830,12 +849,12 @@ public class LeadLagWindowFunctionFactoryHelper {
             }
 
             if (doPass1(count, offset, startOffset, firstIdx, record, recordOffset, spi)) {
-                firstIdx++;
+                firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
 
             mapValue.putLong(0, startOffset);
-            mapValue.putLong(1, firstIdx % offset);
+            mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
 

@@ -129,6 +129,16 @@ public class MergeUnionAllRecordCursorFactory extends AbstractSetRecordCursorFac
     }
 
     @Override
+    public boolean isStableAcrossRewinds() {
+        for (int i = 0, n = sourceFactories.size(); i < n; i++) {
+            if (!sourceFactories.getQuick(i).isStableAcrossRewinds()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
     public boolean isStableWithinExecution() {
         for (int i = 0, n = sourceFactories.size(); i < n; i++) {
             if (!sourceFactories.getQuick(i).isStableWithinExecution()) {
@@ -152,6 +162,16 @@ public class MergeUnionAllRecordCursorFactory extends AbstractSetRecordCursorFac
             close();
             throw th;
         }
+    }
+
+    @Override
+    public boolean isRewindRecomputing() {
+        for (int i = 0, n = sourceFactories.size(); i < n; i++) {
+            if (sourceFactories.getQuick(i).isRewindRecomputing()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override

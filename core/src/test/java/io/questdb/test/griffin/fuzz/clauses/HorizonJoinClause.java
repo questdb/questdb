@@ -24,12 +24,16 @@
 
 package io.questdb.test.griffin.fuzz.clauses;
 
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
+import io.questdb.test.griffin.fuzz.FuzzColumn;
+import io.questdb.test.griffin.fuzz.FuzzSource;
 import io.questdb.test.griffin.fuzz.FuzzTable;
 import io.questdb.test.griffin.fuzz.GeneratedQuery;
 import io.questdb.test.griffin.fuzz.PredicateGenerator;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
+import io.questdb.test.griffin.fuzz.types.ColumnKind;
 
 /**
  * HORIZON JOIN across two WAL tables. A HORIZON JOIN runs as a keyed GROUP
@@ -41,7 +45,7 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
  * Shape:
  * <pre>
  * SELECT [h.offset AS e0,] [t.sym AS e1,] agg(p.col) AS a0 [, agg(...) AS a1 ...]
- * FROM master t
+ * FROM master-or-sub-query t
  * HORIZON JOIN slave p [ON (t.sym = p.sym)]
  * (RANGE FROM f TO t STEP s | LIST (o0, o1, ...)) AS h
  * [WHERE master-only-predicate]
@@ -64,6 +68,16 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
  * {@code ON (t.sym = p.sym)} form is always emittable; an indexed {@code sym}
  * routes the join through an index-driven slave scan, which the shadow
  * differential exercises against the non-indexed sibling.
+ * <p>
+ * A quarter of the keyed joins repeat the key in a form that means the same, see
+ * {@link #REDUNDANT_KEY_ON_CLAUSES}, and carry the query with the single key as their
+ * reference, which must return the same rows.
+ * <p>
+ * A third of the draws emit a HORIZON JOIN without aggregation instead, which returns one row
+ * per master row and offset (see {@link #generateProjection}).
+ * <p>
+ * The single-threaded HORIZON JOIN reads its left-hand side by row id, so that side may be a
+ * WINDOW JOIN sub-query of the master table instead (see {@link FuzzSource#rowIdJoinSide}).
  */
 public final class HorizonJoinClause {
 
@@ -73,12 +87,29 @@ public final class HorizonJoinClause {
     // slave row, and are kept to a minority of draws rather than a quarter of them.
     private static final char[] HORIZON_UNITS = {'m', 'm', 'h', 'h', 's'};
     private static final String MASTER_ALIAS = "t";
+    // ON clauses that repeat the key t.sym = p.sym, spelled with MASTER_ALIAS and SLAVE_ALIAS: with the
+    // sides swapped, which the optimiser drops as a duplicate, or with a column name in upper case, which
+    // SqlOptimiser.mergeContexts() tells apart from the lower case one. An upper case master column leaves
+    // one master column at two key positions, and an upper case slave column turns into the slave filter
+    // sym = SYM. Each means the same as the single key.
+    private static final String[] REDUNDANT_KEY_ON_CLAUSES = {
+            " ON (t.sym = p.sym AND p.sym = t.sym)",
+            " ON (t.sym = p.sym AND t.SYM = p.sym)",
+            " ON (t.sym = p.sym AND t.sym = p.SYM)",
+            " ON (p.SYM = t.SYM AND t.sym = p.sym)"
+    };
+    private static final String SINGLE_KEY_ON_CLAUSE = " ON (t.sym = p.sym)";
     private static final String SLAVE_ALIAS = "p";
 
     private HorizonJoinClause() {
     }
 
-    public static GeneratedQuery generate(Rnd rnd, FuzzTable master, FuzzTable slave, BindContext ctx, boolean injectFaultFn) {
+    public static GeneratedQuery generate(Rnd rnd, FuzzTable masterTable, FuzzTable slave, BindContext ctx, boolean injectFaultFn) {
+        final FuzzSource masterSource = FuzzSource.rowIdJoinSide(rnd, masterTable, slave);
+        if (rnd.nextInt(3) == 0) {
+            return generateProjection(rnd, masterSource, slave, ctx, injectFaultFn);
+        }
+        final FuzzTable master = masterSource.getTable();
         // The shared sym lets us always offer a keyed join; ~1/3 of queries go
         // non-keyed (no ON) to exercise the cross-matching path.
         boolean keyed = rnd.nextInt(3) != 0;
@@ -121,11 +152,11 @@ public final class HorizonJoinClause {
         JoinClauseSupport.appendRowSetGuard(sql, SLAVE_ALIAS, aggCount);
         aggCount++;
 
-        sql.put(" FROM ").put(master.getName()).put(' ').put(MASTER_ALIAS);
+        sql.put(" FROM ").put(masterSource.getFromSql()).put(' ').put(MASTER_ALIAS);
         sql.put(" HORIZON JOIN ").put(slave.getName()).put(' ').put(SLAVE_ALIAS);
-        if (keyed) {
-            sql.put(" ON (").put(MASTER_ALIAS).put(".sym = ").put(SLAVE_ALIAS).put(".sym)");
-        }
+        final int onLo = sql.length();
+        final boolean isRedundantKey = keyed && appendOnClause(sql, rnd);
+        final int onHi = sql.length();
         appendHorizonSpec(sql, rnd, useList);
 
         // WHERE may reference master columns only.
@@ -154,7 +185,8 @@ public final class HorizonJoinClause {
         if (hasLimit) {
             sql.put(" LIMIT ").put(1 + rnd.nextInt(50));
         }
-        return new GeneratedQuery(sql.toString(), !hasLimit);
+        final GeneratedQuery query = new GeneratedQuery(sql.toString(), !hasLimit);
+        return isRedundantKey ? query.withReference(withSingleKey(sql, onLo, onHi)) : query;
     }
 
     private static void appendHorizonSpec(StringSink sql, Rnd rnd, boolean useList) {
@@ -183,6 +215,147 @@ public final class HorizonJoinClause {
         }
     }
 
+    // Appends the ON clause of a keyed join and returns true when it repeats the key, see
+    // REDUNDANT_KEY_ON_CLAUSES.
+    private static boolean appendOnClause(StringSink sql, Rnd rnd) {
+        if (rnd.nextInt(4) == 0) {
+            sql.put(REDUNDANT_KEY_ON_CLAUSES[rnd.nextInt(REDUNDANT_KEY_ON_CLAUSES.length)]);
+            return true;
+        }
+        sql.put(SINGLE_KEY_ON_CLAUSE);
+        return false;
+    }
+
+    /**
+     * Emits a HORIZON JOIN without aggregation. It returns one row per master row that passes the
+     * WHERE and per offset, in master row order and then offset order, so it must neither merge
+     * equal rows nor drop unmatched ones.
+     * <p>
+     * Shape, either the rows themselves:
+     * <pre>
+     * SELECT h.offset AS e0, t.ts AS e1, p.ts AS e2, p.col AS s0 [, ...] [, t.col AS m0 ...]
+     * FROM master-or-sub-query t HORIZON JOIN slave p [ON (t.sym = p.sym)] (RANGE ... | LIST (...)) AS h
+     * [WHERE master-only-predicate] [ORDER BY ...] [LIMIT N]
+     * </pre>
+     * or an aggregation over them in an outer query, the shape of a markout computed over a
+     * projection sub-query:
+     * <pre>
+     * SELECT e0, count(*) AS a0, count(e2) AS a1 [, count(s0) ..., sum(s0) ...]
+     * FROM (the rows above) [GROUP BY e0] [ORDER BY e0] [LIMIT N]
+     * </pre>
+     * {@code e1} and {@code e2} pin each row to its master row and to the slave row its ASOF probe
+     * matched (NULL when none did); {@code count(*)} per offset is exactly the number of master
+     * rows, so a merged or dropped row changes it.
+     */
+    private static GeneratedQuery generateProjection(Rnd rnd, FuzzSource masterSource, FuzzTable slave, BindContext ctx, boolean injectFaultFn) {
+        final FuzzTable master = masterSource.getTable();
+        final boolean isKeyed = rnd.nextInt(3) != 0;
+        final boolean isListSpec = rnd.nextBoolean();
+        final boolean isAggregated = rnd.nextBoolean();
+
+        final StringSink rows = new StringSink();
+        rows.put("SELECT h.offset AS e0, ").put(MASTER_ALIAS).put(".ts AS e1, ").put(SLAVE_ALIAS).put(".ts AS e2");
+        final ObjList<ColumnKind> slaveKinds = new ObjList<>();
+        for (int i = 0, n = 1 + rnd.nextInt(3); i < n; i++) {
+            final FuzzColumn column = pickProjectableColumn(rnd, slave);
+            if (column != null) {
+                rows.put(", ").put(SLAVE_ALIAS).put('.').put(column.getName()).put(" AS s").put(slaveKinds.size());
+                slaveKinds.add(column.getType().getKind());
+            }
+        }
+        int masterColumnCount = 0;
+        for (int i = 0, n = rnd.nextInt(3); i < n; i++) {
+            final FuzzColumn column = pickProjectableColumn(rnd, master);
+            if (column != null) {
+                rows.put(", ").put(MASTER_ALIAS).put('.').put(column.getName()).put(" AS m").put(masterColumnCount++);
+            }
+        }
+        rows.put(" FROM ").put(masterSource.getFromSql()).put(' ').put(MASTER_ALIAS);
+        rows.put(" HORIZON JOIN ").put(slave.getName()).put(' ').put(SLAVE_ALIAS);
+        final int onLo = rows.length();
+        final boolean isRedundantKey = isKeyed && appendOnClause(rows, rnd);
+        final int onHi = rows.length();
+        appendHorizonSpec(rows, rnd, isListSpec);
+        // WHERE may reference master columns only.
+        PredicateGenerator.appendWhere(rows, rnd, master.getColumns(), MASTER_ALIAS, 1, ctx, injectFaultFn);
+
+        if (!isAggregated) {
+            if (rnd.nextBoolean()) {
+                final int columnCount = 3 + slaveKinds.size() + masterColumnCount;
+                rows.put(" ORDER BY ");
+                for (int i = 0, n = 1 + rnd.nextInt(2); i < n; i++) {
+                    if (i > 0) {
+                        rows.put(", ");
+                    }
+                    final int idx = rnd.nextInt(columnCount);
+                    if (idx < 3) {
+                        rows.put('e').put(idx);
+                    } else if (idx < 3 + slaveKinds.size()) {
+                        rows.put('s').put(idx - 3);
+                    } else {
+                        rows.put('m').put(idx - 3 - slaveKinds.size());
+                    }
+                    if (rnd.nextBoolean()) {
+                        rows.put(rnd.nextBoolean() ? " ASC" : " DESC");
+                    }
+                }
+            }
+            // Without an ORDER BY that orders every column, a LIMIT can keep a different subset
+            // of equal-keyed rows on each path; compare row counts only.
+            final boolean hasLimit = rnd.nextInt(3) == 0;
+            if (hasLimit) {
+                rows.put(" LIMIT ").put(1 + rnd.nextInt(100));
+            }
+            final GeneratedQuery query = new GeneratedQuery(rows.toString(), !hasLimit);
+            return isRedundantKey ? query.withReference(withSingleKey(rows, onLo, onHi)) : query;
+        }
+
+        final StringSink sql = new StringSink();
+        sql.put("SELECT e0, count(*) AS a0, count(e2) AS a1");
+        int aggCount = 2;
+        for (int i = 0, n = slaveKinds.size(); i < n; i++) {
+            final ColumnKind kind = slaveKinds.getQuick(i);
+            if (isCountable(kind)) {
+                sql.put(", count(s").put(i).put(") AS a").put(aggCount++);
+            }
+            if (kind == ColumnKind.NUMERIC) {
+                sql.put(", sum(s").put(i).put(") AS a").put(aggCount++);
+            }
+        }
+        sql.put(" FROM (");
+        final int rowsLo = sql.length();
+        sql.put(rows).put(')');
+        if (rnd.nextBoolean()) {
+            sql.put(" GROUP BY e0");
+        }
+        if (rnd.nextBoolean()) {
+            sql.put(" ORDER BY e0");
+        }
+        final boolean hasLimit = rnd.nextInt(4) == 0;
+        if (hasLimit) {
+            sql.put(" LIMIT ").put(1 + rnd.nextInt(5));
+        }
+        final GeneratedQuery query = new GeneratedQuery(sql.toString(), !hasLimit);
+        return isRedundantKey ? query.withReference(withSingleKey(sql, rowsLo + onLo, rowsLo + onHi)) : query;
+    }
+
+    // count() takes neither BOOLEAN nor CHAR.
+    private static boolean isCountable(ColumnKind kind) {
+        return kind != ColumnKind.BOOLEAN && kind != ColumnKind.CHAR && kind != ColumnKind.ARRAY;
+    }
+
+    // Any column but an ARRAY, which the projection could carry but the outer aggregates cannot.
+    private static FuzzColumn pickProjectableColumn(Rnd rnd, FuzzTable table) {
+        final ObjList<FuzzColumn> matching = new ObjList<>();
+        for (int i = 0, n = table.getColumnCount(); i < n; i++) {
+            final FuzzColumn column = table.getColumn(i);
+            if (column.getType().getKind() != ColumnKind.ARRAY) {
+                matching.add(column);
+            }
+        }
+        return matching.size() > 0 ? matching.getQuick(rnd.nextInt(matching.size())) : null;
+    }
+
     /**
      * The offset step for a unit, sized against the fuzz tables' 30-minute row spacing.
      * <p>
@@ -197,6 +370,12 @@ public final class HorizonJoinClause {
             case 'm' -> 30 * (1 + rnd.nextInt(3));
             default -> 1 + rnd.nextInt(3);
         };
+    }
+
+    // The query with its ON clause, which spans onLo to onHi, replaced by the single key.
+    private static String withSingleKey(CharSequence sql, int onLo, int onHi) {
+        final String query = sql.toString();
+        return query.substring(0, onLo) + SINGLE_KEY_ON_CLAUSE + query.substring(onHi);
     }
 
 }

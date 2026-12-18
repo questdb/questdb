@@ -112,18 +112,30 @@ class AsyncHorizonJoinRecordCursor implements RecordCursor {
     @Override
     public void close() {
         if (isOpen) {
+            Throwable cleanupFailure = null;
             try {
                 if (frameSequence != null) {
                     frameSequence.await();
                     frameSequence.reset();
                 }
+            } catch (Throwable th) {
+                cleanupFailure = th;
             } finally {
                 // Free shared resources only after workers have finished
-                mapCursor = Misc.free(mapCursor);
-                slaveFrameCursor = Misc.free(slaveFrameCursor);
-                Misc.free(slaveTimeFrameState);
+                final RecordCursor map = mapCursor;
+                mapCursor = null;
+                final TablePageFrameCursor slave = slaveFrameCursor;
+                slaveFrameCursor = null;
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, map);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, slave);
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, slaveTimeFrameState);
                 isOpen = false;
+                // a failed constructor calls close() before it assigns the functions
+                if (nonGroupByFunctions != null) {
+                    Function.cursorClosed(nonGroupByFunctions);
+                }
             }
+            CairoException.rethrowCleanupFailure(cleanupFailure);
         }
     }
 
@@ -229,7 +241,6 @@ class AsyncHorizonJoinRecordCursor implements RecordCursor {
                     slaveFrameCursor,
                     slaveFactory.getMetadata(),
                     slaveFrameCursor.getColumnMapping(),
-                    slaveFrameCursor.isExternal(),
                     executionContext.getPageFrameMinRows(),
                     executionContext.getPageFrameMaxRows(),
                     executionContext.getSharedQueryWorkerCount(),
