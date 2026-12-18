@@ -24,18 +24,23 @@
 
 package io.questdb.test.griffin.model;
 
+import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.engine.functions.IntervalFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
@@ -55,7 +60,9 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -1652,6 +1659,881 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertEquals(1, rf2.closeCount);
     }
 
+    @Test
+    public void testBuilderCombineCleanupSuppressionAndDirtyStaticCollapse() {
+        // 1. unionBuilder with other.isFullDomain() preserves suppression when both sides throw
+        {
+            final RuntimeIntervalModelBuilder left = newBuilder();
+            final ThrowingCloseFunction leftFn = new ThrowingCloseFunction("left");
+            left.intersectRuntimeTimestamp(leftFn, 0);
+
+            final RuntimeIntervalModelBuilder right = newBuilder();
+            right.intersect(Long.MIN_VALUE, Long.MAX_VALUE);
+            final ThrowingCloseFunction rightPending = new ThrowingCloseFunction("right-pending");
+            right.setBetweenBoundary(rightPending, 0);
+            Assert.assertTrue(right.isFullDomain());
+
+            try {
+                left.unionBuilder(right, 0);
+                Assert.fail("left close failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertSame(leftFn.failure, e);
+                Assert.assertArrayEquals(new Throwable[]{rightPending.failure}, e.getSuppressed());
+            }
+            Assert.assertEquals(1, leftFn.closeCount);
+            Assert.assertEquals(1, rightPending.closeCount);
+            Assert.assertTrue(left.isFullDomain());
+            left.clear();
+            right.clear();
+            Assert.assertEquals(1, leftFn.closeCount);
+            Assert.assertEquals(1, rightPending.closeCount);
+        }
+
+        // 2. appendOrBranch with other.isFullDomain() preserves suppression when both sides throw
+        {
+            final RuntimeIntervalModelBuilder left = newBuilder();
+            final ThrowingCloseFunction leftFn = new ThrowingCloseFunction("left");
+            left.intersectRuntimeTimestamp(leftFn, 0);
+
+            final RuntimeIntervalModelBuilder right = newBuilder();
+            right.intersect(Long.MIN_VALUE, Long.MAX_VALUE);
+            final ThrowingCloseFunction rightPending = new ThrowingCloseFunction("right-pending");
+            right.setBetweenBoundary(rightPending, 0);
+            Assert.assertTrue(right.isFullDomain());
+
+            try {
+                left.appendOrBranch(right, 0);
+                Assert.fail("left close failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertSame(leftFn.failure, e);
+                Assert.assertArrayEquals(new Throwable[]{rightPending.failure}, e.getSuppressed());
+            }
+            Assert.assertEquals(1, leftFn.closeCount);
+            Assert.assertEquals(1, rightPending.closeCount);
+            Assert.assertTrue(left.isFullDomain());
+            left.clear();
+            right.clear();
+            Assert.assertEquals(1, leftFn.closeCount);
+            Assert.assertEquals(1, rightPending.closeCount);
+        }
+
+        // 3. intersectBuilder with other.isEmptySet() frees both sides and suppresses other onto this
+        {
+            final RuntimeIntervalModelBuilder left = newBuilder();
+            final ThrowingCloseFunction leftFn = new ThrowingCloseFunction("left");
+            left.intersectRuntimeTimestamp(leftFn, 0);
+
+            final RuntimeIntervalModelBuilder right = newBuilder();
+            right.intersectEmpty();
+            final ThrowingCloseFunction rightPending = new ThrowingCloseFunction("right-pending");
+            right.setBetweenBoundary(rightPending, 0);
+            Assert.assertTrue(right.isEmptySet());
+
+            try {
+                left.intersectBuilder(right);
+                Assert.fail("left close failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertSame(leftFn.failure, e);
+                Assert.assertArrayEquals(new Throwable[]{rightPending.failure}, e.getSuppressed());
+            }
+            Assert.assertEquals(1, leftFn.closeCount);
+            Assert.assertEquals(1, rightPending.closeCount);
+            Assert.assertTrue(left.isEmptySet());
+            left.clear();
+            right.clear();
+            Assert.assertEquals(1, leftFn.closeCount);
+            Assert.assertEquals(1, rightPending.closeCount);
+        }
+
+        // 4. unionBuilder with dirty static full-domain left and dynamic right closes right once
+        {
+            final RuntimeIntervalModelBuilder left = newBuilder();
+            final RuntimeIntervalModelBuilder b1 = newBuilder();
+            b1.intersect(101, Long.MAX_VALUE);
+            final RuntimeIntervalModelBuilder b2 = newBuilder();
+            b2.intersect(Long.MIN_VALUE, 100);
+            left.appendOrBranch(b1, 0);
+            left.appendOrBranch(b2, 0);
+
+            final RuntimeIntervalModelBuilder right = newBuilder();
+            final ThrowingCloseFunction rightFn = new ThrowingCloseFunction("right");
+            right.intersectRuntimeTimestamp(rightFn, 0);
+
+            try {
+                left.unionBuilder(right, 0);
+                Assert.fail("right close failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertSame(rightFn.failure, e);
+                Assert.assertEquals(0, e.getSuppressed().length);
+            }
+            Assert.assertEquals(1, rightFn.closeCount);
+            Assert.assertTrue(left.isFullDomain());
+            left.clear();
+            right.clear();
+            Assert.assertEquals(1, rightFn.closeCount);
+        }
+
+        // 5. unionBuilder with dirty full-domain OrExpr and dynamic right suppresses right onto left
+        {
+            final ThrowingCloseFunction leftFn = new ThrowingCloseFunction("left");
+            final RuntimeIntervalModelBuilder left = newDirtyFullDomainOrBuilder(leftFn);
+
+            final RuntimeIntervalModelBuilder right = newBuilder();
+            final ThrowingCloseFunction rightFn = new ThrowingCloseFunction("right");
+            right.intersectRuntimeTimestamp(rightFn, 0);
+
+            try {
+                left.unionBuilder(right, 0);
+                Assert.fail("left close failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertSame(leftFn.failure, e);
+                Assert.assertArrayEquals(new Throwable[]{rightFn.failure}, e.getSuppressed());
+            }
+            Assert.assertEquals(1, leftFn.closeCount);
+            Assert.assertEquals(1, rightFn.closeCount);
+            Assert.assertTrue(left.isFullDomain());
+            left.clear();
+            right.clear();
+            Assert.assertEquals(1, leftFn.closeCount);
+            Assert.assertEquals(1, rightFn.closeCount);
+        }
+
+        // 6. unionBuilder and intersectBuilder on dirty static-with-static sort before combining
+        {
+            final RuntimeIntervalModelBuilder left = newBuilder();
+            final RuntimeIntervalModelBuilder b1 = newBuilder();
+            b1.intersect(50, 60);
+            final RuntimeIntervalModelBuilder b2 = newBuilder();
+            b2.intersect(10, 20);
+            left.appendOrBranch(b1, 0);
+            left.appendOrBranch(b2, 0);
+
+            final RuntimeIntervalModelBuilder right = newBuilder();
+            right.intersect(15, 55);
+            left.unionBuilder(right, 0);
+            try (RuntimeIntrinsicIntervalModel model = left.build()) {
+                final LongList intervals = ((RuntimeIntervalModel) model).getStaticIntervals();
+                Assert.assertEquals(2, intervals.size());
+                Assert.assertEquals(10, intervals.getQuick(0));
+                Assert.assertEquals(60, intervals.getQuick(1));
+            }
+            left.clear();
+
+            final RuntimeIntervalModelBuilder cleanLeft = newBuilder();
+            cleanLeft.intersect(15, 55);
+            final RuntimeIntervalModelBuilder dirtyRight = newBuilder();
+            final RuntimeIntervalModelBuilder rb1 = newBuilder();
+            rb1.intersect(50, 60);
+            final RuntimeIntervalModelBuilder rb2 = newBuilder();
+            rb2.intersect(10, 20);
+            dirtyRight.appendOrBranch(rb1, 0);
+            dirtyRight.appendOrBranch(rb2, 0);
+            cleanLeft.unionBuilder(dirtyRight, 0);
+            try (RuntimeIntrinsicIntervalModel model = cleanLeft.build()) {
+                final LongList intervals = ((RuntimeIntervalModel) model).getStaticIntervals();
+                Assert.assertEquals(2, intervals.size());
+                Assert.assertEquals(10, intervals.getQuick(0));
+                Assert.assertEquals(60, intervals.getQuick(1));
+            }
+            cleanLeft.clear();
+
+            final RuntimeIntervalModelBuilder iLeft = newBuilder();
+            final RuntimeIntervalModelBuilder ib1 = newBuilder();
+            ib1.intersect(50, 60);
+            final RuntimeIntervalModelBuilder ib2 = newBuilder();
+            ib2.intersect(10, 20);
+            iLeft.appendOrBranch(ib1, 0);
+            iLeft.appendOrBranch(ib2, 0);
+
+            final RuntimeIntervalModelBuilder iRight = newBuilder();
+            final RuntimeIntervalModelBuilder irb1 = newBuilder();
+            irb1.intersect(55, 70);
+            final RuntimeIntervalModelBuilder irb2 = newBuilder();
+            irb2.intersect(15, 25);
+            iRight.appendOrBranch(irb1, 0);
+            iRight.appendOrBranch(irb2, 0);
+
+            iLeft.intersectBuilder(iRight);
+            try (RuntimeIntrinsicIntervalModel model = iLeft.build()) {
+                final LongList intervals = ((RuntimeIntervalModel) model).getStaticIntervals();
+                Assert.assertEquals(4, intervals.size());
+                Assert.assertEquals(15, intervals.getQuick(0));
+                Assert.assertEquals(20, intervals.getQuick(1));
+                Assert.assertEquals(55, intervals.getQuick(2));
+                Assert.assertEquals(60, intervals.getQuick(3));
+            }
+            iLeft.clear();
+
+            // Clean static-with-static intersectBuilder and non-throwing other.isEmptySet()
+            final RuntimeIntervalModelBuilder cleanA = newBuilder();
+            cleanA.intersect(10, 50);
+            final RuntimeIntervalModelBuilder cleanB = newBuilder();
+            cleanB.intersect(20, 60);
+            cleanA.intersectBuilder(cleanB);
+            try (RuntimeIntrinsicIntervalModel model = cleanA.build()) {
+                final LongList intervals = ((RuntimeIntervalModel) model).getStaticIntervals();
+                Assert.assertEquals(2, intervals.size());
+                Assert.assertEquals(20, intervals.getQuick(0));
+                Assert.assertEquals(50, intervals.getQuick(1));
+            }
+            cleanA.clear();
+
+            final RuntimeIntervalModelBuilder dynNonThrow = newBuilder();
+            final CloseCountingFunction dynOk = new CloseCountingFunction(10);
+            dynNonThrow.intersectRuntimeTimestamp(dynOk, 0);
+            final RuntimeIntervalModelBuilder emptyOther = newBuilder();
+            emptyOther.intersectEmpty();
+            dynNonThrow.intersectBuilder(emptyOther);
+            Assert.assertTrue(dynNonThrow.isEmptySet());
+            Assert.assertEquals(1, dynOk.closeCount);
+            dynNonThrow.clear();
+        }
+    }
+
+    @Test
+    public void testTreeModeBetweenReserveFailurePreservesOwnershipContract() {
+        // 1. Dynamic + constant (pending function remains attached for clearBetweenParsing())
+        {
+            final ReservationFailingBuilder builder = newFailingBuilder();
+            final CloseCountingFunction or1 = new CloseCountingFunction(10);
+            final CloseCountingFunction or2 = new CloseCountingFunction(20);
+            addDynamicOr(builder, or1, or2);
+
+            final CloseCountingFunction pending = new CloseCountingFunction(30);
+            builder.setBetweenBoundary(pending, 0);
+            builder.isNextTreeReserveFailing = true;
+            try {
+                builder.setBetweenBoundary(40L);
+                Assert.fail("injected tree reservation failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertEquals("injected tree reservation failure", e.getMessage());
+            }
+            Assert.assertEquals(0, pending.closeCount);
+            builder.clearBetweenParsing();
+            Assert.assertEquals(1, pending.closeCount);
+            builder.clear();
+            Assert.assertEquals(1, pending.closeCount);
+            Assert.assertEquals(1, or1.closeCount);
+            Assert.assertEquals(1, or2.closeCount);
+        }
+
+        // 2. Constant + dynamic (caller retains incoming function ownership)
+        {
+            final ReservationFailingBuilder builder = newFailingBuilder();
+            final CloseCountingFunction or1 = new CloseCountingFunction(10);
+            final CloseCountingFunction or2 = new CloseCountingFunction(20);
+            addDynamicOr(builder, or1, or2);
+
+            final CloseCountingFunction incoming = new CloseCountingFunction(30);
+            builder.setBetweenBoundary(40L);
+            builder.isNextTreeReserveFailing = true;
+            try {
+                builder.setBetweenBoundary(incoming, 0);
+                Assert.fail("injected tree reservation failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertEquals("injected tree reservation failure", e.getMessage());
+                Assert.assertFalse(builder.isBetweenBoundaryFunctionConsumed());
+                Assert.assertEquals(0, incoming.closeCount);
+                Misc.free(incoming);
+            }
+            builder.clearBetweenParsing();
+            builder.clear();
+            Assert.assertEquals(1, incoming.closeCount);
+            Assert.assertEquals(1, or1.closeCount);
+            Assert.assertEquals(1, or2.closeCount);
+        }
+
+        // 3. Dynamic + dynamic (pending stays attached, incoming stays caller-owned)
+        {
+            final ReservationFailingBuilder builder = newFailingBuilder();
+            final CloseCountingFunction or1 = new CloseCountingFunction(10);
+            final CloseCountingFunction or2 = new CloseCountingFunction(20);
+            addDynamicOr(builder, or1, or2);
+
+            final CloseCountingFunction pending = new CloseCountingFunction(30);
+            final CloseCountingFunction incoming = new CloseCountingFunction(40);
+            builder.setBetweenBoundary(pending, 0);
+            builder.isNextTreeReserveFailing = true;
+            try {
+                builder.setBetweenBoundary(incoming, 0);
+                Assert.fail("injected tree reservation failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertEquals("injected tree reservation failure", e.getMessage());
+                Assert.assertFalse(builder.isBetweenBoundaryFunctionConsumed());
+                Assert.assertEquals(0, pending.closeCount);
+                Assert.assertEquals(0, incoming.closeCount);
+                Misc.free(incoming);
+            }
+            builder.clearBetweenParsing();
+            builder.clear();
+            Assert.assertEquals(1, pending.closeCount);
+            Assert.assertEquals(1, incoming.closeCount);
+            Assert.assertEquals(1, or1.closeCount);
+            Assert.assertEquals(1, or2.closeCount);
+        }
+    }
+
+    @Test
+    public void testTreeModeIntersectAndSubtractOwnedLeafFailurePaths() throws Exception {
+        final ReservationFailingBuilder builder = newFailingBuilder();
+        final CloseCountingFunction or1 = new CloseCountingFunction(100);
+        final CloseCountingFunction or2 = new CloseCountingFunction(200);
+        addDynamicOr(builder, or1, or2);
+
+        // getType() throwing before DynamicLeafExpr creation closes incoming once and preserves tree
+        final ThrowingTypeFunction typeFail = new ThrowingTypeFunction(1);
+        try {
+            builder.intersectRuntimeTimestamp(typeFail, 7);
+            Assert.fail("type callback failure expected");
+        } catch (RuntimeException e) {
+            Assert.assertSame(typeFail.typeFailure, e);
+            Assert.assertArrayEquals(new Throwable[]{typeFail.closeFailure}, e.getSuppressed());
+        }
+        Assert.assertEquals(1, typeFail.closeCount);
+        Assert.assertEquals(0, or1.closeCount);
+        Assert.assertEquals(0, or2.closeCount);
+
+        // reserveTreeNode() failure across all single-function tree-mode intersect/subtract entry points
+        for (int op = 0; op < 6; op++) {
+            final ThrowingCloseFunction incoming = new ThrowingCloseFunction("op-" + op);
+            builder.isNextTreeReserveFailing = true;
+            try {
+                switch (op) {
+                    case 0 -> builder.intersect(0L, incoming, (short) 0, 1);
+                    case 1 -> builder.intersect(incoming, 100L, (short) 0, 2);
+                    case 2 -> builder.intersectRuntimeIntervals(incoming, 3);
+                    case 3 -> builder.intersectRuntimeTimestamp(incoming, 4);
+                    case 4 -> builder.subtractEquals(incoming, 5);
+                    default -> builder.subtractRuntimeIntervals(incoming, 6);
+                }
+                Assert.fail("injected tree reservation failure expected for op " + op);
+            } catch (RuntimeException e) {
+                Assert.assertEquals("injected tree reservation failure", e.getMessage());
+                Assert.assertArrayEquals(new Throwable[]{incoming.failure}, e.getSuppressed());
+            }
+            Assert.assertEquals("op " + op + " must close incoming once", 1, incoming.closeCount);
+        }
+
+        // CompiledTickExpression intersect/subtract reserve failures leave existing tree intact
+        builder.isNextTreeReserveFailing = true;
+        try {
+            builder.intersectIntervals("$today", 0, 6, 0);
+            Assert.fail("injected tree reservation failure expected");
+        } catch (RuntimeException e) {
+            Assert.assertEquals("injected tree reservation failure", e.getMessage());
+        }
+        builder.isNextTreeReserveFailing = true;
+        try {
+            builder.subtractIntervals("$today", 0, 6, 0);
+            Assert.fail("injected tree reservation failure expected");
+        } catch (RuntimeException e) {
+            Assert.assertEquals("injected tree reservation failure", e.getMessage());
+        }
+
+        Assert.assertEquals(0, or1.closeCount);
+        Assert.assertEquals(0, or2.closeCount);
+
+        // Normal (non-failing) adoption through every single-function tree-mode intersect/subtract
+        // entry point plus static intersectWithExpr(expr)
+        final CloseCountingFunction fHi = new CloseCountingFunction(150);
+        final CloseCountingFunction fLo = new CloseCountingFunction(50);
+        final CloseCountingFunction fRtInt = new CloseCountingFunction(100);
+        final CloseCountingCursorFunction fRtTsCursor = new CloseCountingCursorFunction();
+        final CloseCountingFunction fSubEq = new CloseCountingFunction(200);
+        final CloseCountingFunction fSubInt = new CloseCountingFunction(300);
+        builder.intersect(0L, fHi, (short) 0, 1);
+        builder.intersect(fLo, 500L, (short) 0, 2);
+        builder.intersectRuntimeIntervals(fRtInt, 3);
+        builder.intersectRuntimeTimestamp(fRtTsCursor, 4);
+        builder.subtractEquals(fSubEq, 5);
+        builder.subtractRuntimeIntervals(fSubInt, 6);
+        builder.intersectIntervals("$today", 0, 6, 0);
+        builder.subtractIntervals("$yesterday", 0, 10, 0);
+        builder.intersect(0L, 1_000_000L);
+
+        try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+            builder.clear();
+            Assert.assertEquals(0, or1.closeCount);
+            Assert.assertEquals(0, or2.closeCount);
+            Assert.assertEquals(0, fHi.closeCount);
+            Assert.assertEquals(0, fLo.closeCount);
+            Assert.assertEquals(0, fRtInt.closeCount);
+            Assert.assertEquals(0, fRtTsCursor.closeCount);
+            Assert.assertEquals(0, fSubEq.closeCount);
+            Assert.assertEquals(0, fSubInt.closeCount);
+        }
+        Assert.assertEquals(1, or1.closeCount);
+        Assert.assertEquals(1, or2.closeCount);
+        Assert.assertEquals(1, fHi.closeCount);
+        Assert.assertEquals(1, fLo.closeCount);
+        Assert.assertEquals(1, fRtInt.closeCount);
+        Assert.assertEquals(1, fRtTsCursor.closeCount);
+        Assert.assertEquals(1, fSubEq.closeCount);
+        Assert.assertEquals(1, fSubInt.closeCount);
+    }
+
+    @Test
+    public void testTreeModeOwnedLeafEvaluationAndCursorErrorPositions() throws Exception {
+        // 1. intersect(long lo, Function hi, short adjustment, int pos): [120, 200 - 1] = [120, 199]
+        {
+            final RuntimeIntervalModelBuilder builder = newBuilder();
+            final CloseCountingFunction or1 = new CloseCountingFunction(100);
+            final CloseCountingFunction or2 = new CloseCountingFunction(150);
+            final CloseCountingFunction or3 = new CloseCountingFunction(200);
+            final CloseCountingFunction or4 = new CloseCountingFunction(250);
+            addDynamicOr(builder, or1, or2, or3, or4);
+
+            final CloseCountingFunction hi = new CloseCountingFunction(200);
+            builder.intersect(120L, hi, (short) -1, 10);
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                builder.clear();
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 150, 150);
+                Assert.assertEquals(1, hi.cursorClosedCount);
+                Assert.assertEquals(0, hi.closeCount);
+            }
+            Assert.assertEquals(1, hi.closeCount);
+            Assert.assertEquals(1, or1.closeCount);
+            Assert.assertEquals(1, or2.closeCount);
+            Assert.assertEquals(1, or3.closeCount);
+            Assert.assertEquals(1, or4.closeCount);
+        }
+
+        // 2. intersect(Function lo, long hi, short adjustment, int pos): [150 + 1, 220] = [151, 220]
+        {
+            final RuntimeIntervalModelBuilder builder = newBuilder();
+            final CloseCountingFunction or1 = new CloseCountingFunction(100);
+            final CloseCountingFunction or2 = new CloseCountingFunction(150);
+            final CloseCountingFunction or3 = new CloseCountingFunction(200);
+            final CloseCountingFunction or4 = new CloseCountingFunction(250);
+            addDynamicOr(builder, or1, or2, or3, or4);
+
+            final CloseCountingFunction lo = new CloseCountingFunction(150);
+            builder.intersect(lo, 220L, (short) 1, 20);
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                builder.clear();
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 200, 200);
+                Assert.assertEquals(1, lo.cursorClosedCount);
+                Assert.assertEquals(0, lo.closeCount);
+            }
+            Assert.assertEquals(1, lo.closeCount);
+            Assert.assertEquals(1, or1.closeCount);
+            Assert.assertEquals(1, or2.closeCount);
+            Assert.assertEquals(1, or3.closeCount);
+            Assert.assertEquals(1, or4.closeCount);
+        }
+
+        // 3. intersectRuntimeTimestamp: [200, 200] intersected with {0, 100, 200, 300}
+        {
+            final RuntimeIntervalModelBuilder builder = newBuilder();
+            final CloseCountingFunction or0 = new CloseCountingFunction(0);
+            final CloseCountingFunction or1 = new CloseCountingFunction(100);
+            final CloseCountingFunction or2 = new CloseCountingFunction(200);
+            final CloseCountingFunction or3 = new CloseCountingFunction(300);
+            addDynamicOr(builder, or0, or1, or2, or3);
+
+            final CloseCountingFunction eq = new CloseCountingFunction(200);
+            builder.intersectRuntimeTimestamp(eq, 30);
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                builder.clear();
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 200, 200);
+                Assert.assertEquals(1, eq.cursorClosedCount);
+                Assert.assertEquals(0, eq.closeCount);
+            }
+            Assert.assertEquals(1, eq.closeCount);
+            Assert.assertEquals(1, or0.closeCount);
+            Assert.assertEquals(1, or1.closeCount);
+            Assert.assertEquals(1, or2.closeCount);
+            Assert.assertEquals(1, or3.closeCount);
+        }
+
+        // 4. subtractEquals: {0, 100, 200, 300} \ {200} = {0, 100, 300}
+        {
+            final RuntimeIntervalModelBuilder builder = newBuilder();
+            final CloseCountingFunction or0 = new CloseCountingFunction(0);
+            final CloseCountingFunction or1 = new CloseCountingFunction(100);
+            final CloseCountingFunction or2 = new CloseCountingFunction(200);
+            final CloseCountingFunction or3 = new CloseCountingFunction(300);
+            addDynamicOr(builder, or0, or1, or2, or3);
+
+            final CloseCountingFunction neq = new CloseCountingFunction(200);
+            builder.subtractEquals(neq, 40);
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                builder.clear();
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 0, 0, 100, 100, 300, 300);
+                Assert.assertEquals(1, neq.cursorClosedCount);
+                Assert.assertEquals(0, neq.closeCount);
+            }
+            Assert.assertEquals(1, neq.closeCount);
+            Assert.assertEquals(1, or0.closeCount);
+            Assert.assertEquals(1, or1.closeCount);
+            Assert.assertEquals(1, or2.closeCount);
+            Assert.assertEquals(1, or3.closeCount);
+        }
+
+        // 5. intersectRuntimeIntervals: {100, 200, 300} ∩ [150, 250] = {200}
+        {
+            final RuntimeIntervalModelBuilder builder = newBuilder();
+            final CloseCountingFunction or1 = new CloseCountingFunction(100);
+            final CloseCountingFunction or2 = new CloseCountingFunction(200);
+            final CloseCountingFunction or3 = new CloseCountingFunction(300);
+            addDynamicOr(builder, or1, or2, or3);
+
+            final CloseCountingIntervalFunction rtInt = new CloseCountingIntervalFunction(150, 250);
+            builder.intersectRuntimeIntervals(rtInt, 50);
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                builder.clear();
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 200, 200);
+                Assert.assertEquals(1, rtInt.cursorClosedCount);
+                Assert.assertEquals(0, rtInt.closeCount);
+            }
+            Assert.assertEquals(1, rtInt.closeCount);
+        }
+
+        // 6. subtractRuntimeIntervals: {100, 200, 300} \ [150, 250] = {100, 300}
+        {
+            final RuntimeIntervalModelBuilder builder = newBuilder();
+            final CloseCountingFunction or1 = new CloseCountingFunction(100);
+            final CloseCountingFunction or2 = new CloseCountingFunction(200);
+            final CloseCountingFunction or3 = new CloseCountingFunction(300);
+            addDynamicOr(builder, or1, or2, or3);
+
+            final CloseCountingIntervalFunction subInt = new CloseCountingIntervalFunction(150, 250);
+            builder.subtractRuntimeIntervals(subInt, 60);
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                builder.clear();
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100, 100, 300, 300);
+                Assert.assertEquals(1, subInt.cursorClosedCount);
+                Assert.assertEquals(0, subInt.closeCount);
+            }
+            Assert.assertEquals(1, subInt.closeCount);
+        }
+
+        // 7. unionRuntimeTimestamp: {100, 300} ∪ {200} = {100, 200, 300}
+        {
+            final RuntimeIntervalModelBuilder builder = newBuilder();
+            final CloseCountingFunction or1 = new CloseCountingFunction(100);
+            final CloseCountingFunction or2 = new CloseCountingFunction(300);
+            addDynamicOr(builder, or1, or2);
+
+            final CloseCountingFunction extra = new CloseCountingFunction(200);
+            builder.unionRuntimeTimestamp(extra, 70);
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                builder.clear();
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100, 100, 200, 200, 300, 300);
+                Assert.assertEquals(1, extra.cursorClosedCount);
+                Assert.assertEquals(0, extra.closeCount);
+            }
+            Assert.assertEquals(1, extra.closeCount);
+        }
+
+        // 8. CompiledTickExpression intersect, subtract, and union in tree mode
+        setCurrentMicros(MicrosFormatUtils.parseTimestamp("2024-01-03T12:00:00.000000Z"));
+        final long twoDaysAgoMid = MicrosFormatUtils.parseTimestamp("2024-01-01T06:00:00.000000Z");
+        final long yesterdayMid = MicrosFormatUtils.parseTimestamp("2024-01-02T06:00:00.000000Z");
+        final long todayLo = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
+        final long todayMid = MicrosFormatUtils.parseTimestamp("2024-01-03T06:00:00.000000Z");
+        final long todayHi = MicrosFormatUtils.parseTimestamp("2024-01-03T23:59:59.999999Z");
+        {
+            final RuntimeIntervalModelBuilder builder = newFailingBuilder();
+            addDynamicOr(builder, new CloseCountingFunction(yesterdayMid), new CloseCountingFunction(todayMid));
+            builder.intersectIntervals("$today", 0, 6, 0);
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                builder.clear();
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), todayMid, todayMid);
+            }
+        }
+        {
+            final RuntimeIntervalModelBuilder builder = newFailingBuilder();
+            addDynamicOr(builder, new CloseCountingFunction(yesterdayMid), new CloseCountingFunction(todayMid));
+            builder.subtractIntervals("$today", 0, 6, 0);
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                builder.clear();
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), yesterdayMid, yesterdayMid);
+            }
+        }
+        {
+            final RuntimeIntervalModelBuilder builder = newFailingBuilder();
+            addDynamicOr(builder, new CloseCountingFunction(twoDaysAgoMid), new CloseCountingFunction(yesterdayMid));
+            builder.unionIntervals("$today", 0, 6, 0);
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                builder.clear();
+                assertIntervals(
+                        model.calculateIntervals(sqlExecutionContext),
+                        twoDaysAgoMid, twoDaysAgoMid,
+                        yesterdayMid, yesterdayMid,
+                        todayLo, todayHi
+                );
+            }
+        }
+
+        // 9. Single-row CursorFunction evaluation and multi-row CursorFunction error positions across all
+        //    tree-mode cursor-accepting callsites in intersectWithOwnedLeaf and unionWithOwnedLeaf
+        final int[] expectedPositions = {31, 37, 43, 47, 53};
+        for (int op = 0; op < expectedPositions.length; op++) {
+            final RuntimeIntervalModelBuilder singleBuilder = newBuilder();
+            addDynamicOr(
+                    singleBuilder,
+                    new CloseCountingFunction(50),
+                    new CloseCountingFunction(100),
+                    new CloseCountingFunction(200),
+                    new CloseCountingFunction(300),
+                    new CloseCountingFunction(350)
+            );
+            final TimestampRowsCursorFunction singleCursor = new TimestampRowsCursorFunction(op == 4 ? 250 : 200);
+            switch (op) {
+                case 0 -> singleBuilder.intersect(100L, singleCursor, (short) -1, expectedPositions[op]);
+                case 1 -> singleBuilder.intersect(singleCursor, 300L, (short) 1, expectedPositions[op]);
+                case 2 -> singleBuilder.intersectRuntimeTimestamp(singleCursor, expectedPositions[op]);
+                case 3 -> singleBuilder.subtractEquals(singleCursor, expectedPositions[op]);
+                default -> singleBuilder.unionRuntimeTimestamp(singleCursor, expectedPositions[op]);
+            }
+            try (RuntimeIntrinsicIntervalModel model = singleBuilder.build()) {
+                singleBuilder.clear();
+                final LongList intervals = model.calculateIntervals(sqlExecutionContext);
+                switch (op) {
+                    case 0 -> assertIntervals(intervals, 100, 100);
+                    case 1 -> assertIntervals(intervals, 300, 300);
+                    case 2 -> assertIntervals(intervals, 200, 200);
+                    case 3 -> assertIntervals(intervals, 50, 50, 100, 100, 300, 300, 350, 350);
+                    default -> assertIntervals(intervals, 50, 50, 100, 100, 200, 200, 250, 250, 300, 300, 350, 350);
+                }
+                Assert.assertEquals(1, singleCursor.cursorClosedCount);
+                Assert.assertEquals(0, singleCursor.closeCount);
+            }
+            Assert.assertEquals(1, singleCursor.closeCount);
+
+            final RuntimeIntervalModelBuilder multiBuilder = newBuilder();
+            addDynamicOr(multiBuilder, new CloseCountingFunction(100), new CloseCountingFunction(300));
+            final TimestampRowsCursorFunction multiCursor = new TimestampRowsCursorFunction(100, 200);
+            switch (op) {
+                case 0 -> multiBuilder.intersect(0L, multiCursor, (short) -1, expectedPositions[op]);
+                case 1 -> multiBuilder.intersect(multiCursor, 500L, (short) 1, expectedPositions[op]);
+                case 2 -> multiBuilder.intersectRuntimeTimestamp(multiCursor, expectedPositions[op]);
+                case 3 -> multiBuilder.subtractEquals(multiCursor, expectedPositions[op]);
+                default -> multiBuilder.unionRuntimeTimestamp(multiCursor, expectedPositions[op]);
+            }
+            try (RuntimeIntrinsicIntervalModel model = multiBuilder.build()) {
+                multiBuilder.clear();
+                assertMultiRowCursorError(model, expectedPositions[op]);
+                Assert.assertEquals(0, multiCursor.closeCount);
+            }
+            Assert.assertEquals(1, multiCursor.closeCount);
+        }
+    }
+
+    @Test
+    public void testTreeModeUnionRuntimeTimestampFailurePaths() {
+        final ReservationFailingBuilder builder = newFailingBuilder();
+        final CloseCountingFunction or1 = new CloseCountingFunction(100);
+        final CloseCountingFunction or2 = new CloseCountingFunction(200);
+        addDynamicOr(builder, or1, or2);
+
+        // 1. getType() throws before DynamicLeafExpr creation
+        final ThrowingTypeFunction typeFail = new ThrowingTypeFunction(1);
+        try {
+            builder.unionRuntimeTimestamp(typeFail, 11);
+            Assert.fail("type callback failure expected");
+        } catch (RuntimeException e) {
+            Assert.assertSame(typeFail.typeFailure, e);
+            Assert.assertArrayEquals(new Throwable[]{typeFail.closeFailure}, e.getSuppressed());
+        }
+        Assert.assertEquals(1, typeFail.closeCount);
+        Assert.assertEquals(0, or1.closeCount);
+        Assert.assertEquals(0, or2.closeCount);
+
+        // 2. reserveTreeNode() throws with non-throwing incoming function
+        final CloseCountingFunction okIncoming = new CloseCountingFunction(300);
+        builder.isNextTreeReserveFailing = true;
+        try {
+            builder.unionRuntimeTimestamp(okIncoming, 12);
+            Assert.fail("injected tree reservation failure expected");
+        } catch (RuntimeException e) {
+            Assert.assertEquals("injected tree reservation failure", e.getMessage());
+            Assert.assertEquals(0, e.getSuppressed().length);
+        }
+        Assert.assertEquals(1, okIncoming.closeCount);
+        Assert.assertEquals(0, or1.closeCount);
+        Assert.assertEquals(0, or2.closeCount);
+
+        // 3. reserveTreeNode() throws with throwing incoming function -> suppressed onto primary
+        final ThrowingCloseFunction failIncoming = new ThrowingCloseFunction("incoming");
+        builder.isNextTreeReserveFailing = true;
+        try {
+            builder.unionRuntimeTimestamp(failIncoming, 13);
+            Assert.fail("injected tree reservation failure expected");
+        } catch (RuntimeException e) {
+            Assert.assertEquals("injected tree reservation failure", e.getMessage());
+            Assert.assertArrayEquals(new Throwable[]{failIncoming.failure}, e.getSuppressed());
+        }
+        Assert.assertEquals(1, failIncoming.closeCount);
+        Assert.assertEquals(0, or1.closeCount);
+        Assert.assertEquals(0, or2.closeCount);
+
+        // 4. Normal adoption in tree mode (including cursor function) still transfers cleanly and preserves position
+        final TimestampRowsCursorFunction cursorIncoming = new TimestampRowsCursorFunction(100, 200);
+        builder.unionRuntimeTimestamp(cursorIncoming, 14);
+        Assert.assertEquals(0, cursorIncoming.closeCount);
+        try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+            builder.clear();
+            Assert.assertEquals(0, or1.closeCount);
+            Assert.assertEquals(0, or2.closeCount);
+            Assert.assertEquals(0, cursorIncoming.closeCount);
+            assertMultiRowCursorError(model, 14);
+        }
+        Assert.assertEquals(1, or1.closeCount);
+        Assert.assertEquals(1, or2.closeCount);
+        Assert.assertEquals(1, cursorIncoming.closeCount);
+    }
+
+    @Test
+    public void testUnionCompiledTickExprDirtyFullDomainCollapseAndFailurePaths() throws Exception {
+        // 1. Dirty full-domain collapse with non-throwing existing function
+        {
+            final CloseCountingFunction existing = new CloseCountingFunction(50);
+            final ReservationFailingBuilder builder = newDirtyFullDomainOrBuilder(existing);
+            builder.unionIntervals("$today", 0, 6, 0);
+            Assert.assertTrue(builder.isFullDomain());
+            Assert.assertEquals(1, existing.closeCount);
+            builder.clear();
+            Assert.assertEquals(1, existing.closeCount);
+        }
+
+        // 2. Dirty full-domain collapse with throwing existing function
+        {
+            final ThrowingCloseFunction existing = new ThrowingCloseFunction("existing");
+            final ReservationFailingBuilder builder = newDirtyFullDomainOrBuilder(existing);
+            try {
+                builder.unionIntervals("$today", 0, 6, 0);
+                Assert.fail("existing close failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertSame(existing.failure, e);
+                Assert.assertEquals(0, e.getSuppressed().length);
+            }
+            Assert.assertTrue(builder.isFullDomain());
+            Assert.assertEquals(1, existing.closeCount);
+            builder.clear();
+            Assert.assertEquals(1, existing.closeCount);
+        }
+
+        // 3. Tree-mode reserve failure on unionIntervals("$today") leaves existing tree intact
+        {
+            final ReservationFailingBuilder builder = newFailingBuilder();
+            final CloseCountingFunction or1 = new CloseCountingFunction(10);
+            final CloseCountingFunction or2 = new CloseCountingFunction(20);
+            addDynamicOr(builder, or1, or2);
+
+            builder.isNextTreeReserveFailing = true;
+            try {
+                builder.unionIntervals("$today", 0, 6, 0);
+                Assert.fail("injected tree reservation failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertEquals("injected tree reservation failure", e.getMessage());
+            }
+            Assert.assertEquals(0, or1.closeCount);
+            Assert.assertEquals(0, or2.closeCount);
+
+            builder.unionIntervals("$today", 0, 6, 0);
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                builder.clear();
+                Assert.assertEquals(0, or1.closeCount);
+                Assert.assertEquals(0, or2.closeCount);
+            }
+            Assert.assertEquals(1, or1.closeCount);
+            Assert.assertEquals(1, or2.closeCount);
+        }
+    }
+
+    @Test
+    public void testUnionRuntimeTimestampDirtyFullDomainCollapseClosesOnce() {
+        // 1. Neither existing nor incoming throws on close()
+        {
+            final CloseCountingFunction existing = new CloseCountingFunction(50);
+            final CloseCountingFunction incoming = new CloseCountingFunction(60);
+            final ReservationFailingBuilder builder = newDirtyFullDomainOrBuilder(existing);
+
+            builder.unionRuntimeTimestamp(incoming, 0);
+            Assert.assertTrue(builder.isFullDomain());
+            Assert.assertEquals(1, existing.closeCount);
+            Assert.assertEquals(1, incoming.closeCount);
+
+            builder.clear();
+            Assert.assertEquals(1, existing.closeCount);
+            Assert.assertEquals(1, incoming.closeCount);
+        }
+
+        // 2. Existing throws on close(), incoming does not -> incoming must still close once
+        {
+            final ThrowingCloseFunction existing = new ThrowingCloseFunction("existing");
+            final CloseCountingFunction incoming = new CloseCountingFunction(60);
+            final ReservationFailingBuilder builder = newDirtyFullDomainOrBuilder(existing);
+
+            try {
+                builder.unionRuntimeTimestamp(incoming, 0);
+                Assert.fail("existing close failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertSame(existing.failure, e);
+                Assert.assertEquals(0, e.getSuppressed().length);
+            }
+            Assert.assertTrue(builder.isFullDomain());
+            Assert.assertEquals(1, existing.closeCount);
+            Assert.assertEquals(1, incoming.closeCount);
+
+            builder.clear();
+            Assert.assertEquals(1, existing.closeCount);
+            Assert.assertEquals(1, incoming.closeCount);
+        }
+
+        // 3. Existing does not throw, incoming throws on close() -> incoming must close once
+        {
+            final CloseCountingFunction existing = new CloseCountingFunction(50);
+            final ThrowingCloseFunction incoming = new ThrowingCloseFunction("incoming");
+            final ReservationFailingBuilder builder = newDirtyFullDomainOrBuilder(existing);
+
+            try {
+                builder.unionRuntimeTimestamp(incoming, 0);
+                Assert.fail("incoming close failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertSame(incoming.failure, e);
+                Assert.assertEquals(0, e.getSuppressed().length);
+            }
+            Assert.assertTrue(builder.isFullDomain());
+            Assert.assertEquals(1, existing.closeCount);
+            Assert.assertEquals(1, incoming.closeCount);
+
+            builder.clear();
+            Assert.assertEquals(1, existing.closeCount);
+            Assert.assertEquals(1, incoming.closeCount);
+        }
+
+        // 4. Both existing and incoming throw -> existing primary, incoming suppressed, both closed once
+        {
+            final ThrowingCloseFunction existing = new ThrowingCloseFunction("existing");
+            final ThrowingCloseFunction incoming = new ThrowingCloseFunction("incoming");
+            final ReservationFailingBuilder builder = newDirtyFullDomainOrBuilder(existing);
+
+            try {
+                builder.unionRuntimeTimestamp(incoming, 0);
+                Assert.fail("existing close failure expected");
+            } catch (RuntimeException e) {
+                Assert.assertSame(existing.failure, e);
+                Assert.assertArrayEquals(new Throwable[]{incoming.failure}, e.getSuppressed());
+            }
+            Assert.assertTrue(builder.isFullDomain());
+            Assert.assertEquals(1, existing.closeCount);
+            Assert.assertEquals(1, incoming.closeCount);
+
+            builder.clear();
+            Assert.assertEquals(1, existing.closeCount);
+            Assert.assertEquals(1, incoming.closeCount);
+
+            // Builder stays reusable after cleanup failure
+            final CloseCountingFunction reused = new CloseCountingFunction(70);
+            builder.intersectRuntimeTimestamp(reused, 0);
+            builder.clear();
+            Assert.assertEquals(1, reused.closeCount);
+        }
+    }
+
     private static void addDynamicOr(RuntimeIntervalModelBuilder builder, Function... terms) {
         builder.intersectRuntimeTimestamp(terms[0], 0);
         for (int i = 1; i < terms.length; i++) {
@@ -1671,6 +2553,23 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         }
     }
 
+    private static void assertIntervals(LongList actual, long... expected) {
+        Assert.assertEquals("interval boundary count mismatch", expected.length, actual.size());
+        for (int i = 0; i < expected.length; i++) {
+            Assert.assertEquals("interval element " + i, expected[i], actual.getQuick(i));
+        }
+    }
+
+    private static void assertMultiRowCursorError(RuntimeIntrinsicIntervalModel model, int expectedPosition) {
+        try {
+            model.calculateIntervals(sqlExecutionContext);
+            Assert.fail("multi-row scalar sub-query must be rejected");
+        } catch (SqlException e) {
+            Assert.assertEquals(expectedPosition, e.getPosition());
+            TestUtils.assertContains(e.getFlyweightMessage(), "scalar sub-query returned more than one row");
+        }
+    }
+
     private static BuildFailingBuilder newBuildFailingBuilder() {
         BuildFailingBuilder builder = new BuildFailingBuilder();
         builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, null);
@@ -1686,6 +2585,20 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     private static CursorPositionsExposingBuilder newCursorPositionsExposingBuilder() {
         CursorPositionsExposingBuilder builder = new CursorPositionsExposingBuilder();
         builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, null);
+        return builder;
+    }
+
+    private static ReservationFailingBuilder newDirtyFullDomainOrBuilder(Function existing) {
+        final ReservationFailingBuilder builder = newFailingBuilder();
+        final RuntimeIntervalModelBuilder b1 = newBuilder();
+        b1.intersect(Long.MIN_VALUE, 100);
+        final RuntimeIntervalModelBuilder b2 = newBuilder();
+        b2.intersectRuntimeTimestamp(existing, 0);
+        final RuntimeIntervalModelBuilder b3 = newBuilder();
+        b3.intersect(101, Long.MAX_VALUE);
+        builder.appendOrBranch(b1, 0);
+        builder.appendOrBranch(b2, 0);
+        builder.appendOrBranch(b3, 0);
         return builder;
     }
 
@@ -1827,6 +2740,37 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         }
     }
 
+    private static class CloseCountingIntervalFunction extends IntervalFunction {
+        private final Interval interval = new Interval();
+        int closeCount;
+        int cursorClosedCount;
+
+        CloseCountingIntervalFunction(long lo, long hi) {
+            super(ColumnType.INTERVAL_TIMESTAMP_MICRO);
+            this.interval.of(lo, hi);
+        }
+
+        @Override
+        public void close() {
+            closeCount++;
+        }
+
+        @Override
+        public void cursorClosed() {
+            cursorClosedCount++;
+        }
+
+        @Override
+        public Interval getInterval(Record rec) {
+            return interval;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return true;
+        }
+    }
+
     /**
      * Exposes the protected {@link RuntimeIntervalModelBuilder#copyCursorFunctionPositions()}
      * accessor so the test can assert on the sparse positions list without reflection.
@@ -1922,6 +2866,94 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         }
     }
 
+    private static class TimestampRowsCursorFunction extends CursorFunction {
+        int closeCount;
+        int cursorClosedCount;
+
+        TimestampRowsCursorFunction(long... timestamps) {
+            super(new TimestampRowsFactory(timestamps));
+        }
+
+        @Override
+        public void close() {
+            closeCount++;
+            super.close();
+        }
+
+        @Override
+        public void cursorClosed() {
+            cursorClosedCount++;
+            super.cursorClosed();
+        }
+
+        private static final class TimestampRowsFactory extends AbstractRecordCursorFactory {
+            private final long[] timestamps;
+
+            private TimestampRowsFactory(long... timestamps) {
+                super(timestampMetadata());
+                this.timestamps = timestamps;
+            }
+
+            @Override
+            public RecordCursor getCursor(SqlExecutionContext executionContext) {
+                return new NoRandomAccessRecordCursor() {
+                    private int index = -1;
+                    private final Record record = new Record() {
+                        @Override
+                        public long getTimestamp(int col) {
+                            return timestamps[index];
+                        }
+                    };
+
+                    @Override
+                    public void close() {
+                    }
+
+                    @Override
+                    public Record getRecord() {
+                        return record;
+                    }
+
+                    @Override
+                    public boolean hasNext() {
+                        return ++index < timestamps.length;
+                    }
+
+                    @Override
+                    public long preComputedStateSize() {
+                        return 0;
+                    }
+
+                    @Override
+                    public long size() {
+                        return timestamps.length;
+                    }
+
+                    @Override
+                    public void toTop() {
+                        index = -1;
+                    }
+                };
+            }
+
+            @Override
+            public boolean recordCursorSupportsRandomAccess() {
+                return false;
+            }
+
+            @Override
+            public void toPlan(PlanSink sink) {
+                sink.type("timestamp-rows");
+            }
+
+            private static GenericRecordMetadata timestampMetadata() {
+                final GenericRecordMetadata metadata = new GenericRecordMetadata();
+                metadata.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+                return metadata;
+            }
+        }
+    }
+
     /**
      * Simulates an allocation failure at the single fallible point of a BETWEEN append: the
      * up-front capacity reservation that precedes every list mutation and ownership transfer.
@@ -1931,7 +2963,6 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         boolean isNextTreeReserveFailing;
         int lastReservedIntervalCount = -1;
         private final RuntimeException reservationFailure = new RuntimeException("injected allocation failure");
-        private final RuntimeException treeReserveFailure = new RuntimeException("injected tree reservation failure");
 
         int dynamicRangeSize() {
             return copyDynamicRangeList().size();
@@ -1951,7 +2982,7 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         protected void reserveTreeNode() {
             if (isNextTreeReserveFailing) {
                 isNextTreeReserveFailing = false;
-                throw treeReserveFailure;
+                throw new RuntimeException("injected tree reservation failure");
             }
         }
 

@@ -124,7 +124,6 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
         if (!intervalApplied || isEmptySet()) {
-            intervalApplied = false;
             adoptFrom(other);
             return;
         }
@@ -134,7 +133,9 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
         if (other.isFullDomain()) {
             Throwable failure = freeAndClearBestEffort();
-            adoptFrom(other);
+            failure = other.freeAndClearBestEffort(failure);
+            staticIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+            intervalApplied = true;
             CairoException.rethrowCleanupFailure(failure);
             return;
         }
@@ -291,22 +292,15 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
 
         if (intervalExpr != null) {
-            try {
-                final IntervalExpr leaf = new IntervalExpr.DynamicLeafExpr(
-                        hi,
-                        hi.getType() == ColumnType.CURSOR ? functionPosition : 0,
-                        null,
-                        0,
-                        lo,
-                        0,
-                        adjustment,
-                        IntervalDynamicIndicator.IS_HI_DYNAMIC,
-                        IntervalOperation.INTERSECT
-                );
-                intersectWithExpr(leaf);
-            } catch (Throwable th) {
-                CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, hi));
-            }
+            intersectWithOwnedLeaf(
+                    hi,
+                    functionPosition,
+                    lo,
+                    0L,
+                    adjustment,
+                    IntervalDynamicIndicator.IS_HI_DYNAMIC,
+                    IntervalOperation.INTERSECT
+            );
             return;
         }
 
@@ -329,22 +323,15 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
 
         if (intervalExpr != null) {
-            try {
-                final IntervalExpr leaf = new IntervalExpr.DynamicLeafExpr(
-                        lo,
-                        lo.getType() == ColumnType.CURSOR ? functionPosition : 0,
-                        null,
-                        0,
-                        0,
-                        hi,
-                        adjustment,
-                        IntervalDynamicIndicator.IS_LO_DYNAMIC,
-                        IntervalOperation.INTERSECT
-                );
-                intersectWithExpr(leaf);
-            } catch (Throwable th) {
-                CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, lo));
-            }
+            intersectWithOwnedLeaf(
+                    lo,
+                    functionPosition,
+                    0L,
+                    hi,
+                    adjustment,
+                    IntervalDynamicIndicator.IS_LO_DYNAMIC,
+                    IntervalOperation.INTERSECT
+            );
             return;
         }
 
@@ -396,8 +383,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
         if (other.isEmptySet()) {
-            other.clear();
-            intersectEmpty();
+            Throwable failure = freeAndClearBestEffort();
+            failure = other.freeAndClearBestEffort(failure);
+            intervalApplied = true;
+            CairoException.rethrowCleanupFailure(failure);
             return;
         }
         if (!intervalApplied) {
@@ -405,6 +394,14 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
         if (isStatic() && other.isStatic()) {
+            if (isStaticOrDirty) {
+                IntervalUtils.sortAndUnionInPlace(staticIntervals, 0);
+                isStaticOrDirty = false;
+            }
+            if (other.isStaticOrDirty) {
+                IntervalUtils.sortAndUnionInPlace(other.staticIntervals, 0);
+                other.isStaticOrDirty = false;
+            }
             final int divider = staticIntervals.size();
             staticIntervals.add(other.staticIntervals);
             IntervalUtils.intersectInPlace(staticIntervals, divider);
@@ -499,22 +496,12 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
 
         if (intervalExpr != null) {
-            try {
-                final IntervalExpr leaf = new IntervalExpr.DynamicLeafExpr(
-                        inverter,
-                        0,
-                        null,
-                        0,
-                        0L,
-                        0L,
-                        (short) 0,
-                        (short) 0,
-                        IntervalOperation.INTERSECT_INTERVALS
-                );
-                intersectWithExpr(leaf);
-            } catch (Throwable th) {
-                CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, inverter));
-            }
+            intersectWithOwnedLeaf(
+                    inverter,
+                    0,
+                    (short) 0,
+                    IntervalOperation.INTERSECT_INTERVALS
+            );
             return;
         }
 
@@ -536,22 +523,12 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
 
         if (intervalExpr != null) {
-            try {
-                final IntervalExpr leaf = new IntervalExpr.DynamicLeafExpr(
-                        intervalFunction,
-                        intervalFunction.getType() == ColumnType.CURSOR ? functionPosition : 0,
-                        null,
-                        0,
-                        0L,
-                        0L,
-                        (short) 0,
-                        (short) 0,
-                        IntervalOperation.INTERSECT_INTERVALS
-                );
-                intersectWithExpr(leaf);
-            } catch (Throwable th) {
-                CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, intervalFunction));
-            }
+            intersectWithOwnedLeaf(
+                    intervalFunction,
+                    functionPosition,
+                    (short) 0,
+                    IntervalOperation.INTERSECT_INTERVALS
+            );
             return;
         }
 
@@ -574,22 +551,12 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
 
         if (intervalExpr != null) {
-            try {
-                final IntervalExpr leaf = new IntervalExpr.DynamicLeafExpr(
-                        function,
-                        function.getType() == ColumnType.CURSOR ? functionPosition : 0,
-                        null,
-                        0,
-                        0L,
-                        0L,
-                        (short) 0,
-                        IntervalDynamicIndicator.IS_LO_HI_DYNAMIC,
-                        IntervalOperation.INTERSECT
-                );
-                intersectWithExpr(leaf);
-            } catch (Throwable th) {
-                CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, function));
-            }
+            intersectWithOwnedLeaf(
+                    function,
+                    functionPosition,
+                    IntervalDynamicIndicator.IS_LO_HI_DYNAMIC,
+                    IntervalOperation.INTERSECT
+            );
             return;
         }
 
@@ -912,22 +879,12 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
 
         if (intervalExpr != null) {
-            try {
-                final IntervalExpr leaf = new IntervalExpr.DynamicLeafExpr(
-                        function,
-                        function.getType() == ColumnType.CURSOR ? functionPosition : 0,
-                        null,
-                        0,
-                        0L,
-                        0L,
-                        (short) 0,
-                        IntervalDynamicIndicator.IS_LO_HI_DYNAMIC,
-                        IntervalOperation.SUBTRACT
-                );
-                intersectWithExpr(leaf);
-            } catch (Throwable th) {
-                CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, function));
-            }
+            intersectWithOwnedLeaf(
+                    function,
+                    functionPosition,
+                    IntervalDynamicIndicator.IS_LO_HI_DYNAMIC,
+                    IntervalOperation.SUBTRACT
+            );
             return;
         }
 
@@ -1024,22 +981,12 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
 
         if (intervalExpr != null) {
-            try {
-                final IntervalExpr leaf = new IntervalExpr.DynamicLeafExpr(
-                        intervalFunction,
-                        intervalFunction.getType() == ColumnType.CURSOR ? functionPosition : 0,
-                        null,
-                        0,
-                        0L,
-                        0L,
-                        (short) 0,
-                        (short) 0,
-                        IntervalOperation.SUBTRACT_INTERVALS
-                );
-                intersectWithExpr(leaf);
-            } catch (Throwable th) {
-                CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, intervalFunction));
-            }
+            intersectWithOwnedLeaf(
+                    intervalFunction,
+                    functionPosition,
+                    (short) 0,
+                    IntervalOperation.SUBTRACT_INTERVALS
+            );
             return;
         }
 
@@ -1100,14 +1047,19 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
         if (!intervalApplied || isEmptySet()) {
-            intervalApplied = false;
             adoptFrom(other);
             return;
         }
         if (isStatic() && other.isStatic()) {
-            final int divider = staticIntervals.size();
-            staticIntervals.add(other.staticIntervals);
-            IntervalUtils.unionInPlace(staticIntervals, divider);
+            if (isStaticOrDirty || other.isStaticOrDirty) {
+                staticIntervals.add(other.staticIntervals);
+                IntervalUtils.sortAndUnionInPlace(staticIntervals, 0);
+                isStaticOrDirty = false;
+            } else {
+                final int divider = staticIntervals.size();
+                staticIntervals.add(other.staticIntervals);
+                IntervalUtils.unionInPlace(staticIntervals, divider);
+            }
             other.clear();
             return;
         }
@@ -1117,7 +1069,9 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
         if (other.isFullDomain()) {
             Throwable failure = freeAndClearBestEffort();
-            adoptFrom(other);
+            failure = other.freeAndClearBestEffort(failure);
+            staticIntervals.add(Long.MIN_VALUE, Long.MAX_VALUE);
+            intervalApplied = true;
             CairoException.rethrowCleanupFailure(failure);
             return;
         }
@@ -1191,22 +1145,11 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         }
 
         if (intervalExpr != null) {
-            try {
-                final IntervalExpr leaf = new IntervalExpr.DynamicLeafExpr(
-                        function,
-                        function.getType() == ColumnType.CURSOR ? functionPosition : 0,
-                        null,
-                        0,
-                        0L,
-                        0L,
-                        (short) 0,
-                        IntervalDynamicIndicator.IS_LO_HI_DYNAMIC,
-                        IntervalOperation.UNION
-                );
-                unionWithExpr(leaf, functionPosition);
-            } catch (Throwable th) {
-                CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, function));
-            }
+            unionWithOwnedLeaf(
+                    function,
+                    functionPosition,
+                    IntervalDynamicIndicator.IS_LO_HI_DYNAMIC
+            );
             return;
         }
 
@@ -1289,9 +1232,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     /**
-     * No-op test hook that {@link #intersectWithExpr(IntervalExpr)} calls before intersecting an
-     * incoming expression into the tree-mode {@code intervalExpr}. Subclasses may override this
-     * method to inject a deterministic allocation failure on the tree-mode intersection error path.
+     * No-op test hook that {@link #intersectWithExpr(IntervalExpr, boolean)} and
+     * {@link #unionWithExpr(IntervalExpr, int)} call before combining an incoming expression
+     * into the tree-mode {@code intervalExpr}. Subclasses may override this method to inject a
+     * deterministic allocation failure on tree-mode error paths.
      */
     protected void reserveTreeNode() {
     }
@@ -1427,7 +1371,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     private void adoptFrom(RuntimeIntervalModelBuilder other) {
-        assert !intervalApplied;
+        assert !intervalApplied || isEmptySet();
         if (other.intervalExpr != null) {
             intervalExpr = other.intervalExpr;
             other.detachAll();
@@ -1484,9 +1428,21 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     private void intersectWithExpr(IntervalExpr expr) {
+        intersectWithExpr(expr, false);
+    }
+
+    private void intersectWithExpr(IntervalExpr expr, boolean isOwnedExpr) {
         assert intervalExpr != null;
-        reserveTreeNode();
-        final IntervalExpr combined = IntervalExpr.and(intervalExpr, expr);
+        final IntervalExpr combined;
+        try {
+            reserveTreeNode();
+            combined = IntervalExpr.and(intervalExpr, expr);
+        } catch (Throwable th) {
+            if (isOwnedExpr) {
+                expr.closeBestEffort(th);
+            }
+            throw th;
+        }
         if (combined == IntervalExpr.StaticIntervalsExpr.EMPTY) {
             Throwable failure = freeIntervalStateBestEffort(null);
             failure = expr.closeBestEffort(failure);
@@ -1496,6 +1452,44 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             intervalExpr = combined;
             intervalApplied = true;
         }
+    }
+
+    private void intersectWithOwnedLeaf(
+            Function function,
+            int functionPosition,
+            short dynamicIndicator,
+            short operation
+    ) {
+        intersectWithOwnedLeaf(function, functionPosition, 0L, 0L, (short) 0, dynamicIndicator, operation);
+    }
+
+    private void intersectWithOwnedLeaf(
+            Function function,
+            int functionPosition,
+            long staticLo,
+            long staticHi,
+            short adjustment,
+            short dynamicIndicator,
+            short operation
+    ) {
+        final IntervalExpr leaf;
+        try {
+            leaf = new IntervalExpr.DynamicLeafExpr(
+                    function,
+                    functionPosition != 0 && function.getType() == ColumnType.CURSOR ? functionPosition : 0,
+                    null,
+                    0,
+                    staticLo,
+                    staticHi,
+                    adjustment,
+                    dynamicIndicator,
+                    operation
+            );
+        } catch (Throwable th) {
+            Misc.free(function, th);
+            throw th;
+        }
+        intersectWithExpr(leaf, true);
     }
 
     private IntervalExpr snapshotAsIntervalExpr() {
@@ -1508,6 +1502,10 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         if (dynamicRangeList.size() == 0) {
             if (staticIntervals.size() == 0) {
                 return IntervalExpr.StaticIntervalsExpr.EMPTY;
+            }
+            if (isStaticOrDirty) {
+                IntervalUtils.sortAndUnionInPlace(staticIntervals, 0);
+                isStaticOrDirty = false;
             }
             return new IntervalExpr.StaticIntervalsExpr(new LongList(staticIntervals));
         }
@@ -1581,7 +1579,14 @@ public class RuntimeIntervalModelBuilder implements Mutable {
 
     private void unionWithExpr(IntervalExpr expr, int position) {
         assert intervalExpr != null;
-        final IntervalExpr combined = IntervalExpr.or(intervalExpr, expr, position);
+        final IntervalExpr combined;
+        try {
+            reserveTreeNode();
+            combined = IntervalExpr.or(intervalExpr, expr, position);
+        } catch (Throwable th) {
+            expr.closeBestEffort(th);
+            throw th;
+        }
         if (combined instanceof IntervalExpr.StaticIntervalsExpr s && s.isFullDomain()) {
             Throwable failure = freeIntervalStateBestEffort(null);
             failure = expr.closeBestEffort(failure);
@@ -1592,6 +1597,31 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             intervalExpr = combined;
             intervalApplied = true;
         }
+    }
+
+    private void unionWithOwnedLeaf(
+            Function function,
+            int functionPosition,
+            short dynamicIndicator
+    ) {
+        final IntervalExpr leaf;
+        try {
+            leaf = new IntervalExpr.DynamicLeafExpr(
+                    function,
+                    functionPosition != 0 && function.getType() == ColumnType.CURSOR ? functionPosition : 0,
+                    null,
+                    0,
+                    0L,
+                    0L,
+                    (short) 0,
+                    dynamicIndicator,
+                    IntervalOperation.UNION
+            );
+        } catch (Throwable th) {
+            Misc.free(function, th);
+            throw th;
+        }
+        unionWithExpr(leaf, functionPosition);
     }
 
     private void intersectBetweenDynamic(Function funcValue1, int funcPosition1, Function funcValue2, int funcPosition2) {
@@ -1695,22 +1725,12 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
         if (intervalExpr != null) {
-            try {
-                final IntervalExpr leaf = new IntervalExpr.DynamicLeafExpr(
-                        expr,
-                        0,
-                        null,
-                        0,
-                        0L,
-                        0L,
-                        (short) 0,
-                        (short) 0,
-                        IntervalOperation.INTERSECT_INTERVALS
-                );
-                intersectWithExpr(leaf);
-            } catch (Throwable th) {
-                CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, expr));
-            }
+            intersectWithOwnedLeaf(
+                    expr,
+                    0,
+                    (short) 0,
+                    IntervalOperation.INTERSECT_INTERVALS
+            );
             return;
         }
         try {
@@ -1776,22 +1796,12 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
         if (intervalExpr != null) {
-            try {
-                final IntervalExpr leaf = new IntervalExpr.DynamicLeafExpr(
-                        expr,
-                        0,
-                        null,
-                        0,
-                        0L,
-                        0L,
-                        (short) 0,
-                        (short) 0,
-                        IntervalOperation.SUBTRACT_INTERVALS
-                );
-                intersectWithExpr(leaf);
-            } catch (Throwable th) {
-                CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, expr));
-            }
+            intersectWithOwnedLeaf(
+                    expr,
+                    0,
+                    (short) 0,
+                    IntervalOperation.SUBTRACT_INTERVALS
+            );
             return;
         }
         try {
@@ -1810,22 +1820,11 @@ public class RuntimeIntervalModelBuilder implements Mutable {
             return;
         }
         if (intervalExpr != null) {
-            try {
-                final IntervalExpr leaf = new IntervalExpr.DynamicLeafExpr(
-                        expr,
-                        0,
-                        null,
-                        0,
-                        0L,
-                        0L,
-                        (short) 0,
-                        (short) 0,
-                        IntervalOperation.UNION
-                );
-                unionWithExpr(leaf, 0);
-            } catch (Throwable th) {
-                CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, expr));
-            }
+            unionWithOwnedLeaf(
+                    expr,
+                    0,
+                    (short) 0
+            );
             return;
         }
         try {

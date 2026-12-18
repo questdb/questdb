@@ -388,6 +388,85 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                             {Numbers.LONG_NULL, t2}
                     }
             );
+
+            // ts IN '$today' AND (ts = $1 OR ts >= $2)
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts IN '$today' AND (ts = $1 OR ts >= $2)",
+                    "SELECT v, ts FROM t WHERE nts IN '$today' AND (nts = $1 OR nts >= $2)",
+                    new long[][]{
+                            {t1, t2},
+                            {t2, t5},
+                            {Numbers.LONG_NULL, t2}
+                    }
+            );
+
+            // Single-function comparisons preceding a dynamic OR (tree-mode intersectWithOwnedLeaf)
+            final long t4Mid = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+            final long t2Mid = MicrosFormatUtils.parseTimestamp("2024-01-03T12:00:00.000000Z");
+            final String[] ops = {">", ">=", "<", "<=", "=", "!="};
+            for (String op : ops) {
+                final String sql = "SELECT v, ts FROM t WHERE ts " + op + " $1 AND (ts IN '$today' OR ts IN '$yesterday')";
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, t4);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Interval forward scan on: t");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("Filter", "filter:");
+                assertFactoryMatchesNonDesignatedOracle(
+                        sql,
+                        "SELECT v, ts FROM t WHERE nts " + op + " $1 AND (nts IN '$today' OR nts IN '$yesterday')",
+                        new long[][]{
+                                {t4},
+                                {t4Mid},
+                                {t2},
+                                {t2Mid},
+                                {Numbers.LONG_NULL}
+                        }
+                );
+            }
+
+            // Tree-mode raw CursorFunction scalar sub-query comparisons (WhereClauseParser absorbs <, <=, >, >=, =
+            // into RuntimeIntervalModelBuilder.intersectWithOwnedLeaf; != (SELECT ...) stays a residual filter and
+            // OR ts = (SELECT ...) wraps a ScalarSubQueryTimestampFunction via appendOrBranch, so
+            // RuntimeIntervalModelBuilderTest directly exercises the subtractEquals and unionRuntimeTimestamp cursor paths).
+            execute("CREATE TABLE sub (ts TIMESTAMP)");
+            execute("INSERT INTO sub VALUES ('2024-01-02T12:00:00.000000Z')");
+            final String[] cursorOps = {"<", "<=", ">", ">=", "="};
+            for (String op : cursorOps) {
+                final String sql = "SELECT v, ts FROM t WHERE ts " + op + " (SELECT ts FROM sub) AND (ts = $1 OR ts = $2)";
+                final String oracleSql = "SELECT v, ts FROM t WHERE nts " + op + " (SELECT ts FROM sub) AND (nts = $1 OR nts = $2)";
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, t4);
+                bindVariableService.setTimestamp(1, t2);
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanContaining("Interval forward scan on: t");
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .assertsPlanNotContaining("Filter", "filter:");
+                assertFactoryMatchesNonDesignatedOracle(
+                        sql,
+                        oracleSql,
+                        new long[][]{
+                                {t4, t2},
+                                {t4Mid, t2},
+                                {t1, t5},
+                                {Numbers.LONG_NULL, t4Mid}
+                        }
+                );
+            }
+            execute("INSERT INTO sub VALUES ('2024-01-03T00:00:00.000000Z')");
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t4);
+            bindVariableService.setTimestamp(1, t2);
+            for (String op : cursorOps) {
+                final String sql = "SELECT v, ts FROM t WHERE ts " + op + " (SELECT ts FROM sub) AND (ts = $1 OR ts = $2)";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fails(sql.indexOf("(SELECT") + 1, "scalar sub-query returned more than one row");
+            }
         });
     }
 
