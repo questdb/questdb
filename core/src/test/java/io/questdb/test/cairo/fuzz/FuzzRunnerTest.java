@@ -206,36 +206,42 @@ public class FuzzRunnerTest extends AbstractCairoTest {
 
             final AtomicReference<Throwable> error = new AtomicReference<>();
             final CountDownLatch finished = new CountDownLatch(1);
-            try (TableWriter ignored = engine.getWriter(targetToken, "external_lock")) {
-                execute("INSERT INTO locked_parallel VALUES ('blocked', 'value', 1)");
-                final FuzzRunner runner = new FuzzRunner();
-                runner.withDb(engine, sqlExecutionContext);
-                final ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
-                transactions.add(new ObjList<>());
+            final FuzzRunner runner = newRunner();
+            final ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
+            transactions.add(new ObjList<>());
+            final Thread drainer = new Thread(() -> {
+                try {
+                    runner.applyManyWalParallel(transactions, new Rnd(), "locked_parallel", false, true);
+                } catch (Throwable th) {
+                    error.compareAndSet(null, th);
+                } finally {
+                    Path.clearThreadLocals();
+                    finished.countDown();
+                }
+            });
+            drainer.setDaemon(true);
 
-                final Thread drainer = new Thread(() -> {
-                    try {
-                        runner.applyManyWalParallel(transactions, new Rnd(), "locked_parallel", false, true);
-                    } catch (Throwable th) {
-                        error.set(th);
-                    } finally {
-                        Path.clearThreadLocals();
-                        finished.countDown();
-                    }
-                });
-                drainer.setDaemon(true);
-                drainer.start();
-
-                Assert.assertTrue(
-                        "applyManyWalParallel() livelocked while table writer remained locked",
-                        finished.await(5, TimeUnit.SECONDS)
-                );
-                drainer.join();
+            final boolean isFinishedWhileLocked;
+            boolean isDrainerStarted = false;
+            try {
+                try (TableWriter ignored = engine.getWriter(targetToken, "external_lock")) {
+                    execute("INSERT INTO locked_parallel VALUES ('blocked', 'value', 1)");
+                    drainer.start();
+                    isDrainerStarted = true;
+                    isFinishedWhileLocked = finished.await(5, TimeUnit.SECONDS);
+                }
+            } finally {
+                if (isDrainerStarted && finished.await(30, TimeUnit.SECONDS)) {
+                    drainer.join();
+                }
             }
 
-            if (error.get() != null) {
-                throw new AssertionError("applyManyWalParallel() failed", error.get());
-            }
+            Assert.assertFalse("drainer did not stop after external lock release", drainer.isAlive());
+            TestUtils.rethrowFirst(error);
+            Assert.assertTrue(
+                    "applyManyWalParallel() livelocked while table writer remained locked",
+                    isFinishedWhileLocked
+            );
 
             // Once the external lock releases, a subsequent drain applies the deferred row.
             drainWalQueue();
@@ -281,8 +287,7 @@ public class FuzzRunnerTest extends AbstractCairoTest {
             engine.notifyWalTxnRepublisher(targetToken);
             isTargetTxnHidden.set(true);
 
-            final FuzzRunner runner = new FuzzRunner();
-            runner.withDb(engine, sqlExecutionContext);
+            final FuzzRunner runner = newRunner();
             ObjList<ObjList<FuzzTransaction>> transactions = new ObjList<>();
             transactions.add(new ObjList<>());
 
@@ -491,33 +496,40 @@ public class FuzzRunnerTest extends AbstractCairoTest {
 
             final AtomicReference<Throwable> error = new AtomicReference<>();
             final CountDownLatch finished = new CountDownLatch(1);
-            try (TableWriter ignored = engine.getWriter(targetToken, "external_lock")) {
-                execute("INSERT INTO locked_single VALUES ('blocked', 'value', 1)");
-                final FuzzRunner runner = newRunner();
+            final FuzzRunner runner = newRunner();
+            final Thread drainer = new Thread(() -> {
+                try {
+                    runner.applyWal(new ObjList<>(), "locked_single", 1, new Rnd());
+                } catch (Throwable th) {
+                    error.compareAndSet(null, th);
+                } finally {
+                    Path.clearThreadLocals();
+                    finished.countDown();
+                }
+            });
+            drainer.setDaemon(true);
 
-                final Thread drainer = new Thread(() -> {
-                    try {
-                        runner.applyWal(new ObjList<>(), "locked_single", 1, new Rnd());
-                    } catch (Throwable th) {
-                        error.set(th);
-                    } finally {
-                        Path.clearThreadLocals();
-                        finished.countDown();
-                    }
-                });
-                drainer.setDaemon(true);
-                drainer.start();
-
-                Assert.assertTrue(
-                        "applyWal() livelocked while table writer remained locked",
-                        finished.await(5, TimeUnit.SECONDS)
-                );
-                drainer.join();
+            final boolean isFinishedWhileLocked;
+            boolean isDrainerStarted = false;
+            try {
+                try (TableWriter ignored = engine.getWriter(targetToken, "external_lock")) {
+                    execute("INSERT INTO locked_single VALUES ('blocked', 'value', 1)");
+                    drainer.start();
+                    isDrainerStarted = true;
+                    isFinishedWhileLocked = finished.await(5, TimeUnit.SECONDS);
+                }
+            } finally {
+                if (isDrainerStarted && finished.await(30, TimeUnit.SECONDS)) {
+                    drainer.join();
+                }
             }
 
-            if (error.get() != null) {
-                throw new AssertionError("applyWal() failed", error.get());
-            }
+            Assert.assertFalse("drainer did not stop after external lock release", drainer.isAlive());
+            TestUtils.rethrowFirst(error);
+            Assert.assertTrue(
+                    "applyWal() livelocked while table writer remained locked",
+                    isFinishedWhileLocked
+            );
 
             // Once the external lock releases, a subsequent drain applies the deferred row.
             newRunner().applyWal(new ObjList<>(), "locked_single", 1, new Rnd());
