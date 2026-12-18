@@ -154,6 +154,67 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testAndShortCircuitNestedOrAndSharedScalarSubqueryBound() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+            execute("CREATE TABLE bounds (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO bounds VALUES ('2024-01-03T00:00:00.000000Z')");
+
+            final long t1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final long t2 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+            final long t3 = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
+            final long t4 = MicrosFormatUtils.parseTimestamp("2024-01-04T00:00:00.000000Z");
+
+            // Outer AndExpr short-circuits when $1 is NULL (empty), triggering
+            // initSharedBoundHolders() through OrExpr -> nested AndExpr -> shared scalar subquery.
+            final long[][] combos = new long[][]{
+                    {Numbers.LONG_NULL, t1, t2},
+                    {t3, t2, t4},
+                    {t3, t4, t4},
+                    {t4, t1, t4},
+                    {t1, t1, t4},
+                    {Numbers.LONG_NULL, t2, t3}
+            };
+            final String lhsFirstSql = """
+                    SELECT v, ts FROM t
+                    WHERE ts = $1
+                      AND ((ts >= $2 AND ts = (SELECT max(ts) FROM bounds) AND sym = 'A')
+                           OR (ts = $3 AND sym = 'B'))
+                    """;
+            final String lhsFirstOracle = """
+                    SELECT v, ts FROM t
+                    WHERE nts = $1
+                      AND ((nts >= $2 AND nts = (SELECT max(ts) FROM bounds) AND sym = 'A')
+                           OR (nts = $3 AND sym = 'B'))
+                    """;
+            final String rhsFirstSql = """
+                    SELECT v, ts FROM t
+                    WHERE ((ts >= $2 AND ts = (SELECT max(ts) FROM bounds) AND sym = 'A')
+                           OR (ts = $3 AND sym = 'B'))
+                      AND ts = $1
+                    """;
+            final String rhsFirstOracle = """
+                    SELECT v, ts FROM t
+                    WHERE ((nts >= $2 AND nts = (SELECT max(ts) FROM bounds) AND sym = 'A')
+                           OR (nts = $3 AND sym = 'B'))
+                      AND nts = $1
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+            bindVariableService.setTimestamp(1, t1);
+            bindVariableService.setTimestamp(2, t2);
+            assertQuery(lhsFirstSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t", "scalar_subquery_bound");
+            assertQuery(rhsFirstSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t", "scalar_subquery_bound");
+            assertFactoryMatchesNonDesignatedOracle(lhsFirstSql, lhsFirstOracle, combos);
+            assertFactoryMatchesNonDesignatedOracle(rhsFirstSql, rhsFirstOracle, combos);
+        });
+    }
+
+    @Test
     public void testBoundaryExtremesAndPre1970() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE extreme_ts (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY YEAR");
@@ -1922,6 +1983,60 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrWithTautologyBranchExactAndInexact() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+            execute("CREATE TABLE bounds (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO bounds VALUES ('2024-01-03T00:00:00.000000Z')");
+
+            final String tautologyBranch = "((ts < '2024-01-03' OR ts >= '2024-01-02') AND (ts < '2024-01-04' OR ts >= '2024-01-01'))";
+
+            // 1. Tautology branch before exact branch drops the whole OR without adding [MIN, MAX]
+            final String exactAfterTautology = "SELECT v, ts FROM t WHERE " + tautologyBranch + " OR ts = '2024-01-05T00:00:00.000000Z'";
+            assertMatchesOracleOn("t", tautologyBranch + " OR ts = '2024-01-05T00:00:00.000000Z'");
+            assertQuery(exactAfterTautology)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Frame forward scan on: t");
+            assertQuery(exactAfterTautology)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Interval forward scan", "Filter", "filter:");
+
+            // 2. Tautology branch before dynamic bind and scalar subquery exact branches frees branch state cleanly
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z"));
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE " + tautologyBranch + " OR ts = $1",
+                    "SELECT v, ts FROM t WHERE ((nts < '2024-01-03' OR nts >= '2024-01-02') AND (nts < '2024-01-04' OR nts >= '2024-01-01')) OR nts = $1"
+            );
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE " + tautologyBranch + " OR ts = (SELECT max(ts) FROM bounds)",
+                    "SELECT v, ts FROM t WHERE ((nts < '2024-01-03' OR nts >= '2024-01-02') AND (nts < '2024-01-04' OR nts >= '2024-01-01')) OR nts = (SELECT max(ts) FROM bounds)"
+            );
+
+            // 3. Tautology branch before superset branch keeps residual for non-timestamp validation
+            assertMatchesOracleOn("t", tautologyBranch + " OR (ts = '2024-01-05T00:00:00.000000Z' AND sym = 'A')");
+            assertSameCompileFailure(
+                    "SELECT v, ts FROM t WHERE " + tautologyBranch + " OR (ts = '2024-01-05T00:00:00.000000Z' AND no_such_col = 1)",
+                    "SELECT v, ts FROM t WHERE (" + tautologyBranch + " OR (ts = '2024-01-05T00:00:00.000000Z' AND no_such_col = 1)) OR false"
+            );
+
+            // 4. Exact and superset branches before tautology branch
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE ts = $1 OR " + tautologyBranch,
+                    "SELECT v, ts FROM t WHERE nts = $1 OR ((nts < '2024-01-03' OR nts >= '2024-01-02') AND (nts < '2024-01-04' OR nts >= '2024-01-01'))"
+            );
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t WHERE (ts = $1 AND sym = 'A') OR " + tautologyBranch,
+                    "SELECT v, ts FROM t WHERE (nts = $1 AND sym = 'A') OR ((nts < '2024-01-03' OR nts >= '2024-01-02') AND (nts < '2024-01-04' OR nts >= '2024-01-01'))"
+            );
+            assertSameCompileFailure(
+                    "SELECT v, ts FROM t WHERE (ts = '2024-01-05T00:00:00.000000Z' AND no_such_col = 1) OR " + tautologyBranch,
+                    "SELECT v, ts FROM t WHERE ((ts = '2024-01-05T00:00:00.000000Z' AND no_such_col = 1) OR " + tautologyBranch + ") OR false"
+            );
+        });
+    }
+
+    @Test
     public void testRuntimeMonotonicPrecedingDynamicOr() throws Exception {
         assertMemoryLeak(() -> {
             createStandardTableWithNonDesignatedColumn("t");
@@ -2943,6 +3058,187 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
                     );
                 }
             }
+        });
+    }
+
+    @Test
+    public void testTreeModeSqlBetweenSubtractTickAndDateadd() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+
+            final long t1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final long t2 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+            final long t3 = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
+            final long t4 = MicrosFormatUtils.parseTimestamp("2024-01-04T00:00:00.000000Z");
+            final long t5 = MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z");
+
+            // 1. Semi-dynamic BETWEEN and NOT BETWEEN combined with dynamic OR (both conjunct orders)
+            final long[][] betweenCombos = new long[][]{
+                    {t1, t3, t4},
+                    {t2, t5, t1},
+                    {t1, t4, Numbers.LONG_NULL},
+                    {t2, t3, t2}
+            };
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE (ts = $1 OR ts = $2) AND ts BETWEEN '2024-01-02T00:00:00.000000Z' AND $3",
+                    "SELECT v, ts FROM t WHERE (nts = $1 OR nts = $2) AND nts BETWEEN '2024-01-02T00:00:00.000000Z' AND $3",
+                    betweenCombos
+            );
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE ts BETWEEN '2024-01-02T00:00:00.000000Z' AND $3 AND (ts = $1 OR ts = $2)",
+                    "SELECT v, ts FROM t WHERE nts BETWEEN '2024-01-02T00:00:00.000000Z' AND $3 AND (nts = $1 OR nts = $2)",
+                    betweenCombos
+            );
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE (ts = $1 OR ts = $2) AND ts NOT BETWEEN '2024-01-02T00:00:00.000000Z' AND $3",
+                    "SELECT v, ts FROM t WHERE (nts = $1 OR nts = $2) AND nts NOT BETWEEN '2024-01-02T00:00:00.000000Z' AND $3",
+                    betweenCombos
+            );
+            final String treeModeNotBetweenSql =
+                    "SELECT v, ts FROM t WHERE ts NOT BETWEEN '2024-01-02T00:00:00.000000Z' AND $3 AND (ts = $1 OR ts = $2)";
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t1);
+            bindVariableService.setTimestamp(1, t3);
+            bindVariableService.setTimestamp(2, t4);
+            assertQuery(treeModeNotBetweenSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(treeModeNotBetweenSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter", "filter:");
+            assertFactoryMatchesNonDesignatedOracle(
+                    treeModeNotBetweenSql,
+                    "SELECT v, ts FROM t WHERE nts NOT BETWEEN '2024-01-02T00:00:00.000000Z' AND $3 AND (nts = $1 OR nts = $2)",
+                    betweenCombos
+            );
+
+            // 2. Static tick NOT IN combined with dynamic OR (both conjunct orders)
+            final long[][] tickCombos = new long[][]{
+                    {t1, t4},
+                    {t2, t3},
+                    {t4, t1},
+                    {Numbers.LONG_NULL, t3}
+            };
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE (ts >= $1 OR ts <= $2) AND ts NOT IN '2024-01-02'",
+                    "SELECT v, ts FROM t WHERE (nts >= $1 OR nts <= $2) AND nts NOT IN '2024-01-02'",
+                    tickCombos
+            );
+            final String treeModeNotInSql =
+                    "SELECT v, ts FROM t WHERE ts NOT IN '2024-01-02' AND (ts >= $1 OR ts <= $2)";
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t1);
+            bindVariableService.setTimestamp(1, t4);
+            assertQuery(treeModeNotInSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(treeModeNotInSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter", "filter:");
+            assertFactoryMatchesNonDesignatedOracle(
+                    treeModeNotInSql,
+                    "SELECT v, ts FROM t WHERE nts NOT IN '2024-01-02' AND (nts >= $1 OR nts <= $2)",
+                    tickCombos
+            );
+
+            // 3. dateadd offset pushdown into dynamic OR (both flat-first and tree-mode mergeWithAddMethod)
+            final long[][] offsetCombos = new long[][]{
+                    {t2, t4},
+                    {t1, t5},
+                    {t2, t3},
+                    {Numbers.LONG_NULL, t2}
+            };
+            final String innerOrOffsetSql = """
+                    SELECT v, shifted
+                    FROM (SELECT v, dateadd('d', 1, ts) AS shifted FROM t WHERE ts = $1 OR ts = $2)
+                    WHERE shifted IN '2024-01-03'
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t2);
+            bindVariableService.setTimestamp(1, t4);
+            assertQuery(innerOrOffsetSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(innerOrOffsetSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter", "filter:");
+            assertFactoryMatchesNonDesignatedOracle(
+                    innerOrOffsetSql,
+                    """
+                    SELECT v, shifted
+                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted FROM t WHERE nts = $1 OR nts = $2)
+                    WHERE shifted IN '2024-01-03'
+                    """,
+                    offsetCombos
+            );
+
+            // With TIMESTAMP(shifted), outer WHERE pushes and_offset first (lhs) and the dynamic OR second (rhs),
+            // so extract0 enters tree mode on the OR before analyzeAndOffset invokes mergeWithAddMethod.
+            final String treeModeOffsetInSql = """
+                    SELECT v, shifted
+                    FROM (SELECT v, dateadd('d', 1, ts) AS shifted, ts FROM t) TIMESTAMP(shifted)
+                    WHERE shifted IN '2024-01-03' AND (ts = $1 OR ts = $2)
+                    """;
+            final String treeModeOffsetBetweenSql = """
+                    SELECT v, shifted
+                    FROM (SELECT v, dateadd('d', 1, ts) AS shifted, ts FROM t) TIMESTAMP(shifted)
+                    WHERE shifted BETWEEN '2024-01-03T00:00:00.000000Z' AND '2024-01-04T00:00:00.000000Z'
+                      AND (ts >= $1 OR ts <= $2)
+                    """;
+            final String reverseOrderOffsetInSql = """
+                    SELECT v, shifted
+                    FROM (SELECT v, dateadd('d', 1, ts) AS shifted, ts FROM t) TIMESTAMP(shifted)
+                    WHERE (ts = $1 OR ts = $2) AND shifted IN '2024-01-03'
+                    """;
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, t2);
+            bindVariableService.setTimestamp(1, t4);
+            assertQuery(treeModeOffsetInSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(treeModeOffsetInSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter", "filter:");
+            assertQuery(treeModeOffsetBetweenSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(treeModeOffsetBetweenSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter", "filter:");
+            assertQuery(reverseOrderOffsetInSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+            assertQuery(reverseOrderOffsetInSql)
+                    .noLeakCheck()
+                    .assertsPlanNotContaining("Filter", "filter:");
+            assertFactoryMatchesNonDesignatedOracle(
+                    treeModeOffsetInSql,
+                    """
+                    SELECT v, shifted
+                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted, nts FROM t)
+                    WHERE shifted IN '2024-01-03' AND (nts = $1 OR nts = $2)
+                    """,
+                    offsetCombos
+            );
+            assertFactoryMatchesNonDesignatedOracle(
+                    treeModeOffsetBetweenSql,
+                    """
+                    SELECT v, shifted
+                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted, nts FROM t)
+                    WHERE shifted BETWEEN '2024-01-03T00:00:00.000000Z' AND '2024-01-04T00:00:00.000000Z'
+                      AND (nts >= $1 OR nts <= $2)
+                    """,
+                    offsetCombos
+            );
+            assertFactoryMatchesNonDesignatedOracle(
+                    reverseOrderOffsetInSql,
+                    """
+                    SELECT v, shifted
+                    FROM (SELECT v, dateadd('d', 1, nts) AS shifted, nts FROM t)
+                    WHERE (nts = $1 OR nts = $2) AND shifted IN '2024-01-03'
+                    """,
+                    offsetCombos
+            );
         });
     }
 

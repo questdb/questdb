@@ -2534,6 +2534,636 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         }
     }
 
+    @Test
+    public void testIntervalExprAndFlatteningAndStaticMerging() throws Exception {
+        // 1. AndExpr AND AndExpr (merges static bounds and flattens both children lists)
+        {
+            final RuntimeIntervalModelBuilder left = newBuilder();
+            final CloseCountingFunction loFn = new CloseCountingFunction(30);
+            left.intersect(10, 100);
+            left.intersect(loFn, Long.MAX_VALUE, (short) 0, 0);
+
+            final RuntimeIntervalModelBuilder right = newBuilder();
+            final CloseCountingFunction hiFn = new CloseCountingFunction(60);
+            right.intersect(20, 80);
+            right.intersect(Long.MIN_VALUE, hiFn, (short) 0, 0);
+
+            left.intersectBuilder(right);
+            try (RuntimeIntrinsicIntervalModel model = left.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 30, 60);
+                loFn.value = 10;
+                hiFn.value = 90;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 20, 80);
+                loFn.value = 70;
+                hiFn.value = 50;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext));
+            }
+            left.clear();
+            right.clear();
+            Assert.assertEquals(1, loFn.closeCount);
+            Assert.assertEquals(1, hiFn.closeCount);
+        }
+
+        // 2. StaticIntervalsExpr AND AndExpr (both with and without staticIntervals on RHS, plus disjoint collapse)
+        {
+            final RuntimeIntervalModelBuilder left = newBuilder();
+            left.intersect(10, 50);
+
+            final RuntimeIntervalModelBuilder right = newBuilder();
+            final CloseCountingFunction loFn = new CloseCountingFunction(15);
+            final CloseCountingFunction hiFn = new CloseCountingFunction(60);
+            right.intersect(20, 80);
+            right.intersect(loFn, Long.MAX_VALUE, (short) 0, 0);
+            right.intersect(Long.MIN_VALUE, hiFn, (short) 0, 0);
+
+            left.intersectBuilder(right);
+            try (RuntimeIntrinsicIntervalModel model = left.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 20, 50);
+                loFn.value = 25;
+                hiFn.value = 40;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 25, 40);
+            }
+            left.clear();
+            right.clear();
+            Assert.assertEquals(1, loFn.closeCount);
+            Assert.assertEquals(1, hiFn.closeCount);
+
+            // RHS AndExpr without staticIntervals
+            final RuntimeIntervalModelBuilder leftNoStaticRhs = newBuilder();
+            leftNoStaticRhs.intersect(10, 50);
+            final RuntimeIntervalModelBuilder rightDynOnly = newBuilder();
+            final CloseCountingFunction lo2 = new CloseCountingFunction(5);
+            final CloseCountingFunction hi2 = new CloseCountingFunction(60);
+            rightDynOnly.intersect(lo2, Long.MAX_VALUE, (short) 0, 0);
+            rightDynOnly.intersect(Long.MIN_VALUE, hi2, (short) 0, 0);
+
+            leftNoStaticRhs.intersectBuilder(rightDynOnly);
+            try (RuntimeIntrinsicIntervalModel model = leftNoStaticRhs.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 10, 50);
+                lo2.value = 25;
+                hi2.value = 40;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 25, 40);
+            }
+            leftNoStaticRhs.clear();
+            rightDynOnly.clear();
+            Assert.assertEquals(1, lo2.closeCount);
+            Assert.assertEquals(1, hi2.closeCount);
+
+            // Disjoint StaticIntervalsExpr AND AndExpr collapses to empty and closes RHS once
+            final RuntimeIntervalModelBuilder disjointLeft = newBuilder();
+            disjointLeft.intersect(10, 15);
+            final RuntimeIntervalModelBuilder disjointRight = newBuilder();
+            final CloseCountingFunction dFn = new CloseCountingFunction(25);
+            disjointRight.intersect(20, 80);
+            disjointRight.intersectRuntimeTimestamp(dFn, 0);
+            disjointLeft.intersectBuilder(disjointRight);
+            Assert.assertTrue(disjointLeft.isEmptySet());
+            Assert.assertEquals(1, dFn.closeCount);
+            disjointLeft.clear();
+            disjointRight.clear();
+            Assert.assertEquals(1, dFn.closeCount);
+        }
+
+        // 3. DynamicLeafExpr AND AndExpr, and OrExpr AND AndExpr (RHS AndExpr flattening with non-static LHS)
+        {
+            final RuntimeIntervalModelBuilder leftLeaf = newBuilder();
+            final CloseCountingFunction loFn = new CloseCountingFunction(30);
+            leftLeaf.intersect(loFn, Long.MAX_VALUE, (short) 0, 0);
+
+            final RuntimeIntervalModelBuilder rightAnd = newBuilder();
+            final CloseCountingFunction hiFn = new CloseCountingFunction(60);
+            rightAnd.intersect(20, 80);
+            rightAnd.intersect(Long.MIN_VALUE, hiFn, (short) 0, 0);
+
+            leftLeaf.intersectBuilder(rightAnd);
+            try (RuntimeIntrinsicIntervalModel model = leftLeaf.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 30, 60);
+                loFn.value = 10;
+                hiFn.value = 90;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 20, 80);
+            }
+            leftLeaf.clear();
+            rightAnd.clear();
+            Assert.assertEquals(1, loFn.closeCount);
+            Assert.assertEquals(1, hiFn.closeCount);
+
+            final RuntimeIntervalModelBuilder leftOr = newBuilder();
+            final CloseCountingFunction or1 = new CloseCountingFunction(15);
+            final CloseCountingFunction or2 = new CloseCountingFunction(50);
+            addDynamicOr(leftOr, or1, or2);
+
+            final RuntimeIntervalModelBuilder rightAnd2 = newBuilder();
+            final CloseCountingFunction hiFn2 = new CloseCountingFunction(60);
+            rightAnd2.intersect(20, 80);
+            rightAnd2.intersect(Long.MIN_VALUE, hiFn2, (short) 0, 0);
+
+            leftOr.intersectBuilder(rightAnd2);
+            try (RuntimeIntrinsicIntervalModel model = leftOr.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 50, 50);
+                or2.value = 70;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext));
+                hiFn2.value = 75;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 70, 70);
+            }
+            leftOr.clear();
+            rightAnd2.clear();
+            Assert.assertEquals(1, or1.closeCount);
+            Assert.assertEquals(1, or2.closeCount);
+            Assert.assertEquals(1, hiFn2.closeCount);
+        }
+    }
+
+    @Test
+    public void testIntervalExprOrFlatteningAndEagerStaticMerging() throws Exception {
+        // 1. OrExpr OR OrExpr via unionBuilder (clean static unionInPlace + OrExpr flattening)
+        {
+            final RuntimeIntervalModelBuilder left = newBuilder();
+            final CloseCountingFunction d1 = new CloseCountingFunction(30);
+            left.intersect(10, 20);
+            final RuntimeIntervalModelBuilder lb = newBuilder();
+            lb.intersectRuntimeTimestamp(d1, 0);
+            left.unionBuilder(lb, 0);
+
+            final RuntimeIntervalModelBuilder right = newBuilder();
+            final CloseCountingFunction d2 = new CloseCountingFunction(40);
+            right.intersect(50, 60);
+            final RuntimeIntervalModelBuilder rb = newBuilder();
+            rb.intersectRuntimeTimestamp(d2, 0);
+            right.unionBuilder(rb, 0);
+
+            left.unionBuilder(right, 0);
+            try (RuntimeIntrinsicIntervalModel model = left.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 10, 20, 30, 30, 40, 40, 50, 60);
+                d1.value = 15;
+                d2.value = 55;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 10, 20, 50, 60);
+            }
+            left.clear();
+            right.clear();
+            Assert.assertEquals(1, d1.closeCount);
+            Assert.assertEquals(1, d2.closeCount);
+        }
+
+        // 2. Dirty leftStatic + rightStatic in unionBuilder (eager sortAndUnionInPlace)
+        {
+            final RuntimeIntervalModelBuilder left = newBuilder();
+            final CloseCountingFunction d1 = new CloseCountingFunction(35);
+            final RuntimeIntervalModelBuilder b1 = newBuilder();
+            b1.intersect(50, 60);
+            final RuntimeIntervalModelBuilder b2 = newBuilder();
+            b2.intersectRuntimeTimestamp(d1, 0);
+            final RuntimeIntervalModelBuilder b3 = newBuilder();
+            b3.intersect(10, 20);
+            left.appendOrBranch(b1, 0);
+            left.appendOrBranch(b2, 0);
+            left.appendOrBranch(b3, 0);
+
+            final RuntimeIntervalModelBuilder right = newBuilder();
+            final CloseCountingFunction d2 = new CloseCountingFunction(75);
+            right.intersect(15, 25);
+            final RuntimeIntervalModelBuilder rb = newBuilder();
+            rb.intersectRuntimeTimestamp(d2, 0);
+            right.unionBuilder(rb, 0);
+
+            left.unionBuilder(right, 0);
+            try (RuntimeIntrinsicIntervalModel model = left.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 10, 25, 35, 35, 50, 60, 75, 75);
+            }
+            left.clear();
+            right.clear();
+            Assert.assertEquals(1, d1.closeCount);
+            Assert.assertEquals(1, d2.closeCount);
+
+            // Clean leftStatic + dirty rightStatic in unionBuilder (leftDirty == false && rightDirty == true)
+            final RuntimeIntervalModelBuilder cleanLeft = newBuilder();
+            final CloseCountingFunction d3 = new CloseCountingFunction(35);
+            cleanLeft.intersect(15, 25);
+            final RuntimeIntervalModelBuilder lb3 = newBuilder();
+            lb3.intersectRuntimeTimestamp(d3, 0);
+            cleanLeft.unionBuilder(lb3, 0);
+
+            final RuntimeIntervalModelBuilder dirtyRight = newBuilder();
+            final CloseCountingFunction d4 = new CloseCountingFunction(75);
+            final RuntimeIntervalModelBuilder dr1 = newBuilder();
+            dr1.intersect(50, 60);
+            final RuntimeIntervalModelBuilder dr2 = newBuilder();
+            dr2.intersectRuntimeTimestamp(d4, 0);
+            final RuntimeIntervalModelBuilder dr3 = newBuilder();
+            dr3.intersect(10, 20);
+            dirtyRight.appendOrBranch(dr1, 0);
+            dirtyRight.appendOrBranch(dr2, 0);
+            dirtyRight.appendOrBranch(dr3, 0);
+
+            cleanLeft.unionBuilder(dirtyRight, 0);
+            try (RuntimeIntrinsicIntervalModel model = cleanLeft.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 10, 25, 35, 35, 50, 60, 75, 75);
+            }
+            cleanLeft.clear();
+            dirtyRight.clear();
+            Assert.assertEquals(1, d3.closeCount);
+            Assert.assertEquals(1, d4.closeCount);
+        }
+
+        // 3. Full-domain collapse in unionBuilder when leftStatic U rightStatic covers [MIN, MAX]
+        {
+            final RuntimeIntervalModelBuilder left = newBuilder();
+            final CloseCountingFunction d1 = new CloseCountingFunction(10);
+            left.intersect(Long.MIN_VALUE, 100);
+            final RuntimeIntervalModelBuilder lb = newBuilder();
+            lb.intersectRuntimeTimestamp(d1, 0);
+            left.unionBuilder(lb, 0);
+
+            final RuntimeIntervalModelBuilder right = newBuilder();
+            final CloseCountingFunction d2 = new CloseCountingFunction(200);
+            right.intersect(101, Long.MAX_VALUE);
+            final RuntimeIntervalModelBuilder rb = newBuilder();
+            rb.intersectRuntimeTimestamp(d2, 0);
+            right.unionBuilder(rb, 0);
+
+            left.unionBuilder(right, 0);
+            Assert.assertTrue(left.isStatic());
+            Assert.assertTrue(left.isFullDomain());
+            Assert.assertEquals(1, d1.closeCount);
+            Assert.assertEquals(1, d2.closeCount);
+            left.clear();
+            right.clear();
+            Assert.assertEquals(1, d1.closeCount);
+            Assert.assertEquals(1, d2.closeCount);
+        }
+
+        // 4. StaticIntervalsExpr OR OrExpr (both unionBuilder and appendOrBranch)
+        {
+            final RuntimeIntervalModelBuilder left = newBuilder();
+            left.intersect(10, 20);
+
+            final RuntimeIntervalModelBuilder right = newBuilder();
+            final CloseCountingFunction d1 = new CloseCountingFunction(30);
+            right.intersect(50, 60);
+            final RuntimeIntervalModelBuilder rb = newBuilder();
+            rb.intersectRuntimeTimestamp(d1, 0);
+            right.unionBuilder(rb, 0);
+
+            left.unionBuilder(right, 0);
+            try (RuntimeIntrinsicIntervalModel model = left.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 10, 20, 30, 30, 50, 60);
+            }
+            left.clear();
+            right.clear();
+            Assert.assertEquals(1, d1.closeCount);
+
+            // appendOrBranch with StaticIntervalsExpr on left and OrExpr on right
+            final RuntimeIntervalModelBuilder acc = newBuilder();
+            final RuntimeIntervalModelBuilder sLeft = newBuilder();
+            sLeft.intersect(50, 60);
+            acc.appendOrBranch(sLeft, 0);
+            final RuntimeIntervalModelBuilder rightOr = newBuilder();
+            final CloseCountingFunction d2 = new CloseCountingFunction(30);
+            rightOr.intersect(10, 20);
+            final RuntimeIntervalModelBuilder rDyn = newBuilder();
+            rDyn.intersectRuntimeTimestamp(d2, 0);
+            rightOr.unionBuilder(rDyn, 0);
+            acc.appendOrBranch(rightOr, 0);
+            acc.finishOrUnion();
+            try (RuntimeIntrinsicIntervalModel model = acc.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 10, 20, 30, 30, 50, 60);
+            }
+            acc.clear();
+            Assert.assertEquals(1, d2.closeCount);
+        }
+
+        // 5. DynamicLeafExpr OR OrExpr, dirty RHS static sort, and dirty RHS full-domain collapse
+        {
+            final RuntimeIntervalModelBuilder leftLeaf = newBuilder();
+            final CloseCountingFunction d1 = new CloseCountingFunction(30);
+            leftLeaf.intersectRuntimeTimestamp(d1, 0);
+
+            final RuntimeIntervalModelBuilder rightOr = newBuilder();
+            final CloseCountingFunction d2 = new CloseCountingFunction(70);
+            rightOr.intersect(50, 60);
+            final RuntimeIntervalModelBuilder rDyn = newBuilder();
+            rDyn.intersectRuntimeTimestamp(d2, 0);
+            rightOr.unionBuilder(rDyn, 0);
+
+            leftLeaf.unionBuilder(rightOr, 0);
+            try (RuntimeIntrinsicIntervalModel model = leftLeaf.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 30, 30, 50, 60, 70, 70);
+            }
+            leftLeaf.clear();
+            rightOr.clear();
+            Assert.assertEquals(1, d1.closeCount);
+            Assert.assertEquals(1, d2.closeCount);
+
+            // Dirty RHS with no static on LHS: non-full-domain sorts RHS static
+            final RuntimeIntervalModelBuilder leftDyn = newBuilder();
+            final CloseCountingFunction d3 = new CloseCountingFunction(35);
+            leftDyn.intersectRuntimeTimestamp(d3, 0);
+
+            final RuntimeIntervalModelBuilder dirtyRight = newBuilder();
+            final CloseCountingFunction d4 = new CloseCountingFunction(70);
+            final RuntimeIntervalModelBuilder dr1 = newBuilder();
+            dr1.intersect(50, 60);
+            final RuntimeIntervalModelBuilder dr2 = newBuilder();
+            dr2.intersectRuntimeTimestamp(d4, 0);
+            final RuntimeIntervalModelBuilder dr3 = newBuilder();
+            dr3.intersect(10, 20);
+            dirtyRight.appendOrBranch(dr1, 0);
+            dirtyRight.appendOrBranch(dr2, 0);
+            dirtyRight.appendOrBranch(dr3, 0);
+
+            leftDyn.unionBuilder(dirtyRight, 0);
+            try (RuntimeIntrinsicIntervalModel model = leftDyn.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 10, 20, 35, 35, 50, 60, 70, 70);
+            }
+            leftDyn.clear();
+            dirtyRight.clear();
+            Assert.assertEquals(1, d3.closeCount);
+            Assert.assertEquals(1, d4.closeCount);
+
+            // Dirty RHS full-domain collapse when LHS has no static intervals
+            final RuntimeIntervalModelBuilder leftDyn2 = newBuilder();
+            final CloseCountingFunction d5 = new CloseCountingFunction(35);
+            leftDyn2.intersectRuntimeTimestamp(d5, 0);
+            final CloseCountingFunction d6 = new CloseCountingFunction(45);
+            final RuntimeIntervalModelBuilder dirtyFullRight = newDirtyFullDomainOrBuilder(d6);
+
+            leftDyn2.unionBuilder(dirtyFullRight, 0);
+            Assert.assertTrue(leftDyn2.isStatic());
+            Assert.assertTrue(leftDyn2.isFullDomain());
+            Assert.assertEquals(1, d5.closeCount);
+            Assert.assertEquals(1, d6.closeCount);
+            leftDyn2.clear();
+            dirtyFullRight.clear();
+            Assert.assertEquals(1, d5.closeCount);
+            Assert.assertEquals(1, d6.closeCount);
+        }
+    }
+
+    @Test
+    public void testTreeModeBuilderMergeSubtractUnionAndBetween() throws Exception {
+        // 1. merge(RuntimeIntervalModel, loOffset, hiOffset) when slave is in tree mode
+        {
+            final RuntimeIntervalModelBuilder masterBuilder = newBuilder();
+            masterBuilder.intersect(100, 200);
+            try (RuntimeIntrinsicIntervalModel masterModel = masterBuilder.build()) {
+                masterBuilder.clear();
+
+                final RuntimeIntervalModelBuilder slaveBuilder = newBuilder();
+                final CloseCountingFunction d1 = new CloseCountingFunction(150);
+                final CloseCountingFunction d2 = new CloseCountingFunction(500);
+                addDynamicOr(slaveBuilder, d1, d2);
+                slaveBuilder.merge((RuntimeIntervalModel) masterModel, 10, 20);
+
+                try (RuntimeIntrinsicIntervalModel slaveModel = slaveBuilder.build()) {
+                    assertIntervals(slaveModel.calculateIntervals(sqlExecutionContext), 150, 150);
+                    d1.value = 50;
+                    assertIntervals(slaveModel.calculateIntervals(sqlExecutionContext));
+                    d1.value = 90;
+                    d2.value = 220;
+                    assertIntervals(slaveModel.calculateIntervals(sqlExecutionContext), 90, 90, 220, 220);
+                }
+                slaveBuilder.clear();
+                Assert.assertEquals(1, d1.closeCount);
+                Assert.assertEquals(1, d2.closeCount);
+
+                // Disjoint merge on tree-mode slave with static prefix collapses to empty
+                final RuntimeIntervalModelBuilder disjointSlave = newBuilder();
+                final CloseCountingFunction d3 = new CloseCountingFunction(350);
+                final CloseCountingFunction d4 = new CloseCountingFunction(360);
+                addDynamicOr(disjointSlave, d3, d4);
+                disjointSlave.intersect(300, 400);
+                disjointSlave.merge((RuntimeIntervalModel) masterModel, 10, 20);
+                Assert.assertTrue(disjointSlave.isEmptySet());
+                Assert.assertEquals(1, d3.closeCount);
+                Assert.assertEquals(1, d4.closeCount);
+                disjointSlave.clear();
+                Assert.assertEquals(1, d3.closeCount);
+                Assert.assertEquals(1, d4.closeCount);
+            }
+        }
+
+        // 2. subtractIntervals(CharSequence, ...) in tree mode
+        {
+            final RuntimeIntervalModelBuilder builder = newFailingBuilder();
+            final long day1End = MicrosFormatUtils.parseTimestamp("2024-01-01T23:59:59.999999Z");
+            final long day2Start = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+            final long day2Mid = MicrosFormatUtils.parseTimestamp("2024-01-02T12:00:00.000000Z");
+            final long day3Start = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
+
+            final CloseCountingFunction d1 = new CloseCountingFunction(day2Mid);
+            final CloseCountingFunction d2 = new CloseCountingFunction(day3Start);
+            addDynamicOr(builder, d1, d2);
+            builder.subtractIntervals("2024-01-02", 0, "2024-01-02".length(), 0);
+
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), day3Start, day3Start);
+                d1.value = day1End;
+                d2.value = day2Start;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), day1End, day1End);
+            }
+            builder.clear();
+            Assert.assertEquals(1, d1.closeCount);
+            Assert.assertEquals(1, d2.closeCount);
+        }
+
+        // 3. union(long, long) and unionIntervals(CharSequence, ...) in tree mode
+        {
+            final RuntimeIntervalModelBuilder builder = newFailingBuilder();
+            final long day2Start = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+            final long day2End = MicrosFormatUtils.parseTimestamp("2024-01-02T23:59:59.999999Z");
+            final CloseCountingFunction d1 = new CloseCountingFunction(50);
+            final CloseCountingFunction d2 = new CloseCountingFunction(300);
+            addDynamicOr(builder, d1, d2);
+            builder.union(100, 200);
+            builder.unionIntervals("2024-01-02", 0, "2024-01-02".length(), 0);
+
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                assertIntervals(
+                        model.calculateIntervals(sqlExecutionContext),
+                        50, 50,
+                        100, 200,
+                        300, 300,
+                        day2Start, day2End
+                );
+            }
+            builder.clear();
+            Assert.assertEquals(1, d1.closeCount);
+            Assert.assertEquals(1, d2.closeCount);
+        }
+
+        // 4. Semi-dynamic BETWEEN and NOT BETWEEN in tree mode (regular + CURSOR endpoint)
+        {
+            final RuntimeIntervalModelBuilder builder = newBuilder();
+            final CloseCountingFunction geFn = new CloseCountingFunction(150);
+            final CloseCountingFunction leFn = new CloseCountingFunction(120);
+            builder.intersect(geFn, Long.MAX_VALUE, (short) 0, 0);
+            final RuntimeIntervalModelBuilder leBranch = newBuilder();
+            leBranch.intersect(Long.MIN_VALUE, leFn, (short) 0, 0);
+            builder.unionBuilder(leBranch, 0);
+
+            final CloseCountingFunction hiBound = new CloseCountingFunction(200);
+            builder.setBetweenNegated(false);
+            builder.setBetweenBoundary(100);
+            builder.setBetweenBoundary(hiBound, 0);
+
+            try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100, 120, 150, 200);
+                // Reversed bounds: BETWEEN 100 AND 50 => [50, 100]
+                hiBound.value = 50;
+                geFn.value = 80;
+                leFn.value = 60;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 50, 60, 80, 100);
+                // NULL dynamic bound collapses BETWEEN to empty
+                hiBound.value = Numbers.LONG_NULL;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext));
+            }
+            builder.clear();
+            Assert.assertEquals(1, geFn.closeCount);
+            Assert.assertEquals(1, leFn.closeCount);
+            Assert.assertEquals(1, hiBound.closeCount);
+
+            // NOT BETWEEN semi-dynamic in tree mode
+            final RuntimeIntervalModelBuilder notBetweenBuilder = newBuilder();
+            final CloseCountingFunction nbGe = new CloseCountingFunction(150);
+            final CloseCountingFunction nbLe = new CloseCountingFunction(120);
+            notBetweenBuilder.intersect(nbGe, Long.MAX_VALUE, (short) 0, 0);
+            final RuntimeIntervalModelBuilder nbLeBranch = newBuilder();
+            nbLeBranch.intersect(Long.MIN_VALUE, nbLe, (short) 0, 0);
+            notBetweenBuilder.unionBuilder(nbLeBranch, 0);
+
+            final CloseCountingFunction nbBound = new CloseCountingFunction(200);
+            notBetweenBuilder.setBetweenNegated(true);
+            notBetweenBuilder.setBetweenBoundary(nbBound, 0);
+            notBetweenBuilder.setBetweenBoundary(100);
+
+            try (RuntimeIntrinsicIntervalModel model = notBetweenBuilder.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), Long.MIN_VALUE, 99, 201, Long.MAX_VALUE);
+                nbBound.value = Numbers.LONG_NULL;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), Long.MIN_VALUE, 120, 150, Long.MAX_VALUE);
+            }
+            notBetweenBuilder.clear();
+            Assert.assertEquals(1, nbGe.closeCount);
+            Assert.assertEquals(1, nbLe.closeCount);
+            Assert.assertEquals(1, nbBound.closeCount);
+
+            // Semi-dynamic BETWEEN with CURSOR endpoint in tree mode preserves error position
+            final RuntimeIntervalModelBuilder cursorSemiBuilder = newBuilder();
+            final CloseCountingFunction c1 = new CloseCountingFunction(100);
+            final CloseCountingFunction c2 = new CloseCountingFunction(200);
+            addDynamicOr(cursorSemiBuilder, c1, c2);
+            final TimestampRowsCursorFunction multiRowCursor = new TimestampRowsCursorFunction(100, 200);
+            cursorSemiBuilder.setBetweenNegated(false);
+            cursorSemiBuilder.setBetweenBoundary(50);
+            cursorSemiBuilder.setBetweenBoundary(multiRowCursor, 42);
+            try (RuntimeIntrinsicIntervalModel model = cursorSemiBuilder.build()) {
+                assertMultiRowCursorError(model, 42);
+            }
+            cursorSemiBuilder.clear();
+            Assert.assertEquals(1, c1.closeCount);
+            Assert.assertEquals(1, c2.closeCount);
+            Assert.assertEquals(1, multiRowCursor.closeCount);
+        }
+
+        // 5. Dynamic BETWEEN and NOT BETWEEN in tree mode: shared endpoint (func1 == func2) and separate CURSOR endpoints
+        {
+            // Shared endpoint BETWEEN
+            final RuntimeIntervalModelBuilder sharedBetween = newBuilder();
+            final CloseCountingFunction d1 = new CloseCountingFunction(100);
+            final CloseCountingFunction d2 = new CloseCountingFunction(200);
+            addDynamicOr(sharedBetween, d1, d2);
+            final CloseCountingFunction sameFn = new CloseCountingFunction(100);
+            sharedBetween.setBetweenNegated(false);
+            sharedBetween.setBetweenBoundary(sameFn, 0);
+            sharedBetween.setBetweenBoundary(sameFn, 0);
+            try (RuntimeIntrinsicIntervalModel model = sharedBetween.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 100, 100);
+                sameFn.value = 150;
+                assertIntervals(model.calculateIntervals(sqlExecutionContext));
+            }
+            sharedBetween.clear();
+            Assert.assertEquals(1, d1.closeCount);
+            Assert.assertEquals(1, d2.closeCount);
+            Assert.assertEquals(1, sameFn.closeCount);
+
+            // Shared endpoint NOT BETWEEN with CURSOR function
+            final RuntimeIntervalModelBuilder sharedNotBetween = newBuilder();
+            final CloseCountingFunction nd1 = new CloseCountingFunction(100);
+            final CloseCountingFunction nd2 = new CloseCountingFunction(200);
+            addDynamicOr(sharedNotBetween, nd1, nd2);
+            final TimestampRowsCursorFunction sameCursor = new TimestampRowsCursorFunction(100);
+            sharedNotBetween.setBetweenNegated(true);
+            sharedNotBetween.setBetweenBoundary(sameCursor, 17);
+            sharedNotBetween.setBetweenBoundary(sameCursor, 17);
+            try (RuntimeIntrinsicIntervalModel model = sharedNotBetween.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 200, 200);
+            }
+            sharedNotBetween.clear();
+            Assert.assertEquals(1, nd1.closeCount);
+            Assert.assertEquals(1, nd2.closeCount);
+            Assert.assertEquals(1, sameCursor.closeCount);
+
+            // Separate CURSOR endpoints NOT BETWEEN
+            final RuntimeIntervalModelBuilder sepNotBetween = newBuilder();
+            final CloseCountingFunction sd1 = new CloseCountingFunction(100);
+            final CloseCountingFunction sd2 = new CloseCountingFunction(250);
+            addDynamicOr(sepNotBetween, sd1, sd2);
+            final TimestampRowsCursorFunction cur1 = new TimestampRowsCursorFunction(50);
+            final TimestampRowsCursorFunction cur2 = new TimestampRowsCursorFunction(150);
+            sepNotBetween.setBetweenNegated(true);
+            sepNotBetween.setBetweenBoundary(cur1, 21);
+            sepNotBetween.setBetweenBoundary(cur2, 33);
+            try (RuntimeIntrinsicIntervalModel model = sepNotBetween.build()) {
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), 250, 250);
+            }
+            sepNotBetween.clear();
+            Assert.assertEquals(1, sd1.closeCount);
+            Assert.assertEquals(1, sd2.closeCount);
+            Assert.assertEquals(1, cur1.closeCount);
+            Assert.assertEquals(1, cur2.closeCount);
+        }
+
+        // 6. mergeIntervalModelWithAddMethod into a tree-mode destination
+        {
+            final IntrinsicModel destination = new IntrinsicModel();
+            destination.of(ColumnType.TIMESTAMP, PartitionBy.DAY, engine.getConfiguration());
+            final IntrinsicModel b1 = new IntrinsicModel();
+            b1.of(ColumnType.TIMESTAMP, PartitionBy.DAY, engine.getConfiguration());
+            final CloseCountingFunction d1 = new CloseCountingFunction(MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z"));
+            b1.intersectRuntimeTimestamp(d1, 0);
+            final IntrinsicModel b2 = new IntrinsicModel();
+            b2.of(ColumnType.TIMESTAMP, PartitionBy.DAY, engine.getConfiguration());
+            final CloseCountingFunction d2 = new CloseCountingFunction(MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z"));
+            b2.intersectRuntimeTimestamp(d2, 0);
+            destination.appendOrBranch(b1, 0);
+            destination.appendOrBranch(b2, 0);
+            destination.finishOrUnion();
+
+            final IntrinsicModel source = new IntrinsicModel();
+            source.of(ColumnType.TIMESTAMP, PartitionBy.DAY, engine.getConfiguration());
+            source.intersectIntervals(
+                    MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z"),
+                    MicrosFormatUtils.parseTimestamp("2024-01-03T23:59:59.999999Z")
+            );
+
+            Assert.assertTrue(destination.mergeIntervalModelWithAddMethod(
+                    source,
+                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP).getAddMethod('d'),
+                    -1,
+                    true,
+                    ColumnType.getTimestampDriver(ColumnType.TIMESTAMP).getMaxDesignatedTimestamp()
+            ));
+
+            try (RuntimeIntrinsicIntervalModel model = destination.buildIntervalModel()) {
+                destination.clear();
+                source.clear();
+                assertIntervals(model.calculateIntervals(sqlExecutionContext), d1.value, d1.value);
+                d1.value = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+                assertIntervals(model.calculateIntervals(sqlExecutionContext));
+            }
+            Assert.assertEquals(1, d1.closeCount);
+            Assert.assertEquals(1, d2.closeCount);
+        }
+    }
+
     private static void addDynamicOr(RuntimeIntervalModelBuilder builder, Function... terms) {
         builder.intersectRuntimeTimestamp(terms[0], 0);
         for (int i = 1; i < terms.length; i++) {

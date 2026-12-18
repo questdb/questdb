@@ -321,8 +321,6 @@ abstract class IntervalExpr implements QuietCloseable {
             SqlExecutionContext executionContext
     ) throws SqlException;
 
-    abstract boolean hasSharedBoundHolder();
-
     abstract void initSharedBoundHolders(SqlExecutionContext executionContext) throws SqlException;
 
     abstract boolean isNonDeterministic();
@@ -398,10 +396,7 @@ abstract class IntervalExpr implements QuietCloseable {
             for (int i = startIdx; i < n; i++) {
                 if (outIntervals.size() == base) {
                     for (int j = i; j < n; j++) {
-                        final IntervalExpr remaining = children.getQuick(j);
-                        if (remaining.hasSharedBoundHolder()) {
-                            remaining.initSharedBoundHolders(executionContext);
-                        }
+                        children.getQuick(j).initSharedBoundHolders(executionContext);
                     }
                     return;
                 }
@@ -416,22 +411,9 @@ abstract class IntervalExpr implements QuietCloseable {
         }
 
         @Override
-        boolean hasSharedBoundHolder() {
-            for (int i = 0, n = children.size(); i < n; i++) {
-                if (children.getQuick(i).hasSharedBoundHolder()) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        @Override
         void initSharedBoundHolders(SqlExecutionContext executionContext) throws SqlException {
             for (int i = 0, n = children.size(); i < n; i++) {
-                final IntervalExpr child = children.getQuick(i);
-                if (child.hasSharedBoundHolder()) {
-                    child.initSharedBoundHolders(executionContext);
-                }
+                children.getQuick(i).initSharedBoundHolders(executionContext);
             }
         }
 
@@ -613,11 +595,6 @@ abstract class IntervalExpr implements QuietCloseable {
         }
 
         @Override
-        boolean hasSharedBoundHolder() {
-            return isFunctionWithSharedHolder(func1) || isFunctionWithSharedHolder(func2);
-        }
-
-        @Override
         void initSharedBoundHolders(SqlExecutionContext executionContext) throws SqlException {
             initFunctionSharedHolders(func1, executionContext);
             if (func2 != func1) {
@@ -640,19 +617,9 @@ abstract class IntervalExpr implements QuietCloseable {
         private static void initFunctionSharedHolders(@Nullable Function func, SqlExecutionContext ctx) throws SqlException {
             if (func instanceof ScalarSubQueryTimestampFunction ssf && ssf.hasPublishHolder()) {
                 ssf.init(null, ctx);
-            } else if (func instanceof TimestampMonotonicInverter inv && inv.hasSharedBoundHolder()) {
+            } else if (func instanceof TimestampMonotonicInverter inv) {
                 inv.initSharedBoundHolders(ctx);
             }
-        }
-
-        private static boolean isFunctionWithSharedHolder(@Nullable Function func) {
-            if (func instanceof ScalarSubQueryTimestampFunction ssf) {
-                return ssf.hasPublishHolder();
-            }
-            if (func instanceof TimestampMonotonicInverter inv) {
-                return inv.hasSharedBoundHolder();
-            }
-            return false;
         }
     }
 
@@ -754,22 +721,9 @@ abstract class IntervalExpr implements QuietCloseable {
         }
 
         @Override
-        boolean hasSharedBoundHolder() {
-            for (int i = 0, n = children.size(); i < n; i++) {
-                if (children.getQuick(i).hasSharedBoundHolder()) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        @Override
         void initSharedBoundHolders(SqlExecutionContext executionContext) throws SqlException {
             for (int i = 0, n = children.size(); i < n; i++) {
-                final IntervalExpr child = children.getQuick(i);
-                if (child.hasSharedBoundHolder()) {
-                    child.initSharedBoundHolders(executionContext);
-                }
+                children.getQuick(i).initSharedBoundHolders(executionContext);
             }
         }
 
@@ -832,11 +786,6 @@ abstract class IntervalExpr implements QuietCloseable {
                 SqlExecutionContext executionContext
         ) {
             outIntervals.add(intervals);
-        }
-
-        @Override
-        boolean hasSharedBoundHolder() {
-            return false;
         }
 
         @Override

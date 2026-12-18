@@ -3920,10 +3920,6 @@ public final class WhereClauseParser implements Mutable {
                                 depth + 1
                         );
                         switch (outcome) {
-                            case BRANCH_UNCONSTRAINED -> {
-                                rollbackSharedBounds(sharedBoundMark);
-                                return BRANCH_UNCONSTRAINED;
-                            }
                             case BRANCH_EMPTY_EXACT -> branchModel.clearIntervalFilters();
                             case BRANCH_EMPTY_INEXACT -> {
                                 branchModel.clearIntervalFilters();
@@ -3951,6 +3947,7 @@ public final class WhereClauseParser implements Mutable {
                                 }
                             }
                             default -> {
+                                assert outcome == BRANCH_UNCONSTRAINED;
                                 rollbackSharedBounds(sharedBoundMark);
                                 return BRANCH_UNCONSTRAINED;
                             }
