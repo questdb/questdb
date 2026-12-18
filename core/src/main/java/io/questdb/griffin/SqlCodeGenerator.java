@@ -16646,7 +16646,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 columnCrossIndex.add(timestampIndex);
             }
 
-            if (timestampIndex != metadata.getTimestampIndex() || queryMetadata.getTimestampIndex() == -1) {
+            if (timestampIndex != metadata.getTimestampIndex()) {
                 clearPublishedIntervalModel(executionContext);
             }
 

@@ -292,8 +292,9 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                         ('a', 200.0, '2026-01-20T12:00:00.000000Z')
                     """);
 
+            final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
             for (boolean isParallel : new boolean[]{false, true}) {
-                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+                context.setParallelWindowJoinEnabled(isParallel);
 
                 // Non-indexed IN subquery with timestamp filter
                 assertQuery("""
@@ -430,7 +431,77 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                                 sym\tts\ttotal
                                 a\t2026-01-10T12:00:00.000000Z\t100.0
                                 """);
+
+                // Master has its own interval, an indexed IN subquery (generateKeySubQuery), AND re-orders by
+                // event_ts: generateKeySubQuery must restore hasIntervalStack so ORDER BY event_ts clears the
+                // published master interval instead of mis-pruning slave to 2026-01-10.
+                assertQuery("""
+                        SELECT m.sym, m.event_ts, sum(s.val) AS total
+                        FROM (
+                            SELECT ts, event_ts, sym
+                            FROM master
+                            WHERE ts IN '2026-01-10'
+                              AND sym_idx IN (SELECT sym FROM other WHERE ts >= '2026-01-18')
+                            ORDER BY event_ts
+                        ) m
+                        WINDOW JOIN slave s ON m.sym = s.sym
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("event_ts")
+                        .withPlanContaining("Frame forward scan on: slave")
+                        .returns("""
+                                sym\tevent_ts\ttotal
+                                a\t2026-01-20T12:00:00.000000Z\t200.0
+                                """);
+
+                // Same check for the LATEST ON indexed IN subquery path (generateKeySubQuery)
+                assertQuery("""
+                        SELECT m.sym, m.event_ts, sum(s.val) AS total
+                        FROM (
+                            SELECT ts, event_ts, sym
+                            FROM (
+                                SELECT * FROM master
+                                WHERE ts IN '2026-01-10'
+                                  AND sym_idx IN (SELECT sym FROM other WHERE ts >= '2026-01-18')
+                                LATEST ON ts PARTITION BY sym_idx
+                            )
+                            ORDER BY event_ts
+                        ) m
+                        WINDOW JOIN slave s ON m.sym = s.sym
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .timestamp("event_ts")
+                        .withPlanContaining("Frame forward scan on: slave")
+                        .returns("""
+                                sym\tevent_ts\ttotal
+                                a\t2026-01-20T12:00:00.000000Z\t200.0
+                                """);
+
+                Assert.assertEquals(0, context.getHasIntervalStackSize());
+                Assert.assertEquals(0, context.getIntervalModelStackSize());
             }
+
+            // Failing indexed IN subquery (generateKeySubQuery exception path) must pop hasIntervalStack cleanly
+            assertExceptionNoLeakCheck(
+                    """
+                    SELECT m.sym, m.ts, sum(s.val) AS total
+                    FROM master m
+                    WINDOW JOIN slave s ON m.sym = s.sym
+                    RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                    WHERE m.sym_idx IN (SELECT sym FROM other WHERE ts >= 'not-a-timestamp')
+                    """,
+                    216,
+                    "Invalid date"
+            );
+            Assert.assertEquals(-1, context.hasInterval());
+            Assert.assertNull(context.peekIntervalModel());
+            Assert.assertEquals(0, context.getHasIntervalStackSize());
+            Assert.assertEquals(0, context.getIntervalModelStackSize());
         });
     }
 
