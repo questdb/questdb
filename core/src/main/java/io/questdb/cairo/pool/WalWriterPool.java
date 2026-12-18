@@ -86,13 +86,14 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
     }
 
     public static class WalWriterTenant extends WalWriter implements PoolTenant<WalWriterTenant> {
+        private final CairoEngine engine;
         private final int index;
         private final Entry<WalWriterTenant> rootEntry;
         private Entry<WalWriterTenant> entry;
         private AbstractMultiTenantPool<WalWriterTenant> pool;
 
         private WalWriterTenant(
-                AbstractMultiTenantPool<WalWriterTenant> pool,
+                WalWriterPool pool,
                 Entry<WalWriterTenant> rootEntry,
                 Entry<WalWriterTenant> entry,
                 int index,
@@ -114,10 +115,12 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
                     recentWriteTracker,
                     telemetryWal
             );
+            this.engine = pool.engine;
             this.pool = pool;
             this.rootEntry = rootEntry;
             this.entry = entry;
             this.index = index;
+            setDdlListener(engine.getDdlListener(getMetadata().getTableToken()));
         }
 
         @Override
@@ -184,6 +187,7 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
         public void refresh(@Nullable ResourcePoolSupervisor<WalWriterTenant> supervisor) {
             try {
                 goActive();
+                onTableTokenChanged();
             } catch (Throwable ex) {
                 close();
                 throw ex;
@@ -198,6 +202,13 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
         @Override
         public void updateTableToken(TableToken tableToken) {
             super.updateTableToken(tableToken);
+        }
+
+        @Override
+        protected void onTableTokenChanged() {
+            if (engine != null) {
+                setDdlListener(engine.getDdlListener(getMetadata().getTableToken()));
+            }
         }
     }
 }

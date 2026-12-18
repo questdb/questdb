@@ -128,7 +128,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private final AlterOperation alterOp = new AlterOperation();
     private final ObjList<MemoryMA> columns;
     private final int columnsMadviseMode;
-    private final DdlListener ddlListener;
+    private DdlListener ddlListener;
     private final AtomicIntList initialSymbolCounts;
     // Whether to run the advisory writeback drain before the commit's barriers: the operator switch, and not on
     // ZFS, where sync_file_range buys nothing. Resolved once, because neither changes for the writer's lifetime
@@ -1557,21 +1557,23 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 alterOp.apply(metaValidatorSvc, true);
                 if (metaValidatorSvc.structureVersion != getColumnStructureVersion() + 1) {
                     retry = false;
-                    throw CairoException.nonCritical()
-                            .put("statement is either no-op,")
-                            .put(" or contains multiple transactions, such as 'alter table add column col1, col2',")
-                            .put(" and currently not supported for WAL tables [table=").put(tableToken.getTableName())
-                            .put(", oldStructureVersion=").put(getColumnStructureVersion())
-                            .put(", newStructureVersion=").put(metaValidatorSvc.structureVersion).put(']');
+                    throw unsupportedMultiTxnAlterException();
                 }
             } catch (CairoException e) {
-                if (retry) {
-                    // Table schema (metadata) changed and this Alter is not valid anymore.
-                    // Try to update WAL metadata to latest and repeat one more time.
-                    goActive();
-                    alterOp.apply(metaValidatorSvc, true);
-                } else {
+                if (!retry) {
                     throw e;
+                }
+                // Table schema (metadata) changed and this Alter is not valid anymore.
+                // Try to update WAL metadata to latest and repeat one more time.
+                final long prevStructureVersion = getColumnStructureVersion();
+                goActive();
+                if (e.isSchemaMismatch() && getColumnStructureVersion() == prevStructureVersion) {
+                    throw e;
+                }
+                metaValidatorSvc.startAlterValidation();
+                alterOp.apply(metaValidatorSvc, true);
+                if (metaValidatorSvc.structureVersion != getColumnStructureVersion() + 1) {
+                    throw unsupportedMultiTxnAlterException();
                 }
             }
 
@@ -1610,6 +1612,15 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             throw th;
         }
         return lastSeqTxn = txn;
+    }
+
+    private CairoException unsupportedMultiTxnAlterException() {
+        return CairoException.nonCritical()
+                .put("statement is either no-op,")
+                .put(" or contains multiple transactions, such as 'alter table add column col1, col2',")
+                .put(" and currently not supported for WAL tables [table=").put(tableToken.getTableName())
+                .put(", oldStructureVersion=").put(getColumnStructureVersion())
+                .put(", newStructureVersion=").put(metaValidatorSvc.structureVersion).put(']');
     }
 
     private boolean breachedRolloverSizeThreshold() {
@@ -3645,8 +3656,22 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
     }
 
+    protected void onTableTokenChanged() {
+    }
+
+    protected void setDdlListener(@NotNull DdlListener ddlListener) {
+        this.ddlListener = ddlListener;
+    }
+
     protected void updateTableToken(TableToken tableToken) {
-        this.tableToken = tableToken;
+        // Sequencer metadata synced in ctor/goActive() is never behind TableNameRegistry; ignore a stale
+        // pre-rename caller token passed by AbstractMultiTenantPool after a concurrent rename.
+        if (metadata != null && !metadata.getTableToken().getTableName().equals(tableToken.getTableName())) {
+            this.tableToken = metadata.getTableToken();
+        } else {
+            this.tableToken = tableToken;
+        }
+        onTableTokenChanged();
     }
 
     private static class ConversionSymbolMapWriter implements SymbolMapWriterLite {
@@ -3773,7 +3798,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         ) {
             validateNewColumnName(columnName);
             validateNewColumnType(columnType);
-            ddlListener.checkColumnAllowed(tableToken, AlterOperation.ADD_COLUMN, columnName, columnType);
+            ddlListener.checkColumnAllowed(metadata.getTableToken(), AlterOperation.ADD_COLUMN, columnName, columnType);
             structureVersion++;
         }
 
@@ -3786,7 +3811,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 throw CairoException.nonCritical().put("column '").put(columnName)
                         .put("' type is already '").put(ColumnType.nameOf(newType)).put('\'');
             }
-            ddlListener.checkColumnAllowed(tableToken, AlterOperation.CHANGE_COLUMN_TYPE, columnName, newType);
+            ddlListener.checkColumnAllowed(metadata.getTableToken(), AlterOperation.CHANGE_COLUMN_TYPE, columnName, newType);
             structureVersion++;
         }
 
@@ -4254,6 +4279,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         public void renameTable(@NotNull CharSequence fromNameTable, @NotNull CharSequence toTableName) {
             tableToken = metadata.getTableToken().renamed(Chars.toString(toTableName));
             metadata.renameTable(tableToken);
+            onTableTokenChanged();
         }
     }
 
