@@ -668,25 +668,27 @@ public class ServerMainBoundedShutdownTest extends AbstractBootstrapTest {
                 }
             };
 
-            try {
-                serverMain.start();
-                Assert.assertTrue(entered.await(5, TimeUnit.SECONDS));
+            try (serverMain) {
+                try {
+                    serverMain.start();
+                    Assert.assertTrue(entered.await(5, TimeUnit.SECONDS));
 
-                final long retryDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-                while (!isTerminatingObserved.get() && System.nanoTime() - retryDeadline < 0L) {
-                    Assert.assertFalse(serverMain.closeBy(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100)));
+                    final long retryDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    while (!isTerminatingObserved.get() && System.nanoTime() - retryDeadline < 0L) {
+                        Assert.assertFalse(serverMain.closeBy(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(100)));
+                        Assert.assertFalse(isJobClosed.get());
+                    }
+                    Assert.assertTrue(isTerminatingObserved.get());
+                    Assert.assertFalse(serverMain.closeBy(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50)));
                     Assert.assertFalse(isJobClosed.get());
+                } finally {
+                    release.countDown();
                 }
-                Assert.assertTrue(isTerminatingObserved.get());
-                Assert.assertFalse(serverMain.closeBy(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50)));
-                Assert.assertFalse(isJobClosed.get());
-            } finally {
-                release.countDown();
-            }
 
-            Assert.assertTrue(serverMain.closeBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(10)));
-            Assert.assertTrue(isJobClosed.get());
-            Assert.assertTrue(serverMain.isCloseComplete());
+                Assert.assertTrue(serverMain.closeBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(10)));
+                Assert.assertTrue(isJobClosed.get());
+                Assert.assertTrue(serverMain.isCloseComplete());
+            }
         });
     }
 

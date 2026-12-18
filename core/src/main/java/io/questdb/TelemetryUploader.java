@@ -216,10 +216,6 @@ public final class TelemetryUploader implements QuietCloseable {
         return post(configPath, addrInfo, body, true);
     }
 
-    private static int capTimeoutMillis(int configuredMillis, int remainingMillis) {
-        return configuredMillis < 0 ? remainingMillis : Math.min(configuredMillis, remainingMillis);
-    }
-
     private static int remainingTimeoutMillis(long deadlineNanos, boolean isBounded) {
         if (!isBounded) {
             return -1;
@@ -247,18 +243,11 @@ public final class TelemetryUploader implements QuietCloseable {
         for (boolean isRetry = false; ; isRetry = true) {
             HttpClient.ResponseHeaders headers = null;
             try {
-                int attemptConnectTimeout = connectTimeoutMillis;
-                int attemptTlsTimeout = tlsTimeoutMillis;
                 if (isRetry && isBounded) {
-                    final int remainingMillis = remainingTimeoutMillis(deadlineNanos, true);
-                    if (remainingMillis <= 0) {
-                        disconnect();
-                        return SendResult.FAILED;
-                    }
-                    attemptConnectTimeout = capTimeoutMillis(connectTimeoutMillis, remainingMillis);
-                    attemptTlsTimeout = capTimeoutMillis(tlsTimeoutMillis, remainingMillis);
+                    httpClient.connect(host, port, addrInfo, connectTimeoutMillis, tlsTimeoutMillis, deadlineNanos);
+                } else {
+                    httpClient.connect(host, port, addrInfo, connectTimeoutMillis, tlsTimeoutMillis);
                 }
-                httpClient.connect(host, port, addrInfo, attemptConnectTimeout, attemptTlsTimeout);
                 if (!isRetry) {
                     deadlineNanos = isBounded ? System.nanoTime() + requestTimeoutMillis * 1_000_000L : 0L;
                 }

@@ -163,15 +163,18 @@ public abstract class HttpClient implements QuietCloseable {
     }
 
     public void connect(CharSequence host, int port, long addrInfo, int connectTimeout, int tlsTimeout) {
-        checkStopped();
-        if (!socket.isClosed()) {
-            if (canReuseConnection(host, port, true)) {
-                isConnectionReused = hasSentRequestOnConnection;
-                return;
-            }
-            disconnect();
-        }
-        connectWithAddrInfo(host, port, addrInfo, connectTimeout, tlsTimeout);
+        connect(host, port, addrInfo, connectTimeout, tlsTimeout, 0L, false);
+    }
+
+    public void connect(
+            CharSequence host,
+            int port,
+            long addrInfo,
+            int connectTimeout,
+            int tlsTimeout,
+            long deadlineNanos
+    ) {
+        connect(host, port, addrInfo, connectTimeout, tlsTimeout, deadlineNanos, true);
     }
 
     public void disconnect() {
@@ -219,6 +222,16 @@ public abstract class HttpClient implements QuietCloseable {
         return errno == EINPROGRESS_DARWIN || errno == Net.EWOULDBLOCK;
     }
 
+    private static long minDeadlineNanos(long a, boolean isABounded, long b, boolean isBBounded) {
+        if (!isABounded) {
+            return b;
+        }
+        if (!isBBounded) {
+            return a;
+        }
+        return a - b <= 0L ? a : b;
+    }
+
     private boolean canReuseConnection(CharSequence host, int port, boolean isProbeEnabled) {
         if (!Chars.equalsIgnoreCaseNc(host, this.host) || port != this.port
                 || isConnectionCloseRequired || !isResponseComplete) {
@@ -235,6 +248,12 @@ public abstract class HttpClient implements QuietCloseable {
         final long requiredSize = usedBytes + capacity;
         if (requiredSize > bufferSize) {
             growBuffer(requiredSize);
+        }
+    }
+
+    private void checkDeadline(long deadlineNanos, boolean isBounded) {
+        if (isBounded && deadlineNanos - System.nanoTime() <= 0L) {
+            throw HttpClientException.instance("timed out [errno=").put(nf.errno()).put(']').flagAsTimeout();
         }
     }
 
@@ -263,6 +282,27 @@ public abstract class HttpClient implements QuietCloseable {
         }
     }
 
+    private void connect(
+            CharSequence host,
+            int port,
+            long addrInfo,
+            int connectTimeout,
+            int tlsTimeout,
+            long sharedDeadlineNanos,
+            boolean isSharedDeadlineBounded
+    ) {
+        checkStopped();
+        if (!socket.isClosed()) {
+            if (canReuseConnection(host, port, true)) {
+                isConnectionReused = hasSentRequestOnConnection;
+                return;
+            }
+            disconnect();
+        }
+        checkDeadline(sharedDeadlineNanos, isSharedDeadlineBounded);
+        connectWithAddrInfo(host, port, addrInfo, connectTimeout, tlsTimeout, sharedDeadlineNanos, isSharedDeadlineBounded);
+    }
+
     private void connect(CharSequence host, int port, int connectTimeout, int tlsTimeout) {
         checkStopped();
         if (!socket.isClosed()) {
@@ -277,19 +317,28 @@ public abstract class HttpClient implements QuietCloseable {
             throw HttpClientException.instance("could not resolve host [host=").put(host).put(']');
         }
         try {
-            connectWithAddrInfo(host, port, addrInfo, connectTimeout, tlsTimeout);
+            connectWithAddrInfo(host, port, addrInfo, connectTimeout, tlsTimeout, 0L, false);
         } finally {
             nf.freeAddrInfo(addrInfo);
         }
     }
 
-    private void connectWithAddrInfo(CharSequence host, int port, long addrInfo, int connectTimeout, int tlsTimeout) {
+    private void connectWithAddrInfo(
+            CharSequence host,
+            int port,
+            long addrInfo,
+            int connectTimeout,
+            int tlsTimeout,
+            long sharedDeadlineNanos,
+            boolean isSharedDeadlineBounded
+    ) {
         checkStopped();
         final long fd = nf.socketTcp(true);
         if (fd < 0) {
             throw HttpClientException.instance("could not allocate a file descriptor [errno=").put(nf.errno()).put(']');
         }
-        final boolean isNonBlockingConnect = connectTimeout >= 0 || stopCheck != null;
+        final boolean isConnectBounded = connectTimeout >= 0 || isSharedDeadlineBounded;
+        final boolean isNonBlockingConnect = isConnectBounded || stopCheck != null;
         try {
             socket.of(fd);
             if (nf.setTcpNoDelay(fd, true) < 0) {
@@ -314,8 +363,10 @@ public abstract class HttpClient implements QuietCloseable {
                             .put(']');
                 }
                 setupIoWait();
-                final boolean isBounded = connectTimeout >= 0;
-                ioWaitConnectUntil(isBounded ? deadlineNanos(connectTimeout) : 0L, isBounded);
+                final long connectDeadlineNanos = isConnectBounded
+                        ? minDeadlineNanos(deadlineNanos(connectTimeout), connectTimeout >= 0, sharedDeadlineNanos, isSharedDeadlineBounded)
+                        : 0L;
+                ioWaitConnectUntil(connectDeadlineNanos, isConnectBounded);
                 // NetworkFacade does not expose getsockopt(SO_ERROR); getPeerIP() detects a failed async connect and a 1-byte recvRaw() surfaces the pending SO_ERROR via nf.errno().
                 if (nf.getPeerIP(fd) == -1) {
                     nf.recvRaw(fd, responseParserBufLo, 1);
@@ -335,9 +386,12 @@ public abstract class HttpClient implements QuietCloseable {
                 setupIoWait();
             }
             checkStopped();
+            checkDeadline(sharedDeadlineNanos, isSharedDeadlineBounded);
             if (socket.supportsTls()) {
-                isTlsHandshakeBounded = tlsTimeout >= 0;
-                tlsHandshakeDeadlineNanos = deadlineNanos(tlsTimeout);
+                isTlsHandshakeBounded = tlsTimeout >= 0 || isSharedDeadlineBounded;
+                tlsHandshakeDeadlineNanos = isTlsHandshakeBounded
+                        ? minDeadlineNanos(deadlineNanos(tlsTimeout), tlsTimeout >= 0, sharedDeadlineNanos, isSharedDeadlineBounded)
+                        : 0L;
                 try {
                     socket.startTlsSession(host, tlsHandshakeWaiter);
                 } catch (TlsSessionInitFailedException e) {

@@ -97,6 +97,244 @@ public class JavaTlsClientSocketTest {
     }
 
     @Test(timeout = 60_000)
+    public void testConnectSharedDeadlineBoundsConnectAndTlsTogether() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final SSLContext serverSsl = createServerSslContext();
+            final ClientTlsConfiguration trustConfig = createTrustConfig();
+
+            // 1. 300 ms TCP connect + 350 ms TLS handshake must exceed a 500 ms shared deadline and time out during TLS
+            // rather than giving TLS a fresh 500 ms budget.
+            final CountDownLatch clientHelloReceived = new CountDownLatch(1);
+            final CountDownLatch cancelServerDelay = new CountDownLatch(1);
+            final AtomicBoolean isTlsHandshakeCompleted = new AtomicBoolean();
+            final AtomicReference<Throwable> serverError = new AtomicReference<>();
+            try (ServerSocket server = new ServerSocket()) {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress("127.0.0.1", 0));
+                final int port = server.getLocalPort();
+                final Thread serverThread = new Thread(() -> {
+                    try (java.net.Socket raw = server.accept()) {
+                        final SSLEngine engine = serverSsl.createSSLEngine();
+                        engine.setUseClientMode(false);
+                        final ByteBuffer netIn = ByteBuffer.allocate(32 * 1024);
+                        final ByteBuffer appIn = ByteBuffer.allocate(32 * 1024);
+                        final ByteBuffer netOut = ByteBuffer.allocate(64 * 1024);
+                        final byte[] firstFlight = new byte[4096];
+                        final int firstRead = raw.getInputStream().read(firstFlight);
+                        if (firstRead > 0) {
+                            clientHelloReceived.countDown();
+                            if (!cancelServerDelay.await(350, TimeUnit.MILLISECONDS)) {
+                                netIn.put(firstFlight, 0, firstRead);
+                                runServerHandshake(engine, raw.getInputStream(), raw.getOutputStream(), netIn, appIn, netOut);
+                                isTlsHandshakeCompleted.set(true);
+                            }
+                        }
+                    } catch (IOException ignored) {
+                    } catch (Throwable th) {
+                        serverError.compareAndSet(null, th);
+                    } finally {
+                        clientHelloReceived.countDown();
+                    }
+                }, "tls-shared-deadline-server");
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                final AtomicInteger connectDelayMillis = new AtomicInteger(300);
+                final AtomicInteger socketTcpCalls = new AtomicInteger();
+                final NetworkFacade nf = new NetworkFacadeImpl() {
+                    @Override
+                    public int connectAddrInfo(long fd, long lpAddrInfo) {
+                        final int rc = super.connectAddrInfo(fd, lpAddrInfo);
+                        final int delay = connectDelayMillis.get();
+                        if (delay > 0) {
+                            Os.sleep(delay);
+                        }
+                        return rc;
+                    }
+
+                    @Override
+                    public long socketTcp(boolean blocking) {
+                        socketTcpCalls.incrementAndGet();
+                        return super.socketTcp(blocking);
+                    }
+                };
+                final HttpClientConfiguration cfg = new DefaultHttpClientConfiguration() {
+                    @Override
+                    public NetworkFacade getNetworkFacade() {
+                        return nf;
+                    }
+
+                    @Override
+                    public int getStopCheckIntervalMillis() {
+                        return 20;
+                    }
+                };
+                final long addrInfo = Net.getAddrInfo("127.0.0.1", port);
+                Assert.assertNotEquals(-1L, addrInfo);
+                try (HttpClient client = HttpClientFactory.newInstance(cfg, new JavaTlsClientSocketFactory(trustConfig, false))) {
+                    final long startNanos = System.nanoTime();
+                    try {
+                        client.connect(
+                                "localhost",
+                                port,
+                                addrInfo,
+                                2_000,
+                                2_000,
+                                startNanos + TimeUnit.MILLISECONDS.toNanos(500)
+                        );
+                        Assert.fail("expected shared deadline timeout across connect and TLS");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
+                    final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    Assert.assertTrue(clientHelloReceived.await(5, TimeUnit.SECONDS));
+                    Assert.assertFalse("TLS handshake must not complete past shared deadline", isTlsHandshakeCompleted.get());
+                    Assert.assertTrue("connect + TLS exceeded shared budget, elapsed=" + elapsedMillis + "ms", elapsedMillis < 1_500L);
+
+                    // 2. An already-expired shared deadline fails before allocating a socket.
+                    final int tcpCallsBeforeExpired = socketTcpCalls.get();
+                    try {
+                        client.connect("localhost", port, addrInfo, 2_000, 2_000, System.nanoTime() - 1L);
+                        Assert.fail("expected immediate timeout for expired shared deadline");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
+                    Assert.assertEquals(tcpCallsBeforeExpired, socketTcpCalls.get());
+                } finally {
+                    cancelServerDelay.countDown();
+                    Net.freeAddrInfo(addrInfo);
+                    server.close();
+                    serverThread.join(5_000);
+                }
+                if (serverError.get() != null) {
+                    throw new AssertionError("shared deadline server failed", serverError.get());
+                }
+            }
+
+            // 3. Connect consuming the entire shared deadline fails before starting TLS (0 bytes sent).
+            final CountDownLatch postConnectDone = new CountDownLatch(1);
+            final AtomicInteger postConnectBytesRead = new AtomicInteger();
+            final AtomicReference<Throwable> postConnectError = new AtomicReference<>();
+            try (ServerSocket server = new ServerSocket()) {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress("127.0.0.1", 0));
+                final int port = server.getLocalPort();
+                final Thread serverThread = new Thread(() -> {
+                    try (java.net.Socket raw = server.accept()) {
+                        final int n = raw.getInputStream().read(new byte[64]);
+                        if (n > 0) {
+                            postConnectBytesRead.addAndGet(n);
+                        }
+                    } catch (IOException ignored) {
+                    } catch (Throwable th) {
+                        postConnectError.compareAndSet(null, th);
+                    } finally {
+                        postConnectDone.countDown();
+                    }
+                }, "tls-expired-after-connect-server");
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                final NetworkFacade nf = new NetworkFacadeImpl() {
+                    @Override
+                    public int connectAddrInfo(long fd, long lpAddrInfo) {
+                        final int rc = super.connectAddrInfo(fd, lpAddrInfo);
+                        Os.sleep(120);
+                        return rc;
+                    }
+                };
+                final HttpClientConfiguration cfg = new DefaultHttpClientConfiguration() {
+                    @Override
+                    public NetworkFacade getNetworkFacade() {
+                        return nf;
+                    }
+                };
+                final long addrInfo = Net.getAddrInfo("127.0.0.1", port);
+                Assert.assertNotEquals(-1L, addrInfo);
+                try (HttpClient client = HttpClientFactory.newInstance(cfg, new JavaTlsClientSocketFactory(trustConfig, false))) {
+                    try {
+                        client.connect(
+                                "localhost",
+                                port,
+                                addrInfo,
+                                2_000,
+                                2_000,
+                                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(60)
+                        );
+                        Assert.fail("expected timeout immediately after slow connect exhausted shared deadline");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
+                    Assert.assertTrue(postConnectDone.await(5, TimeUnit.SECONDS));
+                    Assert.assertEquals("TLS ClientHello must not be sent after deadline expired", 0, postConnectBytesRead.get());
+                } finally {
+                    Net.freeAddrInfo(addrInfo);
+                    server.close();
+                    serverThread.join(5_000);
+                }
+                if (postConnectError.get() != null) {
+                    throw new AssertionError("expired-after-connect server failed", postConnectError.get());
+                }
+            }
+
+            // 4. Tighter tlsTimeout still wins over a larger shared deadline, and unbounded (-1) timeouts still respect the shared deadline.
+            final CountDownLatch releaseStall = new CountDownLatch(1);
+            final AtomicReference<Throwable> stallError = new AtomicReference<>();
+            try (ServerSocket server = new ServerSocket()) {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress("127.0.0.1", 0));
+                final int port = server.getLocalPort();
+                final Thread serverThread = new Thread(() -> {
+                    for (int i = 0; i < 2; i++) {
+                        try (java.net.Socket raw = server.accept()) {
+                            raw.getInputStream().read(new byte[256]);
+                            releaseStall.await(10, TimeUnit.SECONDS);
+                        } catch (IOException ignored) {
+                        } catch (Throwable th) {
+                            stallError.compareAndSet(null, th);
+                        }
+                    }
+                }, "tls-deadline-bounds-server");
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                final long addrInfo = Net.getAddrInfo("127.0.0.1", port);
+                Assert.assertNotEquals(-1L, addrInfo);
+                try (HttpClient client = HttpClientFactory.newInstance(
+                        new DefaultHttpClientConfiguration(),
+                        new JavaTlsClientSocketFactory(trustConfig, false)
+                )) {
+                    final long t1 = System.nanoTime();
+                    try {
+                        client.connect("localhost", port, addrInfo, 5_000, 100, t1 + TimeUnit.SECONDS.toNanos(5));
+                        Assert.fail("expected tighter tlsTimeout to win over larger shared deadline");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
+                    Assert.assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t1) < 2_500L);
+
+                    final long t2 = System.nanoTime();
+                    try {
+                        client.connect("localhost", port, addrInfo, -1, -1, t2 + TimeUnit.MILLISECONDS.toNanos(120));
+                        Assert.fail("expected shared deadline to bound negative connect/tls timeouts");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
+                    Assert.assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t2) < 2_500L);
+                } finally {
+                    releaseStall.countDown();
+                    Net.freeAddrInfo(addrInfo);
+                    server.close();
+                    serverThread.join(5_000);
+                }
+                if (stallError.get() != null) {
+                    throw new AssertionError("deadline bounds server failed", stallError.get());
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 60_000)
     public void testHandshakeTimeoutStopSpillRenegotiationAndFailureCleanup() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final KeyStore ks = KeyStore.getInstance("JKS");
@@ -354,6 +592,242 @@ public class JavaTlsClientSocketTest {
     }
 
     @Test(timeout = 60_000)
+    public void testHttpClientTlsWriteFlushLoopPartialTimeoutStopAndDisconnect() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final SSLContext serverSsl = createServerSslContext();
+            final ClientTlsConfiguration trustConfig = createTrustConfig();
+
+            final int payloadLen = 32 * 1024;
+            final StringBuilder payloadBuilder = new StringBuilder(payloadLen);
+            for (int i = 0; i < payloadLen; i++) {
+                payloadBuilder.append((char) ('a' + (i % 26)));
+            }
+            final String expectedBody = payloadBuilder.toString();
+
+            final AtomicReference<String> lastReceivedBody = new AtomicReference<>();
+            final AtomicBoolean isServerClosing = new AtomicBoolean();
+            final AtomicReference<Throwable> serverError = new AtomicReference<>();
+            try (SSLServerSocket server = (SSLServerSocket) serverSsl.getServerSocketFactory().createServerSocket()) {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress("127.0.0.1", 0));
+                final int port = server.getLocalPort();
+                final Thread serverThread = new Thread(() -> {
+                    while (!isServerClosing.get()) {
+                        try (SSLSocket ssl = (SSLSocket) server.accept()) {
+                            ssl.setUseClientMode(false);
+                            ssl.startHandshake();
+                            final InputStream in = ssl.getInputStream();
+                            final OutputStream out = ssl.getOutputStream();
+                            while (!isServerClosing.get()) {
+                                final StringBuilder headers = new StringBuilder();
+                                int matched = 0;
+                                int b;
+                                while ((b = in.read()) != -1) {
+                                    headers.append((char) b);
+                                    if ((matched == 0 || matched == 2) && b == '\r') {
+                                        matched++;
+                                    } else if ((matched == 1 || matched == 3) && b == '\n') {
+                                        matched++;
+                                        if (matched == 4) {
+                                            break;
+                                        }
+                                    } else {
+                                        matched = b == '\r' ? 1 : 0;
+                                    }
+                                }
+                                if (matched < 4) {
+                                    break;
+                                }
+                                int contentLength = 0;
+                                for (String line : headers.toString().split("\r\n")) {
+                                    if (line.regionMatches(true, 0, "content-length:", 0, "content-length:".length())) {
+                                        contentLength = Integer.parseInt(line.substring("content-length:".length()).trim());
+                                    }
+                                }
+                                final byte[] reqBody = in.readNBytes(contentLength);
+                                if (reqBody.length < contentLength) {
+                                    break;
+                                }
+                                lastReceivedBody.set(new String(reqBody, StandardCharsets.US_ASCII));
+                                out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".getBytes(StandardCharsets.US_ASCII));
+                                out.flush();
+                            }
+                        } catch (IOException ignored) {
+                        } catch (Throwable th) {
+                            if (!isServerClosing.get()) {
+                                serverError.compareAndSet(null, th);
+                            }
+                        }
+                    }
+                }, "tls-write-flush-loop-server");
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                final int modePassthrough = 0;
+                final int modeCap4k = 1;
+                final int modePartialThenEagain = 2;
+                final int modePartialThenStop = 3;
+                final int modePartialThenDisconnect = 4;
+
+                final AtomicInteger sendMode = new AtomicInteger(modePassthrough);
+                final AtomicInteger armedSendCalls = new AtomicInteger();
+                final AtomicInteger partialWrites = new AtomicInteger();
+                final AtomicBoolean isStopped = new AtomicBoolean();
+                final NetworkFacade nf = new NetworkFacadeImpl() {
+                    @Override
+                    public int sendRaw(long fd, long buffer, int bufferLen) {
+                        final int mode = sendMode.get();
+                        if (mode == modePassthrough) {
+                            return super.sendRaw(fd, buffer, bufferLen);
+                        }
+                        final int call = armedSendCalls.incrementAndGet();
+                        if (mode == modeCap4k) {
+                            final int cap = Math.min(bufferLen, 4096);
+                            if (cap < bufferLen) {
+                                partialWrites.incrementAndGet();
+                            }
+                            return super.sendRaw(fd, buffer, cap);
+                        }
+                        if (call == 1) {
+                            return super.sendRaw(fd, buffer, Math.min(bufferLen, 4096));
+                        }
+                        if (mode == modePartialThenEagain) {
+                            Os.pause();
+                            return 0;
+                        }
+                        if (mode == modePartialThenStop) {
+                            isStopped.set(true);
+                            return 0;
+                        }
+                        return -1;
+                    }
+                };
+                final HttpClientConfiguration cfg = new DefaultHttpClientConfiguration() {
+                    @Override
+                    public int getInitialRequestBufferSize() {
+                        return 64 * 1024;
+                    }
+
+                    @Override
+                    public int getMaximumRequestBufferSize() {
+                        return 128 * 1024;
+                    }
+
+                    @Override
+                    public NetworkFacade getNetworkFacade() {
+                        return nf;
+                    }
+
+                    @Override
+                    public BooleanSupplier getStopCheck() {
+                        return isStopped::get;
+                    }
+
+                    @Override
+                    public int getStopCheckIntervalMillis() {
+                        return 20;
+                    }
+                };
+
+                final long addrInfo = Net.getAddrInfo("127.0.0.1", port);
+                Assert.assertNotEquals(-1L, addrInfo);
+                try (HttpClient client = HttpClientFactory.newInstance(cfg, new JavaTlsClientSocketFactory(trustConfig, false));
+                     DirectUtf8Sink reply = new DirectUtf8Sink(32)) {
+                    // 1. Normal bounded flush across multiple partial TLS writes.
+                    sendMode.set(modePassthrough);
+                    client.connect("localhost", port, addrInfo, 5_000, 5_000);
+                    armedSendCalls.set(0);
+                    partialWrites.set(0);
+                    sendMode.set(modeCap4k);
+                    HttpClient.Request req = client.newRequest("localhost", port).POST().url("/bounded").withContent();
+                    req.put(expectedBody);
+                    HttpClient.ResponseHeaders headers = req.send(5_000);
+                    headers.await(5_000);
+                    reply.clear();
+                    readAll(headers.getResponse(), reply);
+                    Assert.assertEquals("200", Utf8s.toString(headers.getStatusCode()));
+                    Assert.assertEquals("OK", Utf8s.toString(reply));
+                    Assert.assertEquals(expectedBody, lastReceivedBody.get());
+                    Assert.assertTrue("expected multiple partial TLS writes", partialWrites.get() >= 2);
+
+                    // 2. Normal unbounded (-1) flush on reused TLS connection.
+                    final int partialBeforeUnbounded = partialWrites.get();
+                    lastReceivedBody.set(null);
+                    req = client.newRequest("localhost", port).POST().url("/unbounded").withContent();
+                    req.put(expectedBody);
+                    headers = req.send(-1);
+                    headers.await(5_000);
+                    reply.clear();
+                    readAll(headers.getResponse(), reply);
+                    Assert.assertEquals("200", Utf8s.toString(headers.getStatusCode()));
+                    Assert.assertEquals("OK", Utf8s.toString(reply));
+                    Assert.assertEquals(expectedBody, lastReceivedBody.get());
+                    Assert.assertTrue(partialWrites.get() > partialBeforeUnbounded);
+
+                    // 3. Timeout inside while (socket.wantsTlsWrite()).
+                    client.disconnect();
+                    sendMode.set(modePassthrough);
+                    client.connect("localhost", port, addrInfo, 5_000, 5_000);
+                    armedSendCalls.set(0);
+                    sendMode.set(modePartialThenEagain);
+                    try {
+                        req = client.newRequest("localhost", port).POST().url("/timeout").withContent();
+                        req.put(expectedBody);
+                        req.send(120);
+                        Assert.fail("expected timeout in TLS write-flush loop");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
+                    Assert.assertTrue("expected flush loop to invoke tlsIO", armedSendCalls.get() >= 2);
+
+                    // 4. stopCheck cancellation inside while (socket.wantsTlsWrite()).
+                    client.disconnect();
+                    isStopped.set(false);
+                    sendMode.set(modePassthrough);
+                    client.connect("localhost", port, addrInfo, 5_000, 5_000);
+                    armedSendCalls.set(0);
+                    sendMode.set(modePartialThenStop);
+                    try {
+                        req = client.newRequest("localhost", port).POST().url("/stop").withContent();
+                        req.put(expectedBody);
+                        req.send(5_000);
+                        Assert.fail("expected stopCheck cancellation in TLS write-flush loop");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isStopped());
+                    }
+                    Assert.assertEquals(2, armedSendCalls.get());
+
+                    // 5. Peer disconnect (-1) inside while (socket.wantsTlsWrite()), also covering unbounded connect/TLS handshake.
+                    client.disconnect();
+                    isStopped.set(false);
+                    sendMode.set(modePassthrough);
+                    client.connect("localhost", port, addrInfo, -1, -1);
+                    armedSendCalls.set(0);
+                    sendMode.set(modePartialThenDisconnect);
+                    try {
+                        req = client.newRequest("localhost", port).POST().url("/disconnect").withContent();
+                        req.put(expectedBody);
+                        req.send(5_000);
+                        Assert.fail("expected peer disconnect in TLS write-flush loop");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isPeerDisconnect());
+                    }
+                    Assert.assertEquals(2, armedSendCalls.get());
+                } finally {
+                    isServerClosing.set(true);
+                    sendMode.set(modePassthrough);
+                    Net.freeAddrInfo(addrInfo);
+                    server.close();
+                    serverThread.join(5_000);
+                }
+                if (serverError.get() != null) {
+                    throw new AssertionError("TLS write flush loop server failed", serverError.get());
+                }
+            }
+        });
+    }
+
+    @Test(timeout = 60_000)
     public void testIsPeerClosedTlsSignalsAndPlaintextPreservation() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final SSLContext serverSsl = createServerSslContext();
@@ -379,6 +853,125 @@ public class JavaTlsClientSocketTest {
         assertPeerCloseNotifyReconnects(false, true);
         assertPeerCloseNotifyReconnects(true, false);
         assertPeerCloseNotifyReconnects(false, false);
+    }
+
+    @Test(timeout = 60_000)
+    public void testRecvPartialBufferOverflowReturnsUnwrappedAndMarksPending() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final SSLContext serverSsl = createServerSslContext();
+            final ClientTlsConfiguration trustConfig = createTrustConfig();
+
+            // 1. Direct caller-buffer path (isSpilling == false): two coalesced 10 KiB TLS records into a 16 KiB buffer.
+            final int recordLen = 10 * 1024;
+            final byte[] rec1 = new byte[recordLen];
+            final byte[] rec2 = new byte[recordLen];
+            for (int i = 0; i < recordLen; i++) {
+                rec1[i] = (byte) ((i * 13 + 3) & 0xFF);
+                rec2[i] = (byte) ((i * 29 + 11) & 0xFF);
+            }
+
+            final CountDownLatch syncConsumed = new CountDownLatch(1);
+            final CountDownLatch coalescedSent = new CountDownLatch(1);
+            final CountDownLatch startSpillPhase = new CountDownLatch(1);
+            final CountDownLatch clientDone = new CountDownLatch(1);
+            final AtomicInteger coalescedCipherLen = new AtomicInteger();
+            final int spillCapacity = Integer.getInteger("questdb.experimental.tls.buffersize", 256 * 1024);
+            final int spillRecordLen = 10 * 1024;
+            final int spillRecordCount = (spillCapacity / spillRecordLen) + 2;
+            final byte[] expectedSpill = new byte[spillRecordCount * spillRecordLen];
+            for (int i = 0; i < expectedSpill.length; i++) {
+                expectedSpill[i] = (byte) ((i * 17 + 5) & 0xFF);
+            }
+            final AtomicReference<Throwable> serverError = new AtomicReference<>();
+
+            try (ServerSocket server = new ServerSocket()) {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress("127.0.0.1", 0));
+                final int port = server.getLocalPort();
+                final Thread serverThread = new Thread(() -> {
+                    try (java.net.Socket raw = server.accept()) {
+                        final SSLEngine engine = serverSsl.createSSLEngine();
+                        engine.setUseClientMode(false);
+                        final ByteBuffer netIn = ByteBuffer.allocate(32 * 1024);
+                        final ByteBuffer appIn = ByteBuffer.allocate(32 * 1024);
+                        final ByteBuffer netOut = ByteBuffer.allocate(64 * 1024);
+                        runServerHandshake(engine, raw.getInputStream(), raw.getOutputStream(), netIn, appIn, netOut);
+                        raw.getOutputStream().write(wrapToBytes(engine, "!".getBytes(StandardCharsets.US_ASCII), netOut));
+                        raw.getOutputStream().flush();
+                        Assert.assertTrue(syncConsumed.await(10, TimeUnit.SECONDS));
+
+                        final byte[] cipher1 = wrapToBytes(engine, rec1, netOut);
+                        final byte[] cipher2 = wrapToBytes(engine, rec2, netOut);
+                        final byte[] combined = new byte[cipher1.length + cipher2.length];
+                        System.arraycopy(cipher1, 0, combined, 0, cipher1.length);
+                        System.arraycopy(cipher2, 0, combined, cipher1.length, cipher2.length);
+                        coalescedCipherLen.set(combined.length);
+                        raw.getOutputStream().write(combined);
+                        raw.getOutputStream().flush();
+                        coalescedSent.countDown();
+
+                        // 2. Spilling path (isSpilling == true): send records exceeding unwrapOutputBuffer capacity while client drains in 4 KiB chunks.
+                        Assert.assertTrue(startSpillPhase.await(10, TimeUnit.SECONDS));
+                        final byte[] chunk = new byte[spillRecordLen];
+                        for (int i = 0; i < spillRecordCount; i++) {
+                            System.arraycopy(expectedSpill, i * spillRecordLen, chunk, 0, spillRecordLen);
+                            final byte[] c = wrapToBytes(engine, chunk, netOut);
+                            raw.getOutputStream().write(c);
+                        }
+                        raw.getOutputStream().flush();
+                        clientDone.await(10, TimeUnit.SECONDS);
+                    } catch (Throwable th) {
+                        serverError.compareAndSet(null, th);
+                    } finally {
+                        coalescedSent.countDown();
+                    }
+                }, "tls-partial-overflow-server");
+                serverThread.setDaemon(true);
+                serverThread.start();
+
+                final int callerBufLen = 16 * 1024;
+                final long callerBuf = Unsafe.malloc(callerBufLen, MemoryTag.NATIVE_DEFAULT);
+                try (Socket rawTls = connectRawTlsSocket(port, NetworkFacadeImpl.INSTANCE, trustConfig)) {
+                    Assert.assertEquals("!", new String(drainExact(rawTls, 1, 64), StandardCharsets.US_ASCII));
+                    syncConsumed.countDown();
+                    Assert.assertTrue(coalescedSent.await(10, TimeUnit.SECONDS));
+                    awaitPeekBytes(rawTls.getFd(), coalescedCipherLen.get());
+
+                    // First recv unwraps rec1 (10 KiB), hits BUFFER_OVERFLOW on rec2 (10 KiB > remaining 6 KiB),
+                    // sets hasUnprocessedRecordPending = true, and returns 10 KiB immediately.
+                    final int n1 = rawTls.recv(callerBuf, callerBufLen);
+                    Assert.assertEquals(recordLen, n1);
+                    for (int i = 0; i < recordLen; i++) {
+                        Assert.assertEquals("rec1 mismatch at " + i, rec1[i], Unsafe.getByte(callerBuf + i));
+                    }
+                    Assert.assertTrue("second coalesced TLS record must remain marked buffered", rawTls.isMorePlaintextBuffered());
+
+                    final int n2 = rawTls.recv(callerBuf, callerBufLen);
+                    Assert.assertEquals(recordLen, n2);
+                    for (int i = 0; i < recordLen; i++) {
+                        Assert.assertEquals("rec2 mismatch at " + i, rec2[i], Unsafe.getByte(callerBuf + i));
+                    }
+                    Assert.assertFalse(rawTls.isMorePlaintextBuffered());
+
+                    // Spilling phase: 4 KiB caller buffer forces spill into unwrapOutputBuffer and overflows it on record 17.
+                    startSpillPhase.countDown();
+                    awaitPeekBytes(rawTls.getFd(), 32 * 1024);
+                    final byte[] actualSpill = drainExact(rawTls, expectedSpill.length, 4 * 1024);
+                    Assert.assertArrayEquals(expectedSpill, actualSpill);
+                    Assert.assertFalse(rawTls.isMorePlaintextBuffered());
+                } finally {
+                    Unsafe.free(callerBuf, callerBufLen, MemoryTag.NATIVE_DEFAULT);
+                    syncConsumed.countDown();
+                    startSpillPhase.countDown();
+                    clientDone.countDown();
+                    server.close();
+                    serverThread.join(5_000);
+                }
+                if (serverError.get() != null) {
+                    throw new AssertionError("partial overflow server failed", serverError.get());
+                }
+            }
+        });
     }
 
     private static void assertCloseNotifyWriteFailure(

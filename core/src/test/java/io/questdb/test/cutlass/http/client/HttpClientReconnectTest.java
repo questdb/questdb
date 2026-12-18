@@ -551,6 +551,18 @@ public class HttpClientReconnectTest {
                     } catch (HttpClientException expected) {
                         Assert.assertTrue(expected.isTimeout());
                     }
+                    try {
+                        client.connect("localhost", closedPort, dummyAddr, 5_000, 5_000, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(80));
+                        Assert.fail("expected shared-deadline connect timeout");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
+                    try {
+                        client.connect("localhost", closedPort, dummyAddr, -1, -1, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(80));
+                        Assert.fail("expected shared-deadline unbounded connect timeout");
+                    } catch (HttpClientException expected) {
+                        Assert.assertTrue(expected.isTimeout());
+                    }
                     pollCalls.set(0);
                     stopInPoll.set(true);
                     try {

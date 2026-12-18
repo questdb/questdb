@@ -140,6 +140,15 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
         createDummyConfigurationWithTelemetryEnable(HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true);
         assertMemoryLeak(() -> assertWorkerSpawns(new ServerMain(getServerMainArgs()), false, false));
 
+        // Unsubclassed OSS ServerMain with telemetry.enabled=true and an endpoint must spawn the worker.
+        createDummyConfigurationWithTelemetryEnable(HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, true, TEST_ENDPOINT);
+        assertMemoryLeak(() -> {
+            try (ServerMain ossServer = new ServerMain(getServerMainArgs())) {
+                Assert.assertFalse(ossServer.getConfiguration().isTelemetryHeartbeatRequired());
+                assertWorkerSpawns(ossServer, true, false);
+            }
+        });
+
         createDummyConfigurationWithTelemetryEnable(
                 HTTP_PORT, HTTP_MIN_PORT, PG_PORT, ILP_PORT, root, false,
                 TEST_ENDPOINT,
@@ -905,11 +914,14 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
 
                     final long rowHour = Micros.floorHH(wallMicros.get()) - Micros.HOUR_MICROS;
                     final long earlierHour = rowHour - Micros.HOUR_MICROS;
+                    final long partialHourTs = rowHour - Micros.MINUTE_MICROS * 15;
                     final String lastUpdatedBeforeRow = Micros.toUSecString(rowHour - Micros.MINUTE_MICROS * 30);
                     handlerRef.set(req -> "/config".equals(req.path)
                             ? WireReply.ok("{\"lastUpdated\":\"" + lastUpdatedBeforeRow + "\"}")
                             : WireReply.ok("{}"));
                     engine.execute("INSERT INTO telemetry VALUES (" + earlierHour + "::timestamp, 6, 1)", sqlCtx);
+                    engine.execute("INSERT INTO telemetry VALUES (" + partialHourTs + "::timestamp, 19, 1)", sqlCtx);
+                    engine.execute("INSERT INTO \"" + walTable + "\" VALUES (" + partialHourTs + "::timestamp, 1, 1, 1, 1, 1000, 1000, 2000.0, 0, 0)", sqlCtx);
                     engine.execute("INSERT INTO telemetry VALUES (" + rowHour + "::timestamp, 7, 1)", sqlCtx);
                     monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
                     Assert.assertFalse(job.run(Job.RUNNING_STATUS));
@@ -919,6 +931,8 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     Assert.assertEquals("/add", collector.requests.get(4).path);
                     TestUtils.assertContains(collector.requests.get(4).body, "[\"" + rowHour + "\",7,1]");
                     Assert.assertFalse(collector.requests.get(4).body.contains("[\"" + earlierHour + "\",6,1]"));
+                    Assert.assertFalse(collector.requests.get(4).body.contains("[\"" + partialHourTs + "\",19,1]"));
+                    Assert.assertFalse(collector.requests.get(4).body.contains("[\"" + earlierHour + "\",1000,"));
                     Assert.assertEquals(3, collector.connectionsAccepted.get());
 
                     wallMicros.addAndGet(Micros.HOUR_MICROS);
@@ -949,8 +963,17 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     Assert.assertEquals(5, resolveCalls.get());
                     Assert.assertEquals(8, collector.requests.size());
 
+                    // With telemetry_config populated and unsent rows ready, a recent console delivery suppresses the cycle.
+                    final long suppressedRowHour = nextRowHour + Micros.HOUR_MICROS;
+                    engine.execute("INSERT INTO telemetry VALUES (" + suppressedRowHour + "::timestamp, 9, 1)", sqlCtx);
                     engine.getConsoleActivity().recordDelivery();
-                    wallMicros.addAndGet(cfg.getSendConsoleWindowMicros() + Micros.HOUR_MICROS);
+                    wallMicros.addAndGet(cfg.getSendConsoleWindowMicros());
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(5, resolveCalls.get());
+                    Assert.assertEquals(8, collector.requests.size());
+
+                    wallMicros.addAndGet(Micros.HOUR_MICROS);
                     handlerRef.set(req -> WireReply.status(429, "Retry-After: 10800\r\n", "{}"));
                     monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
                     Assert.assertFalse(job.run(Job.RUNNING_STATUS));
@@ -1489,6 +1512,67 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     Net.freeAddrInfo(addrInfo);
                 }
                 tlsCollector.assertNoError();
+            }
+
+            // Reused HTTPS retry must pass the shared request deadline into HttpClient.connect() so a stalled retry TLS handshake times out within requestTimeoutMillis rather than tlsTimeoutMillis.
+            final CountDownLatch stallRetryAccepted = new CountDownLatch(1);
+            final CountDownLatch releaseStallRetry = new CountDownLatch(1);
+            final AtomicReference<Throwable> stallRetryError = new AtomicReference<>();
+            try (ServerSocket stallRetryServer = new ServerSocket()) {
+                stallRetryServer.setReuseAddress(true);
+                stallRetryServer.bind(new InetSocketAddress("127.0.0.1", 0));
+                final int stallRetryPort = stallRetryServer.getLocalPort();
+                final Thread stallRetryThread = new Thread(() -> {
+                    try {
+                        try (Socket raw1 = stallRetryServer.accept()) {
+                            final SSLSocket ssl1 = (SSLSocket) serverSsl.getSocketFactory().createSocket(raw1, null, raw1.getPort(), false);
+                            ssl1.setUseClientMode(false);
+                            ssl1.startHandshake();
+                            final BufferedInputStream in1 = new BufferedInputStream(ssl1.getInputStream());
+                            WireCollector.readRequest(in1);
+                            ssl1.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".getBytes(StandardCharsets.US_ASCII));
+                            ssl1.getOutputStream().flush();
+                            // Read Request 2 on reused connection, then close without headers to force a retry.
+                            WireCollector.readRequest(in1);
+                        }
+                        try (Socket raw2 = stallRetryServer.accept()) {
+                            stallRetryAccepted.countDown();
+                            // Stall TLS handshake on retry connection until released.
+                            releaseStallRetry.await(10, TimeUnit.SECONDS);
+                        }
+                    } catch (IOException ignored) {
+                    } catch (Throwable th) {
+                        stallRetryError.compareAndSet(null, th);
+                    } finally {
+                        stallRetryAccepted.countDown();
+                    }
+                }, "tls-retry-deadline-server");
+                stallRetryThread.setDaemon(true);
+                stallRetryThread.start();
+
+                final TelemetryEndpoint stallRetryEp = TelemetryEndpoint.parse("https://localhost:" + stallRetryPort);
+                final long stallRetryAddr = Net.getAddrInfo("127.0.0.1", stallRetryPort);
+                Assert.assertNotEquals(-1L, stallRetryAddr);
+                final TestTelemetryConfig retryDeadlineCfg = new TestTelemetryConfig(cfg)
+                        .withTimeouts(5_000, 5_000, 300, 20);
+                try (TelemetryUploader uploader = new TelemetryUploader(stallRetryEp, retryDeadlineCfg, "10.3.1", () -> false, trustConfig);
+                     DirectUtf8Sink body = new DirectUtf8Sink(64)) {
+                    body.putAscii("{\"id\":\"0x1\"}");
+                    Assert.assertEquals(TelemetryUploader.SendResult.OK, uploader.sendConfig(stallRetryAddr, body));
+                    final long startNanos = System.nanoTime();
+                    Assert.assertEquals(TelemetryUploader.SendResult.FAILED, uploader.sendConfig(stallRetryAddr, body));
+                    final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                    Assert.assertTrue(stallRetryAccepted.await(5, TimeUnit.SECONDS));
+                    Assert.assertTrue("retry TLS handshake should respect request timeout, elapsed=" + elapsedMillis + "ms", elapsedMillis < 2_500L);
+                } finally {
+                    releaseStallRetry.countDown();
+                    Net.freeAddrInfo(stallRetryAddr);
+                    stallRetryServer.close();
+                    stallRetryThread.join(5_000);
+                }
+                if (stallRetryError.get() != null) {
+                    throw new AssertionError("retry deadline TLS server failed", stallRetryError.get());
+                }
             }
 
             try (ServerSocket rawServer = new ServerSocket()) {

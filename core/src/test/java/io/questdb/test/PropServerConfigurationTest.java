@@ -4367,23 +4367,159 @@ public class PropServerConfigurationTest {
         Assert.assertEquals(TelemetryEndpoint.parse(TelemetryConfiguration.DEFAULT_SEND_ENDPOINT), releaseTelemetry.getSendEndpoint());
         Assert.assertEquals(!ServerConfiguration.OSS.equals(releaseConfig.getReleaseType()), releaseConfig.isTelemetryHeartbeatRequired());
 
-        final TelemetryConfigurationWrapper wrapper = new TelemetryConfigurationWrapper(releaseTelemetry);
-        Assert.assertEquals(releaseTelemetry.getSendEndpoint(), wrapper.getSendEndpoint());
-        Assert.assertEquals(releaseTelemetry.getSendConsoleWindowMicros(), wrapper.getSendConsoleWindowMicros());
-        Assert.assertEquals(releaseTelemetry.getSendFirstDelayMinMicros(), wrapper.getSendFirstDelayMinMicros());
-        Assert.assertEquals(releaseTelemetry.getSendFirstDelayMaxMicros(), wrapper.getSendFirstDelayMaxMicros());
-        Assert.assertEquals(releaseTelemetry.getSendHeartbeatIntervalMicros(), wrapper.getSendHeartbeatIntervalMicros());
-        Assert.assertEquals(releaseTelemetry.getSendInitialBackoffMicros(), wrapper.getSendInitialBackoffMicros());
-        Assert.assertEquals(releaseTelemetry.getSendIntervalJitterMicros(), wrapper.getSendIntervalJitterMicros());
-        Assert.assertEquals(releaseTelemetry.getSendIntervalMicros(), wrapper.getSendIntervalMicros());
-        Assert.assertEquals(releaseTelemetry.getSendMaxBackoffMicros(), wrapper.getSendMaxBackoffMicros());
-        Assert.assertEquals(releaseTelemetry.getSendMaxRequestBodyBytes(), wrapper.getSendMaxRequestBodyBytes());
-        Assert.assertEquals(releaseTelemetry.getSendMaxResponseBodyBytes(), wrapper.getSendMaxResponseBodyBytes());
-        Assert.assertEquals(releaseTelemetry.getSendConnectTimeoutMillis(), wrapper.getSendConnectTimeoutMillis());
-        Assert.assertEquals(releaseTelemetry.getSendQueryTimeoutMillis(), wrapper.getSendQueryTimeoutMillis());
-        Assert.assertEquals(releaseTelemetry.getSendRequestTimeoutMillis(), wrapper.getSendRequestTimeoutMillis());
-        Assert.assertEquals(releaseTelemetry.getSendStopCheckIntervalMillis(), wrapper.getSendStopCheckIntervalMillis());
-        Assert.assertEquals(releaseTelemetry.getSendTlsTimeoutMillis(), wrapper.getSendTlsTimeoutMillis());
+        // Wrap a stub with distinct non-default values so deleting any TelemetryConfigurationWrapper
+        // forwarding override falls back to TelemetryConfiguration's interface default and fails.
+        final TelemetryEndpoint customEndpoint = TelemetryEndpoint.parse("https://custom.example.com:8443/custom");
+        final TelemetryConfiguration customStub = new TelemetryConfiguration() {
+            @Override
+            public long getDbSizeEstimateTimeout() {
+                return 1_111L;
+            }
+
+            @Override
+            public boolean getDisableCompletely() {
+                return true;
+            }
+
+            @Override
+            public boolean getEnabled() {
+                return false;
+            }
+
+            @Override
+            public int getQueueCapacity() {
+                return 222;
+            }
+
+            @Override
+            public int getSendConnectTimeoutMillis() {
+                return 1_234;
+            }
+
+            @Override
+            public long getSendConsoleWindowMicros() {
+                return 2_345L;
+            }
+
+            @Override
+            public TelemetryEndpoint getSendEndpoint() {
+                return customEndpoint;
+            }
+
+            @Override
+            public long getSendFirstDelayMaxMicros() {
+                return 3_456L;
+            }
+
+            @Override
+            public long getSendFirstDelayMinMicros() {
+                return 4_567L;
+            }
+
+            @Override
+            public long getSendHeartbeatIntervalMicros() {
+                return 5_678L;
+            }
+
+            @Override
+            public long getSendInitialBackoffMicros() {
+                return 6_789L;
+            }
+
+            @Override
+            public long getSendIntervalJitterMicros() {
+                return 7_890L;
+            }
+
+            @Override
+            public long getSendIntervalMicros() {
+                return 8_901L;
+            }
+
+            @Override
+            public long getSendMaxBackoffMicros() {
+                return 9_012L;
+            }
+
+            @Override
+            public int getSendMaxRequestBodyBytes() {
+                return 10_123;
+            }
+
+            @Override
+            public int getSendMaxResponseBodyBytes() {
+                return 11_234;
+            }
+
+            @Override
+            public long getSendQueryTimeoutMillis() {
+                return 12_345L;
+            }
+
+            @Override
+            public int getSendRequestTimeoutMillis() {
+                return 13_456;
+            }
+
+            @Override
+            public int getSendStopCheckIntervalMillis() {
+                return 14_567;
+            }
+
+            @Override
+            public int getSendTlsTimeoutMillis() {
+                return 15_678;
+            }
+
+            @Override
+            public long getThrottleIntervalMicros() {
+                return 16_789L;
+            }
+
+            @Override
+            public int getTtlWeeks() {
+                return 17;
+            }
+
+            @Override
+            public boolean hideTables() {
+                return true;
+            }
+        };
+        final TelemetryConfigurationWrapper wrapper = new TelemetryConfigurationWrapper(customStub);
+        Assert.assertNotEquals(releaseTelemetry.getSendEndpoint(), wrapper.getSendEndpoint());
+        Assert.assertEquals(customEndpoint, wrapper.getSendEndpoint());
+        Assert.assertNotEquals(releaseTelemetry.getSendConnectTimeoutMillis(), wrapper.getSendConnectTimeoutMillis());
+        Assert.assertEquals(1_234, wrapper.getSendConnectTimeoutMillis());
+        Assert.assertNotEquals(releaseTelemetry.getSendConsoleWindowMicros(), wrapper.getSendConsoleWindowMicros());
+        Assert.assertEquals(2_345L, wrapper.getSendConsoleWindowMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendFirstDelayMaxMicros(), wrapper.getSendFirstDelayMaxMicros());
+        Assert.assertEquals(3_456L, wrapper.getSendFirstDelayMaxMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendFirstDelayMinMicros(), wrapper.getSendFirstDelayMinMicros());
+        Assert.assertEquals(4_567L, wrapper.getSendFirstDelayMinMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendHeartbeatIntervalMicros(), wrapper.getSendHeartbeatIntervalMicros());
+        Assert.assertEquals(5_678L, wrapper.getSendHeartbeatIntervalMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendInitialBackoffMicros(), wrapper.getSendInitialBackoffMicros());
+        Assert.assertEquals(6_789L, wrapper.getSendInitialBackoffMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendIntervalJitterMicros(), wrapper.getSendIntervalJitterMicros());
+        Assert.assertEquals(7_890L, wrapper.getSendIntervalJitterMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendIntervalMicros(), wrapper.getSendIntervalMicros());
+        Assert.assertEquals(8_901L, wrapper.getSendIntervalMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendMaxBackoffMicros(), wrapper.getSendMaxBackoffMicros());
+        Assert.assertEquals(9_012L, wrapper.getSendMaxBackoffMicros());
+        Assert.assertNotEquals(releaseTelemetry.getSendMaxRequestBodyBytes(), wrapper.getSendMaxRequestBodyBytes());
+        Assert.assertEquals(10_123, wrapper.getSendMaxRequestBodyBytes());
+        Assert.assertNotEquals(releaseTelemetry.getSendMaxResponseBodyBytes(), wrapper.getSendMaxResponseBodyBytes());
+        Assert.assertEquals(11_234, wrapper.getSendMaxResponseBodyBytes());
+        Assert.assertNotEquals(releaseTelemetry.getSendQueryTimeoutMillis(), wrapper.getSendQueryTimeoutMillis());
+        Assert.assertEquals(12_345L, wrapper.getSendQueryTimeoutMillis());
+        Assert.assertNotEquals(releaseTelemetry.getSendRequestTimeoutMillis(), wrapper.getSendRequestTimeoutMillis());
+        Assert.assertEquals(13_456, wrapper.getSendRequestTimeoutMillis());
+        Assert.assertNotEquals(releaseTelemetry.getSendStopCheckIntervalMillis(), wrapper.getSendStopCheckIntervalMillis());
+        Assert.assertEquals(14_567, wrapper.getSendStopCheckIntervalMillis());
+        Assert.assertNotEquals(releaseTelemetry.getSendTlsTimeoutMillis(), wrapper.getSendTlsTimeoutMillis());
+        Assert.assertEquals(15_678, wrapper.getSendTlsTimeoutMillis());
+        Assert.assertEquals(releaseTelemetry.getSendEndpoint(), new TelemetryConfigurationWrapper(releaseTelemetry).getSendEndpoint());
 
         final Properties emptyOverride = new Properties();
         emptyOverride.setProperty(PropertyKey.TELEMETRY_SEND_ENDPOINT.getPropertyPath(), "");
