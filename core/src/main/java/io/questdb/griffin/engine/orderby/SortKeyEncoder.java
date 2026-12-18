@@ -1467,7 +1467,28 @@ public class SortKeyEncoder implements QuietCloseable {
         final long rowIdBase = Rows.toRowID(frameIndex, 0);
         final boolean desc = isDesc[0];
         if (isNullMoved[0]) {
-            encodeFixed8BatchNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc);
+            // The dispatch for a moved NULL stays in this method. A method of its own is too large for HotSpot to
+            // inline here, and it then compiles the loops below into code that scans about 2.5 times slower.
+            // A BOOLEAN, BYTE or SHORT holds no NULL to move.
+            switch (columnTypes[0]) {
+                case ColumnType.SYMBOL -> batchSymbolNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc);
+                case ColumnType.FLOAT -> batchFloatNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc, nullShift);
+                case ColumnType.DOUBLE -> batchDoubleNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc, nullShift);
+                case ColumnType.GEOBYTE, ColumnType.DECIMAL8 ->
+                        batchIntegral1NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0x7FL : 0x80L, nullShift);
+                case ColumnType.GEOSHORT, ColumnType.DECIMAL16 ->
+                        batchIntegral2NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0x7FFFL : 0x8000L, nullShift);
+                case ColumnType.CHAR ->
+                        batchIntegral2NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0xFFFFL : 0L, nullShift);
+                case ColumnType.INT, ColumnType.GEOINT, ColumnType.DECIMAL32 ->
+                        batchIntegral4NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0x7FFFFFFFL : 0x80000000L, nullShift);
+                case ColumnType.IPv4 ->
+                        batchIntegral4NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0xFFFFFFFFL : 0L, nullShift);
+                case ColumnType.LONG, ColumnType.GEOLONG, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.DECIMAL64 ->
+                        batchIntegral8NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? Long.MAX_VALUE : Long.MIN_VALUE, nullShift);
+                default ->
+                        throw new AssertionError("unexpected FIXED_8 type with a moved NULL: " + ColumnType.nameOf(columnTypes[0]));
+            }
             return true;
         }
         switch (columnTypes[0]) {
@@ -1490,29 +1511,6 @@ public class SortKeyEncoder implements QuietCloseable {
             default -> throw new AssertionError("unexpected FIXED_8 type: " + ColumnType.nameOf(columnTypes[0]));
         }
         return true;
-    }
-
-    // The batch dispatch for a moved NULL. A BOOLEAN, BYTE or SHORT holds no NULL to move.
-    private void encodeFixed8BatchNullMoved(EncodedTopKBuffer topK, long colAddr, long rowIdBase, DirectLongList rows, long rowCount, boolean desc) {
-        switch (columnTypes[0]) {
-            case ColumnType.SYMBOL -> batchSymbolNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc);
-            case ColumnType.FLOAT -> batchFloatNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc, nullShift);
-            case ColumnType.DOUBLE -> batchDoubleNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc, nullShift);
-            case ColumnType.GEOBYTE, ColumnType.DECIMAL8 ->
-                    batchIntegral1NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0x7FL : 0x80L, nullShift);
-            case ColumnType.GEOSHORT, ColumnType.DECIMAL16 ->
-                    batchIntegral2NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0x7FFFL : 0x8000L, nullShift);
-            case ColumnType.CHAR ->
-                    batchIntegral2NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0xFFFFL : 0L, nullShift);
-            case ColumnType.INT, ColumnType.GEOINT, ColumnType.DECIMAL32 ->
-                    batchIntegral4NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0x7FFFFFFFL : 0x80000000L, nullShift);
-            case ColumnType.IPv4 ->
-                    batchIntegral4NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0xFFFFFFFFL : 0L, nullShift);
-            case ColumnType.LONG, ColumnType.GEOLONG, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.DECIMAL64 ->
-                    batchIntegral8NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? Long.MAX_VALUE : Long.MIN_VALUE, nullShift);
-            default ->
-                    throw new AssertionError("unexpected FIXED_8 type with a moved NULL: " + ColumnType.nameOf(columnTypes[0]));
-        }
     }
 
     private void encodeFixedColumn(Record record, int i, long addr) {

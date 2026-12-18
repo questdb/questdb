@@ -73,7 +73,8 @@ public class OrderByNullsBenchmark {
     @Param({
             "x_desc_nulls_last_limit", "x_is_null_desc_limit", "x_desc_limit", "x_nulls_last_limit", "x_limit", "x_full",
             "l_full", "l_limit", "l_nulls_last_full", "l_nulls_last_limit", "l_i_full", "l_i_limit",
-            "v_full", "v_limit", "v_nulls_last_full", "v_nulls_last_limit"
+            "v_full", "v_limit", "v_nulls_last_full", "v_nulls_last_limit",
+            "i_limit", "i_nulls_last_limit", "l_desc_limit", "l_desc_nulls_first_limit", "x_desc_nulls_first_limit"
     })
     public String query;
     @Param({"1000000"})
@@ -94,6 +95,7 @@ public class OrderByNullsBenchmark {
                 switch (tag) {
                     case ColumnType.DOUBLE -> blackhole.consume(record.getDouble(0));
                     case ColumnType.LONG -> blackhole.consume(record.getLong(0));
+                    case ColumnType.INT -> blackhole.consume(record.getInt(0));
                     default -> blackhole.consume(record.getVarcharA(0));
                 }
             }
@@ -155,6 +157,11 @@ public class OrderByNullsBenchmark {
             case "v_limit" -> "select v from t order by v limit 10";
             case "v_nulls_last_full" -> "select v from t order by v nulls last";
             case "v_nulls_last_limit" -> "select v from t order by v nulls last limit 10";
+            case "i_limit" -> "select i from t order by i limit 10";
+            case "i_nulls_last_limit" -> "select i from t order by i nulls last limit 10";
+            case "l_desc_limit" -> "select l from t order by l desc limit 10";
+            case "l_desc_nulls_first_limit" -> "select l from t order by l desc nulls first limit 10";
+            case "x_desc_nulls_first_limit" -> "select x from t order by x desc nulls first limit 10";
             default -> throw new IllegalArgumentException("unknown query: " + query);
         };
     }
