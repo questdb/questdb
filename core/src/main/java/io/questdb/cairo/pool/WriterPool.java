@@ -518,6 +518,7 @@ public class WriterPool extends AbstractPool {
      * claimed it while we waited - the caller should retry rather than report it busy
      */
     private String awaitOwnershipReason(Entry e) {
+        onAwaitOwnershipReason();
         while (true) {
             final String reason = e.ownershipReason;
             // Check owner after reading reason: UNALLOCATED (-1), QUEUE_PROCESSING_OWNER (-2), and
@@ -881,6 +882,13 @@ public class WriterPool extends AbstractPool {
     protected void closePool() {
         super.closePool();
         LOG.debug().$("closed").$();
+    }
+
+    /**
+     * Test hook that {@link #awaitOwnershipReason(Entry)} invokes on entry.
+     * Tests override it to park a waiter deterministically while an eviction claims the entry.
+     */
+    protected void onAwaitOwnershipReason() {
     }
 
     @Override

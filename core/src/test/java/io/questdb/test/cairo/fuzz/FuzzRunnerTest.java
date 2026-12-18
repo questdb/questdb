@@ -251,14 +251,14 @@ public class FuzzRunnerTest extends AbstractCairoTest {
         setProperty(PropertyKey.CAIRO_WAL_SEQUENCER_CHECK_MIN_INTERVAL, 60_000);
         // Disable background compaction sweeps so only apply threads' CheckWalTransactionsJob scans _txn.
         setProperty(PropertyKey.CAIRO_PARTITION_COMPACTION_CHECK_INTERVAL, -1);
-        final AtomicBoolean hideTargetTxn = new AtomicBoolean();
+        final AtomicBoolean isTargetTxnHidden = new AtomicBoolean();
         final Set<Long> targetScanThreads = ConcurrentHashMap.newKeySet();
         final AtomicReference<String> targetTxnSuffix = new AtomicReference<>();
         final FilesFacade ff = new TestFilesFacadeImpl() {
             @Override
             public boolean exists(LPSZ path) {
                 final String suffix = targetTxnSuffix.get();
-                if (hideTargetTxn.get() && suffix != null && Utf8s.endsWithAscii(path, suffix)) {
+                if (isTargetTxnHidden.get() && suffix != null && Utf8s.endsWithAscii(path, suffix)) {
                     targetScanThreads.add(Thread.currentThread().threadId());
                     return false;
                 }
@@ -279,7 +279,7 @@ public class FuzzRunnerTest extends AbstractCairoTest {
             // records lastScanMs = now, and checks targetToken/_txn. Once all 4 threads check it,
             // every apply thread has visited targetToken and throttles rescans for 60s.
             engine.notifyWalTxnRepublisher(targetToken);
-            hideTargetTxn.set(true);
+            isTargetTxnHidden.set(true);
 
             final FuzzRunner runner = new FuzzRunner();
             runner.withDb(engine, sqlExecutionContext);
@@ -296,7 +296,7 @@ public class FuzzRunnerTest extends AbstractCairoTest {
                         );
                         Os.pause();
                     }
-                    hideTargetTxn.set(false);
+                    isTargetTxnHidden.set(false);
                     Assert.assertEquals(4, targetScanThreads.size());
                     // Reset target's tracker to UNINITIALIZED and bump unpublishedWalTxnCount.
                     // Subsequent commits return false from notifyOnCommit() and rely on CheckWalTransactionsJob.
@@ -304,7 +304,7 @@ public class FuzzRunnerTest extends AbstractCairoTest {
                     TestUtils.unchecked(() -> execute("INSERT INTO republish_drain VALUES ('after_republish', 'value', 1)"));
                 });
             } finally {
-                hideTargetTxn.set(false);
+                isTargetTxnHidden.set(false);
             }
 
             assertQuery("SELECT sym FROM republish_drain ORDER BY sym").expectSize().returns("sym\nafter_republish\ningest\n");
@@ -549,7 +549,7 @@ public class FuzzRunnerTest extends AbstractCairoTest {
             engine.notifyWalTxnRepublisher(probeToken);
             execute("INSERT INTO probe VALUES ('p1', 'v', 1)");
 
-            final AtomicBoolean republished = new AtomicBoolean();
+            final AtomicBoolean isRepublished = new AtomicBoolean();
             final PoolListener previousListener = engine.getPoolListener();
             engine.setPoolListener((factoryType, thread, token, event, segment, position) -> {
                 if (previousListener != null) {
@@ -559,7 +559,7 @@ public class FuzzRunnerTest extends AbstractCairoTest {
                         && event == PoolListener.EV_RETURN
                         && token != null
                         && token.equals(probeToken)
-                        && republished.compareAndSet(false, true)) {
+                        && isRepublished.compareAndSet(false, true)) {
                     // ApplyWal2TableJob just finished applying probe after checkWalTransactionsJob
                     // burned its initial scan. Request a republish and commit a new row that
                     // notifyOnCommit() does not notify.
@@ -575,7 +575,7 @@ public class FuzzRunnerTest extends AbstractCairoTest {
                 engine.setPoolListener(previousListener);
             }
 
-            Assert.assertTrue("pool listener did not trigger republish after probe apply", republished.get());
+            Assert.assertTrue("pool listener did not trigger republish after probe apply", isRepublished.get());
             assertQuery("SELECT sym FROM republish_single ORDER BY sym").expectSize().returns("sym\nafter_republish\ningest\n");
         });
     }

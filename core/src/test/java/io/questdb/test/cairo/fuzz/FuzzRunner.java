@@ -3479,7 +3479,7 @@ public class FuzzRunner {
         if (postCheckCount != preCheckCount) {
             // checkJob.run() overflowed the notification queue (queuing tasks before returning
             // false) or a concurrent republish arrived; return true so the caller drains queued
-            // tasks before deciding whether an unthrottled rescan is needed.
+            // tasks before deciding whether the drain needs an unthrottled rescan.
             return true;
         }
         if (postCheckCount == state.lastScannedUnpublishedCount) {
@@ -3738,21 +3738,6 @@ public class FuzzRunner {
         return intervals;
     }
 
-    void assertCounts(String tableNameWal, String timestampColumnName) throws SqlException {
-        try (SqlCompiler compiler = engine.getSqlCompiler()) {
-            TestUtils.assertEquals(
-                    compiler,
-                    sqlExecutionContext,
-                    "select count() from " + tableNameWal,
-                    "select count() from " + tableNameWal + " where " + timestampColumnName + " > '1970-01-01' or " + timestampColumnName + " < '2100-01-01'"
-            );
-        }
-    }
-
-    <T> T openWithRetries(Supplier<T> open, boolean isTableRecreateTolerated) {
-        return openWithRetries(open, isTableRecreateTolerated, null, OPEN_RETRY_TIMEOUT_MILLIS);
-    }
-
     private long walApplyProgress(ObjHashSet<TableToken> tableTokenBucket) {
         engine.getTableTokens(tableTokenBucket, true);
         long progress = 0;
@@ -3766,6 +3751,21 @@ public class FuzzRunner {
             }
         }
         return progress;
+    }
+
+    void assertCounts(String tableNameWal, String timestampColumnName) throws SqlException {
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            TestUtils.assertEquals(
+                    compiler,
+                    sqlExecutionContext,
+                    "select count() from " + tableNameWal,
+                    "select count() from " + tableNameWal + " where " + timestampColumnName + " > '1970-01-01' or " + timestampColumnName + " < '2100-01-01'"
+            );
+        }
+    }
+
+    <T> T openWithRetries(Supplier<T> open, boolean isTableRecreateTolerated) {
+        return openWithRetries(open, isTableRecreateTolerated, null, OPEN_RETRY_TIMEOUT_MILLIS);
     }
 
     /**

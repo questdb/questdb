@@ -1438,6 +1438,160 @@ public class WriterPoolTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGetAndLockRetryWhenReleaseAllEvictsInAwaitOwnershipReason() throws Exception {
+        // Deterministic proof of the #8913 interleaving: park a get() or lock() waiter inside
+        // awaitOwnershipReason() after it saw a positive owner, return the writer, and let
+        // releaseAll() claim the entry with a negative owner (-thread - 3) and evict it. The
+        // waiter must observe e.owner < 0, retry, and acquire the table rather than spinning
+        // forever or reporting OWNERSHIP_REASON_RELEASED.
+        assertMemoryLeak(() -> {
+            final AtomicBoolean isHookArmed = new AtomicBoolean();
+            final AtomicReference<SOCountDownLatch> inAwaitRef = new AtomicReference<>();
+            final AtomicReference<SOCountDownLatch> releaseAwaitRef = new AtomicReference<>();
+            try (WriterPool pool = new WriterPool(configuration, engine, engine.getRecentWriteTracker()) {
+                @Override
+                protected void onAwaitOwnershipReason() {
+                    if (isHookArmed.compareAndSet(true, false)) {
+                        inAwaitRef.get().countDown();
+                        releaseAwaitRef.get().await();
+                    }
+                }
+            }) {
+                // Case 1: get() parked in awaitOwnershipReason() while releaseAll() evicts the entry.
+                {
+                    final SOCountDownLatch inAwait = new SOCountDownLatch(1);
+                    final SOCountDownLatch releaseAwait = new SOCountDownLatch(1);
+                    final SOCountDownLatch getterDone = new SOCountDownLatch(1);
+                    final AtomicBoolean isGetterAcquired = new AtomicBoolean();
+                    final AtomicReference<Throwable> error = new AtomicReference<>();
+                    inAwaitRef.set(inAwait);
+                    releaseAwaitRef.set(releaseAwait);
+
+                    final TableWriter ownerWriter = pool.get(zTableToken, "owner");
+                    isHookArmed.set(true);
+
+                    final Thread getter = new Thread(() -> {
+                        try (TableWriter writer = pool.get(zTableToken, "getter")) {
+                            Assert.assertNotNull(writer);
+                            isGetterAcquired.set(true);
+                        } catch (Throwable th) {
+                            error.compareAndSet(null, th);
+                        } finally {
+                            inAwait.countDown();
+                            Path.clearThreadLocals();
+                            getterDone.countDown();
+                        }
+                    });
+                    getter.setDaemon(true);
+                    getter.start();
+
+                    boolean isGetterFinished = false;
+                    try {
+                        Assert.assertTrue(
+                                "getter did not reach awaitOwnershipReason()",
+                                inAwait.await(TimeUnit.SECONDS.toNanos(30))
+                        );
+                        if (error.get() != null) {
+                            throw new AssertionError("getter failed before reaching awaitOwnershipReason()", error.get());
+                        }
+                        Assert.assertFalse("getter returned without entering awaitOwnershipReason()", isHookArmed.get());
+                        ownerWriter.close();
+                        pool.releaseAll();
+                        Assert.assertEquals(0, pool.size());
+                    } finally {
+                        releaseAwait.countDown();
+                        if (ownerWriter.isOpen()) {
+                            ownerWriter.close();
+                        }
+                        isGetterFinished = getterDone.await(TimeUnit.SECONDS.toNanos(10));
+                        if (isGetterFinished) {
+                            getter.join();
+                        }
+                    }
+
+                    Assert.assertTrue(
+                            "get() spun forever in awaitOwnershipReason() after releaseAll() evicted the entry",
+                            isGetterFinished
+                    );
+                    if (error.get() != null) {
+                        throw new AssertionError("get() failed after releaseAll() eviction", error.get());
+                    }
+                    Assert.assertTrue("getter did not acquire a fresh writer", isGetterAcquired.get());
+                    pool.releaseAll();
+                    Assert.assertEquals(0, pool.size());
+                }
+
+                // Case 2: lock() parked in awaitOwnershipReason() while releaseAll() evicts the entry.
+                {
+                    final SOCountDownLatch inAwait = new SOCountDownLatch(1);
+                    final SOCountDownLatch releaseAwait = new SOCountDownLatch(1);
+                    final SOCountDownLatch lockerDone = new SOCountDownLatch(1);
+                    final AtomicReference<String> lockResult = new AtomicReference<>("not-called");
+                    final AtomicReference<Throwable> error = new AtomicReference<>();
+                    inAwaitRef.set(inAwait);
+                    releaseAwaitRef.set(releaseAwait);
+
+                    final TableWriter ownerWriter = pool.get(zTableToken, "owner");
+                    isHookArmed.set(true);
+
+                    final Thread locker = new Thread(() -> {
+                        try {
+                            final String reason = pool.lock(zTableToken, "locker");
+                            lockResult.set(reason);
+                            //noinspection StringEquality
+                            if (reason == WriterPool.OWNERSHIP_REASON_NONE) {
+                                pool.unlock(zTableToken);
+                            }
+                        } catch (Throwable th) {
+                            error.compareAndSet(null, th);
+                        } finally {
+                            inAwait.countDown();
+                            Path.clearThreadLocals();
+                            lockerDone.countDown();
+                        }
+                    });
+                    locker.setDaemon(true);
+                    locker.start();
+
+                    boolean isLockerFinished = false;
+                    try {
+                        Assert.assertTrue(
+                                "locker did not reach awaitOwnershipReason()",
+                                inAwait.await(TimeUnit.SECONDS.toNanos(30))
+                        );
+                        if (error.get() != null) {
+                            throw new AssertionError("locker failed before reaching awaitOwnershipReason()", error.get());
+                        }
+                        Assert.assertFalse("locker returned without entering awaitOwnershipReason()", isHookArmed.get());
+                        ownerWriter.close();
+                        pool.releaseAll();
+                        Assert.assertEquals(0, pool.size());
+                    } finally {
+                        releaseAwait.countDown();
+                        if (ownerWriter.isOpen()) {
+                            ownerWriter.close();
+                        }
+                        isLockerFinished = lockerDone.await(TimeUnit.SECONDS.toNanos(10));
+                        if (isLockerFinished) {
+                            locker.join();
+                        }
+                    }
+
+                    Assert.assertTrue(
+                            "lock() spun forever in awaitOwnershipReason() after releaseAll() evicted the entry",
+                            isLockerFinished
+                    );
+                    if (error.get() != null) {
+                        throw new AssertionError("lock() failed after releaseAll() eviction", error.get());
+                    }
+                    Assert.assertNull("expected lock() to retry and succeed", lockResult.get());
+                    Assert.assertEquals(0, pool.size());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testGetAndReleaseAllRaceNeverReportsReleased() throws Exception {
         // Exercises concurrent get(), lock(), returnToPool(), and releaseAll() on the same table.
         // Neither get() nor lock() may report OWNERSHIP_REASON_RELEASED or OWNERSHIP_REASON_UNKNOWN
@@ -1445,7 +1599,7 @@ public class WriterPoolTest extends AbstractCairoTest {
         final int getterCount = 2;
         final int iterations = 2_000;
         assertWithPool(pool -> {
-            final AtomicBoolean running = new AtomicBoolean(true);
+            final AtomicBoolean isRunning = new AtomicBoolean(true);
             final AtomicReference<Throwable> error = new AtomicReference<>();
             final CyclicBarrier start = new CyclicBarrier(getterCount + 3);
             final ObjList<Thread> threads = new ObjList<>();
@@ -1463,7 +1617,7 @@ public class WriterPoolTest extends AbstractCairoTest {
                 } catch (Throwable th) {
                     error.compareAndSet(null, th);
                 } finally {
-                    running.set(false);
+                    isRunning.set(false);
                     Path.clearThreadLocals();
                 }
             }));
@@ -1471,7 +1625,7 @@ public class WriterPoolTest extends AbstractCairoTest {
             threads.add(new Thread(() -> {
                 try {
                     start.await();
-                    while (running.get() && error.get() == null) {
+                    while (isRunning.get() && error.get() == null) {
                         pool.releaseAll();
                     }
                 } catch (Throwable th) {
@@ -1484,7 +1638,7 @@ public class WriterPoolTest extends AbstractCairoTest {
             threads.add(new Thread(() -> {
                 try {
                     start.await();
-                    while (running.get() && error.get() == null) {
+                    while (isRunning.get() && error.get() == null) {
                         final String reason = pool.lock(zTableToken, "locker");
                         //noinspection StringEquality
                         if (reason == WriterPool.OWNERSHIP_REASON_NONE) {
@@ -1505,7 +1659,7 @@ public class WriterPoolTest extends AbstractCairoTest {
                 threads.add(new Thread(() -> {
                     try {
                         start.await();
-                        while (running.get() && error.get() == null) {
+                        while (isRunning.get() && error.get() == null) {
                             try (TableWriter writer = pool.get(zTableToken, "getter")) {
                                 Assert.assertNotNull(writer);
                             } catch (EntryUnavailableException e) {
@@ -1521,10 +1675,36 @@ public class WriterPoolTest extends AbstractCairoTest {
             }
 
             for (int i = 0, n = threads.size(); i < n; i++) {
-                threads.getQuick(i).start();
+                final Thread thread = threads.getQuick(i);
+                thread.setDaemon(true);
+                thread.start();
             }
+            final long joinDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
             for (int i = 0, n = threads.size(); i < n; i++) {
-                threads.getQuick(i).join();
+                final Thread thread = threads.getQuick(i);
+                final long remainingMs = TimeUnit.NANOSECONDS.toMillis(joinDeadline - System.nanoTime());
+                if (remainingMs > 0) {
+                    thread.join(remainingMs);
+                }
+            }
+            boolean hasHungThread = false;
+            for (int i = 0, n = threads.size(); i < n; i++) {
+                if (threads.getQuick(i).isAlive()) {
+                    hasHungThread = true;
+                    break;
+                }
+            }
+            if (hasHungThread) {
+                isRunning.set(false);
+                String hungName = null;
+                for (int i = 0, n = threads.size(); i < n; i++) {
+                    final Thread thread = threads.getQuick(i);
+                    thread.join(1_000);
+                    if (thread.isAlive() && hungName == null) {
+                        hungName = thread.getName();
+                    }
+                }
+                Assert.assertNull("concurrent get/lock/releaseAll thread hung: " + hungName, hungName);
             }
             if (error.get() != null) {
                 throw new AssertionError("concurrent get/lock/releaseAll failed", error.get());
@@ -1589,88 +1769,126 @@ public class WriterPoolTest extends AbstractCairoTest {
 
     @Test
     public void testGetDuringDistressedCloseRetriesInsteadOfReturningReleased() throws Exception {
-        // When a distressed writer closes, returnToPool() evicts the entry. A concurrent get()
-        // that reaches the entry while closeWriter() runs must wait for eviction and open a
-        // fresh writer rather than throwing EntryUnavailableException("released").
-        assertWithPool(pool -> {
+        // When a distressed writer closes, returnToPool() marks the entry with a negative owner
+        // and evicts it. A concurrent get() parked in awaitOwnershipReason() on that entry must
+        // observe the negative owner, retry until eviction finishes, and open a fresh writer
+        // rather than throwing EntryUnavailableException("released") or spinning forever.
+        assertMemoryLeak(() -> {
+            final SOCountDownLatch inAwait = new SOCountDownLatch(1);
+            final SOCountDownLatch releaseAwait = new SOCountDownLatch(1);
             final SOCountDownLatch inDistressedClose = new SOCountDownLatch(1);
             final SOCountDownLatch releaseDistressedClose = new SOCountDownLatch(1);
-            final AtomicBoolean gateArmed = new AtomicBoolean();
+            final SOCountDownLatch closerDone = new SOCountDownLatch(1);
+            final SOCountDownLatch getterDone = new SOCountDownLatch(1);
+            final AtomicBoolean isAwaitGateArmed = new AtomicBoolean();
+            final AtomicBoolean isCloseGateArmed = new AtomicBoolean();
+            final AtomicBoolean isGetterAcquired = new AtomicBoolean();
             final AtomicReference<Throwable> error = new AtomicReference<>();
 
-            pool.setPoolListener((factoryType, thread, name, event, segment, position) -> {
-                if (event == PoolListener.EV_LOCK_CLOSE && gateArmed.compareAndSet(true, false)) {
-                    inDistressedClose.countDown();
-                    releaseDistressedClose.await();
+            try (WriterPool pool = new WriterPool(configuration, engine, engine.getRecentWriteTracker()) {
+                @Override
+                protected void onAwaitOwnershipReason() {
+                    if (isAwaitGateArmed.compareAndSet(true, false)) {
+                        inAwait.countDown();
+                        releaseAwait.await();
+                    }
                 }
-            });
+            }) {
+                pool.setPoolListener((factoryType, thread, name, event, segment, position) -> {
+                    if (event == PoolListener.EV_LOCK_CLOSE && isCloseGateArmed.compareAndSet(true, false)) {
+                        inDistressedClose.countDown();
+                        releaseDistressedClose.await();
+                    }
+                });
 
-            final TableWriter ownerWriter = pool.get(zTableToken, "owner");
-            final WriterPool.Entry entry = pool.entries().get(zTableToken.getDirName());
-            Assert.assertNotNull(entry);
-            gateArmed.set(true);
+                final TableWriter ownerWriter = pool.get(zTableToken, "owner");
+                final WriterPool.Entry entry = pool.entries().get(zTableToken.getDirName());
+                Assert.assertNotNull(entry);
+                isAwaitGateArmed.set(true);
 
-            final Thread closer = new Thread(() -> {
-                try {
-                    ownerWriter.markDistressed();
-                    ownerWriter.close();
-                } catch (Throwable th) {
-                    error.compareAndSet(null, th);
-                } finally {
-                    inDistressedClose.countDown();
-                    Path.clearThreadLocals();
-                }
-            });
+                final Thread getter = new Thread(() -> {
+                    try (TableWriter writer = pool.get(zTableToken, "getter")) {
+                        Assert.assertNotNull(writer);
+                        isGetterAcquired.set(true);
+                    } catch (Throwable th) {
+                        error.compareAndSet(null, th);
+                    } finally {
+                        inAwait.countDown();
+                        Path.clearThreadLocals();
+                        getterDone.countDown();
+                    }
+                });
+                getter.setDaemon(true);
 
-            final AtomicBoolean getterAcquired = new AtomicBoolean();
-            final SOCountDownLatch getterStarted = new SOCountDownLatch(1);
-            final SOCountDownLatch getterDone = new SOCountDownLatch(1);
-            final Thread getter = new Thread(() -> {
-                getterStarted.countDown();
-                try (TableWriter writer = pool.get(zTableToken, "getter")) {
-                    Assert.assertNotNull(writer);
-                    getterAcquired.set(true);
-                } catch (Throwable th) {
-                    error.compareAndSet(null, th);
-                } finally {
-                    Path.clearThreadLocals();
-                    getterDone.countDown();
-                }
-            });
+                final Thread closer = new Thread(() -> {
+                    try {
+                        ownerWriter.markDistressed();
+                        ownerWriter.close();
+                    } catch (Throwable th) {
+                        error.compareAndSet(null, th);
+                    } finally {
+                        inDistressedClose.countDown();
+                        Path.clearThreadLocals();
+                        closerDone.countDown();
+                    }
+                });
+                closer.setDaemon(true);
 
-            boolean getterStartedFlag = false;
-            closer.start();
-            try {
-                Assert.assertTrue(
-                        "closer did not reach EV_LOCK_CLOSE",
-                        inDistressedClose.await(TimeUnit.SECONDS.toNanos(30))
-                );
-                Assert.assertNull(error.get());
-                Assert.assertEquals(-closer.threadId() - 3, entry.getOwnerThread());
+                boolean isCloserStarted = false;
+                boolean isCloserFinished = true;
+                boolean isGetterFinished = false;
                 getter.start();
-                getterStartedFlag = true;
-                Assert.assertTrue(getterStarted.await(TimeUnit.SECONDS.toNanos(30)));
-                // Yield briefly while closer stays parked so getter observes the closing entry.
-                // Pre-fix getter fails immediately with EntryUnavailableException("released");
-                // post-fix getter retries on the negative owner until eviction finishes.
-                for (int i = 0; i < 50 && error.get() == null; i++) {
-                    Os.sleep(1);
+                try {
+                    Assert.assertTrue(
+                            "getter did not reach awaitOwnershipReason()",
+                            inAwait.await(TimeUnit.SECONDS.toNanos(30))
+                    );
+                    if (error.get() != null) {
+                        throw new AssertionError("getter failed before reaching awaitOwnershipReason()", error.get());
+                    }
+                    Assert.assertFalse("getter returned without entering awaitOwnershipReason()", isAwaitGateArmed.get());
+                    isCloseGateArmed.set(true);
+                    closer.start();
+                    isCloserStarted = true;
+                    isCloserFinished = false;
+                    Assert.assertTrue(
+                            "closer did not reach EV_LOCK_CLOSE",
+                            inDistressedClose.await(TimeUnit.SECONDS.toNanos(30))
+                    );
+                    if (error.get() != null) {
+                        throw new AssertionError("closer failed before reaching EV_LOCK_CLOSE", error.get());
+                    }
+                    Assert.assertFalse("closer returned without taking the distressed EV_LOCK_CLOSE path", isCloseGateArmed.get());
+                    // Distressed eviction must claim the entry with a non-UNALLOCATED negative owner
+                    // so concurrent get() callers cannot open a writer in the entry before eviction.
+                    final long closingOwner = entry.getOwnerThread();
+                    Assert.assertTrue("expected non-UNALLOCATED negative owner during distressed close, got: " + closingOwner, closingOwner < -1);
+                } finally {
+                    releaseAwait.countDown();
+                    releaseDistressedClose.countDown();
+                    if (isCloserStarted) {
+                        isCloserFinished = closerDone.await(TimeUnit.SECONDS.toNanos(30));
+                        if (isCloserFinished) {
+                            closer.join();
+                        }
+                    } else if (ownerWriter.isOpen()) {
+                        ownerWriter.close();
+                    }
+                    isGetterFinished = getterDone.await(TimeUnit.SECONDS.toNanos(10));
+                    if (isGetterFinished) {
+                        getter.join();
+                    }
                 }
-            } finally {
-                releaseDistressedClose.countDown();
-                closer.join();
-                if (getterStartedFlag) {
-                    Assert.assertTrue("getter did not finish after distressed eviction", getterDone.await(TimeUnit.SECONDS.toNanos(30)));
-                    getter.join();
-                }
-            }
 
-            if (error.get() != null) {
-                throw new AssertionError("get() racing distressed close failed", error.get());
+                Assert.assertTrue("closer did not finish distressed eviction", isCloserFinished);
+                Assert.assertTrue("getter did not finish after distressed eviction", isGetterFinished);
+                if (error.get() != null) {
+                    throw new AssertionError("get() racing distressed close failed", error.get());
+                }
+                Assert.assertTrue("getter did not acquire a fresh writer after distressed eviction", isGetterAcquired.get());
+                pool.releaseAll();
+                Assert.assertEquals(0, pool.size());
             }
-            Assert.assertTrue("getter did not acquire a fresh writer after distressed eviction", getterAcquired.get());
-            pool.releaseAll();
-            Assert.assertEquals(0, pool.size());
         });
     }
 
@@ -1769,11 +1987,11 @@ public class WriterPoolTest extends AbstractCairoTest {
         final String lockFileSuffix = Files.SEPARATOR + zTableToken.getDirName() + ".lock";
         final SOCountDownLatch inLockFileOpen = new SOCountDownLatch(1);
         final SOCountDownLatch releaseLockFileOpen = new SOCountDownLatch(1);
-        final AtomicBoolean gateArmed = new AtomicBoolean();
+        final AtomicBoolean isGateArmed = new AtomicBoolean();
         final TestFilesFacadeImpl ff = new TestFilesFacadeImpl() {
             @Override
             public long openRWNoCache(LPSZ name, int opts) {
-                if (Utf8s.endsWithAscii(name, lockFileSuffix) && gateArmed.compareAndSet(true, false)) {
+                if (Utf8s.endsWithAscii(name, lockFileSuffix) && isGateArmed.compareAndSet(true, false)) {
                     inLockFileOpen.countDown();
                     releaseLockFileOpen.await();
                 }
@@ -1789,7 +2007,7 @@ public class WriterPoolTest extends AbstractCairoTest {
 
             final AtomicReference<String> lockResult = new AtomicReference<>();
             final AtomicReference<Throwable> error = new AtomicReference<>();
-            gateArmed.set(true);
+            isGateArmed.set(true);
             final Thread locker = new Thread(() -> {
                 try {
                     final String result = pool.lock(zTableToken, "myLockReason");
@@ -1878,9 +2096,9 @@ public class WriterPoolTest extends AbstractCairoTest {
             Assert.assertNotNull(entry);
 
             final RuntimeException injected = new RuntimeException("injected close listener failure");
-            final AtomicBoolean throwOnce = new AtomicBoolean(true);
+            final AtomicBoolean isThrowArmed = new AtomicBoolean(true);
             pool.setPoolListener((factoryType, thread, name, event, segment, position) -> {
-                if (event == PoolListener.EV_LOCK_CLOSE && throwOnce.compareAndSet(true, false)) {
+                if (event == PoolListener.EV_LOCK_CLOSE && isThrowArmed.compareAndSet(true, false)) {
                     throw injected;
                 }
             });
@@ -1909,15 +2127,15 @@ public class WriterPoolTest extends AbstractCairoTest {
         // rather than stranding an owned entry with a leaked lock fd or null reason.
         assertWithPool(pool -> {
             final RuntimeException injected = new RuntimeException("injected lock listener failure");
-            final AtomicBoolean throwOnce = new AtomicBoolean();
+            final AtomicBoolean isThrowArmed = new AtomicBoolean();
             pool.setPoolListener((factoryType, thread, name, event, segment, position) -> {
-                if (event == PoolListener.EV_LOCK_SUCCESS && throwOnce.compareAndSet(true, false)) {
+                if (event == PoolListener.EV_LOCK_SUCCESS && isThrowArmed.compareAndSet(true, false)) {
                     throw injected;
                 }
             });
 
             // New-entry lock() path: must evict entry and close .lock fd.
-            throwOnce.set(true);
+            isThrowArmed.set(true);
             Assert.assertSame(injected, Assert.assertThrows(RuntimeException.class, () -> pool.lock(zTableToken, "locking")));
             Assert.assertEquals(0, pool.size());
 
@@ -1929,12 +2147,12 @@ public class WriterPoolTest extends AbstractCairoTest {
             Assert.assertNotNull(entry);
 
             // Existing-entry lock() path: must close .lock fd, clear reason, and free entry.
-            throwOnce.set(true);
+            isThrowArmed.set(true);
             Assert.assertSame(injected, Assert.assertThrows(RuntimeException.class, () -> pool.lock(zTableToken, "locking")));
             Assert.assertEquals(-1, entry.getOwnerThread());
             Assert.assertNull(entry.getOwnershipReason());
 
-            // The table lock must be released so a subsequent get() and lock()/unlock() succeed.
+            // lock() must release the table lock so a subsequent get() and lock()/unlock() succeed.
             try (TableWriter writer = pool.get(zTableToken, "afterFailure")) {
                 Assert.assertNotNull(writer);
                 appendRow(writer, 1);
