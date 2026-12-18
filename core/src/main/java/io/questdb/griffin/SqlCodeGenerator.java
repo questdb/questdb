@@ -1960,11 +1960,44 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             IntHashSet outIndexes
     ) {
         sqlNodeStack.clear();
+        while (!sqlNodeStack.isEmpty() || node != null) {
+            if (node == null) {
+                node = sqlNodeStack.pop();
+                continue;
+            }
+            if (isAndOrOperation(node)) {
+                final boolean isAnd = isAndKeyword(node.token);
+                final byte lhsFolded = node.lhs.getFoldedBoolean();
+                if (lhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
+                    node = (lhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd ? node.rhs : null;
+                    continue;
+                }
+                final byte rhsFolded = node.rhs.getFoldedBoolean();
+                if (rhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
+                    node = (rhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd ? node.lhs : null;
+                    continue;
+                }
+                sqlNodeStack.push(node.rhs);
+                node = node.lhs;
+                continue;
+            }
+            collectColumnIndexesSubtree(sqlNodeStack, metadata, node, outIndexes);
+            node = null;
+        }
+    }
+
+    private static void collectColumnIndexesSubtree(
+            ArrayDeque<ExpressionNode> sqlNodeStack,
+            RecordMetadata metadata,
+            ExpressionNode node,
+            IntHashSet outIndexes
+    ) {
+        final int baseSize = sqlNodeStack.size();
 
         // pre-order iterative tree traversal
         // see: http://en.wikipedia.org/wiki/Tree_traversal
 
-        while (!sqlNodeStack.isEmpty() || node != null) {
+        while (sqlNodeStack.size() > baseSize || node != null) {
             if (node != null) {
                 if (node.type == LITERAL) {
                     int index = SqlUtil.getColumnIndexQuiet(metadata, node.token);
@@ -1988,7 +2021,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     continue;
                 } else {
                     for (int i = 0, n = node.args.size(); i < n; i++) {
-                        sqlNodeStack.add(node.args.getQuick(i));
+                        sqlNodeStack.push(node.args.getQuick(i));
                     }
                     if (node.rhs != null) {
                         sqlNodeStack.push(node.rhs);
@@ -2667,6 +2700,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return node != null && node.paramCount == 2 && node.type == OPERATION && isAndKeyword(node.token);
     }
 
+    private static boolean isAndOrOperation(ExpressionNode node) {
+        return node.token != null && node.paramCount == 2 && node.type == OPERATION && (isAndKeyword(node.token) || isOrKeyword(node.token));
+    }
+
     private static boolean isSplittableDirectScanAnd(ExpressionNode node) {
         return node.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_NONE
                 && node.paramCount == 2
@@ -2680,6 +2717,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 && node.paramCount == 2
                 && node.type == OPERATION
                 && isAndKeyword(node.token);
+    }
+
+    private static void markFoldedBoolean(ExpressionNode node, Function fn) {
+        if (fn.isConstant()) {
+            node.setFoldedBoolean(fn.getBool(null) ? ExpressionNode.FOLDED_BOOLEAN_TRUE : ExpressionNode.FOLDED_BOOLEAN_FALSE);
+        } else {
+            node.setFoldedBoolean(ExpressionNode.FOLDED_BOOLEAN_NONE);
+        }
     }
 
     private static boolean matchesScanFilterCopyKind(ExpressionNode node, byte kind) {
@@ -4618,6 +4663,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         compileScanFilterExprStack.push(rawLhsExpr);
                         lhsFunc = null;
                     } else {
+                        markFoldedBoolean(rawLhsExpr, lhsFunc);
+                        markFoldedBoolean(rawRhsExpr, rhsFunc);
                         final Function combined = conjoin(
                                 lhsFunc,
                                 rawLhsExpr.position,
@@ -5238,6 +5285,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 || !filter.isStableWithinExecution() || (model.isUpdate() && !executionContext.isWalApplication())) {
             return filter;
         }
+        assert expression != null;
+        final ExpressionNode reducedExpression = reduceConstantAndOr(expression);
+        if (SqlUtil.containsWithin(reducedExpression, sqlNodeStack)) {
+            return filter;
+        }
         CompiledFilter compiled = null;
         ObjList<Function> bindVariables = new ObjList<>();
         try {
@@ -5255,7 +5307,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
                 };
                 jitIRSerializer.of(jitIRMem, executionContext, metadata, symbolTableSource, bindVariables);
-                final int options = jitIRSerializer.serialize(expression,
+                final int options = jitIRSerializer.serialize(reducedExpression,
                         executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR, enableJitDebug, enableJitNullChecks);
                 compiled = new CompiledFilter();
                 compiled.compile(jitIRMem, options);
@@ -5266,7 +5318,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 clearJitScratch(failure);
             }
             final IntHashSet usedColumns = new IntHashSet();
-            collectColumnIndexes(sqlNodeStack, metadata, expression, usedColumns);
+            collectColumnIndexes(sqlNodeStack, metadata, reducedExpression, usedColumns);
             final IntList filterColumnIndexes = new IntList(usedColumns.size());
             for (int i = 0, n = usedColumns.size(); i < n; i++) {
                 filterColumnIndexes.add(usedColumns.get(i));
@@ -8544,10 +8596,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         int jitOptions;
                         Throwable jitScratchFailure = null;
                         try {
+                            final ExpressionNode jitFilterExpr = reduceConstantAndOr(filterExpr);
                             try (PageFrameCursor cursor = base.getPageFrameCursor(executionContext, ORDER_ANY)) {
                                 final boolean forceScalar = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
                                 jitIRSerializer.of(jitIRMem, executionContext, baseMetadata, cursor, bindVarFunctions);
-                                jitOptions = jitIRSerializer.serialize(filterExpr, forceScalar, enableJitDebug, enableJitNullChecks);
+                                jitOptions = jitIRSerializer.serialize(jitFilterExpr, forceScalar, enableJitDebug, enableJitNullChecks);
                             }
 
                             compiledFilter = new CompiledFilter();
@@ -9043,10 +9096,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         int jitOptions;
                         Throwable jitScratchFailure = null;
                         try {
+                            final ExpressionNode jitFilterExpr = reduceConstantAndOr(filterExpr);
                             try (PageFrameCursor cursor = factory.getPageFrameCursor(executionContext, ORDER_ANY)) {
                                 final boolean forceScalar = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
                                 jitIRSerializer.of(jitIRMem, executionContext, factory.getMetadata(), cursor, bindVarFunctions);
-                                jitOptions = jitIRSerializer.serialize(filterExpr, forceScalar, enableJitDebug, enableJitNullChecks);
+                                jitOptions = jitIRSerializer.serialize(jitFilterExpr, forceScalar, enableJitDebug, enableJitNullChecks);
                             }
 
                             compiledFilter = new CompiledFilter();
@@ -13319,8 +13373,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             final boolean isIndexedKeyLookup = isSingleSymbolKey && indexed && intrinsicModel.keyColumn != null
                     && (intrinsicModel.keySubQuery != null || intrinsicModel.keyExcludedValueFuncs.size() == 0);
 
-            if (filter != null && !isIndexedKeyLookup && prefixes.size() == 0
-                    && !SqlUtil.containsWithin(intrinsicModel.filter, sqlNodeStack)) {
+            if (filter != null && !isIndexedKeyLookup && prefixes.size() == 0) {
                 filter = compileLatestByFilter(filter, intrinsicModel.filter, metadata, reader, columnIndexes, model, executionContext);
             }
 
@@ -18803,16 +18856,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (latestByColumnCount > 0) {
                 markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
                 Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
-                if (filter != null && filter.isConstant() && !filter.getBool(null)) {
-                    // the residual filter is a constant false, so the result is empty; clear the latest-by
-                    // nodes so the later generateLatestBy() becomes a no-op
-                    model.getLatestBy().clear();
-                    Misc.free(filter);
-                    // like the unsatisfiable-WHERE early return above, this bails out before
-                    // buildIntervalModel() transfers ownership of the interval-bound functions, so free
-                    // them here instead of orphaning them
-                    intrinsicModel.clearIntervalFilters();
-                    return new EmptyTableRecordCursorFactory(queryMeta);
+                if (filter != null && filter.isConstant()) {
+                    final boolean isTrue;
+                    try {
+                        isTrue = filter.getBool(null);
+                    } finally {
+                        filter = Misc.free(filter);
+                    }
+                    if (!isTrue) {
+                        // the residual filter is a constant false, so the result is empty; clear the latest-by
+                        // nodes so the later generateLatestBy() becomes a no-op
+                        model.getLatestBy().clear();
+                        // like the unsatisfiable-WHERE early return above, this bails out before
+                        // buildIntervalModel() transfers ownership of the interval-bound functions, so free
+                        // them here instead of orphaning them
+                        intrinsicModel.clearIntervalFilters();
+                        return new EmptyTableRecordCursorFactory(queryMeta);
+                    }
+                    intrinsicModel.filter = null;
                 }
 
                 // a sub-query present in the filter may have used the latest by
@@ -21410,6 +21471,72 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             lastCondScanPlanFactory = base;
             lastCondScanNeedsNullExtPrune = false;
             lastCondScanThrowingOnly = throwingOnly;
+        }
+    }
+
+    private ExpressionNode reduceConstantAndOr(ExpressionNode node) {
+        if (!isAndOrOperation(node)) {
+            return node;
+        }
+        scanFilterNodeStack.clear();
+        scanFilterResultStack.clear();
+        scanFilterStateStack.clear();
+        try {
+            scanFilterNodeStack.push(node);
+            scanFilterStateStack.add((byte) 0);
+            while (scanFilterNodeStack.size() > 0) {
+                final ExpressionNode cur = scanFilterNodeStack.peek();
+                final int stateIdx = scanFilterStateStack.size() - 1;
+                final byte state = scanFilterStateStack.getQuick(stateIdx);
+                if (state == 0) {
+                    if (!isAndOrOperation(cur)) {
+                        scanFilterNodeStack.pop();
+                        scanFilterStateStack.setPos(stateIdx);
+                        scanFilterResultStack.push(cur);
+                        continue;
+                    }
+                    final boolean isAnd = isAndKeyword(cur.token);
+                    final byte lhsFolded = cur.lhs.getFoldedBoolean();
+                    if (lhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
+                        assert (lhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd;
+                        scanFilterNodeStack.pop();
+                        scanFilterNodeStack.push(cur.rhs);
+                        continue;
+                    }
+                    final byte rhsFolded = cur.rhs.getFoldedBoolean();
+                    if (rhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
+                        assert (rhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd;
+                        scanFilterNodeStack.pop();
+                        scanFilterNodeStack.push(cur.lhs);
+                        continue;
+                    }
+                    scanFilterStateStack.setQuick(stateIdx, (byte) 1);
+                    scanFilterNodeStack.push(cur.lhs);
+                    scanFilterStateStack.add((byte) 0);
+                } else if (state == 1) {
+                    scanFilterStateStack.setQuick(stateIdx, (byte) 2);
+                    scanFilterNodeStack.push(cur.rhs);
+                    scanFilterStateStack.add((byte) 0);
+                } else {
+                    scanFilterNodeStack.pop();
+                    scanFilterStateStack.setPos(stateIdx);
+                    final ExpressionNode rhs = scanFilterResultStack.pop();
+                    final ExpressionNode lhs = scanFilterResultStack.pop();
+                    if (lhs == cur.lhs && rhs == cur.rhs) {
+                        scanFilterResultStack.push(cur);
+                    } else {
+                        final ExpressionNode copy = expressionNodePool.next().copyFrom(cur);
+                        copy.lhs = lhs;
+                        copy.rhs = rhs;
+                        scanFilterResultStack.push(copy);
+                    }
+                }
+            }
+            final ExpressionNode result = scanFilterResultStack.pop();
+            assert scanFilterResultStack.size() == 0;
+            return result;
+        } finally {
+            clearScanFilterRewriteStacks();
         }
     }
 
