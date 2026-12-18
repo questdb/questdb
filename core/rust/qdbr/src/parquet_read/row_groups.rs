@@ -5640,7 +5640,7 @@ mod multi_dict_tests {
     #[test]
     fn varchar_data_page_with_a_wrong_size_fails_and_returns_its_buffer_charge() {
         let payload: Vec<u8> = (0..64u8).collect();
-        // ZSTD and gzip read the page as a stream and need every claimed byte.
+        // ZSTD and gzip fail on a page that decompresses to fewer bytes than it claims.
         for c in [
             CompressionOptions::Zstd(None),
             CompressionOptions::Gzip(None),

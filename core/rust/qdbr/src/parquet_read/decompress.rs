@@ -2,10 +2,11 @@
 //!
 //! `parquet2::compression::decompress` requires an initialized output slice, so decompressing
 //! into a new buffer zero-fills the page before the codec overwrites every byte. LZ4_RAW and
-//! ZSTD write straight into uninitialized spare capacity instead.
+//! ZSTD write straight into the spare capacity of the buffer instead.
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use parquet2::compression::{decompress, Compression};
+use std::io::Cursor;
 use std::mem::MaybeUninit;
 
 /// Reserves room for exactly `size` more bytes in `buffer` without initializing them.
@@ -19,12 +20,12 @@ pub(crate) fn reserve_decompress_buffer(buffer: &mut Vec<u8>, size: usize) -> Pa
     })
 }
 
-/// Appends exactly `uncompressed_len` decompressed bytes of `input` to `output`, with the result
-/// and error of `parquet2::compression::decompress` into a zero-filled slice.
+/// Decompresses the page `input` and appends its `uncompressed_len` bytes to `output`.
 ///
-/// For LZ4_RAW and ZSTD the codec writes straight into the spare capacity of `output`. Other
-/// codecs, and input that the direct path does not decode to exactly `uncompressed_len` bytes,
-/// fall back to `decompress` on a zero-filled tail.
+/// LZ4_RAW and ZSTD decompress straight into the spare capacity of `output`: LZ4_RAW leaves
+/// zeros after a block shorter than the page, and ZSTD fails unless the page decompresses to
+/// exactly `uncompressed_len` bytes. Other codecs decompress through
+/// `parquet2::compression::decompress` into a zero-filled tail, with its results and errors.
 ///
 /// Allocates exact spare capacity for `uncompressed_len` bytes when needed, returning
 /// `OutOfMemory` on allocation failure. On error, `output` keeps its previous length.
@@ -36,117 +37,98 @@ pub(crate) fn decompress_append(
     zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<()> {
     reserve_decompress_buffer(output, uncompressed_len)?;
+    match compression {
+        Compression::Lz4Raw => lz4_raw_append(input, output, uncompressed_len),
+        Compression::Zstd => zstd_append(input, output, uncompressed_len, zstd_dctx),
+        _ => {
+            let start = output.len();
+            output.resize(start + uncompressed_len, 0);
+            if let Err(error) = decompress(compression, input, &mut output[start..]) {
+                output.truncate(start);
+                return Err(error.into());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Decompresses an LZ4_RAW block into the spare capacity of `output`, which holds at least
+/// `uncompressed_len` bytes, and zero-fills the page after a shorter block.
+fn lz4_raw_append(
+    input: &[u8],
+    output: &mut Vec<u8>,
+    uncompressed_len: usize,
+) -> ParquetResult<()> {
+    use lz4::liblz4::LZ4_decompress_safe;
+
+    let too_large = || fmt_err!(Layout, "LZ4_RAW page is larger than {} bytes", i32::MAX);
+    let input_len = i32::try_from(input.len()).map_err(|_| too_large())?;
+    let output_len = i32::try_from(uncompressed_len).map_err(|_| too_large())?;
     let start = output.len();
     let spare = &mut output.spare_capacity_mut()[..uncompressed_len];
-    if decompress_into_uninit(compression, input, spare, zstd_dctx) {
-        // SAFETY: `reserve_decompress_buffer` ensured at least `uncompressed_len` bytes of
-        // spare capacity, and `decompress_into_uninit` initialized all of them.
-        unsafe { output.set_len(start + uncompressed_len) };
-        return Ok(());
-    }
-    output.resize(start + uncompressed_len, 0);
-    if let Err(error) = decompress(compression, input, &mut output[start..]) {
-        output.truncate(start);
-        return Err(error.into());
-    }
-    Ok(())
-}
-
-/// Decompresses `input` into all of `output`, which may be uninitialized. Returns false, with
-/// `output` in an unspecified state, for a codec it does not handle and for input that does
-/// not fill `output` as `decompress` would.
-fn decompress_into_uninit(
-    compression: Compression,
-    input: &[u8],
-    output: &mut [MaybeUninit<u8>],
-    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
-) -> bool {
-    match compression {
-        Compression::Lz4Raw => lz4_raw_into_uninit(input, output),
-        Compression::Zstd => zstd_into_uninit(input, output, zstd_dctx),
-        _ => false,
-    }
-}
-
-fn lz4_raw_into_uninit(input: &[u8], output: &mut [MaybeUninit<u8>]) -> bool {
-    use lz4::liblz4::{LZ4_compressBound, LZ4_decompress_safe};
-
-    // lz4::block::decompress_to_buffer, which `decompress` calls, rejects these sizes.
-    let (Ok(input_len), Ok(output_len)) = (i32::try_from(input.len()), i32::try_from(output.len()))
-    else {
-        return false;
-    };
-    // SAFETY: LZ4_compressBound only computes a bound.
-    if unsafe { LZ4_compressBound(output_len) } <= 0 {
-        return false;
-    }
     // SAFETY: LZ4_decompress_safe reads at most `input_len` bytes of `input` and writes at most
-    // `output_len` bytes to `output`, which it never reads before writing.
+    // `output_len` bytes to `spare`, which it never reads before writing.
     let written = unsafe {
         LZ4_decompress_safe(
             input.as_ptr().cast(),
-            output.as_mut_ptr().cast(),
+            spare.as_mut_ptr().cast(),
             input_len,
             output_len,
         )
     };
-    let Ok(written) = usize::try_from(written) else {
-        return false;
-    };
-    if written > output.len() {
-        return false;
-    }
-    // `decompress` ignores a short block, so the bytes after it keep the zeros of its slice.
-    output[written..].fill(MaybeUninit::new(0));
-    true
+    // A negative count reports a corrupt block, or one that decompresses past `output_len`.
+    let written = usize::try_from(written).map_err(|_| {
+        fmt_err!(
+            Layout,
+            "could not decompress LZ4_RAW page: its data is corrupt or longer than {} bytes",
+            uncompressed_len
+        )
+    })?;
+    debug_assert!(written <= uncompressed_len);
+    spare[written.min(uncompressed_len)..].fill(MaybeUninit::new(0));
+    // SAFETY: the decoder initialized the first `written` bytes of `spare` and the fill the rest.
+    unsafe { output.set_len(start + uncompressed_len) };
+    Ok(())
 }
 
-fn zstd_into_uninit(
+/// Decompresses a ZSTD page into the spare capacity of `output` with the reusable context in
+/// `zstd_dctx`, which it creates on first use. Fails unless the page decompresses to exactly
+/// `uncompressed_len` bytes.
+fn zstd_append(
     input: &[u8],
-    output: &mut [MaybeUninit<u8>],
+    output: &mut Vec<u8>,
+    uncompressed_len: usize,
     zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
-) -> bool {
-    let expected = output.len();
+) -> ParquetResult<()> {
     let context = match zstd_dctx {
         Some(context) => context,
-        None => {
-            let Some(created) = zstd::zstd_safe::DCtx::try_create() else {
-                return false;
-            };
-            zstd_dctx.insert(created)
-        }
+        None => zstd_dctx.insert(zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
+            fmt_err!(
+                OutOfMemory(None),
+                "cannot allocate a ZSTD decompression context"
+            )
+        })?),
     };
-    let mut buffer = UninitBuf { buf: output, filled: 0 };
-    // `decompress` reads a stream with read_exact: it fails on less output and ignores more.
-    // The one-shot call fails on more, so both cases take the fallback.
-    matches!(context.decompress(&mut buffer, input), Ok(n) if n == expected)
-}
-
-/// The spare capacity of a buffer, for zstd to decompress into.
-struct UninitBuf<'a> {
-    buf: &'a mut [MaybeUninit<u8>],
-    filled: usize,
-}
-
-// SAFETY: as_mut_ptr() points at `capacity()` writable bytes, as_slice() covers only the
-// `filled` bytes that zstd reported as written, and filled_until() records that count.
-unsafe impl zstd::zstd_safe::WriteBuf for UninitBuf<'_> {
-    fn as_slice(&self) -> &[u8] {
-        // SAFETY: zstd initialised the first `filled` bytes.
-        unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast(), self.filled) }
-    }
-
-    fn capacity(&self) -> usize {
-        self.buf.len()
-    }
-
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.buf.as_mut_ptr().cast()
-    }
-
-    unsafe fn filled_until(&mut self, n: usize) {
-        self.filled = n;
-    }
+    let start = output.len();
+    // The cursor makes zstd write after the bytes `output` already holds and extend its length.
+    let mut cursor = Cursor::new(&mut *output);
+    cursor.set_position(start as u64);
+    let error = match context.decompress(&mut cursor, input) {
+        Ok(n) if n == uncompressed_len => return Ok(()),
+        Ok(n) => fmt_err!(
+            Layout,
+            "ZSTD page decompressed to {} bytes, but its header declares {}",
+            n,
+            uncompressed_len
+        ),
+        Err(code) => fmt_err!(
+            Layout,
+            "could not decompress ZSTD page: {}",
+            zstd::zstd_safe::get_error_name(code)
+        ),
+    };
+    output.truncate(start);
+    Err(error)
 }
 
 #[cfg(test)]
@@ -158,6 +140,14 @@ mod tests {
     const CODECS: [CompressionOptions; 6] = [
         CompressionOptions::Lz4Raw,
         CompressionOptions::Zstd(None),
+        CompressionOptions::Snappy,
+        CompressionOptions::Gzip(None),
+        CompressionOptions::Brotli(None),
+        CompressionOptions::Lz4,
+    ];
+
+    /// The codecs that decompress through `decompress` into a zero-filled tail.
+    const ZERO_FILLED_CODECS: [CompressionOptions; 4] = [
         CompressionOptions::Snappy,
         CompressionOptions::Gzip(None),
         CompressionOptions::Brotli(None),
@@ -176,17 +166,14 @@ mod tests {
     }
 
     /// What `decompress` writes into a zero-filled slice of `len` bytes.
-    fn reference(c: CompressionOptions, input: &[u8], len: usize) -> Result<Vec<u8>, String> {
+    fn reference(c: CompressionOptions, input: &[u8], len: usize) -> Option<Vec<u8>> {
         let mut out = vec![0; len];
-        decompress(c.into(), input, &mut out)
-            .map(|_| out)
-            .map_err(|e| crate::parquet::error::ParquetError::from(e).to_string())
+        decompress(c.into(), input, &mut out).ok().map(|_| out)
     }
 
     /// Appends after a prefix into capacity whose spare tail is poisoned with non-zero bytes.
     fn append(c: CompressionOptions, input: &[u8], len: usize) -> (Vec<u8>, ParquetResult<()>) {
-        let mut zstd_dctx = None;
-        append_with_dctx(c, input, len, &mut zstd_dctx)
+        append_with_dctx(c, input, len, &mut None)
     }
 
     fn append_with_dctx(
@@ -208,25 +195,34 @@ mod tests {
         (out[prefix.len()..].to_vec(), result)
     }
 
-    /// Checks that `decompress_append` returns what `decompress` returns for `len` bytes.
-    fn assert_matches_decompress(c: CompressionOptions, input: &[u8], len: usize) {
-        assert_matches_decompress_with_dctx(c, input, len, &mut None);
+    /// Asserts that `decompress_append` fails with `message` and leaves the output as it was.
+    fn assert_append_fails(c: CompressionOptions, input: &[u8], len: usize, message: &str) {
+        let (out, result) = append(c, input, len);
+        let Err(error) = result else {
+            panic!("{c:?} len {len} must fail");
+        };
+        assert!(
+            matches!(error.reason(), ParquetErrorReason::Layout),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains(message), "{c:?}: {error}");
+        assert!(
+            out.is_empty(),
+            "{c:?}: a failed append must not grow the output"
+        );
     }
 
-    fn assert_matches_decompress_with_dctx(
-        c: CompressionOptions,
-        input: &[u8],
-        len: usize,
-        zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
-    ) {
-        let (out, result) = append_with_dctx(c, input, len, zstd_dctx);
+    /// Checks that `decompress_append` succeeds or fails where `decompress` does, with the same
+    /// bytes.
+    fn assert_matches_decompress(c: CompressionOptions, input: &[u8], len: usize) {
+        let (out, result) = append(c, input, len);
         match reference(c, input, len) {
-            Ok(expected) => {
-                result.unwrap_or_else(|e| panic!("{c:?}: {e}"));
+            Some(expected) => {
+                result.unwrap_or_else(|e| panic!("{c:?} len {len}: {e}"));
                 assert_eq!(out, expected, "{c:?} len {len}");
             }
-            Err(expected) => {
-                assert_eq!(result.unwrap_err().to_string(), expected, "{c:?} len {len}");
+            None => {
+                assert!(result.is_err(), "{c:?} len {len} must fail");
                 assert!(
                     out.is_empty(),
                     "{c:?}: a failed append must not grow the output"
@@ -248,13 +244,13 @@ mod tests {
     }
 
     #[test]
-    fn decompress_append_zero_fills_after_a_short_page() {
+    fn decompress_append_handles_a_short_page() {
         // The page claims more bytes than its data decompresses to.
         let data: Vec<u8> = (0..1000).map(|x| (x % 13) as u8).collect();
-        for c in CODECS {
+        for c in ZERO_FILLED_CODECS {
             assert_matches_decompress(c, &compressed(c, &data), 1500);
         }
-        // LZ4_RAW decodes the block and leaves the rest zero, as decompress does.
+        // LZ4_RAW leaves zeros after the block, not the poisoned spare capacity.
         let (out, result) = append(
             CompressionOptions::Lz4Raw,
             &compressed(CompressionOptions::Lz4Raw, &data),
@@ -263,71 +259,114 @@ mod tests {
         result.unwrap();
         assert_eq!(&out[..1000], data.as_slice());
         assert!(out[1000..].iter().all(|&b| b == 0));
+        let zstd = CompressionOptions::Zstd(None);
+        assert_append_fails(
+            zstd,
+            &compressed(zstd, &data),
+            1500,
+            "ZSTD page decompressed to 1000 bytes, but its header declares 1500",
+        );
     }
 
     #[test]
-    fn decompress_append_handles_a_long_page_as_decompress_does() {
+    fn decompress_append_handles_a_long_page() {
         // The page claims fewer bytes than its data decompresses to.
         let data: Vec<u8> = (0..1000).map(|x| (x % 13) as u8).collect();
-        for c in CODECS {
+        for c in ZERO_FILLED_CODECS {
             assert_matches_decompress(c, &compressed(c, &data), 600);
         }
+        assert_append_fails(
+            CompressionOptions::Lz4Raw,
+            &compressed(CompressionOptions::Lz4Raw, &data),
+            600,
+            "could not decompress LZ4_RAW page: its data is corrupt or longer than 600 bytes",
+        );
+        // The output has room for the page alone, so zstd stops at its end.
+        let zstd = CompressionOptions::Zstd(None);
+        assert_append_fails(
+            zstd,
+            &compressed(zstd, &data),
+            600,
+            "could not decompress ZSTD page: Destination buffer is too small",
+        );
     }
 
     #[test]
-    fn decompress_append_reports_corrupt_input_as_decompress_does() {
+    fn zstd_rejects_a_long_page_that_fits_the_spare_capacity() {
+        // A pooled buffer can hold more than the page, so zstd decodes all of it.
         let data: Vec<u8> = (0..1000).map(|x| (x % 13) as u8).collect();
-        for c in CODECS {
+        let mut out = Vec::with_capacity(4096);
+        out.extend_from_slice(&[7, 7]);
+        let error = decompress_append(
+            Compression::Zstd,
+            &compressed(CompressionOptions::Zstd(None), &data),
+            &mut out,
+            600,
+            &mut None,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ZSTD page decompressed to 1000 bytes, but its header declares 600"),
+            "{error}"
+        );
+        assert_eq!(out, [7, 7]);
+    }
+
+    #[test]
+    fn lz4_raw_rejects_a_page_past_the_block_size_limit() {
+        // The size check runs before the capacity of the output is touched.
+        let mut out = vec![7u8];
+        let error = lz4_raw_append(&[0], &mut out, i32::MAX as usize + 1).unwrap_err();
+        assert!(
+            matches!(error.reason(), ParquetErrorReason::Layout),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("LZ4_RAW page is larger than 2147483647 bytes"),
+            "{error}"
+        );
+        assert_eq!(out, [7]);
+    }
+
+    #[test]
+    fn decompress_append_rejects_corrupt_input() {
+        let data: Vec<u8> = (0..1000).map(|x| (x % 13) as u8).collect();
+        let truncated = |c| {
             let mut input = compressed(c, &data);
             input.truncate(input.len() / 2);
-            assert_matches_decompress(c, &input, 1000);
+            input
+        };
+        for c in ZERO_FILLED_CODECS {
+            assert_matches_decompress(c, &truncated(c), 1000);
             assert_matches_decompress(c, &[0xFF; 64], 1000);
         }
+        let lz4 = CompressionOptions::Lz4Raw;
+        let lz4_message = "could not decompress LZ4_RAW page: its data is corrupt";
+        assert_append_fails(lz4, &truncated(lz4), 1000, lz4_message);
+        assert_append_fails(lz4, &[0xFF; 64], 1000, lz4_message);
+        let zstd = CompressionOptions::Zstd(None);
+        let zstd_message = "could not decompress ZSTD page: ";
+        assert_append_fails(zstd, &truncated(zstd), 1000, zstd_message);
+        assert_append_fails(zstd, &[0xFF; 64], 1000, zstd_message);
     }
 
     #[test]
     fn decompress_append_handles_an_empty_page() {
+        let zstd = CompressionOptions::Zstd(None);
         for c in CODECS {
             assert_matches_decompress(c, &compressed(c, &[]), 0);
             assert_matches_decompress(c, &[], 0);
             assert_matches_decompress(c, &[], 10);
-            assert_matches_decompress(c, &[0xFF; 8], 0);
-        }
-    }
-
-    #[test]
-    fn lz4_raw_and_zstd_decompress_into_uninitialised_memory() {
-        // The codecs this module exists for must not take the zero-filling fallback.
-        let data: Vec<u8> = (0..10_000).map(|x| (x * 7 % 251) as u8).collect();
-        for (c, is_direct) in [
-            (CompressionOptions::Lz4Raw, true),
-            (CompressionOptions::Zstd(None), true),
-            (CompressionOptions::Snappy, false),
-            (CompressionOptions::Gzip(None), false),
-            (CompressionOptions::Brotli(None), false),
-            (CompressionOptions::Lz4, false),
-        ] {
-            let input = compressed(c, &data);
-            let mut out = vec![0xA5u8; data.len()];
-            out.clear();
-            let spare = &mut out.spare_capacity_mut()[..data.len()];
-            let mut zstd_dctx = None;
-            assert_eq!(
-                decompress_into_uninit(c.into(), &input, spare, &mut zstd_dctx),
-                is_direct,
-                "{c:?}"
-            );
-            assert_eq!(
-                zstd_dctx.is_some(),
-                matches!(c, CompressionOptions::Zstd(_)),
-                "{c:?}: only ZSTD should allocate a DCtx"
-            );
-            if is_direct {
-                // SAFETY: the direct path initialised every byte.
-                unsafe { out.set_len(data.len()) };
-                assert_eq!(out, data, "{c:?}");
+            if c != zstd {
+                assert_matches_decompress(c, &[0xFF; 8], 0);
             }
         }
+        // decompress reads no input for an empty page; the one-shot ZSTD decode reads all of it.
+        assert_append_fails(zstd, &[0xFF; 8], 0, "could not decompress ZSTD page: ");
     }
 
     #[test]
@@ -335,15 +374,16 @@ mod tests {
         let mut zstd_dctx = None;
         let zstd = CompressionOptions::Zstd(None);
 
-        // Non-ZSTD codecs leave the ZSTD context unallocated.
-        let lz4_data: Vec<u8> = (0..512).map(|x| (x % 19) as u8).collect();
-        assert_matches_decompress_with_dctx(
-            CompressionOptions::Lz4Raw,
-            &compressed(CompressionOptions::Lz4Raw, &lz4_data),
-            lz4_data.len(),
-            &mut zstd_dctx,
-        );
-        assert!(zstd_dctx.is_none());
+        // Other codecs leave the ZSTD context unallocated.
+        let data = [1u8, 2, 3, 4];
+        for c in CODECS {
+            if c != zstd {
+                let (_, result) =
+                    append_with_dctx(c, &compressed(c, &data), data.len(), &mut zstd_dctx);
+                result.unwrap();
+                assert!(zstd_dctx.is_none(), "{c:?}");
+            }
+        }
 
         let page1: Vec<u8> = (0..4096).map(|x| (x * 13 % 251) as u8).collect();
         let page2: Vec<u8> = (0..12_345).map(|x| (x * 29 % 241) as u8).collect();
@@ -359,33 +399,22 @@ mod tests {
             assert!(zstd_dctx.is_some());
         }
 
-        // Corrupt input, truncated frame, and wrong output sizes must not poison the DCtx.
-        let truncated = &c2[..c2.len() / 2];
+        // Corrupt input, a truncated frame and wrong page sizes fail but keep the context usable.
         for (input, len) in [
             (&[0xFFu8; 64][..], 1024),
-            (truncated, page2.len()),
+            (&c2[..c2.len() / 2], page2.len()),
             (&c1[..], page1.len() + 64),
             (&c1[..], page1.len() / 2),
         ] {
-            assert_matches_decompress_with_dctx(zstd, input, len, &mut zstd_dctx);
+            let (out, result) = append_with_dctx(zstd, input, len, &mut zstd_dctx);
+            assert!(result.is_err(), "len {len}");
+            assert!(out.is_empty(), "len {len}");
             assert!(zstd_dctx.is_some());
         }
 
-        // The reused DCtx must still take the direct uninit path after errors.
-        let mut out = vec![0xA5u8; page3.len()];
-        out.clear();
-        let spare = &mut out.spare_capacity_mut()[..page3.len()];
-        assert!(decompress_into_uninit(
-            Compression::Zstd,
-            &c3,
-            spare,
-            &mut zstd_dctx,
-        ));
-        // SAFETY: decompress_into_uninit initialised every byte.
-        unsafe { out.set_len(page3.len()) };
+        let (out, result) = append_with_dctx(zstd, &c3, page3.len(), &mut zstd_dctx);
+        result.unwrap();
         assert_eq!(out, page3);
-
-        assert_matches_decompress_with_dctx(zstd, &c3, page3.len(), &mut zstd_dctx);
     }
 
     #[test]

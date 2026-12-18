@@ -3410,7 +3410,7 @@ fn decompress_sliced_data_into(
 
 /// Decompresses a data page into the empty `buffer`, which the VarcharSlice decoder keeps for
 /// the whole column chunk. Unlike `decompress_sliced_data_into`, it does not zero-fill the
-/// buffer before the codec overwrites it, for the codecs that `decompress_append` supports.
+/// buffer before LZ4_RAW or ZSTD overwrites it (see `decompress_append`).
 pub(super) fn decompress_sliced_data_append(
     page: &SlicedDataPage<'_>,
     buffer: &mut Vec<u8>,
