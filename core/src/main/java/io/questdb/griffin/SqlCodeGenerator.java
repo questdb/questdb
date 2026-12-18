@@ -2668,7 +2668,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     private static boolean isAndOrOperation(ExpressionNode node) {
-        return node.token != null && node.paramCount == 2 && (isAndKeyword(node.token) || isOrKeyword(node.token));
+        return node.token != null && node.paramCount == 2 && node.type == OPERATION && (isAndKeyword(node.token) || isOrKeyword(node.token));
     }
 
     private static boolean isSplittableDirectScanAnd(ExpressionNode node) {
@@ -2684,6 +2684,14 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 && node.paramCount == 2
                 && node.type == OPERATION
                 && isAndKeyword(node.token);
+    }
+
+    private static void markFoldedBoolean(ExpressionNode node, Function fn) {
+        if (fn.isConstant()) {
+            node.setFoldedBoolean(fn.getBool(null) ? ExpressionNode.FOLDED_BOOLEAN_TRUE : ExpressionNode.FOLDED_BOOLEAN_FALSE);
+        } else {
+            node.setFoldedBoolean(ExpressionNode.FOLDED_BOOLEAN_NONE);
+        }
     }
 
     private static boolean matchesScanFilterCopyKind(ExpressionNode node, byte kind) {
@@ -4622,6 +4630,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         compileScanFilterExprStack.push(rawLhsExpr);
                         lhsFunc = null;
                     } else {
+                        markFoldedBoolean(rawLhsExpr, lhsFunc);
+                        markFoldedBoolean(rawRhsExpr, rhsFunc);
                         final Function combined = conjoin(
                                 lhsFunc,
                                 rawLhsExpr.position,
@@ -8553,10 +8563,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         int jitOptions;
                         Throwable jitScratchFailure = null;
                         try {
+                            final ExpressionNode jitFilterExpr = reduceConstantAndOr(filterExpr);
                             try (PageFrameCursor cursor = base.getPageFrameCursor(executionContext, ORDER_ANY)) {
                                 final boolean forceScalar = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
                                 jitIRSerializer.of(jitIRMem, executionContext, baseMetadata, cursor, bindVarFunctions);
-                                jitOptions = jitIRSerializer.serialize(filterExpr, forceScalar, enableJitDebug, enableJitNullChecks);
+                                jitOptions = jitIRSerializer.serialize(jitFilterExpr, forceScalar, enableJitDebug, enableJitNullChecks);
                             }
 
                             compiledFilter = new CompiledFilter();
@@ -21426,26 +21437,68 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         if (!isAndOrOperation(node)) {
             return node;
         }
-        final boolean isAnd = isAndKeyword(node.token);
-        final byte lhsFolded = node.lhs.getFoldedBoolean();
-        if (lhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
-            assert (lhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd;
-            return reduceConstantAndOr(node.rhs);
+        scanFilterNodeStack.clear();
+        scanFilterResultStack.clear();
+        scanFilterStateStack.clear();
+        try {
+            scanFilterNodeStack.push(node);
+            scanFilterStateStack.add((byte) 0);
+            while (scanFilterNodeStack.size() > 0) {
+                final ExpressionNode cur = scanFilterNodeStack.peek();
+                final int stateIdx = scanFilterStateStack.size() - 1;
+                final byte state = scanFilterStateStack.getQuick(stateIdx);
+                if (state == 0) {
+                    if (!isAndOrOperation(cur)) {
+                        scanFilterNodeStack.pop();
+                        scanFilterStateStack.setPos(stateIdx);
+                        scanFilterResultStack.push(cur);
+                        continue;
+                    }
+                    final boolean isAnd = isAndKeyword(cur.token);
+                    final byte lhsFolded = cur.lhs.getFoldedBoolean();
+                    if (lhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
+                        assert (lhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd;
+                        scanFilterNodeStack.pop();
+                        scanFilterNodeStack.push(cur.rhs);
+                        continue;
+                    }
+                    final byte rhsFolded = cur.rhs.getFoldedBoolean();
+                    if (rhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
+                        assert (rhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd;
+                        scanFilterNodeStack.pop();
+                        scanFilterNodeStack.push(cur.lhs);
+                        continue;
+                    }
+                    scanFilterStateStack.setQuick(stateIdx, (byte) 1);
+                    scanFilterNodeStack.push(cur.lhs);
+                    scanFilterStateStack.add((byte) 0);
+                } else if (state == 1) {
+                    scanFilterStateStack.setQuick(stateIdx, (byte) 2);
+                    scanFilterNodeStack.push(cur.rhs);
+                    scanFilterStateStack.add((byte) 0);
+                } else {
+                    scanFilterNodeStack.pop();
+                    scanFilterStateStack.setPos(stateIdx);
+                    final ExpressionNode rhs = scanFilterResultStack.pop();
+                    final ExpressionNode lhs = scanFilterResultStack.pop();
+                    if (lhs == cur.lhs && rhs == cur.rhs) {
+                        scanFilterResultStack.push(cur);
+                    } else {
+                        final ExpressionNode copy = expressionNodePool.next().copyFrom(cur);
+                        copy.lhs = lhs;
+                        copy.rhs = rhs;
+                        scanFilterResultStack.push(copy);
+                    }
+                }
+            }
+            final ExpressionNode result = scanFilterResultStack.pop();
+            assert scanFilterResultStack.size() == 0;
+            return result;
+        } finally {
+            scanFilterNodeStack.clear();
+            scanFilterResultStack.clear();
+            scanFilterStateStack.clear();
         }
-        final byte rhsFolded = node.rhs.getFoldedBoolean();
-        if (rhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
-            assert (rhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd;
-            return reduceConstantAndOr(node.lhs);
-        }
-        final ExpressionNode lhs = reduceConstantAndOr(node.lhs);
-        final ExpressionNode rhs = reduceConstantAndOr(node.rhs);
-        if (lhs == node.lhs && rhs == node.rhs) {
-            return node;
-        }
-        final ExpressionNode copy = expressionNodePool.next().copyFrom(node);
-        copy.lhs = lhs;
-        copy.rhs = rhs;
-        return copy;
     }
 
     // Gives each model on the build input's chain the WHERE clause that snapshotHashJoinFilters() took before

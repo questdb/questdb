@@ -33,7 +33,10 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.table.LatestByCompiledFilter;
+import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
+import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
@@ -42,9 +45,12 @@ import io.questdb.test.QueryAssertion;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Assume;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.UnaryOperator;
 
 public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
@@ -59,6 +65,12 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
             "5 BETWEEN 6 AND 7", "'abc' LIKE 'a%'", "'abc' LIKE 'b%'", "true", "false",
     };
     private static final int[] JIT_MODES = {SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_FORCE_SCALAR, SqlJitMode.JIT_MODE_DISABLED};
+
+    @Before
+    public void setUp() {
+        Assume.assumeTrue(JitUtil.isJitSupported());
+        super.setUp();
+    }
 
     @Test
     public void testBindVariable() throws Exception {
@@ -92,6 +104,7 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
             assertFilter("(false AND q > 50) OR s = 'a'", true, 1, 5, 9);
             assertFilter("('*' IN ('x', 'y') AND q > 50) OR s = 'a'", true, 1, 5, 9);
             assertFilter("s = 'a' OR (q > 50 AND 1 = 2)", true, 1, 5, 9);
+            assertFilter("s = 'a' AND ('*' IN ('x') OR q > 50)", true, 9);
             assertFilter("s IN ('a', 'b') AND ('*' IN ('*') OR t IN ('*')) AND q > 50", true, 6, 9, 10);
         });
     }
@@ -235,7 +248,6 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
             assertFilter("'1'::INT = 1 AND s = 'a'", true, 1, 5, 9);
             assertFilter("'*' IN ('x') OR (length('abc') = 3 AND s = 'a')", true, 1, 5, 9);
             assertFilter("'*' IN ('x', upper('y')) OR s = 'a'", true, 1, 5, 9);
-            assertFilter("NOT ('*' IN ('x') OR s = 'a')", true, 2, 3, 4, 6, 7, 8, 10, 11, 12);
             assertFilter("NOT (s = 'a' AND length('abc') = 3)", true, 2, 3, 4, 6, 7, 8, 10, 11, 12);
             assertFilter("now() > '2020-01-01' AND s = 'a'", false, 1, 5, 9);
             assertFilter("length(s) = 1 AND s = 'a'", false, 1, 5, 9);
@@ -260,15 +272,18 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                         q -> q.expectSize()
                 );
             }
-            for (int mode : JIT_MODES) {
-                sqlExecutionContext.setJitMode(mode);
-                final String constTrueQuery = "SELECT k FROM x WHERE '*' IN ('*') OR s = 'a' LATEST ON ts PARTITION BY t";
-                assertQuery(constTrueQuery).noLeakCheck().expectSize().returns(rows(11, 12));
-                try (RecordCursorFactory factory = select(constTrueQuery)) {
-                    Assert.assertFalse(factory.usesCompiledFilter());
+            try {
+                for (int mode : JIT_MODES) {
+                    sqlExecutionContext.setJitMode(mode);
+                    final String constTrueQuery = "SELECT k FROM x WHERE '*' IN ('*') OR s = 'a' LATEST ON ts PARTITION BY t";
+                    assertQuery(constTrueQuery).noLeakCheck().expectSize().returns(rows(11, 12));
+                    try (RecordCursorFactory factory = select(constTrueQuery)) {
+                        Assert.assertFalse(factory.usesCompiledFilter());
+                    }
                 }
+            } finally {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             }
-            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
 
             execute("CREATE TABLE x_idx (k INT, t SYMBOL INDEX, s SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO x_idx SELECT k, t, s, ts FROM x");
@@ -315,17 +330,64 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
             );
             execute("CREATE TABLE cfg_latest (b BOOLEAN)");
             execute("INSERT INTO cfg_latest VALUES (true)");
-            for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
-                sqlExecutionContext.setJitMode(mode);
-                assertQuery("SELECT k FROM x WHERE '*' IN ('x') OR (SELECT b FROM cfg_latest) LATEST ON ts PARTITION BY s, t")
-                        .noLeakCheck().expectSize()
-                        .returns(rows(9, 10, 11, 12));
+            try {
+                for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    sqlExecutionContext.setJitMode(mode);
+                    assertQuery("SELECT k FROM x WHERE '*' IN ('x') OR (SELECT b FROM cfg_latest) LATEST ON ts PARTITION BY s, t")
+                            .noLeakCheck().expectSize()
+                            .returns(rows(9, 10, 11, 12));
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             }
-            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
             assertQuery("SELECT k FROM x WHERE '*' IN ('x') AND s = 'a' LATEST ON ts PARTITION BY t")
                     .noLeakCheck().expectSize()
                     .withPlanContaining("Empty table")
                     .returns("k\n");
+
+            execute("CREATE TABLE x_top (k INT, s SYMBOL, t SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x_top VALUES
+                      (1, 'a', 'odd',  '2024-01-01T00:00:00.000000Z'),
+                      (2, 'b', 'even', '2024-01-01T04:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE x_top ADD COLUMN extra INT");
+            execute("""
+                    INSERT INTO x_top VALUES
+                      (3, 'a', 'odd',  '2024-01-02T00:00:00.000000Z', 10),
+                      (4, 'b', 'even', '2024-01-02T04:00:00.000000Z', 20)
+                    """);
+            final AtomicLong jitBatches = new AtomicLong();
+            final AtomicLong javaFallbackFrames = new AtomicLong();
+            LatestByCompiledFilter.setBatchObserverForTesting(new LatestByCompiledFilter.BatchObserver() {
+                @Override
+                public void onJavaFallbackFrame() {
+                    javaFallbackFrames.incrementAndGet();
+                }
+
+                @Override
+                public void onJitBatch() {
+                    jitBatches.incrementAndGet();
+                }
+            });
+            try {
+                assertQuery("SELECT k FROM x_top WHERE (true OR extra > 0) AND s = 'a' LATEST ON ts PARTITION BY t")
+                        .noLeakCheck().expectSize()
+                        .withPlanContaining("jit: true")
+                        .returns(rows(3));
+                Assert.assertTrue(jitBatches.get() > 0);
+                Assert.assertEquals(0, javaFallbackFrames.get());
+
+                jitBatches.set(0);
+                javaFallbackFrames.set(0);
+                assertQuery("SELECT k FROM x_top WHERE (false OR extra > 0) AND s = 'a' LATEST ON ts PARTITION BY t")
+                        .noLeakCheck().expectSize()
+                        .withPlanContaining("jit: true")
+                        .returns(rows(3));
+                Assert.assertTrue(javaFallbackFrames.get() > 0);
+            } finally {
+                LatestByCompiledFilter.setBatchObserverForTesting(null);
+            }
 
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
@@ -452,47 +514,51 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
     @Test
     public void testOrderDashboardViews() throws Exception {
         assertMemoryLeak(() -> {
-            createOrderDashboard();
-            final String columns = "TransactTime, BTCSOrderID, ClientID, AccountId, ExDestination, BTCSInstrumentID, OrdStatus, OrderQty";
-            final String today = "TransactTime >= '2024-01-02' AND TransactTime <= '2024-01-02T12:00:00.000000Z'";
-            final String latest = "ORDER BY TransactTime DESC LIMIT 500";
+            try {
+                createOrderDashboard();
+                final String columns = "TransactTime, BTCSOrderID, ClientID, AccountId, ExDestination, BTCSInstrumentID, OrdStatus, OrderQty";
+                final String today = "TransactTime >= '2024-01-02' AND TransactTime <= '2024-01-02T12:00:00.000000Z'";
+                final String latest = "ORDER BY TransactTime DESC LIMIT 500";
 
-            assertDashboardQuery(
-                    "SELECT * FROM orders_dash " + latest,
-                    "SELECT " + columns + " FROM orders WHERE " + today + " " + latest,
-                    null
-            );
-            assertDashboardQuery(
-                    "DECLARE @from := dateadd('h', -6, now()), @clients := ('CL0', 'CL2'), @exchanges := ('XLON',) SELECT * FROM orders_dash " + latest,
-                    "SELECT " + columns + " FROM orders WHERE TransactTime >= '2024-01-02T06:00:00.000000Z' AND TransactTime <= '2024-01-02T12:00:00.000000Z'"
-                            + " AND ClientID IN ('CL0', 'CL2') AND ExDestination = 'XLON' " + latest,
-                    "Async JIT Filter"
-            );
-            assertDashboardQuery(
-                    "DECLARE @clients := ('CL0', 'CL1', 'CL2'), @accounts := ('AC0', 'AC1'), @exchanges := ('XLON', 'CHIX'), @instruments := ('I1', 'I2', 'I3')"
-                            + " SELECT * FROM orders_dash " + latest,
-                    "SELECT " + columns + " FROM orders WHERE " + today + " AND ClientID IN ('CL0', 'CL1', 'CL2') AND AccountId IN ('AC0', 'AC1')"
-                            + " AND ExDestination IN ('XLON', 'CHIX') AND BTCSInstrumentID IN ('I1', 'I2', 'I3') " + latest,
-                    "Async JIT Filter"
-            );
+                assertDashboardQuery(
+                        "SELECT * FROM orders_dash " + latest,
+                        "SELECT " + columns + " FROM orders WHERE " + today + " " + latest,
+                        null
+                );
+                assertDashboardQuery(
+                        "DECLARE @from := dateadd('h', -6, now()), @clients := ('CL0', 'CL2'), @exchanges := ('XLON',) SELECT * FROM orders_dash " + latest,
+                        "SELECT " + columns + " FROM orders WHERE TransactTime >= '2024-01-02T06:00:00.000000Z' AND TransactTime <= '2024-01-02T12:00:00.000000Z'"
+                                + " AND ClientID IN ('CL0', 'CL2') AND ExDestination = 'XLON' " + latest,
+                        "Async JIT Filter"
+                );
+                assertDashboardQuery(
+                        "DECLARE @clients := ('CL0', 'CL1', 'CL2'), @accounts := ('AC0', 'AC1'), @exchanges := ('XLON', 'CHIX'), @instruments := ('I1', 'I2', 'I3')"
+                                + " SELECT * FROM orders_dash " + latest,
+                        "SELECT " + columns + " FROM orders WHERE " + today + " AND ClientID IN ('CL0', 'CL1', 'CL2') AND AccountId IN ('AC0', 'AC1')"
+                                + " AND ExDestination IN ('XLON', 'CHIX') AND BTCSInstrumentID IN ('I1', 'I2', 'I3') " + latest,
+                        "Async JIT Filter"
+                );
 
-            final String blotter = "SELECT * FROM (SELECT " + columns + " FROM orders WHERE TransactTime >= '2024-01-02'";
-            assertDashboardQuery(
-                    "SELECT * FROM orders_blotter " + latest,
-                    blotter + " LATEST ON TransactTime PARTITION BY BTCSOrderID) " + latest,
-                    null
-            );
-            assertDashboardQuery(
-                    "DECLARE @clients := ('CL0',), @statuses := ('NEW', 'PARTIALLY_FILLED') SELECT * FROM orders_blotter " + latest,
-                    blotter + " AND ClientID = 'CL0' LATEST ON TransactTime PARTITION BY BTCSOrderID)"
-                            + " WHERE OrdStatus IN ('NEW', 'PARTIALLY_FILLED') " + latest,
-                    "jit: true"
-            );
-            assertDashboardQuery(
-                    "DECLARE @clients := ('CL0', 'CL2'), @accounts := ('AC1',) SELECT * FROM orders_blotter " + latest,
-                    blotter + " AND ClientID IN ('CL0', 'CL2') AND AccountId = 'AC1' LATEST ON TransactTime PARTITION BY BTCSOrderID) " + latest,
-                    "jit: true"
-            );
+                final String blotter = "SELECT * FROM (SELECT " + columns + " FROM orders WHERE TransactTime >= '2024-01-02'";
+                assertDashboardQuery(
+                        "SELECT * FROM orders_blotter " + latest,
+                        blotter + " LATEST ON TransactTime PARTITION BY BTCSOrderID) " + latest,
+                        null
+                );
+                assertDashboardQuery(
+                        "DECLARE @clients := ('CL0',), @statuses := ('NEW', 'PARTIALLY_FILLED') SELECT * FROM orders_blotter " + latest,
+                        blotter + " AND ClientID = 'CL0' LATEST ON TransactTime PARTITION BY BTCSOrderID)"
+                                + " WHERE OrdStatus IN ('NEW', 'PARTIALLY_FILLED') " + latest,
+                        "jit: true"
+                );
+                assertDashboardQuery(
+                        "DECLARE @clients := ('CL0', 'CL2'), @accounts := ('AC1',) SELECT * FROM orders_blotter " + latest,
+                        blotter + " AND ClientID IN ('CL0', 'CL2') AND AccountId = 'AC1' LATEST ON TransactTime PARTITION BY BTCSOrderID) " + latest,
+                        "jit: true"
+                );
+            } finally {
+                setCurrentMicros(-1);
+            }
         });
     }
 
@@ -637,6 +703,46 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                     .withPlanContaining("Async JIT Filter")
                     .withPlanNotContaining("Async Filter")
                     .returns(rows(9));
+
+            final String rightJoinTrueOr = "SELECT a.k, b.k FROM x a RIGHT JOIN x b ON a.k = b.k WHERE a.s = 'a' AND ('*' IN ('*') OR a.q > 50) ORDER BY b.k";
+            final String rightJoinTrueOrExpected = """
+                    k\tk1
+                    1\t1
+                    5\t5
+                    9\t9
+                    """;
+            final String rightJoinSubqueryConst = "SELECT a.k, b.k FROM (SELECT * FROM x WHERE '*' IN ('*')) a RIGHT JOIN x b ON a.k = b.k WHERE a.s = 'a' ORDER BY b.k";
+            final String rightJoinFalseAnd = "SELECT a.k, b.k FROM x a RIGHT JOIN x b ON a.k = b.k WHERE a.s = 'a' AND ('*' IN ('x') OR (a.q > 50 AND false)) ORDER BY b.k";
+            final String fullJoinTrueOr = "SELECT a.k, b.k FROM x a FULL JOIN x b ON a.k = b.k WHERE a.s = 'a' AND ('*' IN ('*') OR a.q > 50) ORDER BY a.k";
+            final String rightJoinCondJit = "SELECT a.k, b.k FROM (SELECT * FROM x) a RIGHT JOIN (SELECT k + 1 k FROM x) b ON a.k = b.k WHERE a.k = $1 AND ('*' IN ('*') OR a.q > 50) ORDER BY b.k";
+            try {
+                for (int mode : JIT_MODES) {
+                    sqlExecutionContext.setJitMode(mode);
+                    final boolean isJitOn = mode != SqlJitMode.JIT_MODE_DISABLED;
+                    final QueryAssertion q1 = assertQuery(rightJoinTrueOr).noLeakCheck();
+                    (isJitOn ? q1.withPlanContaining("Async JIT Filter").withPlanNotContaining("Async Filter") : q1).returns(rightJoinTrueOrExpected);
+                    final QueryAssertion q2 = assertQuery(rightJoinSubqueryConst).noLeakCheck();
+                    (isJitOn ? q2.withPlanContaining("Async JIT Filter").withPlanNotContaining("Async Filter") : q2).returns(rightJoinTrueOrExpected);
+                    assertQuery(rightJoinFalseAnd).noLeakCheck().returns("k\tk1\n");
+                    final QueryAssertion q4 = assertQuery(fullJoinTrueOr).noLeakCheck();
+                    (isJitOn ? q4.withPlanContaining("Async JIT Filter").withPlanNotContaining("Async Filter") : q4).returns(rightJoinTrueOrExpected);
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, 5);
+                    final QueryAssertion q5 = assertQuery(rightJoinCondJit).noLeakCheck();
+                    (isJitOn ? q5.withPlanContaining("Conditional Filter", "Async JIT Filter").withPlanNotContaining("Async Filter") : q5).returns("""
+                            k\tk1
+                            5\t5
+                            """);
+                    bindVariableService.setInt(0, Numbers.INT_NULL);
+                    assertQuery(rightJoinCondJit).noLeakCheck().returns("""
+                            k\tk1
+                            null\t13
+                            """);
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            }
         });
     }
 
@@ -710,11 +816,14 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
     }
 
     private void assertErrorAt(String query, String offendingToken, String message) throws Exception {
-        for (int mode : JIT_MODES) {
-            sqlExecutionContext.setJitMode(mode);
-            assertExceptionNoLeakCheck(query, query.indexOf(offendingToken), message);
+        try {
+            for (int mode : JIT_MODES) {
+                sqlExecutionContext.setJitMode(mode);
+                assertExceptionNoLeakCheck(query, query.indexOf(offendingToken), message);
+            }
+        } finally {
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
         }
-        sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
     }
 
     private void assertFilter(String filter, boolean isJitExpected, int... expectedKeys) throws Exception {

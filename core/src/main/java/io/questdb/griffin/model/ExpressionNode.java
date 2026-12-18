@@ -79,10 +79,10 @@ public class ExpressionNode implements Mutable, Sinkable {
     public static final byte SCAN_FILTER_COPY_RESCANNED = 1;
     public static final byte SCAN_FILTER_COPY_DIRECT = 2;
     public static final byte SCAN_FILTER_COPY_AMPLIFIED = 3;
+    public static final ExpressionNodeFactory FACTORY = new ExpressionNodeFactory();
     public static final byte FOLDED_BOOLEAN_FALSE = 2;
     public static final byte FOLDED_BOOLEAN_NONE = 0;
     public static final byte FOLDED_BOOLEAN_TRUE = 1;
-    public static final ExpressionNodeFactory FACTORY = new ExpressionNodeFactory();
     public static final int UNKNOWN = 0;
     static final int ITERATIVE_TRAVERSAL_DEPTH = 64;
     public final ObjList<ExpressionNode> args = new ObjList<>(4);
