@@ -106,6 +106,24 @@ public class QueryModelGenerationStateTest {
     }
 
     @Test
+    public void testColumnSubQueryWithoutSampleByDoesNotSnapshotPredicates() throws Exception {
+        // Only SAMPLE BY recompiles its columns; other column sub-queries must not trigger the snapshot.
+        QueryModel root = model();
+        QueryModel child = model();
+        ExpressionNode predicate = node("predicate");
+        child.setWhereClause(predicate);
+        ExpressionNode query = node("query");
+        query.queryModel = child;
+        root.addBottomUpColumn(QueryColumn.FACTORY.newInstance().of("s", query));
+        root.addTopDownColumn(QueryColumn.FACTORY.newInstance().of("t", query), "t");
+        QueryModelGenerationState state = new QueryModelGenerationState();
+        state.begin(root, pool());
+        Assert.assertFalse(state.isReady());
+        Assert.assertSame(predicate, child.getWhereClause());
+        Assert.assertEquals(0, state.getWorkingCopyCount());
+    }
+
+    @Test
     public void testCompleteLogicalFieldsAndAttemptReuse() {
         QueryModel root = model();
         QueryModel child = model();

@@ -26,22 +26,21 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SqlJitMode;
-import io.questdb.cairo.TableToken;
 import io.questdb.cairo.security.AllowAllSecurityContext;
-import io.questdb.cairo.security.ReadOnlySecurityContext;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolMode;
-import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.ParallelGroupBySubqueryTest.ViewOnlySecurityContext;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import static io.questdb.test.griffin.ParallelGroupBySubqueryTest.createOrdersTable;
 
 public class ParallelSampleBySubqueryTest extends AbstractCairoTest {
 
@@ -284,7 +283,7 @@ public class ParallelSampleBySubqueryTest extends AbstractCairoTest {
                 int preHalfCloseOoms = 0;
                 int postHalfCloseOoms = 0;
                 boolean compiled = false;
-                for (long slack = 0; slack <= 512 * 1024; slack += slack < 16384 ? 64 : 4096) {
+                for (long slack = 0; slack <= 512 * 1024; slack += slack < 16_384 ? 64 : 4096) {
                     Unsafe.setRssMemLimit(baseRss + slack);
                     try (RecordCursorFactory f = compiler.compile(oomQuery, ctx).getRecordCursorFactory()) {
                         Assert.assertNotNull(f);
@@ -304,6 +303,19 @@ public class ParallelSampleBySubqueryTest extends AbstractCairoTest {
                 Assert.assertTrue("expected post-halfClose OOM during factory construction", postHalfCloseOoms > 0);
                 Assert.assertTrue("expected compilation to succeed once slack is sufficient", compiled);
             });
+        });
+    }
+
+    @Test
+    public void testNonStringTimeZoneOrOffsetDoesNotLeakBaseFactory() throws Exception {
+        assertMemoryLeak(() -> {
+            createOrdersTable();
+            // A UUID constant passes the time zone and offset type checks but cannot be read as a
+            // string. Compilation fails, and the filtered base factory must still be closed.
+            for (String clause : new String[]{"TIME ZONE cast(null as uuid)", "WITH OFFSET cast(null as uuid)"}) {
+                final String sql = "SELECT ts, sum(qty) s FROM (SELECT ts, qty FROM orders WHERE ex != 'XLON') SAMPLE BY 30s ALIGN TO CALENDAR " + clause;
+                Assert.assertThrows(UnsupportedOperationException.class, () -> select(sql).close());
+            }
         });
     }
 
@@ -352,7 +364,8 @@ public class ParallelSampleBySubqueryTest extends AbstractCairoTest {
                                     "2024-01-01T00:00:00.000000Z\t2024-01-01T00:00:02.000000Z\t3\n"
                     );
 
-            // Leading monotonic key before ts falls back cleanly (streamKeyIndex != expectedStreamKeyIndex).
+            // Leading monotonic key before ts falls back cleanly: the optimiser moves the key into an
+            // inner VirtualRecord, which cannot be peeled for filter stealing.
             assertQuery("SELECT timestamp_floor('1m', ts) b, ts, sum(qty) s FROM v1 SAMPLE BY 30s")
                     .noLeakCheck()
                     .noRandomAccess()
@@ -671,43 +684,5 @@ public class ParallelSampleBySubqueryTest extends AbstractCairoTest {
                 sqlExecutionContext.setStreamGroupByEnabled(true);
             }
         });
-    }
-
-    private static void createOrdersTable() throws Exception {
-        execute("CREATE TABLE orders (ts TIMESTAMP, ex SYMBOL, acct SYMBOL, side SYMBOL, qty LONG) TIMESTAMP(ts) PARTITION BY DAY");
-        execute(
-                "INSERT INTO orders " +
-                        "SELECT timestamp_sequence('2024-01-01T00:00:00Z', 1_000_000L), " +
-                        "CASE WHEN x % 5 = 0 THEN 'XLON' ELSE 'XNAS' END::SYMBOL, " +
-                        "('A' || (x % 4))::SYMBOL, " +
-                        "CASE WHEN x % 2 = 0 THEN 'BUY' ELSE 'SELL' END::SYMBOL, " +
-                        "x " +
-                        "FROM long_sequence(71)"
-        );
-    }
-
-    private static final class ViewOnlySecurityContext extends ReadOnlySecurityContext {
-        private final String allowedView;
-
-        private ViewOnlySecurityContext(String allowedView) {
-            this.allowedView = allowedView;
-        }
-
-        @Override
-        public void authorizeSelect(TableToken tableToken, ObjList<CharSequence> columnNames) {
-            throw CairoException.authorization().put("Access denied to table ").put(tableToken.getTableName());
-        }
-
-        @Override
-        public void authorizeSelect(ViewDefinition viewDefinition) {
-            if (!allowedView.equalsIgnoreCase(viewDefinition.getViewToken().getTableName())) {
-                throw CairoException.authorization().put("Access denied to view ").put(viewDefinition.getViewToken().getTableName());
-            }
-        }
-
-        @Override
-        public void authorizeSelectOnAnyColumn(TableToken tableToken) {
-            throw CairoException.authorization().put("Access denied to table ").put(tableToken.getTableName());
-        }
     }
 }

@@ -15946,36 +15946,37 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Function timezoneNameFunc,
             Function offsetFunc
     ) throws SqlException {
-        if (!executionContext.isParallelGroupByEnabled()
-                || !executionContext.isStreamGroupByEnabled()
-                || model.hasGroupingSets()
-                || sampleByUnits != null
-                || !(timestampSampler instanceof SimpleTimestampSampler)
-                || (unitChar == 'n' && !ColumnType.isTimestampNano(timestampType))
-                || isFromTo
-                || model.getSampleByOffset() == null
-                || !timezoneNameFunc.isConstant()
-                || !isBaseTimestampAscending(base, timestampIndex)) {
-            return base;
-        }
-        final CharSequence tz = timezoneNameFunc.getStrA(null);
-        if (tz != null && !Chars.equalsIgnoreCase(tz, "UTC")) {
-            return base;
-        }
-        final long calendarOffset = offsetFunc.isConstant() && offsetFunc.getStrA(null) != null
-                ? Dates.parseOffset(offsetFunc.getStrA(null))
-                : Numbers.LONG_NULL;
-        if (calendarOffset == Numbers.LONG_NULL || Numbers.decodeLowInt(calendarOffset) != 0) {
-            return base;
-        }
-
         ProjectedBaseMetadata peeled = null;
         ObjList<Function> recordFunctions = null;
         ObjList<Function> innerFunctions = null;
         ObjList<ObjList<GroupByFunction>> perWorkerFunctions = null;
         ObjList<ObjList<Function>> perWorkerKeys = null;
         ObjList<Function> perWorkerFilters = null;
+        // This method owns base from entry: anything that can throw must stay inside the try.
         try {
+            if (!executionContext.isParallelGroupByEnabled()
+                    || !executionContext.isStreamGroupByEnabled()
+                    || model.hasGroupingSets()
+                    || sampleByUnits != null
+                    || !(timestampSampler instanceof SimpleTimestampSampler)
+                    || (unitChar == 'n' && !ColumnType.isTimestampNano(timestampType))
+                    || isFromTo
+                    || model.getSampleByOffset() == null
+                    || !timezoneNameFunc.isConstant()
+                    || !isBaseTimestampAscending(base, timestampIndex)) {
+                return base;
+            }
+            final CharSequence tz = timezoneNameFunc.getStrA(null);
+            if (tz != null && !Chars.equalsIgnoreCase(tz, "UTC")) {
+                return base;
+            }
+            final long calendarOffset = offsetFunc.isConstant() && offsetFunc.getStrA(null) != null
+                    ? Dates.parseOffset(offsetFunc.getStrA(null))
+                    : Numbers.LONG_NULL;
+            if (calendarOffset == Numbers.LONG_NULL || Numbers.decodeLowInt(calendarOffset) != 0) {
+                return base;
+            }
+
             RecordCursorFactory effectiveFactory = base;
             RecordMetadata effectiveMetadata = base.getMetadata();
             int effectiveTimestampIndex = timestampIndex;
@@ -15988,7 +15989,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 effectiveMetadata = peeled;
                 effectiveTimestampIndex = peeled.mapColumnIndex(timestampIndex);
             }
-            if (effectiveFactory instanceof AdaptiveSymbolPatternRecordCursorFactory) {
+            // Reject factories that cannot stream before compiling the SELECT list; the legacy path compiles it again.
+            if (!GroupByUtils.isStreamableKeyColumn(effectiveFactory, effectiveTimestampIndex)) {
                 return base;
             }
 

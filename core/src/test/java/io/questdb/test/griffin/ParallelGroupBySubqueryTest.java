@@ -701,7 +701,7 @@ public class ParallelGroupBySubqueryTest extends AbstractCairoTest {
         });
     }
 
-    private static void createOrdersTable() throws Exception {
+    static void createOrdersTable() throws Exception {
         execute("CREATE TABLE orders (ts TIMESTAMP, ex SYMBOL, acct SYMBOL, side SYMBOL, qty LONG) TIMESTAMP(ts) PARTITION BY DAY");
         execute(
                 "INSERT INTO orders " +
@@ -714,10 +714,10 @@ public class ParallelGroupBySubqueryTest extends AbstractCairoTest {
         );
     }
 
-    private static final class ViewOnlySecurityContext extends ReadOnlySecurityContext {
+    static final class ViewOnlySecurityContext extends ReadOnlySecurityContext {
         private final String allowedView;
 
-        private ViewOnlySecurityContext(String allowedView) {
+        ViewOnlySecurityContext(String allowedView) {
             this.allowedView = allowedView;
         }
 
