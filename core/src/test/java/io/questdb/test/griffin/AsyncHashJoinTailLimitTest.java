@@ -247,6 +247,63 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNegativeLimitReadsTheTailAfterAnInsert() throws Exception {
+        // A query that runs again after new rows arrive reads the new tail. Row 501 of t has key 7, which
+        // w holds twice.
+        assertMemoryLeak(() -> {
+            createTables();
+            final String limited = INNER + " LIMIT -3";
+            try (RecordCursorFactory factory = select(limited)) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    TestUtils.assertContains(limited + ", before the INSERT", plan(factory, sqlExecutionContext), "tail-window: true");
+                    TestUtils.drainCursor(cursor);
+                }
+                // The INSERT lands between the two executions of the held factory, and between the reads
+                // of the builder's own factory before and after it.
+                assertQuery(limited)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .mutateWith("INSERT INTO t VALUES (501, 7, 4, (501 * 3_600_000_000)::TIMESTAMP)")
+                        .returns(
+                                """
+                                        id\tk
+                                        499\t5
+                                        500\t6
+                                        500\t6
+                                        """,
+                                """
+                                        id\tk
+                                        500\t6
+                                        501\t7
+                                        501\t7
+                                        """
+                        );
+                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                    TestUtils.assertContains(limited + ", after the INSERT", plan(factory, sqlExecutionContext), "tail-window: true");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitsLongerThanTheResult() throws Exception {
+        // The join has fewer rows than the LIMIT asks for, or none, so the tail window reads the first
+        // table back to its first row. t.x is below 7, and rows 499 and 500 of t have keys 5 and 6, which
+        // w holds twice each.
+        assertMemoryLeak(() -> {
+            createTables();
+            assertReadsTail(INNER + " WHERE t.x > 100 LIMIT -3", "");
+            assertReadsTail(INNER + " WHERE t.id > 498 LIMIT -7", """
+                    499\t5
+                    499\t5
+                    500\t6
+                    500\t6
+                    """);
+        });
+    }
+
+    @Test
     public void testNegativeLimitsThatNeedEveryRow() throws Exception {
         // A sort, an aggregate, a window function or a join that loses the first table's order reads every
         // row before the LIMIT does, and an ORDER BY in the scan's order alone does not.
@@ -323,6 +380,28 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNegativeLimitsThatReadTheTailWithTheJitOff() throws Exception {
+        // Without the JIT, the async filter of the first table runs in Java, through a factory that arms a
+        // tail window of its own.
+        assertMemoryLeak(() -> {
+            createTables();
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+            try {
+                for (String sql : new String[]{INNER + " WHERE t.x > 1", INNER + " WHERE t.x > 1 ORDER BY t.ts DESC"}) {
+                    assertQuery(sql + " LIMIT -3")
+                            .noLeakCheck()
+                            .assertsPlanContaining("Async Filter workers:");
+                    assertReadsTail(sql, -1, 0);
+                    assertReadsTail(sql, -3, 0);
+                    assertReadsTail(sql, -7, -2);
+                }
+            } finally {
+                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            }
+        });
+    }
+
+    @Test
     public void testNegativeLimitsWithOtherBounds() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -368,12 +447,16 @@ public class AsyncHashJoinTailLimitTest extends AbstractCairoTest {
                 .expectSize()
                 .withPlanContaining("tail-window: true")
                 .returns(header(limited) + expected);
-        // A second execution of the same factory reads the tail too. The plan shows the tail window
-        // only while a cursor of the factory is open.
+        // Later executions of the same factory read the tail too: the second follows an execution that
+        // read no row, and the third one that read every row. The plan shows the tail window only while
+        // a cursor of the factory is open.
         try (RecordCursorFactory factory = select(limited)) {
-            for (int execution = 1; execution <= 2; execution++) {
-                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+            for (int execution = 1; execution <= 3; execution++) {
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                     TestUtils.assertContains(limited + ", execution " + execution, plan(factory, sqlExecutionContext), "tail-window: true");
+                    if (execution == 2) {
+                        TestUtils.drainCursor(cursor);
+                    }
                 }
             }
         }
