@@ -1986,6 +1986,21 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
                     node = null;
                     continue;
+                } else if (isAndOrOperation(node)) {
+                    final boolean isAnd = isAndKeyword(node.token);
+                    final byte lhsFolded = node.lhs.getFoldedBoolean();
+                    if (lhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
+                        node = (lhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd ? node.rhs : null;
+                        continue;
+                    }
+                    final byte rhsFolded = node.rhs.getFoldedBoolean();
+                    if (rhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
+                        node = (rhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd ? node.lhs : null;
+                        continue;
+                    }
+                    sqlNodeStack.push(node.rhs);
+                    node = node.lhs;
+                    continue;
                 } else {
                     for (int i = 0, n = node.args.size(); i < n; i++) {
                         sqlNodeStack.add(node.args.getQuick(i));
@@ -13637,7 +13652,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             assert intrinsicModel.keyValueFuncs.size() == 0;
             // get the latest rows for all values of "latest by" column
 
-            if (indexed && filter == null && configuration.useWithinLatestByOptimisation()
+            if (indexed && filter == null
+                    && (!intrinsicModel.hasIntervalFilters() || configuration.useWithinLatestByOptimisation())
                     && metadata.getColumnIndexType(latestByIndex) == IndexType.BITMAP) {
                 return new LatestByAllIndexedRecordCursorFactory(
                         executionContext.getCairoEngine(),
@@ -18823,16 +18839,24 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (latestByColumnCount > 0) {
                 markExtractedScanFilterCopiesSeen(preExtractMark, preExtractEnd, intrinsicModel.filter);
                 Function filter = compileFilter(intrinsicModel, queryMeta, executionContext);
-                if (filter != null && filter.isConstant() && !filter.getBool(null)) {
-                    // the residual filter is a constant false, so the result is empty; clear the latest-by
-                    // nodes so the later generateLatestBy() becomes a no-op
-                    model.getLatestBy().clear();
-                    Misc.free(filter);
-                    // like the unsatisfiable-WHERE early return above, this bails out before
-                    // buildIntervalModel() transfers ownership of the interval-bound functions, so free
-                    // them here instead of orphaning them
-                    intrinsicModel.clearIntervalFilters();
-                    return new EmptyTableRecordCursorFactory(queryMeta);
+                if (filter != null && filter.isConstant()) {
+                    final boolean isTrue;
+                    try {
+                        isTrue = filter.getBool(null);
+                    } finally {
+                        filter = Misc.free(filter);
+                    }
+                    if (!isTrue) {
+                        // the residual filter is a constant false, so the result is empty; clear the latest-by
+                        // nodes so the later generateLatestBy() becomes a no-op
+                        model.getLatestBy().clear();
+                        // like the unsatisfiable-WHERE early return above, this bails out before
+                        // buildIntervalModel() transfers ownership of the interval-bound functions, so free
+                        // them here instead of orphaning them
+                        intrinsicModel.clearIntervalFilters();
+                        return new EmptyTableRecordCursorFactory(queryMeta);
+                    }
+                    intrinsicModel.filter = null;
                 }
 
                 // a sub-query present in the filter may have used the latest by

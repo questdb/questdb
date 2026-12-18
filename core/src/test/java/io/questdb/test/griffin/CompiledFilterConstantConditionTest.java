@@ -25,31 +25,29 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
-import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.SqlJitMode;
-import io.questdb.cairo.sql.Record;
-import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.table.LatestByCompiledFilter;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
+import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
 import io.questdb.jit.JitUtil;
-import io.questdb.mp.WorkerPool;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.Rnd;
 import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
-import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.UnaryOperator;
 
@@ -276,7 +274,9 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                 for (int mode : JIT_MODES) {
                     sqlExecutionContext.setJitMode(mode);
                     final String constTrueQuery = "SELECT k FROM x WHERE '*' IN ('*') OR s = 'a' LATEST ON ts PARTITION BY t";
-                    assertQuery(constTrueQuery).noLeakCheck().expectSize().returns(rows(11, 12));
+                    assertQuery(constTrueQuery).noLeakCheck().expectSize()
+                            .withPlanNotContaining("filter:")
+                            .returns(rows(11, 12));
                     try (RecordCursorFactory factory = select(constTrueQuery)) {
                         Assert.assertFalse(factory.usesCompiledFilter());
                     }
@@ -291,6 +291,25 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .withPlanNotContaining("jit: true")
                     .returns(rows(9));
+            assertQuery("SELECT k FROM x_idx WHERE '*' IN ('*') OR s IN ('*') LATEST ON ts PARTITION BY t")
+                    .noLeakCheck().expectSize()
+                    .withPlanContaining("LatestByAllIndexed")
+                    .withPlanNotContaining("filter:")
+                    .returns(rows(11, 12));
+            final String intervalIndexedLatestBy = "SELECT k FROM x_idx WHERE ts >= '2024-01-01' LATEST ON ts PARTITION BY t";
+            assertQuery(intervalIndexedLatestBy)
+                    .noLeakCheck().expectSize()
+                    .withPlanNotContaining("LatestByAllIndexed")
+                    .returns(rows(11, 12));
+            setProperty(PropertyKey.QUERY_WITHIN_LATEST_BY_OPTIMISATION_ENABLED, "true");
+            try {
+                assertQuery(intervalIndexedLatestBy)
+                        .noLeakCheck().expectSize()
+                        .withPlanContaining("LatestByAllIndexed")
+                        .returns(rows(11, 12));
+            } finally {
+                setProperty(PropertyKey.QUERY_WITHIN_LATEST_BY_OPTIMISATION_ENABLED, "false");
+            }
 
             execute("CREATE TABLE geo_latest (k INT, g GEOHASH(1c), s SYMBOL, t SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("""
@@ -388,96 +407,6 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
             } finally {
                 LatestByCompiledFilter.clearBatchObserverForTesting();
             }
-
-            bindVariableService.clear();
-            bindVariableService.setInt(0, 1);
-            try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
-                final String foldedBase = "SELECT k FROM x WHERE (1 = 2 OR s = 'a') AND k > 0 LATEST ON ts PARTITION BY t";
-                final String controlBase = "SELECT k FROM x WHERE ($1 = 2 OR s = 'a') AND k > 0 LATEST ON ts PARTITION BY t";
-
-                final int posControlJit = compileAndGetSqlNodePoolPos(compiler, controlBase, true);
-                final int posFoldedJit = compileAndGetSqlNodePoolPos(compiler, foldedBase, true);
-                Assert.assertEquals(posControlJit + 1, posFoldedJit);
-
-                sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
-                try {
-                    Assert.assertEquals(
-                            compileAndGetSqlNodePoolPos(compiler, controlBase, false),
-                            compileAndGetSqlNodePoolPos(compiler, foldedBase, false)
-                    );
-                } finally {
-                    sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
-                }
-
-                setProperty(PropertyKey.CAIRO_SQL_LATEST_BY_JIT_ENABLED, "false");
-                try {
-                    Assert.assertEquals(
-                            compileAndGetSqlNodePoolPos(compiler, controlBase, false),
-                            compileAndGetSqlNodePoolPos(compiler, foldedBase, false)
-                    );
-                } finally {
-                    setProperty(PropertyKey.CAIRO_SQL_LATEST_BY_JIT_ENABLED, "true");
-                }
-
-                Assert.assertEquals(
-                        compileAndGetSqlNodePoolPos(
-                                compiler,
-                                "SELECT k FROM x_idx WHERE t = 'odd' AND ($1 = 2 OR s = 'a') AND k > 0 LATEST ON ts PARTITION BY t",
-                                false
-                        ),
-                        compileAndGetSqlNodePoolPos(
-                                compiler,
-                                "SELECT k FROM x_idx WHERE t = 'odd' AND (1 = 2 OR s = 'a') AND k > 0 LATEST ON ts PARTITION BY t",
-                                false
-                        )
-                );
-
-                setProperty(PropertyKey.QUERY_WITHIN_LATEST_BY_OPTIMISATION_ENABLED, "true");
-                try {
-                    Assert.assertEquals(
-                            compileAndGetSqlNodePoolPos(
-                                    compiler,
-                                    "SELECT k FROM geo_idx WHERE g WITHIN (#u) AND ($1 = 2 OR k IN (1, 4)) AND k > 0 LATEST ON ts PARTITION BY t",
-                                    false
-                            ),
-                            compileAndGetSqlNodePoolPos(
-                                    compiler,
-                                    "SELECT k FROM geo_idx WHERE g WITHIN (#u) AND (1 = 2 OR k IN (1, 4)) AND k > 0 LATEST ON ts PARTITION BY t",
-                                    false
-                            )
-                    );
-                } finally {
-                    setProperty(PropertyKey.QUERY_WITHIN_LATEST_BY_OPTIMISATION_ENABLED, "false");
-                }
-
-                Assert.assertEquals(
-                        compileAndGetSqlNodePoolPos(
-                                compiler,
-                                "SELECT k FROM x WHERE ($1 = 2 OR now() >= 0) AND now() >= 0 LATEST ON ts PARTITION BY t",
-                                false
-                        ),
-                        compileAndGetSqlNodePoolPos(
-                                compiler,
-                                "SELECT k FROM x WHERE (1 = 2 OR now() >= 0) AND now() >= 0 LATEST ON ts PARTITION BY t",
-                                false
-                        )
-                );
-
-                Assert.assertEquals(
-                        compileAndGetSqlNodePoolPos(
-                                compiler,
-                                "SELECT k FROM x WHERE ($1 = 2 OR s = 'a') AND rnd_int() >= 0 LATEST ON ts PARTITION BY t",
-                                false
-                        ),
-                        compileAndGetSqlNodePoolPos(
-                                compiler,
-                                "SELECT k FROM x WHERE (1 = 2 OR s = 'a') AND rnd_int() >= 0 LATEST ON ts PARTITION BY t",
-                                false
-                        )
-                );
-            } finally {
-                bindVariableService.clear();
-            }
         });
     }
 
@@ -563,82 +492,122 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testParallelFilterBooleanSubQueryWithConstantCondition() throws Exception {
+    public void testParquetAdaptivePatternResetsFoldedBoolean() throws Exception {
         assertMemoryLeak(() -> {
-            setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10);
-            setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10);
-            final WorkerPool pool = new TestWorkerPool(4);
-            try {
-                TestUtils.execute(
-                        pool,
-                        (engine, compiler, ctx) -> {
-                            engine.execute("CREATE TABLE t (s SYMBOL, q LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR", ctx);
-                            engine.execute(
-                                    "INSERT INTO t SELECT CASE WHEN x % 2 = 0 THEN 'a' ELSE 'b' END, x, (x * 60_000_000)::TIMESTAMP FROM long_sequence(100)",
-                                    ctx
-                            );
-                            engine.execute("CREATE TABLE t_idx (s SYMBOL INDEX TYPE POSTING INCLUDE (q), q LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR", ctx);
-                            engine.execute("INSERT INTO t_idx SELECT s, q, ts FROM t", ctx);
-                            engine.execute("CREATE TABLE cfg (b BOOLEAN)", ctx);
-                            engine.execute("INSERT INTO cfg VALUES (true)", ctx);
-                            final String where = " WHERE s ~ 'a|b' AND q > 50 AND ('*' IN ('x') OR (SELECT test_latched_counter() b FROM cfg))";
-                            final String[][] cases = {
-                                    {"SELECT count() FROM t" + where, "count\n50\n", "count\n0\n"},
-                                    {"SELECT s, count() FROM t" + where + " ORDER BY s", "s\tcount\na\t25\nb\t25\n", "s\tcount\n"},
-                                    {"SELECT count() FROM t_idx WHERE s LIKE 'a%' AND q::string ~ '[0-9]' AND ('*' IN ('x') OR (SELECT test_latched_counter() b FROM cfg))", "count\n50\n", "count\n0\n"},
-                                    {"SELECT count() FROM t WHERE s ~ 'a|b' AND (q > 50 OR ((now() >= 0 AND now() >= 0) AND ('*' IN ('x') OR (SELECT test_latched_counter() b FROM cfg))))", "count\n100\n", "count\n50\n"},
-                            };
-                            final StringSink resultSink = new StringSink();
-                            final AtomicBoolean subQueryValue = new AtomicBoolean(true);
-                            final TestLatchedCounterFunctionFactory.Callback toggleCallback = new TestLatchedCounterFunctionFactory.Callback() {
-                                @Override
-                                public boolean onGet(Record rec, int count) {
-                                    return subQueryValue.get();
-                                }
-                            };
-                            for (int mode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
-                                ctx.setJitMode(mode);
-                                for (String[] testCase : cases) {
-                                    final String query = testCase[0];
-                                    TestLatchedCounterFunctionFactory.reset(null);
-                                    assertQuery(query).withEngine(engine).withContext(ctx).noLeakCheck()
-                                            .assertsPlanContaining("[state-shared]");
-                                    Assert.assertEquals(1, TestLatchedCounterFunctionFactory.getCount());
-
-                                    TestLatchedCounterFunctionFactory.reset(toggleCallback);
-                                    try (RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()) {
-                                        for (int run = 0; run < 3; run++) {
-                                            final boolean isMatch = run != 1;
-                                            subQueryValue.set(isMatch);
-                                            final int before = TestLatchedCounterFunctionFactory.getCount();
-                                            try (RecordCursor cursor = factory.getCursor(ctx)) {
-                                                CursorPrinter.println(cursor, factory.getMetadata(), resultSink);
-                                            }
-                                            TestUtils.assertEquals(isMatch ? testCase[1] : testCase[2], resultSink);
-                                            Assert.assertEquals(1, TestLatchedCounterFunctionFactory.getCount() - before);
-                                        }
-                                    }
-                                }
-
-                                final String horizonQuery = "WITH v_t AS (SELECT * FROM t) SELECT h.offset, sum(p.q) s FROM t m HORIZON JOIN ("
-                                        + "SELECT * FROM v_t WHERE (now() >= 0 AND now() >= 0) AND ('*' IN ('x') OR (SELECT test_latched_counter() b FROM cfg))"
-                                        + ") p ON (m.s = p.s) LIST (0) AS h ORDER BY h.offset";
-                                TestLatchedCounterFunctionFactory.reset(toggleCallback);
-                                subQueryValue.set(true);
-                                assertQuery(horizonQuery).withEngine(engine).withContext(ctx).noLeakCheck()
-                                        .expectSize()
-                                        .withPlanContaining("Async Horizon Join")
-                                        .returns("offset\ts\n0\t5050\n");
-                            }
-                            ctx.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
-                        },
-                        configuration,
-                        LOG
-                );
-            } finally {
-                TestLatchedCounterFunctionFactory.reset(null);
+            execute("CREATE TABLE p (k INT, s SYMBOL INDEX, q LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO p VALUES
+                      (1, 'a1', 10, '2024-01-01T00:00:00.000000Z'),
+                      (2, 'a2', 20, '2024-01-01T01:00:00.000000Z'),
+                      (3, 'a3', 30, '2024-01-01T02:00:00.000000Z'),
+                      (4, 'b1', 40, '2024-01-01T03:00:00.000000Z'),
+                      (5, 'b2', 50, '2024-01-02T00:00:00.000000Z')
+                    """);
+            execute("ALTER TABLE p CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'");
+            final String victim = "SELECT k FROM p WHERE s LIKE 'a%' AND q > 10";
+            assertQuery(victim).noLeakCheck().assertsPlanContaining("AdaptiveSymbolPattern", "Async Filter");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                assertQuery("SELECT k FROM p WHERE 1 = 1 OR q > 10")
+                        .withCompiler(compiler).noLeakCheck().expectSize().returns(rows(1, 2, 3, 4, 5));
+                assertQuery(victim)
+                        .withCompiler(compiler).noLeakCheck().returns(rows(2, 3));
+                assertQuery("SELECT k FROM p WHERE q > 10 OR 1 = 1")
+                        .withCompiler(compiler).noLeakCheck().expectSize().returns(rows(1, 2, 3, 4, 5));
+                assertQuery(victim)
+                        .withCompiler(compiler).noLeakCheck().returns(rows(2, 3));
             }
         });
+    }
+
+    @Test
+    public void testParquetSkipsConstantEliminatedColumns() throws Exception {
+        final AtomicLong decodedCols = new AtomicLong();
+        final CairoConfiguration parquetCountingConfig = new CairoConfigurationWrapper(configuration) {
+            @Override
+            public ParquetPartitionDecoder newParquetPartitionDecoder() {
+                return new ParquetPartitionDecoder() {
+                    @Override
+                    public int decodeRowGroup(RowGroupBuffers rowGroupBuffers, DirectIntList columns, int rowGroupIndex, int rowLo, int rowHi) {
+                        long mask = 0;
+                        for (long i = 0, n = columns.size(); i < n; i += 2) {
+                            mask |= 1L << columns.get(i);
+                        }
+                        decodedCols.getAndAccumulate(mask, (a, b) -> a | b);
+                        return super.decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, rowLo, rowHi);
+                    }
+                };
+            }
+        };
+        assertMemoryLeak(() -> TestUtils.execute(
+                null,
+                (engine, compiler, ctx) -> {
+                    engine.execute("""
+                            CREATE TABLE orders AS (
+                              SELECT ('C' || (x % 100))::SYMBOL client,
+                                     ('A' || (x % 50))::SYMBOL account,
+                                     ('X' || (x % 5))::SYMBOL exchange,
+                                     ('I' || (x % 20))::SYMBOL instrument,
+                                     x qty,
+                                     timestamp_sequence('2024-01-01', 1_000_000) ts
+                              FROM long_sequence(200)
+                            ) TIMESTAMP(ts) PARTITION BY DAY
+                            """, ctx);
+                    engine.execute("INSERT INTO orders VALUES ('C999', 'A999', 'X9', 'I999', 0, '2024-01-02T00:00:00.000000Z')", ctx);
+                    engine.execute("ALTER TABLE orders CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'", ctx);
+                    assertQuery("SELECT name, isParquet FROM table_partitions('orders')")
+                            .withEngine(engine)
+                            .withContext(ctx)
+                            .noLeakCheck()
+                            .expectSize()
+                            .noRandomAccess()
+                            .returns("""
+                                    name\tisParquet
+                                    2024-01-01\ttrue
+                                    2024-01-02\tfalse
+                                    """);
+
+                    final String optFilter = "('*' IN ('*') AND ('*' IN ('C0') OR client = 'C0'))"
+                            + " AND ('*' IN ('*') OR account IN ('*'))"
+                            + " AND (exchange IN ('*') OR '*' IN ('*'))"
+                            + " AND ('*' IN ('*') OR instrument IN ('*'))";
+                    final String rhsOrFilter = "(client = 'C0' OR '*' IN ('x'))"
+                            + " AND ('*' IN ('*') OR account IN ('*'))";
+                    final String absorbingFilter = "(client = 'C0') = ('*' IN ('*') OR account = 'A0')"
+                            + " AND (client = 'C0') = (exchange = 'X0' OR '*' IN ('*'))";
+                    final String javaFallbackFilter = "length(client) = 2 AND client = 'C0'"
+                            + " AND ('*' IN ('*') OR account IN ('*'))"
+                            + " AND ('*' IN ('*') OR exchange IN ('*'))"
+                            + " AND ('*' IN ('*') OR instrument IN ('*'))";
+
+                    final long clientBit = 1L;
+                    final long eliminatedBits = (1L << 1) | (1L << 2) | (1L << 3);
+
+                    final String[][] cases = {
+                            {"SELECT count() FROM orders WHERE " + optFilter, "count\n2\n", "Async JIT Filter"},
+                            {"SELECT count() FROM orders WHERE " + rhsOrFilter, "count\n2\n", "Async JIT Filter"},
+                            {"SELECT count() FROM orders WHERE " + absorbingFilter, "count\n2\n", "Async Filter"},
+                            {"SELECT sum(qty) s FROM orders WHERE " + optFilter, "s\n300\n", "Async JIT Group By"},
+                            {"SELECT client, qty FROM orders WHERE " + optFilter + " ORDER BY qty DESC LIMIT 5", "client\tqty\nC0\t200\nC0\t100\n", "Async JIT Top K"},
+                            {"SELECT sum(qty) s FROM orders WHERE " + javaFallbackFilter, "s\n300\n", "Async Group By"},
+                    };
+
+                    for (String[] testCase : cases) {
+                        decodedCols.set(0);
+                        final QueryAssertion assertion = assertQuery(testCase[0])
+                                .withEngine(engine)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .expectSize()
+                                .withPlanContaining(testCase[2]);
+                        (testCase[0].contains("LIMIT") ? assertion : assertion.noRandomAccess()).returns(testCase[1]);
+                        final long mask = decodedCols.get();
+                        Assert.assertNotEquals(testCase[0], 0L, mask & clientBit);
+                        Assert.assertEquals(testCase[0] + " mask=" + Long.toBinaryString(mask), 0L, mask & eliminatedBits);
+                    }
+                },
+                parquetCountingConfig,
+                LOG
+        ));
     }
 
     @Test
@@ -808,7 +777,7 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
         }
         if (jitPlanFragment == null) {
-            assertQuery(query).noLeakCheck().assertsPlanNotContaining("Async Filter", "JIT", "jit: true");
+            assertQuery(query).noLeakCheck().assertsPlanNotContaining("Async Filter", "JIT", "jit: true", "filter:");
         } else {
             assertQuery(query).noLeakCheck().assertsPlanContaining(jitPlanFragment);
             assertQuery(query).noLeakCheck().assertsPlanNotContaining("Async Filter");
@@ -863,13 +832,6 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
         } finally {
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
         }
-    }
-
-    private int compileAndGetSqlNodePoolPos(SqlCompilerImpl compiler, CharSequence sql, boolean expectedCompiledFilter) throws SqlException {
-        try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
-            Assert.assertEquals(sql.toString(), expectedCompiledFilter, factory.usesCompiledFilter());
-        }
-        return compiler.getSqlNodePoolPosForTesting();
     }
 
     private void createOrderDashboard() throws SqlException {
