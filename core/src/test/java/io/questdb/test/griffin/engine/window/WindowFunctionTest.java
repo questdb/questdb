@@ -12314,12 +12314,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 2_147_483_648 preceding and current row) nv from tab")
                     .noLeakCheck()
-                    .fails(70, "frame start exceeds maximum supported size");
+                    .fails(56, "frame start exceeds maximum supported size of 2147483647");
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between unbounded preceding and 2_147_483_648 preceding) nv from tab")
                     .noLeakCheck()
-                    .fails(94, "frame end exceeds maximum supported size");
+                    .fails(80, "frame end exceeds maximum supported size of 2147483647");
         });
     }
 
@@ -13978,13 +13978,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 2_147_483_648 preceding and current row) nv from tab")
                     .noLeakCheck()
-                    .fails(70, "frame start exceeds maximum supported size");
+                    .fails(56, "frame start exceeds maximum supported size of 2147483647");
 
             // rowsLo = unbounded (skips its own check), |rowsHi| = 2^31 > Integer.MAX_VALUE.
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between unbounded preceding and 2_147_483_648 preceding) nv from tab")
                     .noLeakCheck()
-                    .fails(94, "frame end exceeds maximum supported size");
+                    .fails(80, "frame end exceeds maximum supported size of 2147483647");
         });
     }
 
@@ -15592,12 +15592,12 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 2_147_483_648 preceding and current row) nv from tab")
                     .noLeakCheck()
-                    .fails(70, "frame start exceeds maximum supported size");
+                    .fails(56, "frame start exceeds maximum supported size of 2147483647");
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between unbounded preceding and 2_147_483_648 preceding) nv from tab")
                     .noLeakCheck()
-                    .fails(94, "frame end exceeds maximum supported size");
+                    .fails(80, "frame end exceeds maximum supported size of 2147483647");
         });
     }
 

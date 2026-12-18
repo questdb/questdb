@@ -1090,6 +1090,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 default -> new Decimal256NullFunction(arg, name, rowsLo, rowsHi, isRange, partitionByRecord, argType);
             };
         }
+        validateRowsBounds(windowContext);
 
         return switch (tag) {
             case ColumnType.DECIMAL8 ->
@@ -1395,34 +1396,36 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 size = mapValue.getLong(2);
                 capacity = mapValue.getLong(3);
                 firstIdx = mapValue.getLong(4);
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
                     dequeStartOffset = mapValue.getLong(5);
                     dequeCapacity = mapValue.getLong(6);
                     dequeStartIndex = mapValue.getLong(7);
                     dequeEndIndex = mapValue.getLong(8);
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 if (dequeStartIndex != dequeEndIndex) {
-                                    dequeMemory.getDecimal128(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE, dequeFront);
+                                    dequeMemory.getDecimal128(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE, dequeFront);
                                     memory.getDecimal128(startOffset + idx * RECORD_SIZE + Long.BYTES, evicted);
                                     if (dequeFront.compareTo(evicted) == 0) {
-                                        dequeStartIndex++;
+                                        if (++dequeStartIndex == dequeCapacity) {
+                                            dequeStartIndex = 0;
+                                            dequeEndIndex -= dequeCapacity;
+                                        }
                                     }
                                 }
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (!scratch.isNull()) {
                     if (size == capacity) {
@@ -1432,20 +1435,21 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putDecimal128(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHigh(), scratch.getLow());
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putDecimal128(slotOffset + Long.BYTES, scratch.getHigh(), scratch.getLow());
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             memory.getDecimal128(startOffset + idx * RECORD_SIZE + Long.BYTES, value);
                             while (dequeStartIndex != dequeEndIndex) {
-                                dequeMemory.getDecimal128(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * DEQUE_RECORD_SIZE, dequeBack);
+                                dequeMemory.getDecimal128(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * DEQUE_RECORD_SIZE, dequeBack);
                                 if (isBetter(value, dequeBack)) {
                                     dequeEndIndex--;
                                 } else {
@@ -1460,9 +1464,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 dequeStartIndex = memoryDesc.firstIdx;
                                 dequeEndIndex = dequeStartIndex + memoryDesc.size;
                             }
-                            dequeMemory.putDecimal128(dequeStartOffset + (dequeEndIndex % dequeCapacity) * DEQUE_RECORD_SIZE, value.getHigh(), value.getLow());
+                            dequeMemory.putDecimal128(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * DEQUE_RECORD_SIZE, value.getHigh(), value.getLow());
                             dequeEndIndex++;
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -1470,13 +1475,12 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     if (dequeStartIndex == dequeEndIndex) {
                         maxMin.ofRawNull();
                     } else {
-                        dequeMemory.getDecimal128(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE, maxMin);
+                        dequeMemory.getDecimal128(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE, maxMin);
                     }
                 } else {
                     mapValue.getDecimal128(5, oldMax);
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             memory.getDecimal128(startOffset + idx * RECORD_SIZE + Long.BYTES, val);
@@ -1484,13 +1488,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 oldMax.copyFrom(val);
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                     maxMin.copyFrom(oldMax);
                 }
             }
@@ -1851,7 +1855,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final int bufferSize;
         private final Decimal128Comparator comparator;
         private final Decimal128 dequeBack = new Decimal128();
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         private final Decimal128 dequeFront = new Decimal128();
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
@@ -1890,7 +1894,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = 1;
                 bufferSize = (int) Math.abs(rowsHi);
@@ -1964,7 +1968,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     memory.putDecimal128(startOffset + (long) i * Decimal128.BYTES, nullScratch.getHigh(), nullScratch.getLow());
                 }
                 if (frameLoBounded) {
-                    dequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Decimal128.BYTES) - dequeMemory.getPageAddress(0);
+                    dequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Decimal128.BYTES) - dequeMemory.getPageAddress(0);
                     if (!scratch.isNull() && frameIncludesCurrentValue) {
                         dequeMemory.putDecimal128(dequeStartOffset, scratch.getHigh(), scratch.getLow());
                         dequeEndIndex++;
@@ -1978,7 +1982,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (frameIncludesCurrentValue) {
                     hiValue.copyFrom(scratch);
                 } else {
-                    memory.getDecimal128(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Decimal128.BYTES, hiValue);
+                    memory.getDecimal128(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES, hiValue);
                 }
                 if (frameLoBounded) {
                     dequeStartOffset = value.getLong(2);
@@ -1986,19 +1990,19 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     dequeEndIndex = value.getLong(4);
                     if (!hiValue.isNull()) {
                         while (dequeStartIndex != dequeEndIndex) {
-                            dequeMemory.getDecimal128(dequeStartOffset + ((dequeEndIndex - 1) % dequeBufferSize) * Decimal128.BYTES, dequeBack);
+                            dequeMemory.getDecimal128(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Decimal128.BYTES, dequeBack);
                             if (isBetter(hiValue, dequeBack)) {
                                 dequeEndIndex--;
                             } else {
                                 break;
                             }
                         }
-                        dequeMemory.putDecimal128(dequeStartOffset + (dequeEndIndex % dequeBufferSize) * Decimal128.BYTES, hiValue.getHigh(), hiValue.getLow());
+                        dequeMemory.putDecimal128(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeBufferSize) * Decimal128.BYTES, hiValue.getHigh(), hiValue.getLow());
                         dequeEndIndex++;
-                        dequeMemory.getDecimal128(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Decimal128.BYTES, maxMin);
+                        dequeMemory.getDecimal128(dequeStartOffset + dequeStartIndex * Decimal128.BYTES, maxMin);
                     } else {
                         if (dequeStartIndex != dequeEndIndex) {
-                            dequeMemory.getDecimal128(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Decimal128.BYTES, maxMin);
+                            dequeMemory.getDecimal128(dequeStartOffset + dequeStartIndex * Decimal128.BYTES, maxMin);
                         } else {
                             maxMin.ofRawNull();
                         }
@@ -2016,15 +2020,18 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (frameLoBounded) {
                     memory.getDecimal128(startOffset + loIdx * Decimal128.BYTES, loValue);
                     if (!loValue.isNull() && dequeStartIndex != dequeEndIndex) {
-                        dequeMemory.getDecimal128(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Decimal128.BYTES, dequeFront);
+                        dequeMemory.getDecimal128(dequeStartOffset + dequeStartIndex * Decimal128.BYTES, dequeFront);
                         if (loValue.compareTo(dequeFront) == 0) {
-                            dequeStartIndex++;
+                            if (++dequeStartIndex == dequeBufferSize) {
+                                dequeStartIndex = 0;
+                                dequeEndIndex -= dequeBufferSize;
+                            }
                         }
                     }
                 }
             }
 
-            value.putLong(0, (loIdx + 1) % bufferSize);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(1, startOffset);
             if (frameLoBounded) {
                 value.putLong(2, dequeStartOffset);
@@ -2075,11 +2082,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors rebuilds both. The deque's
-            // indexes count every row the partition saw and a warm-up restarts them at zero,
-            // which the contract allows: they are read modulo the deque capacity, and the value
-            // they frame - the max/min at the front - is one of the frame's own rows.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 
@@ -2149,19 +2153,25 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             final long loIdx = source.getLong(offset);
             offset += Long.BYTES;
             final long newStartOffset = memory.appendAddressFor((long) bufferSize * Decimal128.BYTES) - memory.getPageAddress(0);
-            final long dequeStartIndex = source.getLong(offset);
+            long dequeStartIndex = source.getLong(offset);
             offset += Long.BYTES;
-            final long dequeEndIndex = source.getLong(offset);
+            long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
+            if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
+                final long dequeSize = dequeEndIndex - dequeStartIndex;
+                dequeStartIndex %= dequeBufferSize;
+                dequeEndIndex = dequeStartIndex + dequeSize;
+            }
             for (int i = 0; i < bufferSize; i++) {
                 source.getDecimal128(offset, scratch);
                 memory.putDecimal128(newStartOffset + (long) i * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
                 offset += Decimal128.BYTES;
             }
-            final long newDequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Decimal128.BYTES) - dequeMemory.getPageAddress(0);
-            for (int i = 0; i < dequeBufferSize; i++) {
+            final long newDequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Decimal128.BYTES) - dequeMemory.getPageAddress(0);
+            for (long i = 0; i < dequeBufferSize; i++) {
                 source.getDecimal128(offset, scratch);
-                dequeMemory.putDecimal128(newDequeStartOffset + (long) i * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
+                dequeMemory.putDecimal128(newDequeStartOffset + i * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
                 offset += Decimal128.BYTES;
             }
             mv.putLong(0, loIdx);
@@ -2200,8 +2210,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 sink.putDecimal128(scratch.getHigh(), scratch.getLow());
             }
             final long dequeStartOffset = mv.getLong(2);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                dequeMemory.getDecimal128(dequeStartOffset + (long) i * Decimal128.BYTES, scratch);
+            for (long i = 0; i < dequeBufferSize; i++) {
+                dequeMemory.getDecimal128(dequeStartOffset + i * Decimal128.BYTES, scratch);
                 sink.putDecimal128(scratch.getHigh(), scratch.getLow());
             }
         }
@@ -2322,30 +2332,32 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             arg.getDecimal128(record, scratch);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             memory.getDecimal128(startOffset + idx * RECORD_SIZE + Long.BYTES, val);
                             if (!val.isNull() && dequeStartIndex != dequeEndIndex) {
-                                dequeMemory.getDecimal128(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Decimal128.BYTES, dequeFront);
+                                dequeMemory.getDecimal128(dequeStartOffset + dequeStartIndex * Decimal128.BYTES, dequeFront);
                                 if (val.compareTo(dequeFront) == 0) {
-                                    dequeStartIndex++;
+                                    if (++dequeStartIndex == dequeCapacity) {
+                                        dequeStartIndex = 0;
+                                        dequeEndIndex -= dequeCapacity;
+                                    }
                                 }
                             }
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (!scratch.isNull()) {
                 if (size == capacity) {
@@ -2363,20 +2375,21 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDecimal128(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHigh(), scratch.getLow());
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDecimal128(slotOffset + Long.BYTES, scratch.getHigh(), scratch.getLow());
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         memory.getDecimal128(startOffset + idx * RECORD_SIZE + Long.BYTES, value);
                         while (dequeStartIndex != dequeEndIndex) {
-                            dequeMemory.getDecimal128(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * Decimal128.BYTES, dequeBack);
+                            dequeMemory.getDecimal128(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * Decimal128.BYTES, dequeBack);
                             if (isBetter(value, dequeBack)) {
                                 dequeEndIndex--;
                             } else {
@@ -2399,9 +2412,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             dequeEndIndex = dequeStartIndex + dequeCapacity;
                             dequeCapacity <<= 1;
                         }
-                        dequeMemory.putDecimal128(dequeStartOffset + (dequeEndIndex % dequeCapacity) * Decimal128.BYTES, value.getHigh(), value.getLow());
+                        dequeMemory.putDecimal128(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * Decimal128.BYTES, value.getHigh(), value.getLow());
                         dequeEndIndex++;
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -2409,12 +2423,11 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (dequeStartIndex == dequeEndIndex) {
                     maxMin.ofRawNull();
                 } else {
-                    dequeMemory.getDecimal128(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Decimal128.BYTES, maxMin);
+                    dequeMemory.getDecimal128(dequeStartOffset + dequeStartIndex * Decimal128.BYTES, maxMin);
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         memory.getDecimal128(startOffset + idx * RECORD_SIZE + Long.BYTES, val);
@@ -2422,13 +2435,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             maxMin.copyFrom(val);
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
         }
 
@@ -2541,7 +2554,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final int bufferSize;
         private final Decimal128Comparator comparator;
         private final Decimal128 dequeBack = new Decimal128();
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         private final Decimal128 dequeFront = new Decimal128();
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
@@ -2576,7 +2589,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = (int) Math.abs(rowsHi);
                 bufferSize = frameSize;
@@ -2606,28 +2619,28 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         public void computeNext(Record record) {
             arg.getDecimal128(record, scratch);
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                buffer.getDecimal128((long) ((loIdx + frameSize - 1) % bufferSize) * Decimal128.BYTES, hiValue);
+                buffer.getDecimal128(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES, hiValue);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                buffer.getDecimal128((long) (loIdx % bufferSize) * Decimal128.BYTES, hiValue);
+                buffer.getDecimal128((long) loIdx * Decimal128.BYTES, hiValue);
             } else {
                 hiValue.copyFrom(scratch);
             }
             if (frameLoBounded) {
                 if (!hiValue.isNull()) {
                     while (dequeStartIndex != dequeEndIndex) {
-                        dequeMemory.getDecimal128(((dequeEndIndex - 1) % dequeBufferSize) * Decimal128.BYTES, dequeBack);
+                        dequeMemory.getDecimal128(wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Decimal128.BYTES, dequeBack);
                         if (isBetter(hiValue, dequeBack)) {
                             dequeEndIndex--;
                         } else {
                             break;
                         }
                     }
-                    dequeMemory.putDecimal128((dequeEndIndex % dequeBufferSize) * Decimal128.BYTES, hiValue.getHigh(), hiValue.getLow());
+                    dequeMemory.putDecimal128(wrapRingIndex(dequeEndIndex, dequeBufferSize) * Decimal128.BYTES, hiValue.getHigh(), hiValue.getLow());
                     dequeEndIndex++;
-                    dequeMemory.getDecimal128((dequeStartIndex % dequeBufferSize) * Decimal128.BYTES, maxMin);
+                    dequeMemory.getDecimal128(dequeStartIndex * Decimal128.BYTES, maxMin);
                 } else {
                     if (dequeStartIndex != dequeEndIndex) {
-                        dequeMemory.getDecimal128((dequeStartIndex % dequeBufferSize) * Decimal128.BYTES, maxMin);
+                        dequeMemory.getDecimal128(dequeStartIndex * Decimal128.BYTES, maxMin);
                     } else {
                         maxMin.ofRawNull();
                     }
@@ -2644,15 +2657,18 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             if (frameLoBounded) {
                 buffer.getDecimal128((long) loIdx * Decimal128.BYTES, loValue);
                 if (!loValue.isNull() && dequeStartIndex != dequeEndIndex) {
-                    dequeMemory.getDecimal128((dequeStartIndex % dequeBufferSize) * Decimal128.BYTES, dequeFront);
+                    dequeMemory.getDecimal128(dequeStartIndex * Decimal128.BYTES, dequeFront);
                     if (loValue.compareTo(dequeFront) == 0) {
-                        dequeStartIndex++;
+                        if (++dequeStartIndex == dequeBufferSize) {
+                            dequeStartIndex = 0;
+                            dequeEndIndex -= dequeBufferSize;
+                        }
                     }
                 }
             }
             count = Math.min(count + 1, bufferSize);
             buffer.putDecimal128((long) loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -2746,7 +2762,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 buffer.putDecimal128((long) i * Decimal128.BYTES, nullScratch.getHigh(), nullScratch.getLow());
             }
             if (dequeMemory != null) {
-                dequeMemory.appendAddressFor((long) dequeBufferSize * Decimal128.BYTES);
+                dequeMemory.appendAddressFor(dequeBufferSize * Decimal128.BYTES);
             }
         }
 
@@ -3404,32 +3420,34 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 size = mapValue.getLong(2);
                 capacity = mapValue.getLong(3);
                 firstIdx = mapValue.getLong(4);
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
                     dequeStartOffset = mapValue.getLong(5);
                     dequeCapacity = mapValue.getLong(6);
                     dequeStartIndex = mapValue.getLong(7);
                     dequeEndIndex = mapValue.getLong(8);
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 if (dequeStartIndex != dequeEndIndex &&
-                                        dequeMemory.getShort(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE) ==
+                                        dequeMemory.getShort(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE) ==
                                                 memory.getShort(startOffset + idx * RECORD_SIZE + Long.BYTES)) {
-                                    dequeStartIndex++;
+                                    if (++dequeStartIndex == dequeCapacity) {
+                                        dequeStartIndex = 0;
+                                        dequeEndIndex -= dequeCapacity;
+                                    }
                                 }
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (s != Decimals.DECIMAL16_NULL) {
                     if (size == capacity) {
@@ -3439,20 +3457,21 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putShort(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, s);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putShort(slotOffset + Long.BYTES, s);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             short val = memory.getShort(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             while (dequeStartIndex != dequeEndIndex &&
-                                    comparator.isBetter(val, dequeMemory.getShort(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * DEQUE_RECORD_SIZE))) {
+                                    comparator.isBetter(val, dequeMemory.getShort(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * DEQUE_RECORD_SIZE))) {
                                 dequeEndIndex--;
                             }
                             if (dequeEndIndex - dequeStartIndex == dequeCapacity) {
@@ -3463,9 +3482,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 dequeStartIndex = memoryDesc.firstIdx;
                                 dequeEndIndex = dequeStartIndex + memoryDesc.size;
                             }
-                            dequeMemory.putShort(dequeStartOffset + (dequeEndIndex % dequeCapacity) * DEQUE_RECORD_SIZE, val);
+                            dequeMemory.putShort(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * DEQUE_RECORD_SIZE, val);
                             dequeEndIndex++;
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -3473,13 +3493,12 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     if (dequeStartIndex == dequeEndIndex) {
                         maxMin = Decimals.DECIMAL16_NULL;
                     } else {
-                        maxMin = dequeMemory.getShort(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE);
+                        maxMin = dequeMemory.getShort(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE);
                     }
                 } else {
                     short oldMax = (short) mapValue.getLong(5);
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             short val = memory.getShort(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -3487,13 +3506,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 oldMax = val;
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                     maxMin = oldMax;
                 }
             }
@@ -3835,7 +3854,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         private final int bufferSize;
         private final Decimal64Comparator comparator;
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
@@ -3868,7 +3887,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = 1;
                 bufferSize = (int) Math.abs(rowsHi);
@@ -3941,7 +3960,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     memory.putShort(startOffset + (long) i * Short.BYTES, Decimals.DECIMAL16_NULL);
                 }
                 if (frameLoBounded) {
-                    dequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Short.BYTES) - dequeMemory.getPageAddress(0);
+                    dequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Short.BYTES) - dequeMemory.getPageAddress(0);
                     if (s != Decimals.DECIMAL16_NULL && frameIncludesCurrentValue) {
                         dequeMemory.putShort(dequeStartOffset, s);
                         dequeEndIndex++;
@@ -3952,22 +3971,22 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             } else {
                 loIdx = value.getLong(0);
                 startOffset = value.getLong(1);
-                short hiValue = frameIncludesCurrentValue ? s : memory.getShort(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Short.BYTES);
+                short hiValue = frameIncludesCurrentValue ? s : memory.getShort(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Short.BYTES);
                 if (frameLoBounded) {
                     dequeStartOffset = value.getLong(2);
                     dequeStartIndex = value.getLong(3);
                     dequeEndIndex = value.getLong(4);
                     if (hiValue != Decimals.DECIMAL16_NULL) {
                         while (dequeStartIndex != dequeEndIndex &&
-                                comparator.isBetter(hiValue, dequeMemory.getShort(dequeStartOffset + ((dequeEndIndex - 1) % dequeBufferSize) * Short.BYTES))) {
+                                comparator.isBetter(hiValue, dequeMemory.getShort(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Short.BYTES))) {
                             dequeEndIndex--;
                         }
-                        dequeMemory.putShort(dequeStartOffset + (dequeEndIndex % dequeBufferSize) * Short.BYTES, hiValue);
+                        dequeMemory.putShort(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeBufferSize) * Short.BYTES, hiValue);
                         dequeEndIndex++;
-                        maxMin = dequeMemory.getShort(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Short.BYTES);
+                        maxMin = dequeMemory.getShort(dequeStartOffset + dequeStartIndex * Short.BYTES);
                     } else {
                         if (dequeStartIndex != dequeEndIndex) {
-                            maxMin = dequeMemory.getShort(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Short.BYTES);
+                            maxMin = dequeMemory.getShort(dequeStartOffset + dequeStartIndex * Short.BYTES);
                         } else {
                             maxMin = Decimals.DECIMAL16_NULL;
                         }
@@ -3985,13 +4004,16 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (frameLoBounded) {
                     short loValue = memory.getShort(startOffset + loIdx * Short.BYTES);
                     if (loValue != Decimals.DECIMAL16_NULL && dequeStartIndex != dequeEndIndex &&
-                            loValue == dequeMemory.getShort(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Short.BYTES)) {
-                        dequeStartIndex++;
+                            loValue == dequeMemory.getShort(dequeStartOffset + dequeStartIndex * Short.BYTES)) {
+                        if (++dequeStartIndex == dequeBufferSize) {
+                            dequeStartIndex = 0;
+                            dequeEndIndex -= dequeBufferSize;
+                        }
                     }
                 }
             }
 
-            value.putLong(0, (loIdx + 1) % bufferSize);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(1, startOffset);
             if (frameLoBounded) {
                 value.putLong(2, dequeStartOffset);
@@ -4042,11 +4064,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors rebuilds both. The deque's
-            // indexes count every row the partition saw and a warm-up restarts them at zero,
-            // which the contract allows: they are read modulo the deque capacity, and the value
-            // they frame - the max/min at the front - is one of the frame's own rows.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 
@@ -4112,17 +4131,23 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             final long loIdx = source.getLong(offset);
             offset += Long.BYTES;
             final long newStartOffset = memory.appendAddressFor((long) bufferSize * Short.BYTES) - memory.getPageAddress(0);
-            final long dequeStartIndex = source.getLong(offset);
+            long dequeStartIndex = source.getLong(offset);
             offset += Long.BYTES;
-            final long dequeEndIndex = source.getLong(offset);
+            long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
+            if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
+                final long dequeSize = dequeEndIndex - dequeStartIndex;
+                dequeStartIndex %= dequeBufferSize;
+                dequeEndIndex = dequeStartIndex + dequeSize;
+            }
             for (int i = 0; i < bufferSize; i++) {
                 memory.putShort(newStartOffset + (long) i * Short.BYTES, source.getShort(offset));
                 offset += Short.BYTES;
             }
-            final long newDequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Short.BYTES) - dequeMemory.getPageAddress(0);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                dequeMemory.putShort(newDequeStartOffset + (long) i * Short.BYTES, source.getShort(offset));
+            final long newDequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Short.BYTES) - dequeMemory.getPageAddress(0);
+            for (long i = 0; i < dequeBufferSize; i++) {
+                dequeMemory.putShort(newDequeStartOffset + i * Short.BYTES, source.getShort(offset));
                 offset += Short.BYTES;
             }
             mv.putLong(0, loIdx);
@@ -4160,8 +4185,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 sink.putShort(memory.getShort(startOffset + (long) i * Short.BYTES));
             }
             final long dequeStartOffset = mv.getLong(2);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                sink.putShort(dequeMemory.getShort(dequeStartOffset + (long) i * Short.BYTES));
+            for (long i = 0; i < dequeBufferSize; i++) {
+                sink.putShort(dequeMemory.getShort(dequeStartOffset + i * Short.BYTES));
             }
         }
 
@@ -4272,28 +4297,30 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             short s = arg.getDecimal16(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             short val = memory.getShort(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             if (val != Decimals.DECIMAL16_NULL && dequeStartIndex != dequeEndIndex && val ==
-                                    dequeMemory.getShort(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Short.BYTES)) {
-                                dequeStartIndex++;
+                                    dequeMemory.getShort(dequeStartOffset + dequeStartIndex * Short.BYTES)) {
+                                if (++dequeStartIndex == dequeCapacity) {
+                                    dequeStartIndex = 0;
+                                    dequeEndIndex -= dequeCapacity;
+                                }
                             }
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (s != Decimals.DECIMAL16_NULL) {
                 if (size == capacity) {
@@ -4311,20 +4338,21 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putShort(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, s);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putShort(slotOffset + Long.BYTES, s);
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         short val = memory.getShort(startOffset + idx * RECORD_SIZE + Long.BYTES);
                         while (dequeStartIndex != dequeEndIndex &&
-                                comparator.isBetter(val, dequeMemory.getShort(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * Short.BYTES))) {
+                                comparator.isBetter(val, dequeMemory.getShort(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * Short.BYTES))) {
                             dequeEndIndex--;
                         }
                         if (dequeEndIndex - dequeStartIndex == dequeCapacity) {
@@ -4343,9 +4371,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             dequeEndIndex = dequeStartIndex + dequeCapacity;
                             dequeCapacity <<= 1;
                         }
-                        dequeMemory.putShort(dequeStartOffset + (dequeEndIndex % dequeCapacity) * Short.BYTES, val);
+                        dequeMemory.putShort(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * Short.BYTES, val);
                         dequeEndIndex++;
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -4353,12 +4382,11 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (dequeStartIndex == dequeEndIndex) {
                     maxMin = Decimals.DECIMAL16_NULL;
                 } else {
-                    maxMin = dequeMemory.getShort(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Short.BYTES);
+                    maxMin = dequeMemory.getShort(dequeStartOffset + dequeStartIndex * Short.BYTES);
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         short val = memory.getShort(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -4366,13 +4394,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             maxMin = val;
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
         }
 
@@ -4478,7 +4506,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final MemoryARW buffer;
         private final int bufferSize;
         private final Decimal64Comparator comparator;
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
@@ -4508,7 +4536,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = (int) Math.abs(rowsHi);
                 bufferSize = frameSize;
@@ -4537,22 +4565,22 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             short s = arg.getDecimal16(record);
             short hiValue = s;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getShort((long) ((loIdx + frameSize - 1) % bufferSize) * Short.BYTES);
+                hiValue = buffer.getShort(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Short.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getShort((long) (loIdx % bufferSize) * Short.BYTES);
+                hiValue = buffer.getShort((long) loIdx * Short.BYTES);
             }
             if (frameLoBounded) {
                 if (hiValue != Decimals.DECIMAL16_NULL) {
                     while (dequeStartIndex != dequeEndIndex &&
-                            comparator.isBetter(hiValue, dequeMemory.getShort(((dequeEndIndex - 1) % dequeBufferSize) * Short.BYTES))) {
+                            comparator.isBetter(hiValue, dequeMemory.getShort(wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Short.BYTES))) {
                         dequeEndIndex--;
                     }
-                    dequeMemory.putShort((dequeEndIndex % dequeBufferSize) * Short.BYTES, hiValue);
+                    dequeMemory.putShort(wrapRingIndex(dequeEndIndex, dequeBufferSize) * Short.BYTES, hiValue);
                     dequeEndIndex++;
-                    maxMin = dequeMemory.getShort((dequeStartIndex % dequeBufferSize) * Short.BYTES);
+                    maxMin = dequeMemory.getShort(dequeStartIndex * Short.BYTES);
                 } else {
                     if (dequeStartIndex != dequeEndIndex) {
-                        maxMin = dequeMemory.getShort((dequeStartIndex % dequeBufferSize) * Short.BYTES);
+                        maxMin = dequeMemory.getShort(dequeStartIndex * Short.BYTES);
                     } else {
                         maxMin = Decimals.DECIMAL16_NULL;
                     }
@@ -4569,13 +4597,16 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             if (frameLoBounded) {
                 short loValue = buffer.getShort((long) loIdx * Short.BYTES);
                 if (loValue != Decimals.DECIMAL16_NULL && dequeStartIndex != dequeEndIndex &&
-                        loValue == dequeMemory.getShort((dequeStartIndex % dequeBufferSize) * Short.BYTES)) {
-                    dequeStartIndex++;
+                        loValue == dequeMemory.getShort(dequeStartIndex * Short.BYTES)) {
+                    if (++dequeStartIndex == dequeBufferSize) {
+                        dequeStartIndex = 0;
+                        dequeEndIndex -= dequeBufferSize;
+                    }
                 }
             }
             count = Math.min(count + 1, bufferSize);
             buffer.putShort((long) loIdx * Short.BYTES, s);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -4666,7 +4697,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 buffer.putShort((long) i * Short.BYTES, Decimals.DECIMAL16_NULL);
             }
             if (dequeMemory != null) {
-                dequeMemory.appendAddressFor((long) dequeBufferSize * Short.BYTES);
+                dequeMemory.appendAddressFor(dequeBufferSize * Short.BYTES);
             }
         }
     }
@@ -5314,34 +5345,36 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 size = mapValue.getLong(2);
                 capacity = mapValue.getLong(3);
                 firstIdx = mapValue.getLong(4);
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
                     dequeStartOffset = mapValue.getLong(5);
                     dequeCapacity = mapValue.getLong(6);
                     dequeStartIndex = mapValue.getLong(7);
                     dequeEndIndex = mapValue.getLong(8);
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 if (dequeStartIndex != dequeEndIndex) {
-                                    dequeMemory.getDecimal256(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE, dequeFront);
+                                    dequeMemory.getDecimal256(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE, dequeFront);
                                     memory.getDecimal256(startOffset + idx * RECORD_SIZE + Long.BYTES, evicted);
                                     if (dequeFront.compareTo(evicted) == 0) {
-                                        dequeStartIndex++;
+                                        if (++dequeStartIndex == dequeCapacity) {
+                                            dequeStartIndex = 0;
+                                            dequeEndIndex -= dequeCapacity;
+                                        }
                                     }
                                 }
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (!scratch.isNull()) {
                     if (size == capacity) {
@@ -5351,20 +5384,21 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putDecimal256(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putDecimal256(slotOffset + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             memory.getDecimal256(startOffset + idx * RECORD_SIZE + Long.BYTES, value);
                             while (dequeStartIndex != dequeEndIndex) {
-                                dequeMemory.getDecimal256(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * DEQUE_RECORD_SIZE, dequeBack);
+                                dequeMemory.getDecimal256(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * DEQUE_RECORD_SIZE, dequeBack);
                                 if (isBetter(value, dequeBack)) {
                                     dequeEndIndex--;
                                 } else {
@@ -5379,9 +5413,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 dequeStartIndex = memoryDesc.firstIdx;
                                 dequeEndIndex = dequeStartIndex + memoryDesc.size;
                             }
-                            dequeMemory.putDecimal256(dequeStartOffset + (dequeEndIndex % dequeCapacity) * DEQUE_RECORD_SIZE, value.getHh(), value.getHl(), value.getLh(), value.getLl());
+                            dequeMemory.putDecimal256(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * DEQUE_RECORD_SIZE, value.getHh(), value.getHl(), value.getLh(), value.getLl());
                             dequeEndIndex++;
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -5389,13 +5424,12 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     if (dequeStartIndex == dequeEndIndex) {
                         maxMin.ofRawNull();
                     } else {
-                        dequeMemory.getDecimal256(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE, maxMin);
+                        dequeMemory.getDecimal256(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE, maxMin);
                     }
                 } else {
                     mapValue.getDecimal256(5, oldMax);
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             memory.getDecimal256(startOffset + idx * RECORD_SIZE + Long.BYTES, val);
@@ -5403,13 +5437,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 oldMax.copyRaw(val);
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                     maxMin.copyRaw(oldMax);
                 }
             }
@@ -5777,7 +5811,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final int bufferSize;
         private final Decimal256Comparator comparator;
         private final Decimal256 dequeBack = new Decimal256();
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         private final Decimal256 dequeFront = new Decimal256();
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
@@ -5816,7 +5850,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = 1;
                 bufferSize = (int) Math.abs(rowsHi);
@@ -5890,7 +5924,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     memory.putDecimal256(startOffset + (long) i * Decimal256.BYTES, nullScratch.getHh(), nullScratch.getHl(), nullScratch.getLh(), nullScratch.getLl());
                 }
                 if (frameLoBounded) {
-                    dequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Decimal256.BYTES) - dequeMemory.getPageAddress(0);
+                    dequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Decimal256.BYTES) - dequeMemory.getPageAddress(0);
                     if (!scratch.isNull() && frameIncludesCurrentValue) {
                         dequeMemory.putDecimal256(dequeStartOffset, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
                         dequeEndIndex++;
@@ -5904,7 +5938,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (frameIncludesCurrentValue) {
                     hiValue.copyRaw(scratch);
                 } else {
-                    memory.getDecimal256(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Decimal256.BYTES, hiValue);
+                    memory.getDecimal256(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES, hiValue);
                 }
                 if (frameLoBounded) {
                     dequeStartOffset = value.getLong(2);
@@ -5912,19 +5946,19 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     dequeEndIndex = value.getLong(4);
                     if (!hiValue.isNull()) {
                         while (dequeStartIndex != dequeEndIndex) {
-                            dequeMemory.getDecimal256(dequeStartOffset + ((dequeEndIndex - 1) % dequeBufferSize) * Decimal256.BYTES, dequeBack);
+                            dequeMemory.getDecimal256(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Decimal256.BYTES, dequeBack);
                             if (isBetter(hiValue, dequeBack)) {
                                 dequeEndIndex--;
                             } else {
                                 break;
                             }
                         }
-                        dequeMemory.putDecimal256(dequeStartOffset + (dequeEndIndex % dequeBufferSize) * Decimal256.BYTES, hiValue.getHh(), hiValue.getHl(), hiValue.getLh(), hiValue.getLl());
+                        dequeMemory.putDecimal256(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeBufferSize) * Decimal256.BYTES, hiValue.getHh(), hiValue.getHl(), hiValue.getLh(), hiValue.getLl());
                         dequeEndIndex++;
-                        dequeMemory.getDecimal256(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Decimal256.BYTES, maxMin);
+                        dequeMemory.getDecimal256(dequeStartOffset + dequeStartIndex * Decimal256.BYTES, maxMin);
                     } else {
                         if (dequeStartIndex != dequeEndIndex) {
-                            dequeMemory.getDecimal256(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Decimal256.BYTES, maxMin);
+                            dequeMemory.getDecimal256(dequeStartOffset + dequeStartIndex * Decimal256.BYTES, maxMin);
                         } else {
                             maxMin.ofRawNull();
                         }
@@ -5942,15 +5976,18 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (frameLoBounded) {
                     memory.getDecimal256(startOffset + loIdx * Decimal256.BYTES, loValue);
                     if (!loValue.isNull() && dequeStartIndex != dequeEndIndex) {
-                        dequeMemory.getDecimal256(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Decimal256.BYTES, dequeFront);
+                        dequeMemory.getDecimal256(dequeStartOffset + dequeStartIndex * Decimal256.BYTES, dequeFront);
                         if (loValue.compareTo(dequeFront) == 0) {
-                            dequeStartIndex++;
+                            if (++dequeStartIndex == dequeBufferSize) {
+                                dequeStartIndex = 0;
+                                dequeEndIndex -= dequeBufferSize;
+                            }
                         }
                     }
                 }
             }
 
-            value.putLong(0, (loIdx + 1) % bufferSize);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(1, startOffset);
             if (frameLoBounded) {
                 value.putLong(2, dequeStartOffset);
@@ -6001,11 +6038,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors rebuilds both. The deque's
-            // indexes count every row the partition saw and a warm-up restarts them at zero,
-            // which the contract allows: they are read modulo the deque capacity, and the value
-            // they frame - the max/min at the front - is one of the frame's own rows.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 
@@ -6077,19 +6111,25 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             final long loIdx = source.getLong(offset);
             offset += Long.BYTES;
             final long newStartOffset = memory.appendAddressFor((long) bufferSize * Decimal256.BYTES) - memory.getPageAddress(0);
-            final long dequeStartIndex = source.getLong(offset);
+            long dequeStartIndex = source.getLong(offset);
             offset += Long.BYTES;
-            final long dequeEndIndex = source.getLong(offset);
+            long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
+            if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
+                final long dequeSize = dequeEndIndex - dequeStartIndex;
+                dequeStartIndex %= dequeBufferSize;
+                dequeEndIndex = dequeStartIndex + dequeSize;
+            }
             for (int i = 0; i < bufferSize; i++) {
                 source.getDecimal256(offset, scratch);
                 memory.putDecimal256(newStartOffset + (long) i * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
                 offset += Decimal256.BYTES;
             }
-            final long newDequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Decimal256.BYTES) - dequeMemory.getPageAddress(0);
-            for (int i = 0; i < dequeBufferSize; i++) {
+            final long newDequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Decimal256.BYTES) - dequeMemory.getPageAddress(0);
+            for (long i = 0; i < dequeBufferSize; i++) {
                 source.getDecimal256(offset, scratch);
-                dequeMemory.putDecimal256(newDequeStartOffset + (long) i * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
+                dequeMemory.putDecimal256(newDequeStartOffset + i * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
                 offset += Decimal256.BYTES;
             }
             mv.putLong(0, loIdx);
@@ -6128,8 +6168,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 sink.putDecimal256(scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
             }
             final long dequeStartOffset = mv.getLong(2);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                dequeMemory.getDecimal256(dequeStartOffset + (long) i * Decimal256.BYTES, scratch);
+            for (long i = 0; i < dequeBufferSize; i++) {
+                dequeMemory.getDecimal256(dequeStartOffset + i * Decimal256.BYTES, scratch);
                 sink.putDecimal256(scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
             }
         }
@@ -6250,30 +6290,32 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             arg.getDecimal256(record, scratch);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             memory.getDecimal256(startOffset + idx * RECORD_SIZE + Long.BYTES, val);
                             if (!val.isNull() && dequeStartIndex != dequeEndIndex) {
-                                dequeMemory.getDecimal256(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Decimal256.BYTES, dequeFront);
+                                dequeMemory.getDecimal256(dequeStartOffset + dequeStartIndex * Decimal256.BYTES, dequeFront);
                                 if (val.compareTo(dequeFront) == 0) {
-                                    dequeStartIndex++;
+                                    if (++dequeStartIndex == dequeCapacity) {
+                                        dequeStartIndex = 0;
+                                        dequeEndIndex -= dequeCapacity;
+                                    }
                                 }
                             }
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (!scratch.isNull()) {
                 if (size == capacity) {
@@ -6291,20 +6333,21 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDecimal256(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDecimal256(slotOffset + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         memory.getDecimal256(startOffset + idx * RECORD_SIZE + Long.BYTES, value);
                         while (dequeStartIndex != dequeEndIndex) {
-                            dequeMemory.getDecimal256(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * Decimal256.BYTES, dequeBack);
+                            dequeMemory.getDecimal256(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * Decimal256.BYTES, dequeBack);
                             if (isBetter(value, dequeBack)) {
                                 dequeEndIndex--;
                             } else {
@@ -6327,9 +6370,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             dequeEndIndex = dequeStartIndex + dequeCapacity;
                             dequeCapacity <<= 1;
                         }
-                        dequeMemory.putDecimal256(dequeStartOffset + (dequeEndIndex % dequeCapacity) * Decimal256.BYTES, value.getHh(), value.getHl(), value.getLh(), value.getLl());
+                        dequeMemory.putDecimal256(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * Decimal256.BYTES, value.getHh(), value.getHl(), value.getLh(), value.getLl());
                         dequeEndIndex++;
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -6337,12 +6381,11 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (dequeStartIndex == dequeEndIndex) {
                     maxMin.ofRawNull();
                 } else {
-                    dequeMemory.getDecimal256(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Decimal256.BYTES, maxMin);
+                    dequeMemory.getDecimal256(dequeStartOffset + dequeStartIndex * Decimal256.BYTES, maxMin);
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         memory.getDecimal256(startOffset + idx * RECORD_SIZE + Long.BYTES, val);
@@ -6350,13 +6393,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             maxMin.copyRaw(val);
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
         }
 
@@ -6471,7 +6514,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final int bufferSize;
         private final Decimal256Comparator comparator;
         private final Decimal256 dequeBack = new Decimal256();
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         private final Decimal256 dequeFront = new Decimal256();
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
@@ -6506,7 +6549,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = (int) Math.abs(rowsHi);
                 bufferSize = frameSize;
@@ -6536,28 +6579,28 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         public void computeNext(Record record) {
             arg.getDecimal256(record, scratch);
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                buffer.getDecimal256((long) ((loIdx + frameSize - 1) % bufferSize) * Decimal256.BYTES, hiValue);
+                buffer.getDecimal256(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES, hiValue);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                buffer.getDecimal256((long) (loIdx % bufferSize) * Decimal256.BYTES, hiValue);
+                buffer.getDecimal256((long) loIdx * Decimal256.BYTES, hiValue);
             } else {
                 hiValue.copyRaw(scratch);
             }
             if (frameLoBounded) {
                 if (!hiValue.isNull()) {
                     while (dequeStartIndex != dequeEndIndex) {
-                        dequeMemory.getDecimal256(((dequeEndIndex - 1) % dequeBufferSize) * Decimal256.BYTES, dequeBack);
+                        dequeMemory.getDecimal256(wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Decimal256.BYTES, dequeBack);
                         if (isBetter(hiValue, dequeBack)) {
                             dequeEndIndex--;
                         } else {
                             break;
                         }
                     }
-                    dequeMemory.putDecimal256((dequeEndIndex % dequeBufferSize) * Decimal256.BYTES, hiValue.getHh(), hiValue.getHl(), hiValue.getLh(), hiValue.getLl());
+                    dequeMemory.putDecimal256(wrapRingIndex(dequeEndIndex, dequeBufferSize) * Decimal256.BYTES, hiValue.getHh(), hiValue.getHl(), hiValue.getLh(), hiValue.getLl());
                     dequeEndIndex++;
-                    dequeMemory.getDecimal256((dequeStartIndex % dequeBufferSize) * Decimal256.BYTES, maxMin);
+                    dequeMemory.getDecimal256(dequeStartIndex * Decimal256.BYTES, maxMin);
                 } else {
                     if (dequeStartIndex != dequeEndIndex) {
-                        dequeMemory.getDecimal256((dequeStartIndex % dequeBufferSize) * Decimal256.BYTES, maxMin);
+                        dequeMemory.getDecimal256(dequeStartIndex * Decimal256.BYTES, maxMin);
                     } else {
                         maxMin.ofRawNull();
                     }
@@ -6574,15 +6617,18 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             if (frameLoBounded) {
                 buffer.getDecimal256((long) loIdx * Decimal256.BYTES, loValue);
                 if (!loValue.isNull() && dequeStartIndex != dequeEndIndex) {
-                    dequeMemory.getDecimal256((dequeStartIndex % dequeBufferSize) * Decimal256.BYTES, dequeFront);
+                    dequeMemory.getDecimal256(dequeStartIndex * Decimal256.BYTES, dequeFront);
                     if (loValue.compareTo(dequeFront) == 0) {
-                        dequeStartIndex++;
+                        if (++dequeStartIndex == dequeBufferSize) {
+                            dequeStartIndex = 0;
+                            dequeEndIndex -= dequeBufferSize;
+                        }
                     }
                 }
             }
             count = Math.min(count + 1, bufferSize);
             buffer.putDecimal256((long) loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -6678,7 +6724,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 buffer.putDecimal256((long) i * Decimal256.BYTES, nullScratch.getHh(), nullScratch.getHl(), nullScratch.getLh(), nullScratch.getLl());
             }
             if (dequeMemory != null) {
-                dequeMemory.appendAddressFor((long) dequeBufferSize * Decimal256.BYTES);
+                dequeMemory.appendAddressFor(dequeBufferSize * Decimal256.BYTES);
             }
         }
 
@@ -7335,32 +7381,34 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 size = mapValue.getLong(2);
                 capacity = mapValue.getLong(3);
                 firstIdx = mapValue.getLong(4);
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
                     dequeStartOffset = mapValue.getLong(5);
                     dequeCapacity = mapValue.getLong(6);
                     dequeStartIndex = mapValue.getLong(7);
                     dequeEndIndex = mapValue.getLong(8);
+                    long idx = firstIdx;
                     for (long j = 0, n = size; j < n; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 if (dequeStartIndex != dequeEndIndex &&
-                                        dequeMemory.getInt(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE) ==
+                                        dequeMemory.getInt(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE) ==
                                                 memory.getInt(startOffset + idx * RECORD_SIZE + Long.BYTES)) {
-                                    dequeStartIndex++;
+                                    if (++dequeStartIndex == dequeCapacity) {
+                                        dequeStartIndex = 0;
+                                        dequeEndIndex -= dequeCapacity;
+                                    }
                                 }
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (i != Decimals.DECIMAL32_NULL) {
                     if (size == capacity) {
@@ -7370,20 +7418,21 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putInt(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, i);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putInt(slotOffset + Long.BYTES, i);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long j = frameSize; j < size; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             int val = memory.getInt(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             while (dequeStartIndex != dequeEndIndex &&
-                                    comparator.isBetter(val, dequeMemory.getInt(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * DEQUE_RECORD_SIZE))) {
+                                    comparator.isBetter(val, dequeMemory.getInt(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * DEQUE_RECORD_SIZE))) {
                                 dequeEndIndex--;
                             }
                             if (dequeEndIndex - dequeStartIndex == dequeCapacity) {
@@ -7394,9 +7443,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 dequeStartIndex = memoryDesc.firstIdx;
                                 dequeEndIndex = dequeStartIndex + memoryDesc.size;
                             }
-                            dequeMemory.putInt(dequeStartOffset + (dequeEndIndex % dequeCapacity) * DEQUE_RECORD_SIZE, val);
+                            dequeMemory.putInt(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * DEQUE_RECORD_SIZE, val);
                             dequeEndIndex++;
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -7404,13 +7454,12 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     if (dequeStartIndex == dequeEndIndex) {
                         maxMin = Decimals.DECIMAL32_NULL;
                     } else {
-                        maxMin = dequeMemory.getInt(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE);
+                        maxMin = dequeMemory.getInt(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE);
                     }
                 } else {
                     int oldMax = (int) mapValue.getLong(5);
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long j = 0, n = size; j < n; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             int val = memory.getInt(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -7418,13 +7467,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 oldMax = val;
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                     maxMin = oldMax;
                 }
             }
@@ -7766,7 +7815,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         private final int bufferSize;
         private final Decimal64Comparator comparator;
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
@@ -7799,7 +7848,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = 1;
                 bufferSize = (int) Math.abs(rowsHi);
@@ -7872,7 +7921,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     memory.putInt(startOffset + (long) j * Integer.BYTES, Decimals.DECIMAL32_NULL);
                 }
                 if (frameLoBounded) {
-                    dequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Integer.BYTES) - dequeMemory.getPageAddress(0);
+                    dequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Integer.BYTES) - dequeMemory.getPageAddress(0);
                     if (i != Decimals.DECIMAL32_NULL && frameIncludesCurrentValue) {
                         dequeMemory.putInt(dequeStartOffset, i);
                         dequeEndIndex++;
@@ -7883,22 +7932,22 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             } else {
                 loIdx = value.getLong(0);
                 startOffset = value.getLong(1);
-                int hiValue = frameIncludesCurrentValue ? i : memory.getInt(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Integer.BYTES);
+                int hiValue = frameIncludesCurrentValue ? i : memory.getInt(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
                 if (frameLoBounded) {
                     dequeStartOffset = value.getLong(2);
                     dequeStartIndex = value.getLong(3);
                     dequeEndIndex = value.getLong(4);
                     if (hiValue != Decimals.DECIMAL32_NULL) {
                         while (dequeStartIndex != dequeEndIndex &&
-                                comparator.isBetter(hiValue, dequeMemory.getInt(dequeStartOffset + ((dequeEndIndex - 1) % dequeBufferSize) * Integer.BYTES))) {
+                                comparator.isBetter(hiValue, dequeMemory.getInt(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Integer.BYTES))) {
                             dequeEndIndex--;
                         }
-                        dequeMemory.putInt(dequeStartOffset + (dequeEndIndex % dequeBufferSize) * Integer.BYTES, hiValue);
+                        dequeMemory.putInt(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeBufferSize) * Integer.BYTES, hiValue);
                         dequeEndIndex++;
-                        maxMin = dequeMemory.getInt(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Integer.BYTES);
+                        maxMin = dequeMemory.getInt(dequeStartOffset + dequeStartIndex * Integer.BYTES);
                     } else {
                         if (dequeStartIndex != dequeEndIndex) {
-                            maxMin = dequeMemory.getInt(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Integer.BYTES);
+                            maxMin = dequeMemory.getInt(dequeStartOffset + dequeStartIndex * Integer.BYTES);
                         } else {
                             maxMin = Decimals.DECIMAL32_NULL;
                         }
@@ -7916,13 +7965,16 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (frameLoBounded) {
                     int loValue = memory.getInt(startOffset + loIdx * Integer.BYTES);
                     if (loValue != Decimals.DECIMAL32_NULL && dequeStartIndex != dequeEndIndex &&
-                            loValue == dequeMemory.getInt(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Integer.BYTES)) {
-                        dequeStartIndex++;
+                            loValue == dequeMemory.getInt(dequeStartOffset + dequeStartIndex * Integer.BYTES)) {
+                        if (++dequeStartIndex == dequeBufferSize) {
+                            dequeStartIndex = 0;
+                            dequeEndIndex -= dequeBufferSize;
+                        }
                     }
                 }
             }
 
-            value.putLong(0, (loIdx + 1) % bufferSize);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(1, startOffset);
             if (frameLoBounded) {
                 value.putLong(2, dequeStartOffset);
@@ -7973,11 +8025,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors rebuilds both. The deque's
-            // indexes count every row the partition saw and a warm-up restarts them at zero,
-            // which the contract allows: they are read modulo the deque capacity, and the value
-            // they frame - the max/min at the front - is one of the frame's own rows.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 
@@ -8043,17 +8092,23 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             final long loIdx = source.getLong(offset);
             offset += Long.BYTES;
             final long newStartOffset = memory.appendAddressFor((long) bufferSize * Integer.BYTES) - memory.getPageAddress(0);
-            final long dequeStartIndex = source.getLong(offset);
+            long dequeStartIndex = source.getLong(offset);
             offset += Long.BYTES;
-            final long dequeEndIndex = source.getLong(offset);
+            long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
+            if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
+                final long dequeSize = dequeEndIndex - dequeStartIndex;
+                dequeStartIndex %= dequeBufferSize;
+                dequeEndIndex = dequeStartIndex + dequeSize;
+            }
             for (int i = 0; i < bufferSize; i++) {
                 memory.putInt(newStartOffset + (long) i * Integer.BYTES, source.getInt(offset));
                 offset += Integer.BYTES;
             }
-            final long newDequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Integer.BYTES) - dequeMemory.getPageAddress(0);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                dequeMemory.putInt(newDequeStartOffset + (long) i * Integer.BYTES, source.getInt(offset));
+            final long newDequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Integer.BYTES) - dequeMemory.getPageAddress(0);
+            for (long i = 0; i < dequeBufferSize; i++) {
+                dequeMemory.putInt(newDequeStartOffset + i * Integer.BYTES, source.getInt(offset));
                 offset += Integer.BYTES;
             }
             mv.putLong(0, loIdx);
@@ -8091,8 +8146,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 sink.putInt(memory.getInt(startOffset + (long) i * Integer.BYTES));
             }
             final long dequeStartOffset = mv.getLong(2);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                sink.putInt(dequeMemory.getInt(dequeStartOffset + (long) i * Integer.BYTES));
+            for (long i = 0; i < dequeBufferSize; i++) {
+                sink.putInt(dequeMemory.getInt(dequeStartOffset + i * Integer.BYTES));
             }
         }
 
@@ -8203,28 +8258,30 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             int i = arg.getDecimal32(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long j = 0, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             int val = memory.getInt(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             if (val != Decimals.DECIMAL32_NULL && dequeStartIndex != dequeEndIndex && val ==
-                                    dequeMemory.getInt(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Integer.BYTES)) {
-                                dequeStartIndex++;
+                                    dequeMemory.getInt(dequeStartOffset + dequeStartIndex * Integer.BYTES)) {
+                                if (++dequeStartIndex == dequeCapacity) {
+                                    dequeStartIndex = 0;
+                                    dequeEndIndex -= dequeCapacity;
+                                }
                             }
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (i != Decimals.DECIMAL32_NULL) {
                 if (size == capacity) {
@@ -8242,20 +8299,21 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putInt(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, i);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putInt(slotOffset + Long.BYTES, i);
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long j = frameSize, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         int val = memory.getInt(startOffset + idx * RECORD_SIZE + Long.BYTES);
                         while (dequeStartIndex != dequeEndIndex &&
-                                comparator.isBetter(val, dequeMemory.getInt(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * Integer.BYTES))) {
+                                comparator.isBetter(val, dequeMemory.getInt(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * Integer.BYTES))) {
                             dequeEndIndex--;
                         }
                         if (dequeEndIndex - dequeStartIndex == dequeCapacity) {
@@ -8274,9 +8332,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             dequeEndIndex = dequeStartIndex + dequeCapacity;
                             dequeCapacity <<= 1;
                         }
-                        dequeMemory.putInt(dequeStartOffset + (dequeEndIndex % dequeCapacity) * Integer.BYTES, val);
+                        dequeMemory.putInt(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * Integer.BYTES, val);
                         dequeEndIndex++;
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -8284,12 +8343,11 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (dequeStartIndex == dequeEndIndex) {
                     maxMin = Decimals.DECIMAL32_NULL;
                 } else {
-                    maxMin = dequeMemory.getInt(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Integer.BYTES);
+                    maxMin = dequeMemory.getInt(dequeStartOffset + dequeStartIndex * Integer.BYTES);
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long j = 0, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         int val = memory.getInt(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -8297,13 +8355,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             maxMin = val;
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
         }
 
@@ -8409,7 +8467,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final MemoryARW buffer;
         private final int bufferSize;
         private final Decimal64Comparator comparator;
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
@@ -8439,7 +8497,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = (int) Math.abs(rowsHi);
                 bufferSize = frameSize;
@@ -8468,22 +8526,22 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             int i = arg.getDecimal32(record);
             int hiValue = i;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getInt((long) ((loIdx + frameSize - 1) % bufferSize) * Integer.BYTES);
+                hiValue = buffer.getInt(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getInt((long) (loIdx % bufferSize) * Integer.BYTES);
+                hiValue = buffer.getInt((long) loIdx * Integer.BYTES);
             }
             if (frameLoBounded) {
                 if (hiValue != Decimals.DECIMAL32_NULL) {
                     while (dequeStartIndex != dequeEndIndex &&
-                            comparator.isBetter(hiValue, dequeMemory.getInt(((dequeEndIndex - 1) % dequeBufferSize) * Integer.BYTES))) {
+                            comparator.isBetter(hiValue, dequeMemory.getInt(wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Integer.BYTES))) {
                         dequeEndIndex--;
                     }
-                    dequeMemory.putInt((dequeEndIndex % dequeBufferSize) * Integer.BYTES, hiValue);
+                    dequeMemory.putInt(wrapRingIndex(dequeEndIndex, dequeBufferSize) * Integer.BYTES, hiValue);
                     dequeEndIndex++;
-                    maxMin = dequeMemory.getInt((dequeStartIndex % dequeBufferSize) * Integer.BYTES);
+                    maxMin = dequeMemory.getInt(dequeStartIndex * Integer.BYTES);
                 } else {
                     if (dequeStartIndex != dequeEndIndex) {
-                        maxMin = dequeMemory.getInt((dequeStartIndex % dequeBufferSize) * Integer.BYTES);
+                        maxMin = dequeMemory.getInt(dequeStartIndex * Integer.BYTES);
                     } else {
                         maxMin = Decimals.DECIMAL32_NULL;
                     }
@@ -8500,13 +8558,16 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             if (frameLoBounded) {
                 int loValue = buffer.getInt((long) loIdx * Integer.BYTES);
                 if (loValue != Decimals.DECIMAL32_NULL && dequeStartIndex != dequeEndIndex &&
-                        loValue == dequeMemory.getInt((dequeStartIndex % dequeBufferSize) * Integer.BYTES)) {
-                    dequeStartIndex++;
+                        loValue == dequeMemory.getInt(dequeStartIndex * Integer.BYTES)) {
+                    if (++dequeStartIndex == dequeBufferSize) {
+                        dequeStartIndex = 0;
+                        dequeEndIndex -= dequeBufferSize;
+                    }
                 }
             }
             count = Math.min(count + 1, bufferSize);
             buffer.putInt((long) loIdx * Integer.BYTES, i);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -8597,7 +8658,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 buffer.putInt((long) j * Integer.BYTES, Decimals.DECIMAL32_NULL);
             }
             if (dequeMemory != null) {
-                dequeMemory.appendAddressFor((long) dequeBufferSize * Integer.BYTES);
+                dequeMemory.appendAddressFor(dequeBufferSize * Integer.BYTES);
             }
         }
     }
@@ -9217,32 +9278,34 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 size = mapValue.getLong(2);
                 capacity = mapValue.getLong(3);
                 firstIdx = mapValue.getLong(4);
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
                     dequeStartOffset = mapValue.getLong(5);
                     dequeCapacity = mapValue.getLong(6);
                     dequeStartIndex = mapValue.getLong(7);
                     dequeEndIndex = mapValue.getLong(8);
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 if (dequeStartIndex != dequeEndIndex &&
-                                        dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE) ==
+                                        dequeMemory.getLong(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE) ==
                                                 memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES)) {
-                                    dequeStartIndex++;
+                                    if (++dequeStartIndex == dequeCapacity) {
+                                        dequeStartIndex = 0;
+                                        dequeEndIndex -= dequeCapacity;
+                                    }
                                 }
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (d != Decimals.DECIMAL64_NULL) {
                     if (size == capacity) {
@@ -9252,20 +9315,21 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putLong(slotOffset + Long.BYTES, d);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             long value = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             while (dequeStartIndex != dequeEndIndex &&
-                                    comparator.isBetter(value, dequeMemory.getLong(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * DEQUE_RECORD_SIZE))) {
+                                    comparator.isBetter(value, dequeMemory.getLong(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * DEQUE_RECORD_SIZE))) {
                                 dequeEndIndex--;
                             }
                             if (dequeEndIndex - dequeStartIndex == dequeCapacity) {
@@ -9276,9 +9340,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 dequeStartIndex = memoryDesc.firstIdx;
                                 dequeEndIndex = dequeStartIndex + memoryDesc.size;
                             }
-                            dequeMemory.putLong(dequeStartOffset + (dequeEndIndex % dequeCapacity) * DEQUE_RECORD_SIZE, value);
+                            dequeMemory.putLong(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * DEQUE_RECORD_SIZE, value);
                             dequeEndIndex++;
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -9286,13 +9351,12 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     if (dequeStartIndex == dequeEndIndex) {
                         maxMin = Decimals.DECIMAL64_NULL;
                     } else {
-                        maxMin = dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE);
+                        maxMin = dequeMemory.getLong(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE);
                     }
                 } else {
                     long oldMax = mapValue.getLong(5);
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             long val = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -9300,13 +9364,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 oldMax = val;
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                     maxMin = oldMax;
                 }
             }
@@ -9649,7 +9713,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         private final int bufferSize;
         private final Decimal64Comparator comparator;
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
@@ -9682,7 +9746,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = 1;
                 bufferSize = (int) Math.abs(rowsHi);
@@ -9755,7 +9819,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     memory.putLong(startOffset + (long) i * Long.BYTES, Decimals.DECIMAL64_NULL);
                 }
                 if (frameLoBounded) {
-                    dequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Long.BYTES) - dequeMemory.getPageAddress(0);
+                    dequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Long.BYTES) - dequeMemory.getPageAddress(0);
                     if (d != Decimals.DECIMAL64_NULL && frameIncludesCurrentValue) {
                         dequeMemory.putLong(dequeStartOffset, d);
                         dequeEndIndex++;
@@ -9766,22 +9830,22 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             } else {
                 loIdx = value.getLong(0);
                 startOffset = value.getLong(1);
-                long hiValue = frameIncludesCurrentValue ? d : memory.getLong(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Long.BYTES);
+                long hiValue = frameIncludesCurrentValue ? d : memory.getLong(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Long.BYTES);
                 if (frameLoBounded) {
                     dequeStartOffset = value.getLong(2);
                     dequeStartIndex = value.getLong(3);
                     dequeEndIndex = value.getLong(4);
                     if (hiValue != Decimals.DECIMAL64_NULL) {
                         while (dequeStartIndex != dequeEndIndex &&
-                                comparator.isBetter(hiValue, dequeMemory.getLong(dequeStartOffset + ((dequeEndIndex - 1) % dequeBufferSize) * Long.BYTES))) {
+                                comparator.isBetter(hiValue, dequeMemory.getLong(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Long.BYTES))) {
                             dequeEndIndex--;
                         }
-                        dequeMemory.putLong(dequeStartOffset + (dequeEndIndex % dequeBufferSize) * Long.BYTES, hiValue);
+                        dequeMemory.putLong(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeBufferSize) * Long.BYTES, hiValue);
                         dequeEndIndex++;
-                        maxMin = dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Long.BYTES);
+                        maxMin = dequeMemory.getLong(dequeStartOffset + dequeStartIndex * Long.BYTES);
                     } else {
                         if (dequeStartIndex != dequeEndIndex) {
-                            maxMin = dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Long.BYTES);
+                            maxMin = dequeMemory.getLong(dequeStartOffset + dequeStartIndex * Long.BYTES);
                         } else {
                             maxMin = Decimals.DECIMAL64_NULL;
                         }
@@ -9799,13 +9863,16 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (frameLoBounded) {
                     long loValue = memory.getLong(startOffset + loIdx * Long.BYTES);
                     if (loValue != Decimals.DECIMAL64_NULL && dequeStartIndex != dequeEndIndex &&
-                            loValue == dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Long.BYTES)) {
-                        dequeStartIndex++;
+                            loValue == dequeMemory.getLong(dequeStartOffset + dequeStartIndex * Long.BYTES)) {
+                        if (++dequeStartIndex == dequeBufferSize) {
+                            dequeStartIndex = 0;
+                            dequeEndIndex -= dequeBufferSize;
+                        }
                     }
                 }
             }
 
-            value.putLong(0, (loIdx + 1) % bufferSize);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(1, startOffset);
             if (frameLoBounded) {
                 value.putLong(2, dequeStartOffset);
@@ -9856,11 +9923,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors rebuilds both. The deque's
-            // indexes count every row the partition saw and a warm-up restarts them at zero,
-            // which the contract allows: they are read modulo the deque capacity, and the value
-            // they frame - the max/min at the front - is one of the frame's own rows.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 
@@ -9926,17 +9990,23 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             final long loIdx = source.getLong(offset);
             offset += Long.BYTES;
             final long newStartOffset = memory.appendAddressFor((long) bufferSize * Long.BYTES) - memory.getPageAddress(0);
-            final long dequeStartIndex = source.getLong(offset);
+            long dequeStartIndex = source.getLong(offset);
             offset += Long.BYTES;
-            final long dequeEndIndex = source.getLong(offset);
+            long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
+            if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
+                final long dequeSize = dequeEndIndex - dequeStartIndex;
+                dequeStartIndex %= dequeBufferSize;
+                dequeEndIndex = dequeStartIndex + dequeSize;
+            }
             for (int i = 0; i < bufferSize; i++) {
                 memory.putLong(newStartOffset + (long) i * Long.BYTES, source.getLong(offset));
                 offset += Long.BYTES;
             }
-            final long newDequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Long.BYTES) - dequeMemory.getPageAddress(0);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                dequeMemory.putLong(newDequeStartOffset + (long) i * Long.BYTES, source.getLong(offset));
+            final long newDequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Long.BYTES) - dequeMemory.getPageAddress(0);
+            for (long i = 0; i < dequeBufferSize; i++) {
+                dequeMemory.putLong(newDequeStartOffset + i * Long.BYTES, source.getLong(offset));
                 offset += Long.BYTES;
             }
             mv.putLong(0, loIdx);
@@ -9974,8 +10044,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 sink.putLong(memory.getLong(startOffset + (long) i * Long.BYTES));
             }
             final long dequeStartOffset = mv.getLong(2);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                sink.putLong(dequeMemory.getLong(dequeStartOffset + (long) i * Long.BYTES));
+            for (long i = 0; i < dequeBufferSize; i++) {
+                sink.putLong(dequeMemory.getLong(dequeStartOffset + i * Long.BYTES));
             }
         }
 
@@ -10087,28 +10157,30 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             long d = arg.getDecimal64(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             long val = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             if (val != Decimals.DECIMAL64_NULL && dequeStartIndex != dequeEndIndex && val ==
-                                    dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Long.BYTES)) {
-                                dequeStartIndex++;
+                                    dequeMemory.getLong(dequeStartOffset + dequeStartIndex * Long.BYTES)) {
+                                if (++dequeStartIndex == dequeCapacity) {
+                                    dequeStartIndex = 0;
+                                    dequeEndIndex -= dequeCapacity;
+                                }
                             }
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (d != Decimals.DECIMAL64_NULL) {
                 if (size == capacity) {
@@ -10126,20 +10198,21 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putLong(slotOffset + Long.BYTES, d);
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         long value = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
                         while (dequeStartIndex != dequeEndIndex &&
-                                comparator.isBetter(value, dequeMemory.getLong(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * Long.BYTES))) {
+                                comparator.isBetter(value, dequeMemory.getLong(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * Long.BYTES))) {
                             dequeEndIndex--;
                         }
                         if (dequeEndIndex - dequeStartIndex == dequeCapacity) {
@@ -10158,9 +10231,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             dequeEndIndex = dequeStartIndex + dequeCapacity;
                             dequeCapacity <<= 1;
                         }
-                        dequeMemory.putLong(dequeStartOffset + (dequeEndIndex % dequeCapacity) * Long.BYTES, value);
+                        dequeMemory.putLong(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * Long.BYTES, value);
                         dequeEndIndex++;
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -10168,12 +10242,11 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (dequeStartIndex == dequeEndIndex) {
                     maxMin = Decimals.DECIMAL64_NULL;
                 } else {
-                    maxMin = dequeMemory.getLong(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Long.BYTES);
+                    maxMin = dequeMemory.getLong(dequeStartOffset + dequeStartIndex * Long.BYTES);
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         long val = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -10181,13 +10254,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             maxMin = val;
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
         }
 
@@ -10294,7 +10367,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final MemoryARW buffer;
         private final int bufferSize;
         private final Decimal64Comparator comparator;
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
@@ -10324,7 +10397,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = (int) Math.abs(rowsHi);
                 bufferSize = frameSize;
@@ -10353,22 +10426,22 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             long d = arg.getDecimal64(record);
             long hiValue = d;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getLong((long) ((loIdx + frameSize - 1) % bufferSize) * Long.BYTES);
+                hiValue = buffer.getLong(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Long.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getLong((long) (loIdx % bufferSize) * Long.BYTES);
+                hiValue = buffer.getLong((long) loIdx * Long.BYTES);
             }
             if (frameLoBounded) {
                 if (hiValue != Decimals.DECIMAL64_NULL) {
                     while (dequeStartIndex != dequeEndIndex &&
-                            comparator.isBetter(hiValue, dequeMemory.getLong(((dequeEndIndex - 1) % dequeBufferSize) * Long.BYTES))) {
+                            comparator.isBetter(hiValue, dequeMemory.getLong(wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Long.BYTES))) {
                         dequeEndIndex--;
                     }
-                    dequeMemory.putLong((dequeEndIndex % dequeBufferSize) * Long.BYTES, hiValue);
+                    dequeMemory.putLong(wrapRingIndex(dequeEndIndex, dequeBufferSize) * Long.BYTES, hiValue);
                     dequeEndIndex++;
-                    maxMin = dequeMemory.getLong((dequeStartIndex % dequeBufferSize) * Long.BYTES);
+                    maxMin = dequeMemory.getLong(dequeStartIndex * Long.BYTES);
                 } else {
                     if (dequeStartIndex != dequeEndIndex) {
-                        maxMin = dequeMemory.getLong((dequeStartIndex % dequeBufferSize) * Long.BYTES);
+                        maxMin = dequeMemory.getLong(dequeStartIndex * Long.BYTES);
                     } else {
                         maxMin = Decimals.DECIMAL64_NULL;
                     }
@@ -10385,13 +10458,16 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             if (frameLoBounded) {
                 long loValue = buffer.getLong((long) loIdx * Long.BYTES);
                 if (loValue != Decimals.DECIMAL64_NULL && dequeStartIndex != dequeEndIndex &&
-                        loValue == dequeMemory.getLong((dequeStartIndex % dequeBufferSize) * Long.BYTES)) {
-                    dequeStartIndex++;
+                        loValue == dequeMemory.getLong(dequeStartIndex * Long.BYTES)) {
+                    if (++dequeStartIndex == dequeBufferSize) {
+                        dequeStartIndex = 0;
+                        dequeEndIndex -= dequeBufferSize;
+                    }
                 }
             }
             count = Math.min(count + 1, bufferSize);
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -10482,7 +10558,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 buffer.putLong((long) i * Long.BYTES, Decimals.DECIMAL64_NULL);
             }
             if (dequeMemory != null) {
-                dequeMemory.appendAddressFor((long) dequeBufferSize * Long.BYTES);
+                dequeMemory.appendAddressFor(dequeBufferSize * Long.BYTES);
             }
         }
     }
@@ -11104,32 +11180,34 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 size = mapValue.getLong(2);
                 capacity = mapValue.getLong(3);
                 firstIdx = mapValue.getLong(4);
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
                     dequeStartOffset = mapValue.getLong(5);
                     dequeCapacity = mapValue.getLong(6);
                     dequeStartIndex = mapValue.getLong(7);
                     dequeEndIndex = mapValue.getLong(8);
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
                                 if (dequeStartIndex != dequeEndIndex &&
-                                        dequeMemory.getByte(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE) ==
+                                        dequeMemory.getByte(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE) ==
                                                 memory.getByte(startOffset + idx * RECORD_SIZE + Long.BYTES)) {
-                                    dequeStartIndex++;
+                                    if (++dequeStartIndex == dequeCapacity) {
+                                        dequeStartIndex = 0;
+                                        dequeEndIndex -= dequeCapacity;
+                                    }
                                 }
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (b != Decimals.DECIMAL8_NULL) {
                     if (size == capacity) {
@@ -11139,20 +11217,21 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putByte(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, b);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putByte(slotOffset + Long.BYTES, b);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
                             byte value = memory.getByte(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             while (dequeStartIndex != dequeEndIndex &&
-                                    comparator.isBetter(value, dequeMemory.getByte(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * DEQUE_RECORD_SIZE))) {
+                                    comparator.isBetter(value, dequeMemory.getByte(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * DEQUE_RECORD_SIZE))) {
                                 dequeEndIndex--;
                             }
                             if (dequeEndIndex - dequeStartIndex == dequeCapacity) {
@@ -11163,9 +11242,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 dequeStartIndex = memoryDesc.firstIdx;
                                 dequeEndIndex = dequeStartIndex + memoryDesc.size;
                             }
-                            dequeMemory.putByte(dequeStartOffset + (dequeEndIndex % dequeCapacity) * DEQUE_RECORD_SIZE, value);
+                            dequeMemory.putByte(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * DEQUE_RECORD_SIZE, value);
                             dequeEndIndex++;
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
@@ -11173,13 +11253,12 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     if (dequeStartIndex == dequeEndIndex) {
                         maxMin = Decimals.DECIMAL8_NULL;
                     } else {
-                        maxMin = dequeMemory.getByte(dequeStartOffset + (dequeStartIndex % dequeCapacity) * DEQUE_RECORD_SIZE);
+                        maxMin = dequeMemory.getByte(dequeStartOffset + dequeStartIndex * DEQUE_RECORD_SIZE);
                     }
                 } else {
                     byte oldMax = (byte) mapValue.getLong(5);
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             byte val = memory.getByte(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -11187,13 +11266,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 oldMax = val;
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                     maxMin = oldMax;
                 }
             }
@@ -11536,7 +11615,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         private final int bufferSize;
         private final Decimal64Comparator comparator;
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
@@ -11569,7 +11648,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = 1;
                 bufferSize = (int) Math.abs(rowsHi);
@@ -11642,7 +11721,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     memory.putByte(startOffset + (long) i * Byte.BYTES, Decimals.DECIMAL8_NULL);
                 }
                 if (frameLoBounded) {
-                    dequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Byte.BYTES) - dequeMemory.getPageAddress(0);
+                    dequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Byte.BYTES) - dequeMemory.getPageAddress(0);
                     if (b != Decimals.DECIMAL8_NULL && frameIncludesCurrentValue) {
                         dequeMemory.putByte(dequeStartOffset, b);
                         dequeEndIndex++;
@@ -11653,22 +11732,22 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             } else {
                 loIdx = value.getLong(0);
                 startOffset = value.getLong(1);
-                byte hiValue = frameIncludesCurrentValue ? b : memory.getByte(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Byte.BYTES);
+                byte hiValue = frameIncludesCurrentValue ? b : memory.getByte(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
                 if (frameLoBounded) {
                     dequeStartOffset = value.getLong(2);
                     dequeStartIndex = value.getLong(3);
                     dequeEndIndex = value.getLong(4);
                     if (hiValue != Decimals.DECIMAL8_NULL) {
                         while (dequeStartIndex != dequeEndIndex &&
-                                comparator.isBetter(hiValue, dequeMemory.getByte(dequeStartOffset + ((dequeEndIndex - 1) % dequeBufferSize) * Byte.BYTES))) {
+                                comparator.isBetter(hiValue, dequeMemory.getByte(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Byte.BYTES))) {
                             dequeEndIndex--;
                         }
-                        dequeMemory.putByte(dequeStartOffset + (dequeEndIndex % dequeBufferSize) * Byte.BYTES, hiValue);
+                        dequeMemory.putByte(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeBufferSize) * Byte.BYTES, hiValue);
                         dequeEndIndex++;
-                        maxMin = dequeMemory.getByte(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Byte.BYTES);
+                        maxMin = dequeMemory.getByte(dequeStartOffset + dequeStartIndex * Byte.BYTES);
                     } else {
                         if (dequeStartIndex != dequeEndIndex) {
-                            maxMin = dequeMemory.getByte(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Byte.BYTES);
+                            maxMin = dequeMemory.getByte(dequeStartOffset + dequeStartIndex * Byte.BYTES);
                         } else {
                             maxMin = Decimals.DECIMAL8_NULL;
                         }
@@ -11686,13 +11765,16 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (frameLoBounded) {
                     byte loValue = memory.getByte(startOffset + loIdx * Byte.BYTES);
                     if (loValue != Decimals.DECIMAL8_NULL && dequeStartIndex != dequeEndIndex &&
-                            loValue == dequeMemory.getByte(dequeStartOffset + (dequeStartIndex % dequeBufferSize) * Byte.BYTES)) {
-                        dequeStartIndex++;
+                            loValue == dequeMemory.getByte(dequeStartOffset + dequeStartIndex * Byte.BYTES)) {
+                        if (++dequeStartIndex == dequeBufferSize) {
+                            dequeStartIndex = 0;
+                            dequeEndIndex -= dequeBufferSize;
+                        }
                     }
                 }
             }
 
-            value.putLong(0, (loIdx + 1) % bufferSize);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
             value.putLong(1, startOffset);
             if (frameLoBounded) {
                 value.putLong(2, dequeStartOffset);
@@ -11743,11 +11825,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public boolean hasFrameLocalCheckpointState() {
-            // The ring holds the frame's own N values and the monotonic deque holds their
-            // decreasing suffix, so a warm-up of N predecessors rebuilds both. The deque's
-            // indexes count every row the partition saw and a warm-up restarts them at zero,
-            // which the contract allows: they are read modulo the deque capacity, and the value
-            // they frame - the max/min at the front - is one of the frame's own rows.
+            // The ring and the monotonic deque hold only values from the frame's N rows,
+            // so a warm-up of N predecessors rebuilds both.
             return true;
         }
 
@@ -11813,17 +11892,23 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             final long loIdx = source.getLong(offset);
             offset += Long.BYTES;
             final long newStartOffset = memory.appendAddressFor((long) bufferSize * Byte.BYTES) - memory.getPageAddress(0);
-            final long dequeStartIndex = source.getLong(offset);
+            long dequeStartIndex = source.getLong(offset);
             offset += Long.BYTES;
-            final long dequeEndIndex = source.getLong(offset);
+            long dequeEndIndex = source.getLong(offset);
             offset += Long.BYTES;
+            // Normalize legacy 10.3.0 checkpoints that persisted unbounded dequeStartIndex.
+            if (dequeBufferSize > 0 && dequeStartIndex >= dequeBufferSize) {
+                final long dequeSize = dequeEndIndex - dequeStartIndex;
+                dequeStartIndex %= dequeBufferSize;
+                dequeEndIndex = dequeStartIndex + dequeSize;
+            }
             for (int i = 0; i < bufferSize; i++) {
                 memory.putByte(newStartOffset + (long) i * Byte.BYTES, source.getByte(offset));
                 offset += Byte.BYTES;
             }
-            final long newDequeStartOffset = dequeMemory.appendAddressFor((long) dequeBufferSize * Byte.BYTES) - dequeMemory.getPageAddress(0);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                dequeMemory.putByte(newDequeStartOffset + (long) i * Byte.BYTES, source.getByte(offset));
+            final long newDequeStartOffset = dequeMemory.appendAddressFor(dequeBufferSize * Byte.BYTES) - dequeMemory.getPageAddress(0);
+            for (long i = 0; i < dequeBufferSize; i++) {
+                dequeMemory.putByte(newDequeStartOffset + i * Byte.BYTES, source.getByte(offset));
                 offset += Byte.BYTES;
             }
             mv.putLong(0, loIdx);
@@ -11861,8 +11946,8 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 sink.putByte(memory.getByte(startOffset + (long) i * Byte.BYTES));
             }
             final long dequeStartOffset = mv.getLong(2);
-            for (int i = 0; i < dequeBufferSize; i++) {
-                sink.putByte(dequeMemory.getByte(dequeStartOffset + (long) i * Byte.BYTES));
+            for (long i = 0; i < dequeBufferSize; i++) {
+                sink.putByte(dequeMemory.getByte(dequeStartOffset + i * Byte.BYTES));
             }
         }
 
@@ -11974,28 +12059,30 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             byte b = arg.getDecimal8(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
                             byte val = memory.getByte(startOffset + idx * RECORD_SIZE + Long.BYTES);
                             if (val != Decimals.DECIMAL8_NULL && dequeStartIndex != dequeEndIndex && val ==
-                                    dequeMemory.getByte(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Byte.BYTES)) {
-                                dequeStartIndex++;
+                                    dequeMemory.getByte(dequeStartOffset + dequeStartIndex * Byte.BYTES)) {
+                                if (++dequeStartIndex == dequeCapacity) {
+                                    dequeStartIndex = 0;
+                                    dequeEndIndex -= dequeCapacity;
+                                }
                             }
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (b != Decimals.DECIMAL8_NULL) {
                 if (size == capacity) {
@@ -12013,20 +12100,21 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putByte(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, b);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putByte(slotOffset + Long.BYTES, b);
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
                         byte value = memory.getByte(startOffset + idx * RECORD_SIZE + Long.BYTES);
                         while (dequeStartIndex != dequeEndIndex &&
-                                comparator.isBetter(value, dequeMemory.getByte(dequeStartOffset + ((dequeEndIndex - 1) % dequeCapacity) * Byte.BYTES))) {
+                                comparator.isBetter(value, dequeMemory.getByte(dequeStartOffset + wrapRingIndex(dequeEndIndex - 1, dequeCapacity) * Byte.BYTES))) {
                             dequeEndIndex--;
                         }
                         if (dequeEndIndex - dequeStartIndex == dequeCapacity) {
@@ -12045,9 +12133,10 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             dequeEndIndex = dequeStartIndex + dequeCapacity;
                             dequeCapacity <<= 1;
                         }
-                        dequeMemory.putByte(dequeStartOffset + (dequeEndIndex % dequeCapacity) * Byte.BYTES, value);
+                        dequeMemory.putByte(dequeStartOffset + wrapRingIndex(dequeEndIndex, dequeCapacity) * Byte.BYTES, value);
                         dequeEndIndex++;
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
@@ -12055,12 +12144,11 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 if (dequeStartIndex == dequeEndIndex) {
                     maxMin = Decimals.DECIMAL8_NULL;
                 } else {
-                    maxMin = dequeMemory.getByte(dequeStartOffset + (dequeStartIndex % dequeCapacity) * Byte.BYTES);
+                    maxMin = dequeMemory.getByte(dequeStartOffset + dequeStartIndex * Byte.BYTES);
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         byte val = memory.getByte(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -12068,13 +12156,13 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                             maxMin = val;
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
         }
 
@@ -12181,7 +12269,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final MemoryARW buffer;
         private final int bufferSize;
         private final Decimal64Comparator comparator;
-        private final int dequeBufferSize;
+        private final long dequeBufferSize;
         private final MemoryARW dequeMemory;
         private final boolean frameIncludesCurrentValue;
         private final boolean frameLoBounded;
@@ -12211,7 +12299,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 frameSize = (int) (rowsHi - rowsLo + (rowsHi < 0 ? 1 : 0));
                 bufferSize = (int) Math.abs(rowsLo);
                 frameLoBounded = true;
-                dequeBufferSize = (int) (rowsHi - rowsLo + 1);
+                dequeBufferSize = rowsHi - rowsLo + 1;
             } else {
                 frameSize = (int) Math.abs(rowsHi);
                 bufferSize = frameSize;
@@ -12240,22 +12328,22 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             byte b = arg.getDecimal8(record);
             byte hiValue = b;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getByte((long) ((loIdx + frameSize - 1) % bufferSize) * Byte.BYTES);
+                hiValue = buffer.getByte(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getByte((long) (loIdx % bufferSize) * Byte.BYTES);
+                hiValue = buffer.getByte((long) loIdx * Byte.BYTES);
             }
             if (frameLoBounded) {
                 if (hiValue != Decimals.DECIMAL8_NULL) {
                     while (dequeStartIndex != dequeEndIndex &&
-                            comparator.isBetter(hiValue, dequeMemory.getByte(((dequeEndIndex - 1) % dequeBufferSize) * Byte.BYTES))) {
+                            comparator.isBetter(hiValue, dequeMemory.getByte(wrapRingIndex(dequeEndIndex - 1, dequeBufferSize) * Byte.BYTES))) {
                         dequeEndIndex--;
                     }
-                    dequeMemory.putByte((dequeEndIndex % dequeBufferSize) * Byte.BYTES, hiValue);
+                    dequeMemory.putByte(wrapRingIndex(dequeEndIndex, dequeBufferSize) * Byte.BYTES, hiValue);
                     dequeEndIndex++;
-                    maxMin = dequeMemory.getByte((dequeStartIndex % dequeBufferSize) * Byte.BYTES);
+                    maxMin = dequeMemory.getByte(dequeStartIndex * Byte.BYTES);
                 } else {
                     if (dequeStartIndex != dequeEndIndex) {
-                        maxMin = dequeMemory.getByte((dequeStartIndex % dequeBufferSize) * Byte.BYTES);
+                        maxMin = dequeMemory.getByte(dequeStartIndex * Byte.BYTES);
                     } else {
                         maxMin = Decimals.DECIMAL8_NULL;
                     }
@@ -12272,13 +12360,16 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
             if (frameLoBounded) {
                 byte loValue = buffer.getByte((long) loIdx * Byte.BYTES);
                 if (loValue != Decimals.DECIMAL8_NULL && dequeStartIndex != dequeEndIndex &&
-                        loValue == dequeMemory.getByte((dequeStartIndex % dequeBufferSize) * Byte.BYTES)) {
-                    dequeStartIndex++;
+                        loValue == dequeMemory.getByte(dequeStartIndex * Byte.BYTES)) {
+                    if (++dequeStartIndex == dequeBufferSize) {
+                        dequeStartIndex = 0;
+                        dequeEndIndex -= dequeBufferSize;
+                    }
                 }
             }
             count = Math.min(count + 1, bufferSize);
             buffer.putByte((long) loIdx * Byte.BYTES, b);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -12369,7 +12460,7 @@ public class MaxDecimalWindowFunctionFactory extends AbstractWindowFunctionFacto
                 buffer.putByte((long) i * Byte.BYTES, Decimals.DECIMAL8_NULL);
             }
             if (dequeMemory != null) {
-                dequeMemory.appendAddressFor((long) dequeBufferSize * Byte.BYTES);
+                dequeMemory.appendAddressFor(dequeBufferSize * Byte.BYTES);
             }
         }
     }
