@@ -61,6 +61,9 @@ public class GroupByMapFragment implements QuietCloseable {
     @Nullable
     private MemoryTracker memoryTracker;
     private final GroupByMapStats ownerStats;
+    // The key capacity and the heap size a shard starts at before stats from an earlier run presize it
+    private final int shardKeyCapacity;
+    private final long shardPageSize;
     private final ObjList<GroupByMapStats> shardStats;
     private final ObjList<Map> shards; // this.map split into shards
     private final ColumnTypes valueTypes;
@@ -76,7 +79,9 @@ public class GroupByMapFragment implements QuietCloseable {
             ObjList<GroupByMapStats> shardStats,
             GroupByFunctionsUpdater groupByFunctionsUpdater,
             int workerCount,
-            int slotId
+            int slotId,
+            int shardKeyCapacity,
+            long shardPageSize
     ) {
         this.configuration = configuration;
         this.keyTypes = keyTypes;
@@ -87,6 +92,8 @@ public class GroupByMapFragment implements QuietCloseable {
         this.workerCount = workerCount;
         this.shards = new ObjList<>(NUM_SHARDS);
         this.slotId = slotId;
+        this.shardKeyCapacity = shardKeyCapacity;
+        this.shardPageSize = shardPageSize;
         // Lazy variant: the map's native backing is allocated by the first reopenMap()
         // call, after the owning atom binds a per-query MemoryTracker, so malloc and free
         // are charged symmetrically on the per-query counter. reopenMap() runs
@@ -109,7 +116,18 @@ public class GroupByMapFragment implements QuietCloseable {
             int workerCount,
             int slotId
     ) {
-        this(configuration, keyTypes, valueTypes, null, newShardStats(), null, workerCount, slotId);
+        this(
+                configuration,
+                keyTypes,
+                valueTypes,
+                null,
+                newShardStats(),
+                null,
+                workerCount,
+                slotId,
+                configuration.getSqlSmallMapKeyCapacity(),
+                configuration.getSqlSmallMapPageSize()
+        );
     }
 
     @Override
@@ -191,25 +209,56 @@ public class GroupByMapFragment implements QuietCloseable {
     }
 
     private void reopenShards() {
+        int initKeyCapacity = shardKeyCapacity;
+        long initPageSize = shardPageSize;
+        final long mapSize = map.size();
+        if (mapSize > 0) {
+            // Size shards from the populated unsharded map so sharding does not
+            // rehash and reallocate every shard from tiny defaults.
+            final int divisor = Math.max(workerCount, 1);
+            final long capLimit = configuration.getGroupByPresizeMaxCapacity() / divisor;
+            final long estKeys = Math.min(capLimit, mapSize / NUM_SHARDS);
+            initKeyCapacity = Math.max(initKeyCapacity, (int) estKeys);
+            final long usedHeap = map.getUsedHeapSize();
+            if (usedHeap > 0) {
+                final long heapLimit = configuration.getGroupByPresizeMaxHeapSize() / divisor;
+                final long estHeap = Math.min(heapLimit, usedHeap / NUM_SHARDS);
+                initPageSize = Math.max(initPageSize, estHeap);
+            }
+        }
         int size = shards.size();
         if (size == 0) {
             // Phase 1: create + register + bind tracker. No native allocation here, so the
             // per-query limit cannot trip; every shard is in the list before any open.
             for (int i = 0; i < NUM_SHARDS; i++) {
-                final Map shard = MapFactory.createUnorderedMap(configuration, keyTypes, valueTypes, true, false);
+                final Map shard = MapFactory.createUnorderedMap(
+                        configuration,
+                        keyTypes,
+                        valueTypes,
+                        shardKeyCapacity,
+                        shardPageSize,
+                        true,
+                        false
+                );
                 shards.add(shard);
                 shard.setMemoryTracker(memoryTracker);
             }
             // Phase 2: open. The only place a per-query OOM can fire; on a breach the list is
             // already full (size == NUM_SHARDS), so reuse never indexes past the end.
+            final boolean isPresized = initKeyCapacity > shardKeyCapacity || initPageSize > shardPageSize;
             for (int i = 0; i < NUM_SHARDS; i++) {
-                shards.getQuick(i).reopen();
+                final Map shard = shards.getQuick(i);
+                if (isPresized) {
+                    shard.reopen(initKeyCapacity, initPageSize);
+                } else {
+                    shard.reopen();
+                }
             }
         } else {
             for (int i = 0; i < NUM_SHARDS; i++) {
                 GroupByMapStats stats = shardStats.getQuick(i);
-                int keyCapacity = targetKeyCapacity(configuration, workerCount, stats, false);
-                long heapSize = targetHeapSize(configuration, workerCount, stats, false);
+                int keyCapacity = targetKeyCapacity(configuration, workerCount, stats, false, initKeyCapacity);
+                long heapSize = targetHeapSize(configuration, workerCount, stats, false, initPageSize);
                 final Map shard = shards.getQuick(i);
                 shard.setMemoryTracker(memoryTracker);
                 shard.reopen(keyCapacity, heapSize);
@@ -228,12 +277,27 @@ public class GroupByMapFragment implements QuietCloseable {
      * @return heap size to pre-size the map
      */
     static long targetHeapSize(CairoConfiguration configuration, int workerCount, GroupByMapStats stats, boolean dest) {
+        return targetHeapSize(configuration, workerCount, stats, dest, configuration.getSqlSmallMapPageSize());
+    }
+
+    /**
+     * Calculates pre-sized map's heap size based on the given stats, and no smaller than {@code minHeapSize}.
+     *
+     * @param configuration Cairo configuration
+     * @param workerCount   number of per-worker fragments
+     * @param stats         statistics collected during the last query run
+     * @param dest          merge destination map flag;
+     *                      once merge is done, merge destination contains entries from all fragment maps
+     * @param minHeapSize   heap size of a map that the stats do not presize
+     * @return heap size to pre-size the map
+     */
+    static long targetHeapSize(CairoConfiguration configuration, int workerCount, GroupByMapStats stats, boolean dest, long minHeapSize) {
         final long statHeapSize = dest ? stats.mergedHeapSize : stats.maxHeapSize;
         // Per-worker limit is smaller than the owner one.
         final long statLimit = dest
                 ? configuration.getGroupByPresizeMaxHeapSize()
                 : configuration.getGroupByPresizeMaxHeapSize() / workerCount;
-        long heapSize = configuration.getSqlSmallMapPageSize();
+        long heapSize = minHeapSize;
         if (statHeapSize <= statLimit) {
             heapSize = Math.max(statHeapSize, heapSize);
         }
@@ -251,12 +315,27 @@ public class GroupByMapFragment implements QuietCloseable {
      * @return capacity to pre-size the map
      */
     static int targetKeyCapacity(CairoConfiguration configuration, int workerCount, GroupByMapStats stats, boolean dest) {
+        return targetKeyCapacity(configuration, workerCount, stats, dest, configuration.getSqlSmallMapKeyCapacity());
+    }
+
+    /**
+     * Calculates pre-sized map's capacity based on the given stats, and no smaller than {@code minKeyCapacity}.
+     *
+     * @param configuration  Cairo configuration
+     * @param workerCount    number of per-worker fragments
+     * @param stats          statistics collected during the last query run
+     * @param dest           merge destination map flag;
+     *                       once merge is done, merge destination contains entries from all fragment maps
+     * @param minKeyCapacity capacity of a map that the stats do not presize
+     * @return capacity to pre-size the map
+     */
+    static int targetKeyCapacity(CairoConfiguration configuration, int workerCount, GroupByMapStats stats, boolean dest, int minKeyCapacity) {
         final long statKeyCapacity = dest ? stats.mergedSize : stats.medianSize;
         // Per-worker limit is smaller than the owner one.
         final long statLimit = dest
                 ? configuration.getGroupByPresizeMaxCapacity()
                 : configuration.getGroupByPresizeMaxCapacity() / workerCount;
-        int keyCapacity = configuration.getSqlSmallMapKeyCapacity();
+        int keyCapacity = minKeyCapacity;
         if (statKeyCapacity <= statLimit) {
             keyCapacity = Math.max((int) statKeyCapacity, keyCapacity);
         }

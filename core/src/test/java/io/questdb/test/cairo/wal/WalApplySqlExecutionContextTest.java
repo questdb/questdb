@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.wal;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
 import io.questdb.griffin.SqlExecutionContext;
@@ -48,6 +49,24 @@ import java.lang.reflect.Method;
  * {@link SqlExecutionContext} surface.
  */
 public class WalApplySqlExecutionContextTest extends AbstractCairoTest {
+
+    @Test
+    public void testParallelLatestByFollowsWalApplyParallelSqlSwitch() throws Exception {
+        assertMemoryLeak(() -> {
+            final Class<?> contextClass = Class.forName("io.questdb.cairo.wal.WalApplySqlExecutionContext");
+            final Constructor<?> constructor = contextClass.getDeclaredConstructor(CairoEngine.class, int.class);
+            constructor.setAccessible(true);
+            for (boolean isParallel : new boolean[]{false, true}) {
+                setProperty(PropertyKey.CAIRO_WAL_APPLY_PARALLEL_SQL_ENABLED, String.valueOf(isParallel));
+                final SqlExecutionContext context = (SqlExecutionContext) constructor.newInstance(engine, 2);
+                try {
+                    Assert.assertEquals(isParallel, context.isParallelLatestByEnabled());
+                } finally {
+                    Misc.free(context);
+                }
+            }
+        });
+    }
 
     @Test
     public void testRemapForNextStatementClearsPreviousTargetName() throws Exception {

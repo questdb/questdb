@@ -131,6 +131,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private boolean parquetRowGroupPruningEnabled;
     private boolean parallelTopKEnabled;
     private boolean parallelHorizonJoinEnabled;
+    private boolean parallelLatestByEnabled;
     private boolean parallelWindowJoinEnabled;
     private long queryRegistryOwnerId = -1;
     private QueryFutureUpdateListener queryFutureUpdateListener = QueryFutureUpdateListener.EMPTY;
@@ -163,6 +164,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         parallelHashJoinGroupByEnabled = cairoConfiguration.isSqlParallelHashJoinGroupByEnabled();
         parallelTopKEnabled = cairoConfiguration.isSqlParallelTopKEnabled() && sharedQueryWorkerCount > 0;
         parallelHorizonJoinEnabled = cairoConfiguration.isSqlParallelHorizonJoinEnabled() && sharedQueryWorkerCount > 0;
+        parallelLatestByEnabled = cairoConfiguration.isSqlParallelLatestByEnabled() && sharedQueryWorkerCount > 0;
         parallelWindowJoinEnabled = cairoConfiguration.isSqlParallelWindowJoinEnabled() && sharedQueryWorkerCount > 0;
         parallelReadParquetEnabled = cairoConfiguration.isSqlParallelReadParquetEnabled() && sharedQueryWorkerCount > 0;
         parquetRowGroupPruningEnabled = cairoConfiguration.isSqlParquetRowGroupPruningEnabled();
@@ -580,6 +582,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public boolean isParallelLatestByEnabled() {
+        return parallelLatestByEnabled;
+    }
+
+    @Override
     public boolean isParallelWindowJoinEnabled() {
         return parallelWindowJoinEnabled;
     }
@@ -857,6 +864,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public void setParallelHorizonJoinEnabled(boolean parallelHorizonJoinEnabled) {
         this.parallelHorizonJoinEnabled = parallelHorizonJoinEnabled;
+    }
+
+    @Override
+    public void setParallelLatestByEnabled(boolean parallelLatestByEnabled) {
+        this.parallelLatestByEnabled = parallelLatestByEnabled;
     }
 
     @Override

@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.engine.table.AsyncLatestByRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllIndexedRecordCursorFactory;
 import io.questdb.griffin.engine.table.LatestByAllSymbolsFilteredRecordCursorFactory;
@@ -51,7 +52,9 @@ import org.junit.Test;
  *     <li>indexed LATEST BY ({@code LatestByAllIndexedRecordCursor}) - a
  *     {@code rows} list sized to the symbol cardinality;</li>
  *     <li>non-indexed LATEST BY ({@code LatestByAllRecordCursor}) - a per-key
- *     map plus a {@code rows} list, both scaling with key cardinality;</li>
+ *     map plus a {@code rows} list, both scaling with key cardinality, and its
+ *     parallel twin ({@code AsyncLatestByRecordCursor}), whose per-worker maps
+ *     and {@code rows} list scale the same way;</li>
  *     <li>LATEST BY over a sub-query ({@code LatestByRecordCursorFactory}) - a
  *     per-key map plus a {@code rowIndexes} list.</li>
  * </ul>
@@ -139,6 +142,8 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                             ") TIMESTAMP(ts) PARTITION BY DAY"
             );
             drainWalQueue();
+            assertBreach("SELECT * FROM tab_noidx LATEST ON ts PARTITION BY k", AsyncLatestByRecordCursorFactory.class);
+            sqlExecutionContext.setParallelLatestByEnabled(false);
             assertBreach("SELECT * FROM tab_noidx LATEST ON ts PARTITION BY k", LatestByAllFilteredRecordCursorFactory.class);
         });
     }
@@ -241,18 +246,21 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                             ") TIMESTAMP(ts) PARTITION BY DAY"
             );
             drainWalQueue();
-            try (SqlCompiler compiler = engine.getSqlCompiler();
-                 RecordCursorFactory factory = compiler.compile(
-                         "SELECT * FROM tab_loop LATEST ON ts PARTITION BY k", sqlExecutionContext
-                 ).getRecordCursorFactory()) {
-                assertInTree(factory, LatestByAllFilteredRecordCursorFactory.class);
-                for (int i = 0; i < 20; i++) {
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        long rows = 0;
-                        while (cursor.hasNext()) {
-                            rows++;
+            for (boolean isParallel : new boolean[]{true, false}) {
+                sqlExecutionContext.setParallelLatestByEnabled(isParallel);
+                try (SqlCompiler compiler = engine.getSqlCompiler();
+                     RecordCursorFactory factory = compiler.compile(
+                             "SELECT * FROM tab_loop LATEST ON ts PARTITION BY k", sqlExecutionContext
+                     ).getRecordCursorFactory()) {
+                    assertInTree(factory, isParallel ? AsyncLatestByRecordCursorFactory.class : LatestByAllFilteredRecordCursorFactory.class);
+                    for (int i = 0; i < 20; i++) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            long rows = 0;
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.assertEquals(10, rows);
                         }
-                        Assert.assertEquals(10, rows);
                     }
                 }
             }
@@ -275,19 +283,22 @@ public class LatestByMemoryTrackerTest extends AbstractCairoTest {
                             ") TIMESTAMP(ts) PARTITION BY DAY"
             );
             drainWalQueue();
-            try (SqlCompiler compiler = engine.getSqlCompiler();
-                 RecordCursorFactory factory = compiler.compile(
-                         "SELECT * FROM tab_open LATEST ON ts PARTITION BY k", sqlExecutionContext
-                 ).getRecordCursorFactory()) {
-                assertInTree(factory, LatestByAllFilteredRecordCursorFactory.class);
-                for (int i = 0; i < 5; i++) {
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        Assert.assertNotNull(cursor);
-                        Assert.fail("expected a per-query memory breach during cursor open");
-                    } catch (CairoException e) {
-                        Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
-                        TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
-                        TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+            for (boolean isParallel : new boolean[]{true, false}) {
+                sqlExecutionContext.setParallelLatestByEnabled(isParallel);
+                try (SqlCompiler compiler = engine.getSqlCompiler();
+                     RecordCursorFactory factory = compiler.compile(
+                             "SELECT * FROM tab_open LATEST ON ts PARTITION BY k", sqlExecutionContext
+                     ).getRecordCursorFactory()) {
+                    assertInTree(factory, isParallel ? AsyncLatestByRecordCursorFactory.class : LatestByAllFilteredRecordCursorFactory.class);
+                    for (int i = 0; i < 5; i++) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertNotNull(cursor);
+                            Assert.fail("expected a per-query memory breach during cursor open");
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                            TestUtils.assertContains(e.getFlyweightMessage(), "workload=QUERY");
+                        }
                     }
                 }
             }

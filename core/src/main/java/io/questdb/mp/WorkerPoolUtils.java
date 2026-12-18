@@ -104,11 +104,16 @@ public class WorkerPoolUtils {
 
         if (configuration.isSqlParallelGroupByEnabled()) {
             sharedPoolQuery.assign(new GroupByVectorAggregateJob(messageBus));
-            sharedPoolQuery.assign(new GroupByMergeShardJob(messageBus));
             sharedPoolQuery.assign(new GroupByLongTopKJob(messageBus));
         }
 
-        if (configuration.isSqlParallelFilterEnabled() || configuration.isSqlParallelGroupByEnabled()) {
+        if (configuration.isSqlParallelGroupByEnabled() || configuration.isSqlParallelLatestByEnabled()) {
+            sharedPoolQuery.assign(new GroupByMergeShardJob(messageBus));
+        }
+
+        if (configuration.isSqlParallelFilterEnabled()
+                || configuration.isSqlParallelGroupByEnabled()
+                || configuration.isSqlParallelLatestByEnabled()) {
             if (isFiberDispatcherAllowed && sharedPoolQuery.isFiberHost()) {
                 final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
                         cairoEngine,

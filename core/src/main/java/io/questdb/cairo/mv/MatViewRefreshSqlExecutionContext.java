@@ -61,6 +61,7 @@ public class MatViewRefreshSqlExecutionContext extends SqlExecutionContextImpl {
         if (!engine.getConfiguration().isMatViewParallelSqlEnabled()) {
             setParallelFilterEnabled(false);
             setParallelGroupByEnabled(false);
+            setParallelLatestByEnabled(false);
             setParallelTopKEnabled(false);
             setParallelWindowJoinEnabled(false);
             setParallelReadParquetEnabled(false);
