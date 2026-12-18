@@ -45,41 +45,6 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testDynamicOffsetsDoNotNarrowSlaveScan() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE master (sym SYMBOL, lo_bound INT, hi_bound INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO master VALUES ('a', 120, 60, '2024-01-01T12:00:00.000000Z')");
-            execute("""
-                    INSERT INTO slave VALUES
-                        ('a', 2.0, '2024-01-01T10:30:00.000000Z'),
-                        ('a', 3.0, '2024-01-01T12:30:00.000000Z')
-                    """);
-
-            for (boolean isParallel : new boolean[]{false, true}) {
-                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
-                for (boolean isKeyed : new boolean[]{false, true}) {
-                    final String query = "SELECT m.ts, m.sym, sum(s.val) AS agg " +
-                            "FROM master m WINDOW JOIN slave s" + (isKeyed ? " ON (m.sym = s.sym)" : "") +
-                            " RANGE BETWEEN m.lo_bound MINUTES PRECEDING AND m.hi_bound MINUTES FOLLOWING " +
-                            "EXCLUDE PREVAILING " +
-                            "WHERE m.ts = '2024-01-01T12:00:00.000000Z'::TIMESTAMP " +
-                            "ORDER BY m.ts";
-                    assertQuery(query)
-                            .withPlanContaining(isParallel ? "Async Window Join" : "Window Join")
-                            .noLeakCheck()
-                            .noRandomAccess()
-                            .timestamp("ts")
-                            .returns("""
-                                    ts\tsym\tagg
-                                    2024-01-01T12:00:00.000000Z\ta\t5.0
-                                    """);
-                }
-            }
-        });
-    }
-
-    @Test
     public void testDisjointMasterIntervalsRemainAUnion() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -125,91 +90,15 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testMicroMasterUnitlessRangeDoesNotPruneNanoSlaveMatches() throws Exception {
+    public void testDynamicOffsetsDoNotNarrowSlaveScan() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO master VALUES ('a', '2024-01-01T00:00:00.000000Z')");
-            execute("""
-                    INSERT INTO slave VALUES
-                        ('a', 2.0, '2023-12-31T23:59:59.999999500Z'),
-                        ('a', 3.0, '2024-01-01T00:00:00.000000500Z')
-                    """);
-
-            for (boolean isParallel : new boolean[]{false, true}) {
-                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
-                for (boolean isKeyed : new boolean[]{false, true}) {
-                    final String query = "SELECT m.ts, m.sym, sum(s.val) AS agg " +
-                            "FROM master m WINDOW JOIN slave s" + (isKeyed ? " ON (m.sym = s.sym)" : "") +
-                            " RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING " +
-                            "EXCLUDE PREVAILING " +
-                            "WHERE m.ts = '2024-01-01T00:00:00.000000Z'::TIMESTAMP " +
-                            "ORDER BY m.ts";
-                    final String plan = isParallel
-                            ? (isKeyed ? "Async Window Fast Join" : "Async Window Join")
-                            : (isKeyed ? "Window Fast Join" : "Window Join");
-                    assertQuery(query)
-                            .withPlanContaining(plan)
-                            .noLeakCheck()
-                            .noRandomAccess()
-                            .timestamp("ts")
-                            .returns("""
-                                    ts\tsym\tagg
-                                    2024-01-01T00:00:00.000000Z\ta\t5.0
-                                    """);
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testNanoLowerOffsetOverflowDoesNotPruneMatches() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO master VALUES ('a', '2020-01-01T00:00:05.000000000Z')");
-            execute("INSERT INTO slave VALUES ('a', 3.0, '2020-01-01T00:00:02.000000000Z')");
-
-            for (boolean isParallel : new boolean[]{false, true}) {
-                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
-                for (boolean isKeyed : new boolean[]{false, true}) {
-                    final String query = "SELECT m.ts, m.sym, sum(s.val) AS agg " +
-                            "FROM master m WINDOW JOIN slave s" + (isKeyed ? " ON (m.sym = s.sym)" : "") +
-                            " RANGE BETWEEN 10 SECONDS PRECEDING AND 0 SECONDS FOLLOWING " +
-                            "EXCLUDE PREVAILING " +
-                            "WHERE m.ts >= '1677-09-21T00:12:44.000000000Z'::TIMESTAMP_NS " +
-                            "ORDER BY m.ts";
-                    final String plan = isParallel
-                            ? (isKeyed ? "Async Window Fast Join" : "Async Window Join")
-                            : (isKeyed ? "Window Fast Join" : "Window Join");
-                    assertQuery(query)
-                            .withPlanContaining(plan)
-                            .noLeakCheck()
-                            .noRandomAccess()
-                            .timestamp("ts")
-                            .returns("""
-                                    ts\tsym\tagg
-                                    2020-01-01T00:00:05.000000000Z\ta\t3.0
-                                    """);
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testNanoMasterSubMicroRangeDoesNotPruneMicroSlaveMatches() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE master (sym SYMBOL, lo_bound INT, hi_bound INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO master VALUES
-                        ('a', '2024-01-01T00:00:00.000000001Z'),
-                        ('a', '2024-01-01T00:00:00.000000999Z')
-                    """);
+            execute("INSERT INTO master VALUES ('a', 120, 60, '2024-01-01T12:00:00.000000Z')");
             execute("""
                     INSERT INTO slave VALUES
-                        ('a', 2.0, '2024-01-01T00:00:00.000000Z'),
-                        ('a', 3.0, '2024-01-01T00:00:00.000001Z')
+                        ('a', 2.0, '2024-01-01T10:30:00.000000Z'),
+                        ('a', 3.0, '2024-01-01T12:30:00.000000Z')
                     """);
 
             for (boolean isParallel : new boolean[]{false, true}) {
@@ -217,57 +106,18 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                 for (boolean isKeyed : new boolean[]{false, true}) {
                     final String query = "SELECT m.ts, m.sym, sum(s.val) AS agg " +
                             "FROM master m WINDOW JOIN slave s" + (isKeyed ? " ON (m.sym = s.sym)" : "") +
-                            " RANGE BETWEEN 1 NANOSECOND PRECEDING AND 1 NANOSECOND FOLLOWING " +
+                            " RANGE BETWEEN m.lo_bound MINUTES PRECEDING AND m.hi_bound MINUTES FOLLOWING " +
                             "EXCLUDE PREVAILING " +
-                            "WHERE m.ts IN ('2024-01-01T00:00:00.000000001Z'::TIMESTAMP_NS, " +
-                            "'2024-01-01T00:00:00.000000999Z'::TIMESTAMP_NS) " +
+                            "WHERE m.ts = '2024-01-01T12:00:00.000000Z'::TIMESTAMP " +
                             "ORDER BY m.ts";
-                    final String plan = isParallel
-                            ? (isKeyed ? "Async Window Fast Join" : "Async Window Join")
-                            : (isKeyed ? "Window Fast Join" : "Window Join");
                     assertQuery(query)
-                            .withPlanContaining(plan)
+                            .withPlanContaining(isParallel ? "Async Window Join" : "Window Join")
                             .noLeakCheck()
                             .noRandomAccess()
                             .timestamp("ts")
                             .returns("""
                                     ts\tsym\tagg
-                                    2024-01-01T00:00:00.000000001Z\ta\t2.0
-                                    2024-01-01T00:00:00.000000999Z\ta\t3.0
-                                    """);
-                }
-            }
-        });
-    }
-
-    @Test
-    public void testNanoUpperOffsetOverflowDoesNotPruneMatches() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO master VALUES ('a', '2020-01-01T00:00:05.000000000Z')");
-            execute("INSERT INTO slave VALUES ('a', 3.0, '2020-01-01T00:00:08.000000000Z')");
-
-            for (boolean isParallel : new boolean[]{false, true}) {
-                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
-                for (boolean isKeyed : new boolean[]{false, true}) {
-                    final String query = "SELECT m.ts, m.sym, sum(s.val) AS agg " +
-                            "FROM master m WINDOW JOIN slave s" + (isKeyed ? " ON (m.sym = s.sym)" : "") +
-                            " RANGE BETWEEN 0 SECONDS PRECEDING AND 10 SECONDS FOLLOWING " +
-                            "EXCLUDE PREVAILING " +
-                            "WHERE m.ts <= '2262-04-11T23:47:12.000000000Z'::TIMESTAMP_NS " +
-                            "ORDER BY m.ts";
-                    final String plan = isParallel
-                            ? (isKeyed ? "Async Window Fast Join" : "Async Window Join")
-                            : (isKeyed ? "Window Fast Join" : "Window Join");
-                    assertQuery(query)
-                            .withPlanContaining(plan)
-                            .noLeakCheck()
-                            .noRandomAccess()
-                            .timestamp("ts")
-                            .returns("""
-                                    ts\tsym\tagg
-                                    2020-01-01T00:00:05.000000000Z\ta\t3.0
+                                    2024-01-01T12:00:00.000000Z\ta\t5.0
                                     """);
                 }
             }
@@ -506,74 +356,6 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testNestedJoinInMasterFilterPreservesSlaveIntervalPruning() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("CREATE TABLE a (id INT, sym SYMBOL)");
-            execute("CREATE TABLE b (id INT)");
-            execute("INSERT INTO master VALUES ('a', '2026-01-10T12:00:00.000000Z')");
-            execute("""
-                    INSERT INTO slave VALUES
-                        ('a', 100.0, '2026-01-10T12:00:00.000000Z'),
-                        ('a', 200.0, '2026-01-20T12:00:00.000000Z')
-                    """);
-            execute("INSERT INTO a VALUES (1, 'a')");
-            execute("INSERT INTO b VALUES (1)");
-
-            final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
-            for (boolean isParallel : new boolean[]{false, true}) {
-                context.setParallelWindowJoinEnabled(isParallel);
-                assertQuery("""
-                        SELECT m.sym, m.ts, sum(s.val) AS total
-                        FROM master m
-                        WINDOW JOIN slave s ON m.sym = s.sym
-                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
-                        WHERE m.ts >= '2026-01-09' AND m.sym IN (SELECT a.sym FROM a JOIN b ON a.id = b.id)
-                        """)
-                        .noLeakCheck()
-                        .noRandomAccess()
-                        .timestamp("ts")
-                        .withPlanContaining("Interval forward scan on: slave")
-                        .returns("""
-                                sym\tts\ttotal
-                                a\t2026-01-10T12:00:00.000000Z\t100.0
-                                """);
-                Assert.assertEquals(0, context.getIntervalModelStackSize());
-                Assert.assertEquals(0, context.getHasIntervalStackSize());
-            }
-        });
-    }
-
-    @Test
-    public void testRepeatedJoinCompilationsDoNotLeakIntervalStack() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE a (id INT, sym SYMBOL)");
-            execute("CREATE TABLE b (id INT, sym SYMBOL)");
-            execute("CREATE TABLE c (id INT, sym SYMBOL)");
-            execute("INSERT INTO a VALUES (1, 'a')");
-            execute("INSERT INTO b VALUES (1, 'a')");
-            execute("INSERT INTO c VALUES (1, 'a')");
-
-            final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
-            context.reset();
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                for (int i = 0; i < 100; i++) {
-                    final String sql = (i & 1) == 0
-                            ? "SELECT a.id + " + i + ", b.sym FROM a JOIN b ON a.id = b.id"
-                            : "SELECT a.id + " + i + ", b.sym, c.sym FROM a JOIN b ON a.id = b.id JOIN c ON b.id = c.id";
-                    final CompiledQuery cq = compiler.compile(sql, context);
-                    Misc.free(cq.getRecordCursorFactory());
-                    Assert.assertEquals(0, context.getIntervalModelStackSize());
-                    Assert.assertEquals(0, context.getHasIntervalStackSize());
-                    Assert.assertEquals(-1, context.hasInterval());
-                    Assert.assertNull(context.peekIntervalModel());
-                }
-            }
-        });
-    }
-
-    @Test
     public void testMasterTimestampReplacementOrTransformDoesNotMisPruneSlave() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE master (sym SYMBOL, v INT, event_ts TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -789,6 +571,224 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             """);
             Assert.assertEquals(0, context.getHasIntervalStackSize());
             Assert.assertEquals(0, context.getIntervalModelStackSize());
+        });
+    }
+
+    @Test
+    public void testMicroMasterUnitlessRangeDoesNotPruneNanoSlaveMatches() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO master VALUES ('a', '2024-01-01T00:00:00.000000Z')");
+            execute("""
+                    INSERT INTO slave VALUES
+                        ('a', 2.0, '2023-12-31T23:59:59.999999500Z'),
+                        ('a', 3.0, '2024-01-01T00:00:00.000000500Z')
+                    """);
+
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+                for (boolean isKeyed : new boolean[]{false, true}) {
+                    final String query = "SELECT m.ts, m.sym, sum(s.val) AS agg " +
+                            "FROM master m WINDOW JOIN slave s" + (isKeyed ? " ON (m.sym = s.sym)" : "") +
+                            " RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING " +
+                            "EXCLUDE PREVAILING " +
+                            "WHERE m.ts = '2024-01-01T00:00:00.000000Z'::TIMESTAMP " +
+                            "ORDER BY m.ts";
+                    final String plan = isParallel
+                            ? (isKeyed ? "Async Window Fast Join" : "Async Window Join")
+                            : (isKeyed ? "Window Fast Join" : "Window Join");
+                    assertQuery(query)
+                            .withPlanContaining(plan)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tsym\tagg
+                                    2024-01-01T00:00:00.000000Z\ta\t5.0
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNanoLowerOffsetOverflowDoesNotPruneMatches() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO master VALUES ('a', '2020-01-01T00:00:05.000000000Z')");
+            execute("INSERT INTO slave VALUES ('a', 3.0, '2020-01-01T00:00:02.000000000Z')");
+
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+                for (boolean isKeyed : new boolean[]{false, true}) {
+                    final String query = "SELECT m.ts, m.sym, sum(s.val) AS agg " +
+                            "FROM master m WINDOW JOIN slave s" + (isKeyed ? " ON (m.sym = s.sym)" : "") +
+                            " RANGE BETWEEN 10 SECONDS PRECEDING AND 0 SECONDS FOLLOWING " +
+                            "EXCLUDE PREVAILING " +
+                            "WHERE m.ts >= '1677-09-21T00:12:44.000000000Z'::TIMESTAMP_NS " +
+                            "ORDER BY m.ts";
+                    final String plan = isParallel
+                            ? (isKeyed ? "Async Window Fast Join" : "Async Window Join")
+                            : (isKeyed ? "Window Fast Join" : "Window Join");
+                    assertQuery(query)
+                            .withPlanContaining(plan)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tsym\tagg
+                                    2020-01-01T00:00:05.000000000Z\ta\t3.0
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNanoMasterSubMicroRangeDoesNotPruneMicroSlaveMatches() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO master VALUES
+                        ('a', '2024-01-01T00:00:00.000000001Z'),
+                        ('a', '2024-01-01T00:00:00.000000999Z')
+                    """);
+            execute("""
+                    INSERT INTO slave VALUES
+                        ('a', 2.0, '2024-01-01T00:00:00.000000Z'),
+                        ('a', 3.0, '2024-01-01T00:00:00.000001Z')
+                    """);
+
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+                for (boolean isKeyed : new boolean[]{false, true}) {
+                    final String query = "SELECT m.ts, m.sym, sum(s.val) AS agg " +
+                            "FROM master m WINDOW JOIN slave s" + (isKeyed ? " ON (m.sym = s.sym)" : "") +
+                            " RANGE BETWEEN 1 NANOSECOND PRECEDING AND 1 NANOSECOND FOLLOWING " +
+                            "EXCLUDE PREVAILING " +
+                            "WHERE m.ts IN ('2024-01-01T00:00:00.000000001Z'::TIMESTAMP_NS, " +
+                            "'2024-01-01T00:00:00.000000999Z'::TIMESTAMP_NS) " +
+                            "ORDER BY m.ts";
+                    final String plan = isParallel
+                            ? (isKeyed ? "Async Window Fast Join" : "Async Window Join")
+                            : (isKeyed ? "Window Fast Join" : "Window Join");
+                    assertQuery(query)
+                            .withPlanContaining(plan)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tsym\tagg
+                                    2024-01-01T00:00:00.000000001Z\ta\t2.0
+                                    2024-01-01T00:00:00.000000999Z\ta\t3.0
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNanoUpperOffsetOverflowDoesNotPruneMatches() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO master VALUES ('a', '2020-01-01T00:00:05.000000000Z')");
+            execute("INSERT INTO slave VALUES ('a', 3.0, '2020-01-01T00:00:08.000000000Z')");
+
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+                for (boolean isKeyed : new boolean[]{false, true}) {
+                    final String query = "SELECT m.ts, m.sym, sum(s.val) AS agg " +
+                            "FROM master m WINDOW JOIN slave s" + (isKeyed ? " ON (m.sym = s.sym)" : "") +
+                            " RANGE BETWEEN 0 SECONDS PRECEDING AND 10 SECONDS FOLLOWING " +
+                            "EXCLUDE PREVAILING " +
+                            "WHERE m.ts <= '2262-04-11T23:47:12.000000000Z'::TIMESTAMP_NS " +
+                            "ORDER BY m.ts";
+                    final String plan = isParallel
+                            ? (isKeyed ? "Async Window Fast Join" : "Async Window Join")
+                            : (isKeyed ? "Window Fast Join" : "Window Join");
+                    assertQuery(query)
+                            .withPlanContaining(plan)
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tsym\tagg
+                                    2020-01-01T00:00:05.000000000Z\ta\t3.0
+                                    """);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNestedJoinInMasterFilterPreservesSlaveIntervalPruning() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE a (id INT, sym SYMBOL)");
+            execute("CREATE TABLE b (id INT)");
+            execute("INSERT INTO master VALUES ('a', '2026-01-10T12:00:00.000000Z')");
+            execute("""
+                    INSERT INTO slave VALUES
+                        ('a', 100.0, '2026-01-10T12:00:00.000000Z'),
+                        ('a', 200.0, '2026-01-20T12:00:00.000000Z')
+                    """);
+            execute("INSERT INTO a VALUES (1, 'a')");
+            execute("INSERT INTO b VALUES (1)");
+
+            final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
+            for (boolean isParallel : new boolean[]{false, true}) {
+                context.setParallelWindowJoinEnabled(isParallel);
+                assertQuery("""
+                        SELECT m.sym, m.ts, sum(s.val) AS total
+                        FROM master m
+                        WINDOW JOIN slave s ON m.sym = s.sym
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.ts >= '2026-01-09' AND m.sym IN (SELECT a.sym FROM a JOIN b ON a.id = b.id)
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: slave")
+                        .returns("""
+                                sym\tts\ttotal
+                                a\t2026-01-10T12:00:00.000000Z\t100.0
+                                """);
+                Assert.assertEquals(0, context.getIntervalModelStackSize());
+                Assert.assertEquals(0, context.getHasIntervalStackSize());
+            }
+        });
+    }
+
+    @Test
+    public void testRepeatedJoinCompilationsDoNotLeakIntervalStack() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, sym SYMBOL)");
+            execute("CREATE TABLE b (id INT, sym SYMBOL)");
+            execute("CREATE TABLE c (id INT, sym SYMBOL)");
+            execute("INSERT INTO a VALUES (1, 'a')");
+            execute("INSERT INTO b VALUES (1, 'a')");
+            execute("INSERT INTO c VALUES (1, 'a')");
+
+            final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
+            context.reset();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (int i = 0; i < 100; i++) {
+                    final String sql = (i & 1) == 0
+                            ? "SELECT a.id + " + i + ", b.sym FROM a JOIN b ON a.id = b.id"
+                            : "SELECT a.id + " + i + ", b.sym, c.sym FROM a JOIN b ON a.id = b.id JOIN c ON b.id = c.id";
+                    final CompiledQuery cq = compiler.compile(sql, context);
+                    Misc.free(cq.getRecordCursorFactory());
+                    Assert.assertEquals(0, context.getIntervalModelStackSize());
+                    Assert.assertEquals(0, context.getHasIntervalStackSize());
+                    Assert.assertEquals(-1, context.hasInterval());
+                    Assert.assertNull(context.peekIntervalModel());
+                }
+            }
         });
     }
 }
