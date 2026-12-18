@@ -47,7 +47,6 @@ import io.questdb.jit.CompiledFilter;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.Rnd;
-import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
@@ -358,7 +357,39 @@ public class ParquetLateMaterializationJitTest extends AbstractCairoTest {
         return new QueryCheck(query, expectedFactory, JitExpectation.COMPILED, minJitCalls, null, null);
     }
 
-    private static void createTables(CairoEngine engine, SqlExecutionContext context) throws Exception {
+    private static QueryCheck fallback(
+            String query,
+            Class<? extends RecordCursorFactory> expectedFactory,
+            String requiredPlanSnippet
+    ) {
+        return new QueryCheck(query, expectedFactory, JitExpectation.FALLBACK, 0, requiredPlanSnippet, null);
+    }
+
+    private static RecordCursorFactory findFactoryInTree(
+            RecordCursorFactory factory,
+            Class<? extends RecordCursorFactory> expected,
+            String query
+    ) {
+        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
+            if (expected.isInstance(f)) {
+                return f;
+            }
+        }
+        throw new AssertionError(
+                "expected " + expected.getSimpleName() + " in the factory tree, but top was "
+                        + factory.getClass().getSimpleName() + ": " + query
+        );
+    }
+
+    private static QueryCheck windowJoin(
+            String query,
+            Class<? extends RecordCursorFactory> expectedFactory,
+            String expectedReducer
+    ) {
+        return new QueryCheck(query, expectedFactory, JitExpectation.COMPILED, 1, null, expectedReducer);
+    }
+
+    private void createTables(CairoEngine engine, SqlExecutionContext context) throws Exception {
         // x is the native reference; xp gets the same rows and the same column top on n, then
         // converts every partition to Parquet so no native frame can mask a Parquet fallback.
         for (String table : new String[]{"x", "xp"}) {
@@ -409,18 +440,21 @@ public class ParquetLateMaterializationJitTest extends AbstractCairoTest {
         );
         engine.execute("ALTER TABLE xp CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-04'", context);
         engine.execute("ALTER TABLE xp DROP PARTITION LIST '2024-01-04'", context);
-        final StringSink nativeCount = new StringSink();
-        engine.print("SELECT count() FROM table_partitions('xp') WHERE isParquet = false", nativeCount, context);
-        TestUtils.assertEquals("count\n0\n", nativeCount);
+        assertQuery("SELECT count() FROM table_partitions('xp') WHERE isParquet = false")
+                .withEngine(engine)
+                .withContext(context)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("count\n0\n");
     }
 
-    private static void executeChecks(
+    private void executeChecks(
             CairoEngine engine,
             SqlCompiler compiler,
             SqlExecutionContext context,
             QueryCheck... checks
     ) throws Exception {
-        final StringSink plan = new StringSink();
         final AtomicLong compiledCalls = new AtomicLong();
         final AtomicLong countOnlyCalls = new AtomicLong();
 
@@ -429,13 +463,12 @@ public class ParquetLateMaterializationJitTest extends AbstractCairoTest {
             final String parquetQuery = check.query.replace("{t}", "xp");
 
             if (check.requiredPlanSnippet != null) {
-                plan.clear();
-                engine.print("EXPLAIN " + parquetQuery, plan, context);
-                final String planStr = plan.toString();
-                Assert.assertTrue(
-                        "plan missing [" + check.requiredPlanSnippet + "] for " + parquetQuery + ":\n" + planStr,
-                        planStr.contains(check.requiredPlanSnippet)
-                );
+                assertQuery(parquetQuery)
+                        .withEngine(engine)
+                        .withCompiler(compiler)
+                        .withContext(context)
+                        .noLeakCheck()
+                        .assertsPlanContaining(check.requiredPlanSnippet);
             }
 
             try (
@@ -500,38 +533,6 @@ public class ParquetLateMaterializationJitTest extends AbstractCairoTest {
                 }
             }
         }
-    }
-
-    private static QueryCheck fallback(
-            String query,
-            Class<? extends RecordCursorFactory> expectedFactory,
-            String requiredPlanSnippet
-    ) {
-        return new QueryCheck(query, expectedFactory, JitExpectation.FALLBACK, 0, requiredPlanSnippet, null);
-    }
-
-    private static RecordCursorFactory findFactoryInTree(
-            RecordCursorFactory factory,
-            Class<? extends RecordCursorFactory> expected,
-            String query
-    ) {
-        for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
-            if (expected.isInstance(f)) {
-                return f;
-            }
-        }
-        throw new AssertionError(
-                "expected " + expected.getSimpleName() + " in the factory tree, but top was "
-                        + factory.getClass().getSimpleName() + ": " + query
-        );
-    }
-
-    private static QueryCheck windowJoin(
-            String query,
-            Class<? extends RecordCursorFactory> expectedFactory,
-            String expectedReducer
-    ) {
-        return new QueryCheck(query, expectedFactory, JitExpectation.COMPILED, 1, null, expectedReducer);
     }
 
     private void runChecks(QueryCheck... checks) throws Exception {
