@@ -293,7 +293,7 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                     .returns(rows(9));
             assertQuery("SELECT k FROM x_idx WHERE '*' IN ('*') OR s IN ('*') LATEST ON ts PARTITION BY t")
                     .noLeakCheck().expectSize()
-                    .withPlanContaining("LatestByAllIndexed")
+                    .withPlanNotContaining("LatestByAllIndexed")
                     .withPlanNotContaining("filter:")
                     .returns(rows(11, 12));
             final String intervalIndexedLatestBy = "SELECT k FROM x_idx WHERE ts >= '2024-01-01' LATEST ON ts PARTITION BY t";
@@ -592,6 +592,10 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                             + " AND ('*' IN ('*') OR instrument IN ('*'))";
                     final String rhsOrFilter = "(client = 'C0' OR '*' IN ('x'))"
                             + " AND ('*' IN ('*') OR account IN ('*'))";
+                    // client IN (...) keeps its operands in args, which the subtree walk must push onto the stack
+                    final String argsOrFilter = "client IN ('C0', 'C1') OR (qty > 1000 AND ('*' IN ('*') OR account IN ('*')))";
+                    final String argsAndFilter = "(client IN ('C0', 'C1') OR qty > 1000)"
+                            + " AND (qty > 0 OR ('*' IN ('x') AND account IN ('*')))";
                     final String javaFallbackFilter = "length(client) = 2 AND client = 'C0'"
                             + " AND ('*' IN ('*') OR account IN ('*'))"
                             + " AND ('*' IN ('*') OR exchange IN ('*'))"
@@ -603,6 +607,8 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                     final String[][] cases = {
                             {"SELECT count() FROM orders WHERE " + optFilter, "count\n2\n", "Async JIT Filter"},
                             {"SELECT count() FROM orders WHERE " + rhsOrFilter, "count\n2\n", "Async JIT Filter"},
+                            {"SELECT count() FROM orders WHERE " + argsOrFilter, "count\n4\n", "Async JIT Filter"},
+                            {"SELECT count() FROM orders WHERE " + argsAndFilter, "count\n4\n", "Async JIT Filter"},
                             {"SELECT sum(qty) s FROM orders WHERE " + optFilter, "s\n300\n", "Async JIT Group By"},
                             {"SELECT client, qty FROM orders WHERE " + optFilter + " ORDER BY qty DESC LIMIT 5", "client\tqty\nC0\t200\nC0\t100\n", "Async JIT Top K"},
                             {"SELECT sum(qty) s FROM orders WHERE " + javaFallbackFilter, "s\n300\n", "Async Group By"},

@@ -13670,8 +13670,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             assert intrinsicModel.keyValueFuncs.size() == 0;
             // get the latest rows for all values of "latest by" column
 
-            if (indexed && filter == null
-                    && (!intrinsicModel.hasIntervalFilters() || configuration.useWithinLatestByOptimisation())
+            if (indexed && filter == null && configuration.useWithinLatestByOptimisation()
                     && metadata.getColumnIndexType(latestByIndex) == IndexType.BITMAP) {
                 return new LatestByAllIndexedRecordCursorFactory(
                         executionContext.getCairoEngine(),
