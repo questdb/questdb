@@ -26,6 +26,7 @@ package io.questdb.test.griffin.fuzz;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.TextPlanSink;
@@ -48,6 +49,8 @@ import java.util.regex.Pattern;
  * generator is random, so each assertion runs over a corpus drawn from a fixed seed.
  */
 public class OuterJoinShapeCoverageTest extends AbstractCairoTest {
+    // a tenth of the default corpus still draws about 50 key-less LEFT JOINs after a keyed join
+    private static final int CONCURRENT_CORPUS_SIZE = 2_000;
     private static final int CORPUS_SIZE = 20_000;
     // The outer join band takes 5% of the corpus, about 1_000 queries, half of them per shape, and
     // the negative LIMIT one ASOF or LT JOIN in sixteen; the floors leave a wide margin below that.
@@ -56,6 +59,30 @@ public class OuterJoinShapeCoverageTest extends AbstractCairoTest {
     private static final Pattern NEGATIVE_LIMIT_BOTH_SIDES = Pattern.compile(" (?:ASOF|LT) JOIN .* WHERE .*\\ba\\..* AND .*\\bb\\..* LIMIT -\\d+$");
     private static final Pattern NUMERIC_TEXT_KEY = Pattern.compile(" WHERE (?:a|b)\\.\\S+ NOT LIKE 's%' AND ");
     private static final Pattern TEXT_VS_TIMESTAMP = Pattern.compile("::TIMESTAMP|\\.ts IN \\(|= (?:a|b)\\.(?i:ts)$|\\.(?i:ts) (?:<|<=|>|>=|=|!=) (?:a|b)\\.");
+
+    @Test
+    public void testConcurrentCorpusFitsTheJoinBudget() throws Exception {
+        // A concurrent run's tables hold up to 1_800 rows, on which a key-less LEFT JOIN after a keyed
+        // join would emit millions of rows unless the generator narrows its ON.
+        assertMemoryLeak(() -> {
+            final Rnd rnd = new Rnd(0x5eed, 0x1a26e);
+            final FuzzConfig config = FuzzConfig.forConcurrency(rnd);
+            Assert.assertTrue("the tables hold only " + config.getRowsPerTable() + " rows", config.isJoinTooLarge(config.getRowsPerTable() / 16));
+            final ObjList<GeneratedQuery> corpus = generateCorpus(rnd, config, CONCURRENT_CORPUS_SIZE);
+            int memoized = 0;
+            for (int i = 0, n = corpus.size(); i < n; i++) {
+                final GeneratedQuery query = corpus.getQuick(i);
+                if (query.shape() == QueryShape.OUTER_JOIN && query.sql().contains(" c ON ")) {
+                    final long rows = countOf(query.sql());
+                    if (rows > -1) {
+                        Assert.assertTrue(rows + " rows: " + query.sql(), rows <= FuzzConfig.MAX_JOIN_ROWS);
+                        memoized++;
+                    }
+                }
+            }
+            assertFloor("key-less LEFT JOINs after a keyed join that compile", memoized);
+        });
+    }
 
     @Test
     public void testCorpusCoversOuterJoinShapes() throws Exception {
@@ -150,17 +177,32 @@ public class OuterJoinShapeCoverageTest extends AbstractCairoTest {
         Assert.assertTrue("the generator produced " + count + ' ' + what + " in " + CORPUS_SIZE + " queries", count >= MIN_QUERIES_PER_SHAPE);
     }
 
+    // The row count of the query, or -1 when it does not compile, as QueryFuzzTest accepts.
+    private long countOf(String sql) throws SqlException {
+        try (RecordCursorFactory factory = select("SELECT count(*) FROM (" + sql + ")")) {
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(cursor.hasNext());
+                return cursor.getRecord().getLong(0);
+            }
+        } catch (SqlException | CairoException | ImplicitCastException e) {
+            return -1;
+        }
+    }
+
     // The corpus over the tables of a fixed-seed fuzz run.
     private ObjList<GeneratedQuery> generateCorpus() throws SqlException {
         final Rnd rnd = new Rnd(0x5eed, 0x0e7e);
-        final FuzzConfig config = new FuzzConfig(rnd);
+        return generateCorpus(rnd, new FuzzConfig(rnd), CORPUS_SIZE);
+    }
+
+    private ObjList<GeneratedQuery> generateCorpus(Rnd rnd, FuzzConfig config, int size) throws SqlException {
         final FuzzTableFactory factory = new FuzzTableFactory(config);
         final ObjList<FuzzTable> tables = new ObjList<>();
         for (int i = 0, n = Math.max(2, config.getNumTables()); i < n; i++) {
             tables.add(factory.create(rnd, "fuzz_t" + i, sql -> execute(sql), AbstractCairoTest::drainWalQueue));
         }
         final ObjList<GeneratedQuery> corpus = new ObjList<>();
-        for (int i = 0; i < CORPUS_SIZE; i++) {
+        for (int i = 0; i < size; i++) {
             corpus.add(QueryGenerator.generate(rnd, tables, null, false, true, true, true, true, true, true, true, config));
         }
         return corpus;

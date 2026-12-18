@@ -1054,20 +1054,22 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
 
     @Test
     public void testMaterializedNestedLoopLimitOffsetCrossesFallback() throws Exception {
-        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 16L);
+        // The second master row copies the slave and frees the copy on the fifth slave row, the first row the LIMIT
+        // returns: the copy's 256 bytes hold the five rows of the first pass without their text, but not with it.
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 256L);
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 16L);
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_MAX_PAGES, 1);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE m AS (SELECT x::INT id, (x * 1_000_000L)::TIMESTAMP ts FROM long_sequence(3)) TIMESTAMP(ts)");
-            execute("CREATE TABLE b AS (SELECT 1 k, x v FROM long_sequence(5))");
+            execute("CREATE TABLE b AS (SELECT 1 k, x v, 'value_of_row_' || x s FROM long_sequence(5))");
             execute("CREATE TABLE c AS (SELECT 1 k FROM long_sequence(1))");
-            final String sql = "SELECT * FROM (SELECT m.id,m.ts,b.v FROM m CROSS JOIN b JOIN c ON b.k=c.k) TIMESTAMP(ts) LIMIT 4,8";
+            final String sql = "SELECT * FROM (SELECT m.id,m.ts,b.v,b.s FROM m CROSS JOIN b JOIN c ON b.k=c.k) TIMESTAMP(ts) LIMIT 9,13";
             final String expected = """
-                    id\tts\tv
-                    1\t1970-01-01T00:00:01.000000Z\t5
-                    2\t1970-01-01T00:00:02.000000Z\t1
-                    2\t1970-01-01T00:00:02.000000Z\t2
-                    2\t1970-01-01T00:00:02.000000Z\t3
+                    id\tts\tv\ts
+                    2\t1970-01-01T00:00:02.000000Z\t5\tvalue_of_row_5
+                    3\t1970-01-01T00:00:03.000000Z\t1\tvalue_of_row_1
+                    3\t1970-01-01T00:00:03.000000Z\t2\tvalue_of_row_2
+                    3\t1970-01-01T00:00:03.000000Z\t3\tvalue_of_row_3
                     """;
             assertQuery(sql).noLeakCheck().noRandomAccess().sizeMayVary().timestamp("ts")
                     .withPlanContaining("Materialize").returns(expected);

@@ -27,8 +27,10 @@ package io.questdb.test.griffin.fuzz.clauses;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.FuzzColumn;
+import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.griffin.fuzz.FuzzNames;
 import io.questdb.test.griffin.fuzz.FuzzTable;
 import io.questdb.test.griffin.fuzz.GeneratedQuery;
@@ -59,8 +61,13 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  *     <pre>
  *     SELECT ... FROM t a [LEFT] JOIN u b ON a.key = b.key
  *     LEFT JOIN v c ON (a | b).k op c.k AND c.k = K | (a | b).ts BETWEEN c.ts AND dateadd('h', H, c.ts)
+ *     [AND c.k = K] [AND c.lk = L]
  *     [WHERE predicate]
- *     </pre></li>
+ *     </pre>
+ *     Each joined row pairs with the rows of c that the ON keeps, so on the large tables of a
+ *     concurrent run the result would reach millions of rows. Equalities on keys of c narrow the ON
+ *     until the result fits {@link FuzzConfig#isJoinTooLarge}; on the default tables the ON stays
+ *     as drawn.</li>
  * </ul>
  * The join keys are the key columns every fuzz table shares, so the joins pair rows. A query with a
  * WHERE carries a fenced form that wraps the WHERE in a CASE. The CASE does reject a NULL, which
@@ -72,6 +79,8 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
 public final class OuterJoinClause {
     private static final String[] COMPARISONS = {"<", "<=", ">", ">=", "=", "!="};
     private static final String[] KEYS = {"sym", "k", "lk", "vk"};
+    // the keys of c, each of 16 values, that narrow the ON of a key-less LEFT JOIN
+    private static final String[] NARROWING_KEYS = {"k", "lk"};
     private static final String[] TIMESTAMP_LITERALS = {
             "'2024-01-01T00:00:00.000000Z'", "'2024-01-02T12:00:00.000000Z'", "'1970-01-01T00:00:00.000005Z'"
     };
@@ -80,11 +89,18 @@ public final class OuterJoinClause {
     private OuterJoinClause() {
     }
 
-    public static GeneratedQuery generate(Rnd rnd, ObjList<FuzzTable> tables, FuzzTable t, BindContext ctx, boolean injectFaultFn) {
+    public static GeneratedQuery generate(
+            Rnd rnd,
+            ObjList<FuzzTable> tables,
+            FuzzTable t,
+            BindContext ctx,
+            boolean injectFaultFn,
+            FuzzConfig config
+    ) {
         final FuzzTable other = pickOther(rnd, tables, t);
         return rnd.nextBoolean()
                 ? generateReduced(rnd, t, other, ctx, injectFaultFn)
-                : generateMemoized(rnd, t, other, tables.getQuick(rnd.nextInt(tables.size())), ctx, injectFaultFn);
+                : generateMemoized(rnd, t, other, tables.getQuick(rnd.nextInt(tables.size())), ctx, injectFaultFn, config);
     }
 
     private static void appendKeys(StringSink sql, Rnd rnd, String leftAlias, String rightAlias, String firstKey) {
@@ -139,7 +155,15 @@ public final class OuterJoinClause {
         return s.substring(0, whereStart) + " WHERE CASE WHEN " + s.substring(whereStart + " WHERE ".length()) + " THEN true ELSE false END";
     }
 
-    private static GeneratedQuery generateMemoized(Rnd rnd, FuzzTable t, FuzzTable u, FuzzTable v, BindContext ctx, boolean injectFaultFn) {
+    private static GeneratedQuery generateMemoized(
+            Rnd rnd,
+            FuzzTable t,
+            FuzzTable u,
+            FuzzTable v,
+            BindContext ctx,
+            boolean injectFaultFn,
+            FuzzConfig config
+    ) {
         final ObjList<ExpressionGenerator> sides = new ObjList<>();
         sides.add(new ExpressionGenerator(rnd, t.getColumns(), "a", 2));
         sides.add(new ExpressionGenerator(rnd, u.getColumns(), "b", 2));
@@ -152,10 +176,15 @@ public final class OuterJoinClause {
         sql.put(" LEFT JOIN ").put(FuzzNames.table(rnd, v.getName())).put(" c ON ");
         // the memo keys on the values of the joined rows that the ON reads, which the keyed join repeats
         final String outer = rnd.nextBoolean() ? "a" : "b";
+        // the rows of c that the ON pairs with a joined row
+        long pairedRows;
+        int narrowingKey = 0;
         if (rnd.nextBoolean()) {
-            // c.k = K keeps a sixteenth of c, so the joined rows stay a few thousand
+            // c.k = K keeps a sixteenth of c
             sql.put(outer).put('.').put(FuzzNames.column(rnd, "k")).put(' ').put(COMPARISONS[rnd.nextInt(4)]).put(" c.").put(FuzzNames.column(rnd, "k"));
             sql.put(" AND c.").put(FuzzNames.column(rnd, "k")).put(" = ").put(rnd.nextInt(16));
+            pairedRows = config.getRowsPerTable() / 16;
+            narrowingKey = 1;
         } else {
             final int hours = WINDOW_HOURS[rnd.nextInt(WINDOW_HOURS.length)];
             if (rnd.nextBoolean()) {
@@ -163,6 +192,12 @@ public final class OuterJoinClause {
             } else {
                 sql.put("c.ts BETWEEN dateadd('h', -").put(hours).put(", ").put(outer).put(".ts) AND ").put(outer).put(".ts");
             }
+            pairedRows = hours * Micros.HOUR_MICROS / config.getStepMicros() + 1;
+        }
+        // draws nothing while the result fits, so the default tables keep the draws as they were
+        for (; narrowingKey < NARROWING_KEYS.length && config.isJoinTooLarge(pairedRows); narrowingKey++) {
+            sql.put(" AND c.").put(FuzzNames.column(rnd, NARROWING_KEYS[narrowingKey])).put(" = ").put(rnd.nextInt(16));
+            pairedRows /= 16;
         }
         int whereStart = -1;
         final boolean hasWhere = rnd.nextBoolean();

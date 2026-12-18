@@ -89,6 +89,23 @@ public class CrossJoinCountTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCachedSlaveWithinValuePage() throws Exception {
+        // A copy holds at most a value page, however many pages the join budget allows. Each of the 100 slave rows takes
+        // 12 bytes, or at least 28 with its text, so the rows of the first pass can tell that the copy cannot fit.
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 256);
+        assertWithCounted(() -> {
+            final String fixedSlave = "(SELECT * FROM t0 WHERE counted(c) = 1)";
+            final String textSlave = "(SELECT c, ts, ts::VARCHAR v FROM t0 WHERE counted(c) = 1)";
+            assertCopyWithinValuePage(fixedSlave, 2_048, true, true);
+            // 1_200 bytes overflow the page before the copy starts
+            assertCopyWithinValuePage(fixedSlave, 1_024, false, false);
+            assertCopyWithinValuePage(textSlave, 16_384, true, true);
+            // 2_800 bytes fit the page, which the text overflows as the copy reads it
+            assertCopyWithinValuePage(textSlave, 4_096, true, false);
+        });
+    }
+
+    @Test
     public void testCountFilteredMaster() throws Exception {
         assertWithCounted(() -> {
             final String query = "SELECT count(*) FROM (SELECT * FROM t0 WHERE counted(c) = 1) CROSS JOIN t1";
@@ -779,6 +796,35 @@ public class CrossJoinCountTest extends AbstractCairoTest {
         }
     }
 
+    private void assertCopyWithinValuePage(String slave, long pageSize, boolean isCopyStarted, boolean isCopyHeld) throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, pageSize);
+        for (int masterRows = 0; masterRows < 4; masterRows++) {
+            final String master = "(SELECT * FROM t1 WHERE k < " + masterRows + ")";
+            final String query = "SELECT * FROM " + master + " CROSS JOIN " + slave;
+            final String label = slave + ", page: " + pageSize + ", master rows: " + masterRows;
+            assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize");
+            assertEvaluations(query, masterRows * 100L, (isCopyHeld ? Math.min(masterRows, 2) : masterRows) * T0_ROWS);
+            try (
+                    RecordCursorFactory factory = select(query);
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                final long copyBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                // the second master row copies the slave as it reads it
+                for (int i = 0; i < 120 && cursor.hasNext(); i++) {
+                }
+                Assert.assertEquals(label, isCopyStarted && masterRows > 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > copyBytes);
+                //noinspection StatementWithEmptyBody
+                while (cursor.hasNext()) {
+                }
+                Assert.assertEquals(label, isCopyHeld && masterRows > 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > copyBytes);
+            }
+            assertSqlCursors(
+                    "SELECT * FROM " + master + " CROSS JOIN " + slave.replace("counted(c) = 1", "c = 1 AND rnd_double() >= 0"),
+                    query.replace("counted(c)", "c")
+            );
+        }
+    }
+
     private void assertSizeAfterPartialIteration(boolean isCached) throws Exception {
         final String query = "SELECT * FROM t1 CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = 1)";
         assertQuery(query).noLeakCheck().assertsPlanContaining("Materialize");
@@ -883,7 +929,7 @@ public class CrossJoinCountTest extends AbstractCairoTest {
         });
     }
 
-    // A copy of the slave holds no row within this budget, so it releases its rows and streams the slave.
+    // A copy of the slave holds no row within this budget, so the join reads the slave again for each master row.
     private static void setJoinBudgetBelowOneRow() {
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, 16L);
         setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 16L);

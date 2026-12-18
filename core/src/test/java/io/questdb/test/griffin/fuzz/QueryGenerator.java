@@ -152,7 +152,7 @@ public final class QueryGenerator {
         // own draw. The check draws nothing from rnd, so with the knob off, or with a single
         // table, the query falls through to SAMPLE BY exactly as before the band existed.
         if (config.isOuterJoinEnabled() && pick >= 40 && pick < 45 && tables.size() >= 2) {
-            return OuterJoinClause.generate(rnd, tables, t, ctx, injectFaultFn).withShape(QueryShape.OUTER_JOIN);
+            return OuterJoinClause.generate(rnd, tables, t, ctx, injectFaultFn, config).withShape(QueryShape.OUTER_JOIN);
         }
 
         FuzzSource source = pickSource(rnd, t);
