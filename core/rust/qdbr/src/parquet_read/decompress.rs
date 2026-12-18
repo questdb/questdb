@@ -1,16 +1,14 @@
-//! Decompression of Parquet pages into buffers that are not zero-filled first.
+//! Decompression of Parquet pages into uninitialized buffer capacity.
 //!
-//! `parquet2::compression::decompress` needs an initialised output slice, so a caller that
-//! decompresses into a new buffer has to zero-fill it, only for the codec to overwrite every
-//! byte. For VARCHAR pages that the decoder keeps for the whole column chunk, this zero-fill
-//! doubled the memory written per page. LZ4_RAW and ZSTD can write into uninitialised memory
-//! instead.
+//! `parquet2::compression::decompress` requires an initialized output slice, so decompressing
+//! into a new buffer zero-fills the page before the codec overwrites every byte. LZ4_RAW and
+//! ZSTD write straight into uninitialized spare capacity instead.
 
 use crate::parquet::error::{fmt_err, ParquetResult};
 use parquet2::compression::{decompress, Compression};
 use std::mem::MaybeUninit;
 
-/// Reserves room for exactly `size` more bytes in `buffer` without initialising them.
+/// Reserves room for exactly `size` more bytes in `buffer` without initializing them.
 pub(crate) fn reserve_decompress_buffer(buffer: &mut Vec<u8>, size: usize) -> ParquetResult<()> {
     buffer.try_reserve_exact(size).map_err(|_| {
         fmt_err!(
@@ -42,7 +40,7 @@ pub(crate) fn decompress_append(
     let spare = &mut output.spare_capacity_mut()[..uncompressed_len];
     if decompress_into_uninit(compression, input, spare, zstd_dctx) {
         // SAFETY: `reserve_decompress_buffer` ensured at least `uncompressed_len` bytes of
-        // spare capacity, and `decompress_into_uninit` initialised all of them.
+        // spare capacity, and `decompress_into_uninit` initialized all of them.
         unsafe { output.set_len(start + uncompressed_len) };
         return Ok(());
     }
@@ -54,7 +52,7 @@ pub(crate) fn decompress_append(
     Ok(())
 }
 
-/// Decompresses `input` into all of `output`, which may be uninitialised. Returns false, with
+/// Decompresses `input` into all of `output`, which may be uninitialized. Returns false, with
 /// `output` in an unspecified state, for a codec it does not handle and for input that does
 /// not fill `output` as `decompress` would.
 fn decompress_into_uninit(

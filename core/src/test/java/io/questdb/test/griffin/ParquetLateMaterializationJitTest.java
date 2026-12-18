@@ -59,11 +59,9 @@ import org.junit.Test;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Selective filters on Parquet partitions decode the filter columns first and the other columns
- * only for the matching rows (late materialization). The compiled (JIT) filter then runs with
- * the other columns not decoded yet. Each query runs on an all-Parquet table and on its native
- * twin, asserting exact result parity, the expected async factory/plan, and that the compiled
- * filter actually ran on Parquet frames rather than falling back to Java.
+ * Verifies JIT-compiled filters run on Parquet partitions under late materialization across
+ * every async factory and window-join reducer, and still fall back to Java when a filter column
+ * itself has a column top.
  */
 public class ParquetLateMaterializationJitTest extends AbstractCairoTest {
     // Keeps about 1.5% of the rows, well under the 20% late materialization threshold.
@@ -127,14 +125,7 @@ public class ParquetLateMaterializationJitTest extends AbstractCairoTest {
         runChecks(
                 compiled("SELECT id, v, sym, s, n, ts FROM {t} WHERE " + FILTER, AsyncJitFilteredRecordCursorFactory.class),
                 compiled("SELECT * FROM {t} WHERE " + FILTER + " AND sym = 'b'", AsyncJitFilteredRecordCursorFactory.class),
-                new QueryCheck(
-                        "SELECT count() FROM {t} WHERE " + FILTER,
-                        AsyncJitFilteredRecordCursorFactory.class,
-                        JitExpectation.COUNT_ONLY,
-                        1,
-                        null,
-                        null
-                )
+                countOnly("SELECT count() FROM {t} WHERE " + FILTER, AsyncJitFilteredRecordCursorFactory.class)
         );
     }
 
@@ -357,6 +348,10 @@ public class ParquetLateMaterializationJitTest extends AbstractCairoTest {
         return new QueryCheck(query, expectedFactory, JitExpectation.COMPILED, minJitCalls, null, null);
     }
 
+    private static QueryCheck countOnly(String query, Class<? extends RecordCursorFactory> expectedFactory) {
+        return new QueryCheck(query, expectedFactory, JitExpectation.COUNT_ONLY, 1, null, null);
+    }
+
     private static QueryCheck fallback(
             String query,
             Class<? extends RecordCursorFactory> expectedFactory,
@@ -493,8 +488,8 @@ public class ParquetLateMaterializationJitTest extends AbstractCairoTest {
                 CompiledFilter.setTestCallCounter(compiledCalls);
                 CompiledCountOnlyFilter.setTestCallCounter(countOnlyCalls);
                 try (RecordCursor cursor = parquetFactory.getCursor(context)) {
+                    //noinspection StatementWithEmptyBody
                     while (cursor.hasNext()) {
-                        // drain
                     }
                 } finally {
                     CompiledFilter.setTestCallCounter(null);

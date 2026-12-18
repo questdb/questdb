@@ -224,9 +224,7 @@ pub fn decode_column_chunk_with_params(
     varchar_slice_page_bufs.clear();
     varchar_slice_dict_bufs.clear();
 
-    // A sub-frame of the row group starts at a page past the first: reach it without parsing
-    // the full header of every page before it, which made decoding the sub-frames of a row
-    // group quadratic in its page count.
+    // Skip preceding data pages without parsing their full headers.
     row_count += page_reader.skip_data_pages(row_lo)?;
     while let Some(maybe_page) = page_reader.next() {
         let sliced_page = maybe_page?;
@@ -403,8 +401,6 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
     varchar_slice_page_bufs.clear();
     varchar_slice_dict_bufs.clear();
 
-    // Reach the first page of the range without parsing the full header of every page before
-    // it, as decode_column_chunk_with_params() does.
     page_row_start += page_reader.skip_data_pages(row_lo)?;
     while let Some(maybe_page) = page_reader.next() {
         let sliced_page = maybe_page?;
@@ -1785,7 +1781,6 @@ mod tests {
             .unwrap()
         };
 
-        // Unfiltered compressed PLAIN pages populate, drain, and reuse `page_bufs_scratch`.
         let plain = write_compressed_varchar_chunk(ROWS, 8, false);
         let mut ctx = DecodeContext::new(plain.as_ptr(), plain.len() as u64);
         assert_eq!(ctx.varchar_slice_page_bufs_scratch.capacity(), 0);
@@ -1796,7 +1791,6 @@ mod tests {
         assert!(bufs.page_buffers.len() >= 3);
         assert_varchar_slice_rows(&bufs.aux_vec, &all_rows);
 
-        // Pre-seed stale entries to verify defensive `.clear()` and outer-Vec reuse.
         ctx.varchar_slice_page_bufs_scratch
             .push(b"stale_p".to_vec());
         ctx.varchar_slice_dict_bufs_scratch
@@ -1810,7 +1804,6 @@ mod tests {
             .iter()
             .all(|b| b.as_slice() != b"stale_p" && b.as_slice() != b"stale_d"));
 
-        // Filtered path populates, drains, clears stale entries, and reuses the outer Vec.
         let mut fctx = DecodeContext::new(plain.as_ptr(), plain.len() as u64);
         assert_eq!(fctx.varchar_slice_page_bufs_scratch.capacity(), 0);
         let filter = [0i64, 9, 17, 23];

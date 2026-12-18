@@ -521,9 +521,6 @@ pub fn decode_row_group_range(
 
     source.validate(col_pairs.len())?;
 
-    // Release the varchar-slice reuse pool and scratch vecs on every exit
-    // path, including the error returns below: buffers stranded in the
-    // context after a failed decode are invisible to the Java cache budget.
     let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
     let ctx = ctx_guard.ctx();
 
