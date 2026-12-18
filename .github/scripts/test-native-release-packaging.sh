@@ -2028,6 +2028,10 @@ if [[ "${service}" == "marketplace-catalog" && "${action}" == "start-change-set"
     done
     [[ "${region}" == "us-east-1" && "${catalog}" == "AWSMarketplace" ]] || { echo "fake aws: bad start-change-set flags" >&2; exit 1; }
     [[ "${cs_name}" == "QuestDB Open Source - Add version 9.9.9" ]] || { echo "fake aws: unexpected change-set-name ${cs_name}" >&2; exit 1; }
+    if [[ "${MKT_FIXTURE_SUBMIT_FAIL:-no}" == "yes" ]]; then
+        echo "An error occurred (ValidationException) when calling the StartChangeSet operation" >&2
+        exit 255
+    fi
     printf '{"ChangeSetId":"cs-submitted-999","ChangeSetArn":"arn:aws:aws-marketplace:us-east-1:123456789012:AWSMarketplace/ChangeSet/cs-submitted-999"}\n'
     exit 0
 fi
@@ -2065,6 +2069,12 @@ EOF
     assert_failure mkt-publish-inflight env PATH="${fake_bin}:/usr/bin:/bin" MKT_FIXTURE_CALL_LOG="${call_log}" MKT_FIXTURE_INFLIGHT=active "${script_dir}/publish-marketplace-release.sh" publish 9.9.9 ami-0123456789abcdef0
     grep -F 'in-flight Marketplace change set already active' "${temp_dir}/mkt-publish-inflight.out" > /dev/null || fail "mkt-publish-inflight failed for wrong reason"
     ! grep -F 'start-change-set' "${call_log}" > /dev/null || fail "negative publish calls unexpectedly invoked start-change-set"
+
+    # Rejected start-change-set must dump the payload to stderr before cleanup deletes tmp_dir
+    assert_failure mkt-publish-rejected env PATH="${fake_bin}:/usr/bin:/bin" MKT_FIXTURE_CALL_LOG="${call_log}" MKT_FIXTURE_SUBMITTED_JSON="${submitted_json}" MKT_FIXTURE_SUBMIT_FAIL=yes "${script_dir}/publish-marketplace-release.sh" publish 9.9.9 ami-0123456789abcdef0
+    grep -F 'rejected change-set payload follows:' "${temp_dir}/mkt-publish-rejected.out" > /dev/null || fail "mkt-publish-rejected did not log rejected payload header"
+    grep -F '"ChangeType": "AddDeliveryOptions"' "${temp_dir}/mkt-publish-rejected.out" > /dev/null || fail "mkt-publish-rejected did not dump payload JSON"
+    grep -F '"VersionTitle": "9.9.9"' "${temp_dir}/mkt-publish-rejected.out" > /dev/null || fail "mkt-publish-rejected did not include release version in dumped payload"
 
     # Happy path
     : > "${call_log}"

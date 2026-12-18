@@ -400,6 +400,11 @@ case "${command}" in
             --change-set "file://${payload_file}" \
             --output json > "${response_file}"; then
             echo "start-change-set failed; inspect AWS Marketplace change sets for ${product_id} before retrying" >&2
+            if [[ -f "${payload_file}" ]]; then
+                echo "rejected change-set payload follows:" >&2
+                cat "${payload_file}" >&2
+                echo >&2
+            fi
             exit 1
         fi
 
