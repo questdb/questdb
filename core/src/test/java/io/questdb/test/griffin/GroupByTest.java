@@ -3808,12 +3808,11 @@ public class GroupByTest extends AbstractCairoTest {
                             Stream Group By
                               keys: [y_utc_15m]
                               values: [sum(case([seller='sf',-1.0*volume_mw,buyer='sf',1.0*volume_mw,0.0]))]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: (seller='sf' or buyer='sf')
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: trades
+                                Async JIT Filter workers: 1
+                                  filter: (seller='sf' or buyer='sf')
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: trades
                             """);
         });
     }
