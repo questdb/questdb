@@ -48,7 +48,7 @@ public final class LatestByRowIdUpdater implements GroupByFunctionsUpdater {
     @Override
     public void merge(MapValue destValue, MapValue srcValue) {
         final long srcRowId = srcValue.getLong(ROW_ID_VALUE_INDEX);
-        if (srcRowId > destValue.getLong(ROW_ID_VALUE_INDEX)) {
+        if (Long.compareUnsigned(srcRowId, destValue.getLong(ROW_ID_VALUE_INDEX)) > 0) {
             destValue.putLong(ROW_ID_VALUE_INDEX, srcRowId);
         }
     }
@@ -69,7 +69,7 @@ public final class LatestByRowIdUpdater implements GroupByFunctionsUpdater {
 
     @Override
     public void updateExisting(MapValue value, Record record, long rowId) {
-        if (rowId > value.getLong(ROW_ID_VALUE_INDEX)) {
+        if (Long.compareUnsigned(rowId, value.getLong(ROW_ID_VALUE_INDEX)) > 0) {
             value.putLong(ROW_ID_VALUE_INDEX, rowId);
         }
     }

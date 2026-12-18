@@ -69,6 +69,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
     private UnorderedPageFrameSequence<AsyncLatestByAtom> frameSequence;
     private boolean isOpen;
     private boolean isRowsBuilt;
+    private ParquetDecodeHint parquetDecodeHint = ParquetDecodeHint.MONOTONIC;
     private PageFrameMemoryRecord recordA;
     private PageFrameMemoryRecord recordB;
     // Index of the next row to emit.
@@ -170,6 +171,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
 
     @Override
     public void setParquetDecodeHint(ParquetDecodeHint hint) {
+        parquetDecodeHint = hint;
         frameMemoryPool.setParquetDecodeHint(hint);
     }
 
@@ -202,7 +204,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         atom.getFilterContext().initMemoryPools(
                 frameSequence.getPageFrameAddressCache(),
                 frameSequence.getMemoryTracker(),
-                ParquetDecodeHint.SCATTERED
+                parquetDecodeHint
         );
         frameSequence.dispatchAndAwait();
 
@@ -282,6 +284,7 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         rows.setMemoryTracker(executionContext.getMemoryTracker());
         rows.reopen();
         rows.clear();
+        parquetDecodeHint = ParquetDecodeHint.MONOTONIC;
         rowIndex = 0;
         isRowsBuilt = false;
     }

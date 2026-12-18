@@ -69,13 +69,13 @@ public class ParallelLatestByFuzzTest extends AbstractCairoTest {
             "k_varchar", "k_long", "k_int", "k_str", "k_uuid", "k_double", "k_varchar, k_sym", "k_int, k_long",
             "k_sym, k_varchar, k_int", "top_col", "k_varchar, top_col"
     };
-    private final boolean convertToParquet;
-    private final boolean enableJitCompiler;
+    private final boolean isConvertToParquet;
+    private final boolean isJitCompilerEnabled;
     private final Rnd rnd = TestUtils.generateRandom(LOG);
 
-    public ParallelLatestByFuzzTest(boolean enableJitCompiler, boolean convertToParquet) {
-        this.enableJitCompiler = enableJitCompiler;
-        this.convertToParquet = convertToParquet;
+    public ParallelLatestByFuzzTest(boolean isJitCompilerEnabled, boolean isConvertToParquet) {
+        this.isJitCompilerEnabled = isJitCompilerEnabled;
+        this.isConvertToParquet = isConvertToParquet;
     }
 
     @Parameterized.Parameters(name = "JIT={0} parquet={1}")
@@ -102,7 +102,7 @@ public class ParallelLatestByFuzzTest extends AbstractCairoTest {
             TestUtils.execute(
                     pool,
                     (engine, _, ctx) -> {
-                        ctx.setJitMode(enableJitCompiler ? SqlJitMode.JIT_MODE_ENABLED : SqlJitMode.JIT_MODE_DISABLED);
+                        ctx.setJitMode(isJitCompilerEnabled ? SqlJitMode.JIT_MODE_ENABLED : SqlJitMode.JIT_MODE_DISABLED);
                         ctx.changePageFrameSizes(1, 1 + rnd.nextInt(300));
                         createTable(engine, ctx);
                         for (int i = 0; i < 60; i++) {
@@ -172,7 +172,7 @@ public class ParallelLatestByFuzzTest extends AbstractCairoTest {
                         " FROM long_sequence(" + (1 + rnd.nextInt(2_000)) + ")",
                 ctx
         );
-        if (convertToParquet) {
+        if (isConvertToParquet) {
             // A row in a later partition makes the generated partitions convertible.
             engine.execute("INSERT INTO tab(ts) VALUES ('2000-01-01')", ctx);
             engine.execute("ALTER TABLE tab CONVERT PARTITION TO PARQUET WHERE ts < '2000-01-01'", ctx);

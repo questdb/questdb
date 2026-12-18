@@ -74,8 +74,8 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
     private final RecordSink ownerMapSink;
     private final PageFrameMemoryRecord ownerRecordA;
     private final PageFrameMemoryRecord ownerRecordB;
-    private final ObjList<RecordSink> perWorkerMapSinks;
     private final PerWorkerLocks perWorkerLocks;
+    private final ObjList<RecordSink> perWorkerMapSinks;
     // The key and the filter columns, which are all a worker reads from a frame it filters.
     private final IntHashSet scanColumnIndexes;
     private final GroupByShardingContext shardingCtx;
@@ -109,7 +109,7 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
                     perWorkerFilters,
                     workerCount,
                     0,
-                    // The owner reads the winning rows back at random, so its pool keeps decoded Parquet frames.
+                    // Bounded by the Parquet cache setting; the cursor defaults to MONOTONIC and honors parent hints.
                     configuration.getSqlParquetCacheMemorySize(),
                     0L
             );

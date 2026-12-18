@@ -33,6 +33,7 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.griffin.engine.table.LatestByRowIdUpdater;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.Rows;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -93,6 +94,43 @@ public class LatestByRowIdUpdaterTest extends AbstractCairoTest {
                 Assert.assertEquals(100, value(map, 7).getLong(ROW_ID_VALUE_INDEX));
                 UPDATER.updateExisting(value(map, 7), null, 101);
                 Assert.assertEquals(101, value(map, 7).getLong(ROW_ID_VALUE_INDEX));
+            }
+        });
+    }
+
+    @Test
+    public void testUnsignedRowIdComparisonAboveSignedFrameLimit() throws Exception {
+        assertMemoryLeak(() -> {
+            // Frame index 524,288 (1 << 19) sets bit 63 in Rows.toRowID(), making the packed long negative.
+            // Both updateExisting() and merge() must compare row ids as unsigned longs.
+            final long frame524287 = Rows.toRowID(Rows.MAX_SAFE_PARTITION_INDEX, 10);
+            final long frame524288 = Rows.toRowID(Rows.MAX_SAFE_PARTITION_INDEX + 1, 0);
+            final long frame524289 = Rows.toRowID(Rows.MAX_SAFE_PARTITION_INDEX + 2, 5);
+            Assert.assertTrue(frame524287 > 0);
+            Assert.assertTrue(frame524288 < 0);
+            Assert.assertTrue(frame524289 < 0);
+
+            try (Map map = newMap()) {
+                put(map, 1, frame524287);
+                UPDATER.updateExisting(value(map, 1), null, frame524288);
+                Assert.assertEquals(frame524288, value(map, 1).getLong(ROW_ID_VALUE_INDEX));
+                UPDATER.updateExisting(value(map, 1), null, frame524287);
+                Assert.assertEquals(frame524288, value(map, 1).getLong(ROW_ID_VALUE_INDEX));
+                UPDATER.updateExisting(value(map, 1), null, frame524289);
+                Assert.assertEquals(frame524289, value(map, 1).getLong(ROW_ID_VALUE_INDEX));
+            }
+
+            try (Map dest = newMap(); Map src = newMap()) {
+                put(dest, 1, frame524287);
+                put(src, 1, frame524288);
+                put(dest, 2, frame524288);
+                put(src, 2, frame524287);
+                put(dest, 3, frame524288);
+                put(src, 3, frame524289);
+                dest.merge(src, UPDATER);
+                Assert.assertEquals(frame524288, value(dest, 1).getLong(ROW_ID_VALUE_INDEX));
+                Assert.assertEquals(frame524288, value(dest, 2).getLong(ROW_ID_VALUE_INDEX));
+                Assert.assertEquals(frame524289, value(dest, 3).getLong(ROW_ID_VALUE_INDEX));
             }
         });
     }

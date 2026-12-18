@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.table;
 
+import io.questdb.Metrics;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
@@ -36,6 +37,12 @@ import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncLatestByAtom;
 import io.questdb.griffin.engine.table.AsyncLatestByRecordCursorFactory;
 import io.questdb.mp.Sequence;
+import io.questdb.mp.WorkerPool;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.mp.WorkerPoolUtils;
+import io.questdb.mp.continuation.FiberTask;
+import io.questdb.mp.continuation.LaunchResult;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Unsafe;
@@ -46,7 +53,10 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * The parallel LATEST ON over a high-cardinality key shards its maps and merges the shards on the query workers.
@@ -158,6 +168,7 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                 try (RecordCursorFactory factory = compiler.compile(QUERY, ctx).getRecordCursorFactory()) {
                     final AsyncLatestByAtom atom = findAtom(factory);
                     for (int i = 0; i < 2; i++) {
+                        final int takeCountBefore = hog.getTakeCount();
                         mergeStartedAfter.set(mergePubSeq.current());
                         final RecordCursor cursor = factory.getCursor(ctx);
                         try {
@@ -174,13 +185,112 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                             hog.release();
                             cursor.close();
                         }
+                        Assert.assertTrue("expected hog to drain query memory on iteration " + i, hog.getTakeCount() > takeCountBefore);
                         Assert.assertEquals(0, atom.getPerWorkerLocks().getAcquiredSlotCount());
                     }
-                    Assert.assertEquals(2, hog.getTakeCount());
                     Assert.assertEquals(KEY_COUNT, countRows(factory, ctx));
                 }
             }
         });
+    }
+
+    @Test
+    public void testShardedMergeWorksWhenGroupByAndFilterParallelDisabled() throws Exception {
+        for (WorkerPoolMode mode : new WorkerPoolMode[]{WorkerPoolMode.FIBER_HOST, WorkerPoolMode.LEGACY}) {
+            TestUtils.assertMemoryLeak(() -> {
+                final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public int getGroupByShardingThreshold() {
+                        return 10;
+                    }
+
+                    @Override
+                    public boolean isSqlParallelFilterEnabled() {
+                        return false;
+                    }
+
+                    @Override
+                    public boolean isSqlParallelGroupByEnabled() {
+                        return false;
+                    }
+
+                    @Override
+                    public boolean isSqlParallelLatestByEnabled() {
+                        return true;
+                    }
+                };
+                try (
+                        CairoEngine engine = new CairoEngine(configuration);
+                        SqlCompiler compiler = engine.getSqlCompiler();
+                        SqlExecutionContext setupCtx = TestUtils.createSqlExecutionCtx(engine, WORKER_COUNT)
+                ) {
+                    engine.execute("DROP TABLE IF EXISTS tab", setupCtx);
+                    engine.execute("CREATE TABLE tab AS (SELECT ('k' || (x % " + KEY_COUNT + "))::VARCHAR v, x,"
+                            + " timestamp_sequence(0, 100_000) ts FROM long_sequence(" + 3 * KEY_COUNT + "))"
+                            + " TIMESTAMP(ts) PARTITION BY HOUR", setupCtx);
+
+                    final WorkerPool queryPool = new TestWorkerPool("latestByQuery", WORKER_COUNT, Metrics.DISABLED, mode);
+                    WorkerPoolUtils.setupQueryJobs(queryPool, engine, true);
+                    final WorkerPool ownerPool = mode == WorkerPoolMode.FIBER_HOST
+                            ? new TestWorkerPool("latestByOwner", 1, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST)
+                            : null;
+                    queryPool.start(LOG);
+                    if (ownerPool != null) {
+                        ownerPool.start(LOG);
+                    }
+                    try (
+                            SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, WORKER_COUNT);
+                            RecordCursorFactory factory = compiler.compile(QUERY, ctx).getRecordCursorFactory()
+                    ) {
+                        findAtom(factory);
+                        final long mergePubBefore = engine.getMessageBus().getGroupByMergeShardPubSeq().current();
+                        if (ownerPool != null) {
+                            final CountDownLatch doneLatch = new CountDownLatch(1);
+                            final AtomicLong rowCount = new AtomicLong(-1);
+                            final AtomicReference<Throwable> error = new AtomicReference<>();
+                            final FiberTask owner = new FiberTask() {
+                                @Override
+                                protected void onDone() {
+                                    doneLatch.countDown();
+                                }
+
+                                @Override
+                                protected void onError(Throwable th) {
+                                    error.compareAndSet(null, th);
+                                }
+
+                                @Override
+                                protected boolean runStep() {
+                                    try {
+                                        rowCount.set(countRows(factory, ctx));
+                                    } catch (Throwable th) {
+                                        error.compareAndSet(null, th);
+                                    }
+                                    return true;
+                                }
+                            };
+                            Assert.assertSame(LaunchResult.LAUNCHED, ownerPool.getFiberRuntime().launch(owner));
+                            Assert.assertTrue("sharded LATEST ON timed out on FIBER_HOST pool", doneLatch.await(15, TimeUnit.SECONDS));
+                            if (error.get() != null) {
+                                throw new AssertionError("owner fiber failed", error.get());
+                            }
+                            Assert.assertEquals(KEY_COUNT, rowCount.get());
+                        } else {
+                            Assert.assertEquals(KEY_COUNT, countRows(factory, ctx));
+                        }
+                        Assert.assertTrue(
+                                "expected sharded merge tasks to be published",
+                                engine.getMessageBus().getGroupByMergeShardPubSeq().current() > mergePubBefore
+                        );
+                    } finally {
+                        if (ownerPool != null) {
+                            ownerPool.halt();
+                        }
+                        queryPool.halt();
+                    }
+                }
+            });
+        }
     }
 
     private static long countRows(RecordCursorFactory factory, SqlExecutionContext ctx) throws Exception {
@@ -261,10 +371,10 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
 
     /**
      * Takes all the memory a query has left, charged to its tracker, and gives it back before the query ends.
+     * Repeated calls keep draining headroom freed as merge workers close completed source shards.
      */
     private static class MemoryHog {
-        private long address;
-        private long size;
+        private final LongList chunks = new LongList();
         private int takeCount;
         private MemoryTracker tracker;
 
@@ -273,28 +383,29 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
         }
 
         synchronized void release() {
-            if (address != 0) {
-                address = Unsafe.free(address, size, MemoryTag.NATIVE_DEFAULT, tracker);
-                size = 0;
-                tracker = null;
+            for (int i = 0, n = chunks.size(); i < n; i += 2) {
+                Unsafe.free(chunks.getQuick(i), chunks.getQuick(i + 1), MemoryTag.NATIVE_DEFAULT, tracker);
             }
+            chunks.clear();
+            tracker = null;
         }
 
         synchronized void take(MemoryTracker tracker) {
-            if (address != 0 || tracker == null) {
+            if (tracker == null) {
                 return;
             }
             final long available = tracker.getAvailableBytes();
             if (available <= 0) {
                 return;
             }
+            final long address;
             try {
                 address = Unsafe.malloc(available, MemoryTag.NATIVE_DEFAULT, tracker);
             } catch (CairoException e) {
                 // a merge task took memory since the read above; the next check takes what is left then
                 return;
             }
-            size = available;
+            chunks.add(address, available);
             this.tracker = tracker;
             takeCount++;
         }

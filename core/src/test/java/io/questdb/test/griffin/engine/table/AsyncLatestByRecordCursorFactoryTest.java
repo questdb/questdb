@@ -29,6 +29,8 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.mv.MatViewRefreshSqlExecutionContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.PageFrameMemoryPool;
+import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
@@ -363,8 +365,49 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                 assertParallelMatchesSerial(sqlExecutionContext, "SELECT * FROM tab WHERE ts < '1971-01-01' AND n > 3 LATEST ON ts PARTITION BY k");
                 assertParallelMatchesSerial(sqlExecutionContext, "SELECT * FROM tab WHERE x > 10 LATEST ON ts PARTITION BY n");
                 assertParallelMatchesSerial(sqlExecutionContext, "SELECT * FROM tab LATEST ON ts PARTITION BY n, k");
+                // Narrow projections where every projected column is in scanColumnIndexes leave no undecoded
+                // columns, so hasColumnTops() is false and hasColumnTypeCasts() is the sole JIT guard.
+                assertParallelMatchesSerial(sqlExecutionContext, "SELECT n, k FROM tab WHERE n > 3 LATEST ON ts PARTITION BY k", false, true);
+                assertParallelMatchesSerial(sqlExecutionContext, "SELECT n FROM tab WHERE n > 3 LATEST ON ts PARTITION BY n", false, true);
             } finally {
                 sqlExecutionContext.setJitMode(jitMode);
+            }
+        });
+    }
+
+    @Test
+    public void testParquetDecodeHintDefaultsToMonotonicAndHonorsParentHint() throws Exception {
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 64);
+        assertMemoryLeak(() -> {
+            createMatrixTable(500);
+            execute("INSERT INTO tab(ts) VALUES ('1971-01-01')");
+            execute("ALTER TABLE tab CONVERT PARTITION TO PARQUET WHERE ts < '1971-01-01'");
+            final String query = "SELECT * FROM tab WHERE ts < '1971-01-01' LATEST ON ts PARTITION BY c_varchar";
+            final long fullBudget = configuration.getSqlParquetCacheMemorySize();
+            try (RecordCursorFactory factory = select(query)) {
+                assertAsync(factory, query);
+                final PageFrameMemoryPool ownerPool = ((AsyncLatestByAtom) TestUtils.findAtom(factory, query))
+                        .getFilterContext()
+                        .getOwnerMemoryPool();
+                // Standalone scan emits rows in ascending row-id order, so it defaults to MONOTONIC (25% budget).
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(ParquetDecodeHint.MONOTONIC, ownerPool.getDecodeHint());
+                    Assert.assertEquals(fullBudget >>> 2, ownerPool.getEffectiveBudgetBytes());
+                }
+                // A parent hint set before the first hasNext() must survive buildRows()'s initMemoryPools().
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    cursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(ParquetDecodeHint.SCATTERED, ownerPool.getDecodeHint());
+                    Assert.assertEquals(fullBudget, ownerPool.getEffectiveBudgetBytes());
+                }
+                // Reopening the cached factory resets the hint to MONOTONIC.
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(ParquetDecodeHint.MONOTONIC, ownerPool.getDecodeHint());
+                    Assert.assertEquals(fullBudget >>> 2, ownerPool.getEffectiveBudgetBytes());
+                }
             }
         });
     }

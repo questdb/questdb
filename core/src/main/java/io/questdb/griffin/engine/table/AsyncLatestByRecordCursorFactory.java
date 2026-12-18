@@ -234,12 +234,12 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
                 return;
             }
             final boolean isParquetFrame = addressCache.getFrameFormat(frameIndex) == PartitionFormat.PARQUET;
-            final boolean useLateMaterialization = filterCtx.shouldUseLateMaterialization(slotId, isParquetFrame);
+            final boolean isLateMaterialization = filterCtx.shouldUseLateMaterialization(slotId, isParquetFrame);
             // A late-materialized frame decodes the filter columns first and the keys only for the rows that
             // pass; any other frame decodes the keys and the filter columns up front.
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(
                     frameIndex,
-                    useLateMaterialization ? filterCtx.getFilterUsedColumnIndexes() : atom.getScanColumnIndexes()
+                    isLateMaterialization ? filterCtx.getFilterUsedColumnIndexes() : atom.getScanColumnIndexes()
             );
             // A frame whose row count is inexact reports its decoded count once decoded.
             final long frameRowCount = frameMemory.getRowCount();
@@ -268,7 +268,7 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             if (rows.size() == 0) {
                 return;
             }
-            if (useLateMaterialization
+            if (isLateMaterialization
                     && frameMemory.populateRemainingColumns(atom.getLateMaterializationSkipColumnIndexes(), rows, true)) {
                 record.init(frameMemory);
             }

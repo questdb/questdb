@@ -108,7 +108,24 @@ public class ParallelLatestByBenchmark {
     public void setUp() throws Exception {
         root = Files.createTempDirectory("parallel-latest-by-");
         try {
-            final DefaultCairoConfiguration configuration = new DefaultCairoConfiguration(root.toString());
+            // Match PropServerConfiguration's production map and sharding defaults so the VARCHAR key exercises
+            // UnorderedVarcharMap and production shard thresholds rather than DefaultCairoConfiguration's test-small ones.
+            final DefaultCairoConfiguration configuration = new DefaultCairoConfiguration(root.toString()) {
+                @Override
+                public int getGroupByShardingThreshold() {
+                    return 10_000;
+                }
+
+                @Override
+                public long getSqlSmallMapPageSize() {
+                    return 32 * 1024;
+                }
+
+                @Override
+                public int getSqlUnorderedMapMaxEntrySize() {
+                    return 32;
+                }
+            };
             engine = new CairoEngine(configuration);
             workerPool = new WorkerPool(new WorkerPoolConfiguration() {
                 @Override
