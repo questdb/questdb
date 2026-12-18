@@ -145,6 +145,8 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             return result;
         }
 
+        validateRowsBounds(windowContext);
+
         final Function result = switch (tag) {
             case ColumnType.DECIMAL8 ->
                     newInstanceDecimal8(position, args, configuration, sqlExecutionContext, argType, targetType, argPos);
@@ -1301,10 +1303,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long j = 0, n = size; j < n; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -1313,14 +1314,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 acc.subtract(h < 0 ? -1L : 0L, h < 0 ? -1L : 0L, h, scratch.getLow(), 0);
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (!isNull) {
                     if (size == capacity) {
@@ -1330,7 +1331,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                     memory.putLong(slotOffset, timestamp);
                     scratch.ofRaw(inHigh, inLow);
                     memory.putDecimal128(slotOffset + Long.BYTES, scratch.getHigh(), scratch.getLow());
@@ -1338,8 +1339,8 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long j = frameSize; j < size; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
@@ -1353,14 +1354,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                             }
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long j = 0, n = size; j < n; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             memory.getDecimal128(startOffset + idx * RECORD_SIZE + Long.BYTES, scratch);
@@ -1373,13 +1374,13 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
             }
 
@@ -1820,7 +1821,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     hiH = inHigh;
                     hiL = inLow;
                 } else {
-                    long hiOff = startOffset + ((loIdx + frameSize - 1) % bufferSize) * Decimal128.BYTES;
+                    long hiOff = startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES;
                     hiH = memory.getLong(hiOff);
                     hiL = memory.getLong(hiOff + Long.BYTES);
                 }
@@ -1853,7 +1854,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
             mv.putDecimal256(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, (loIdx + 1) % bufferSize);
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putLong(startOffset + loIdx * Decimal128.BYTES, inHigh);
             memory.putLong(startOffset + loIdx * Decimal128.BYTES + Long.BYTES, inLow);
@@ -2124,10 +2125,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             boolean isNull = scratch.isNull();
             long inHigh = scratch.getHigh();
             long inLow = scratch.getLow();
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long j = 0, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -2136,14 +2136,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             acc.subtract(h < 0 ? -1L : 0L, h < 0 ? -1L : 0L, h, scratch.getLow(), 0);
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (!isNull) {
                 if (size == capacity) {
@@ -2161,7 +2161,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                 memory.putLong(slotOffset, timestamp);
                 memory.putLong(slotOffset + Long.BYTES, inHigh);
                 memory.putLong(slotOffset + Long.BYTES + Long.BYTES, inLow);
@@ -2169,8 +2169,8 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long j = frameSize, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
@@ -2184,14 +2184,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                         }
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long j = 0, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         memory.getDecimal128(startOffset + idx * RECORD_SIZE + Long.BYTES, scratch);
@@ -2204,13 +2204,13 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             if (frameSize != 0) {
                 doDivide(acc, frameSize, argScale, targetScale, position, divScratch);
@@ -2369,11 +2369,11 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             long hiH;
             long hiL;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                long off = (long) ((loIdx + frameSize - 1) % bufferSize) * Decimal128.BYTES;
+                long off = wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES;
                 hiH = buffer.getLong(off);
                 hiL = buffer.getLong(off + Long.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                long off = (long) (loIdx % bufferSize) * Decimal128.BYTES;
+                long off = (long) loIdx * Decimal128.BYTES;
                 hiH = buffer.getLong(off);
                 hiL = buffer.getLong(off + Long.BYTES);
             } else {
@@ -2411,7 +2411,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             long writeOff = (long) loIdx * Decimal128.BYTES;
             buffer.putLong(writeOff, inHigh);
             buffer.putLong(writeOff + Long.BYTES, inLow);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -3278,10 +3278,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -3289,14 +3288,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 acc.subtract(v < 0 ? -1L : 0L, v < 0 ? -1L : 0L, v < 0 ? -1L : 0L, v, 0);
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (!isNull) {
                     if (size == capacity) {
@@ -3306,15 +3305,15 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                     memory.putLong(slotOffset, timestamp);
                     memory.putShort(slotOffset + Long.BYTES, s);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
@@ -3328,14 +3327,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                             }
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             short v = memory.getShort(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -3348,13 +3347,13 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
             }
 
@@ -3810,7 +3809,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 loIdx = mv.getLong(2);
                 startOffset = mv.getLong(3);
 
-                short hi = frameIncludesCurrentValue ? s : memory.getShort(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Short.BYTES);
+                short hi = frameIncludesCurrentValue ? s : memory.getShort(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Short.BYTES);
                 if (hi != Decimals.DECIMAL16_NULL) {
                     count++;
                     try {
@@ -3838,7 +3837,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
             mv.putDecimal256(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, (loIdx + 1) % bufferSize);
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putShort(startOffset + loIdx * Short.BYTES, s);
         }
@@ -4134,10 +4133,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             long timestamp = record.getTimestamp(timestampIndex);
             short s = arg.getDecimal16(record);
             boolean isNull = s == Decimals.DECIMAL16_NULL;
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -4145,14 +4143,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             acc.subtract(v < 0 ? -1L : 0L, v < 0 ? -1L : 0L, v < 0 ? -1L : 0L, v, 0);
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (!isNull) {
                 if (size == capacity) {
@@ -4170,15 +4168,15 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                 memory.putLong(slotOffset, timestamp);
                 memory.putShort(slotOffset + Long.BYTES, s);
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
@@ -4192,14 +4190,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                         }
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         short v = memory.getShort(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -4212,13 +4210,13 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             if (frameSize != 0) {
                 doDivide(acc, frameSize, argScale, targetScale, position, divScratch);
@@ -4406,9 +4404,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             short s = arg.getDecimal16(record);
             short hi;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hi = buffer.getShort((long) ((loIdx + frameSize - 1) % bufferSize) * Short.BYTES);
+                hi = buffer.getShort(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Short.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hi = buffer.getShort((long) (loIdx % bufferSize) * Short.BYTES);
+                hi = buffer.getShort((long) loIdx * Short.BYTES);
             } else {
                 hi = s;
             }
@@ -4438,7 +4436,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 }
             }
             buffer.putShort((long) loIdx * Short.BYTES, s);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -5364,10 +5362,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long j = 0, n = size; j < n; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -5375,14 +5372,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 Decimal256.uncheckedSubtract(acc, scratch);
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (!isNull) {
                     if (size == capacity) {
@@ -5392,7 +5389,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                     memory.putLong(slotOffset, timestamp);
                     memory.putLong(slotOffset + Long.BYTES, inHh);
                     memory.putLong(slotOffset + Long.BYTES + Long.BYTES, inHl);
@@ -5402,8 +5399,8 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long j = frameSize; j < size; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
@@ -5417,14 +5414,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                             }
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long j = 0, n = size; j < n; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             readD256(memory, startOffset + idx * RECORD_SIZE + Long.BYTES, scratch);
@@ -5437,13 +5434,13 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
             }
 
@@ -5893,7 +5890,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                         count++;
                     }
                 } else {
-                    readD256(memory, startOffset + ((loIdx + frameSize - 1) % bufferSize) * Decimal256.BYTES, scratch);
+                    readD256(memory, startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES, scratch);
                     if (!scratch.isNull()) {
                         try {
                             Decimal256.uncheckedAdd(acc, scratch);
@@ -5922,7 +5919,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
             mv.putDecimal256(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, (loIdx + 1) % bufferSize);
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             long writeOff = startOffset + loIdx * Decimal256.BYTES;
             memory.putLong(writeOff, inHh);
@@ -6194,10 +6191,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             long inHl = scratch.getHl();
             long inLh = scratch.getLh();
             long inLl = scratch.getLl();
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long j = 0, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -6205,14 +6201,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             Decimal256.uncheckedSubtract(acc, scratch);
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (!isNull) {
                 if (size == capacity) {
@@ -6230,7 +6226,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                 memory.putLong(slotOffset, timestamp);
                 memory.putLong(slotOffset + Long.BYTES, inHh);
                 memory.putLong(slotOffset + Long.BYTES + Long.BYTES, inHl);
@@ -6240,8 +6236,8 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long j = frameSize, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
@@ -6255,14 +6251,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                         }
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long j = 0, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         readD256(memory, startOffset + idx * RECORD_SIZE + Long.BYTES, scratch);
@@ -6275,13 +6271,13 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             if (frameSize != 0) {
                 doDivide(acc, frameSize, argScale, targetScale, position, divScratch);
@@ -6441,8 +6437,8 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 }
             } else {
                 long hiOff = frameLoBounded
-                        ? (long) ((loIdx + frameSize - 1) % bufferSize) * Decimal256.BYTES
-                        : (long) (loIdx % bufferSize) * Decimal256.BYTES;
+                        ? wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES
+                        : (long) loIdx * Decimal256.BYTES;
                 readD256(buffer, hiOff, scratch);
                 if (!scratch.isNull()) {
                     try {
@@ -6475,7 +6471,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             buffer.putLong(writeOff + Long.BYTES, inHl);
             buffer.putLong(writeOff + 2 * Long.BYTES, inLh);
             buffer.putLong(writeOff + 3 * Long.BYTES, inLl);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -7298,10 +7294,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long j = 0, n = size; j < n; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -7309,14 +7304,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 acc.subtract(v < 0 ? -1L : 0L, v < 0 ? -1L : 0L, v < 0 ? -1L : 0L, v, 0);
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (!isNull) {
                     if (size == capacity) {
@@ -7326,15 +7321,15 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                     memory.putLong(slotOffset, timestamp);
                     memory.putInt(slotOffset + Long.BYTES, i);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long j = frameSize; j < size; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
@@ -7348,14 +7343,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                             }
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long j = 0, n = size; j < n; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             int v = memory.getInt(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -7368,13 +7363,13 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
             }
 
@@ -7819,7 +7814,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 loIdx = mv.getLong(2);
                 startOffset = mv.getLong(3);
 
-                int hi = frameIncludesCurrentValue ? i : memory.getInt(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Integer.BYTES);
+                int hi = frameIncludesCurrentValue ? i : memory.getInt(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
                 if (hi != Decimals.DECIMAL32_NULL) {
                     count++;
                     try {
@@ -7847,7 +7842,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
             mv.putDecimal256(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, (loIdx + 1) % bufferSize);
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putInt(startOffset + loIdx * Integer.BYTES, i);
         }
@@ -8132,10 +8127,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             long timestamp = record.getTimestamp(timestampIndex);
             int i = arg.getDecimal32(record);
             boolean isNull = i == Decimals.DECIMAL32_NULL;
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long j = 0, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -8143,14 +8137,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             acc.subtract(v < 0 ? -1L : 0L, v < 0 ? -1L : 0L, v < 0 ? -1L : 0L, v, 0);
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (!isNull) {
                 if (size == capacity) {
@@ -8168,15 +8162,15 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                 memory.putLong(slotOffset, timestamp);
                 memory.putInt(slotOffset + Long.BYTES, i);
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long j = frameSize, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
@@ -8190,14 +8184,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                         }
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long j = 0, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         int v = memory.getInt(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -8210,13 +8204,13 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             if (frameSize != 0) {
                 doDivide(acc, frameSize, argScale, targetScale, position, divScratch);
@@ -8393,9 +8387,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             int i = arg.getDecimal32(record);
             int hi;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hi = buffer.getInt((long) ((loIdx + frameSize - 1) % bufferSize) * Integer.BYTES);
+                hi = buffer.getInt(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hi = buffer.getInt((long) (loIdx % bufferSize) * Integer.BYTES);
+                hi = buffer.getInt((long) loIdx * Integer.BYTES);
             } else {
                 hi = i;
             }
@@ -8425,7 +8419,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 }
             }
             buffer.putInt((long) loIdx * Integer.BYTES, i);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -9332,10 +9326,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -9343,14 +9336,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 acc.subtract(val < 0 ? -1L : 0L, val < 0 ? -1L : 0L, val < 0 ? -1L : 0L, val, 0);
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (d != Decimals.DECIMAL64_NULL) {
                     if (size == capacity) {
@@ -9360,14 +9353,15 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putLong(slotOffset + Long.BYTES, d);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
@@ -9381,14 +9375,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                             }
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             long val = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -9401,13 +9395,13 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
 
                 if (frameSize != 0) {
@@ -9842,7 +9836,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 loIdx = v.getLong(2);
                 startOffset = v.getLong(3);
 
-                long hiValue = frameIncludesCurrentValue ? d : memory.getLong(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Long.BYTES);
+                long hiValue = frameIncludesCurrentValue ? d : memory.getLong(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Long.BYTES);
                 if (hiValue != Decimals.DECIMAL64_NULL) {
                     count++;
                     try {
@@ -9871,7 +9865,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
             v.putDecimal256(0, acc);
             v.putLong(1, count);
-            v.putLong(2, (loIdx + 1) % bufferSize);
+            v.putLong(2, advanceRingIndex(loIdx, bufferSize));
             v.putLong(3, startOffset);
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
@@ -10145,10 +10139,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             long d = arg.getDecimal64(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -10156,14 +10149,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             acc.subtract(val < 0 ? -1L : 0L, val < 0 ? -1L : 0L, val < 0 ? -1L : 0L, val, 0);
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (d != Decimals.DECIMAL64_NULL) {
                 if (size == capacity) {
@@ -10181,14 +10174,15 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putLong(slotOffset + Long.BYTES, d);
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
@@ -10202,14 +10196,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                         }
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         long val = memory.getLong(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -10222,13 +10216,13 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             if (frameSize != 0) {
                 doDivide(acc, frameSize, argScale, targetScale, position, value);
@@ -10394,9 +10388,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             long d = arg.getDecimal64(record);
             long hiValue = d;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getLong((long) ((loIdx + frameSize - 1) % bufferSize) * Long.BYTES);
+                hiValue = buffer.getLong(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Long.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getLong((long) (loIdx % bufferSize) * Long.BYTES);
+                hiValue = buffer.getLong((long) loIdx * Long.BYTES);
             }
             if (hiValue != Decimals.DECIMAL64_NULL) {
                 try {
@@ -10423,7 +10417,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 }
             }
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -11343,10 +11337,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 capacity = mapValue.getLong(4);
                 firstIdx = mapValue.getLong(5);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -11354,14 +11347,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 acc.subtract(v < 0 ? -1L : 0L, v < 0 ? -1L : 0L, v < 0 ? -1L : 0L, v, 0);
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (!isNull) {
                     if (size == capacity) {
@@ -11371,15 +11364,15 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                     memory.putLong(slotOffset, timestamp);
                     memory.putByte(slotOffset + Long.BYTES, b);
                     size++;
                 }
 
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                         if (diff <= maxDiff && diff >= minDiff) {
@@ -11393,14 +11386,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                             }
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             byte v = memory.getByte(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -11413,13 +11406,13 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                                 throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                             }
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
             }
 
@@ -11886,7 +11879,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 loIdx = mv.getLong(2);
                 startOffset = mv.getLong(3);
 
-                byte hi = frameIncludesCurrentValue ? b : memory.getByte(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Byte.BYTES);
+                byte hi = frameIncludesCurrentValue ? b : memory.getByte(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
                 if (hi != Decimals.DECIMAL8_NULL) {
                     count++;
                     try {
@@ -11914,7 +11907,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
 
             mv.putDecimal256(0, acc);
             mv.putLong(1, count);
-            mv.putLong(2, (loIdx + 1) % bufferSize);
+            mv.putLong(2, advanceRingIndex(loIdx, bufferSize));
             mv.putLong(3, startOffset);
             memory.putByte(startOffset + loIdx * Byte.BYTES, b);
         }
@@ -12221,10 +12214,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             long timestamp = record.getTimestamp(timestampIndex);
             byte b = arg.getDecimal8(record);
             boolean isNull = b == Decimals.DECIMAL8_NULL;
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -12232,14 +12224,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             acc.subtract(v < 0 ? -1L : 0L, v < 0 ? -1L : 0L, v < 0 ? -1L : 0L, v, 0);
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             if (!isNull) {
                 if (size == capacity) {
@@ -12257,15 +12249,15 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                long slotOffset = startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE;
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
                 memory.putLong(slotOffset, timestamp);
                 memory.putByte(slotOffset + Long.BYTES, b);
                 size++;
             }
 
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
                     if (diff <= maxDiff && diff >= minDiff) {
@@ -12279,14 +12271,14 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                         }
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         byte v = memory.getByte(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -12299,13 +12291,13 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                             throw CairoException.nonCritical().position(position).put("avg aggregation failed: an overflow occurred");
                         }
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
             if (frameSize != 0) {
                 doDivide(acc, frameSize, argScale, targetScale, position, divScratch);
@@ -12504,9 +12496,9 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
             byte b = arg.getDecimal8(record);
             byte hi;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hi = buffer.getByte((long) ((loIdx + frameSize - 1) % bufferSize) * Byte.BYTES);
+                hi = buffer.getByte(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hi = buffer.getByte((long) (loIdx % bufferSize) * Byte.BYTES);
+                hi = buffer.getByte((long) loIdx * Byte.BYTES);
             } else {
                 hi = b;
             }
@@ -12536,7 +12528,7 @@ public class AvgDecimalRescaleWindowFunctionFactory extends AbstractWindowFuncti
                 }
             }
             buffer.putByte((long) loIdx * Byte.BYTES, b);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
