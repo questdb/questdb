@@ -4079,14 +4079,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
+                            Async JIT Group By workers: 1
+                              vectorized: false
                               values: [first(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                              filter: x=3
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: y
                             """);
         });
     }
@@ -4102,14 +4101,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
+                            Async JIT Group By workers: 1
+                              vectorized: false
                               values: [last(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                              filter: x=3
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: y
                             """);
         });
     }
@@ -4125,14 +4123,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
-                              values: [max(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                            Async JIT Group By workers: 1
+                              vectorized: false
+                              values: [max_designated(ts)]
+                              filter: x=3
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: y
                             """);
         });
     }
@@ -4148,14 +4145,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
-                              values: [min(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                            Async JIT Group By workers: 1
+                              vectorized: false
+                              values: [min_designated(ts)]
+                              filter: x=3
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: y
                             """);
         });
     }
@@ -7579,14 +7575,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
+                            Async JIT Group By workers: 1
+                              vectorized: false
                               values: [first(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                              filter: x=3
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: y
                             """);
         });
     }
@@ -7605,14 +7600,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
+                            Async JIT Group By workers: 1
+                              vectorized: false
                               values: [last(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                              filter: x=3
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: y
                             """);
         });
     }
@@ -7631,14 +7625,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
-                              values: [max(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                            Async JIT Group By workers: 1
+                              vectorized: false
+                              values: [max_designated(ts)]
+                              filter: x=3
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: y
                             """);
         });
     }
@@ -7657,14 +7650,13 @@ public class SqlOptimiserTest extends AbstractSqlParserTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            GroupBy vectorized: false
-                              values: [min(ts)]
-                                SelectedRecord
-                                    Async JIT Filter workers: 1
-                                      filter: x=3
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: y
+                            Async JIT Group By workers: 1
+                              vectorized: false
+                              values: [min_designated(ts)]
+                              filter: x=3
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: y
                             """);
         });
     }

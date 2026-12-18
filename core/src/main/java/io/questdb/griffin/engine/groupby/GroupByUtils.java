@@ -936,8 +936,7 @@ public class GroupByUtils {
             ObjList<Function> keyFunctions,
             ObjList<GroupByFunction> groupByFunctions
     ) {
-        if (base.getScanDirection() != RecordCursorFactory.SCAN_DIRECTION_FORWARD
-                || keyTypes.getColumnCount() == 0 || !base.isStableWithinExecution()) {
+        if (keyTypes.getColumnCount() == 0) {
             return -1;
         }
         for (int i = 0, n = groupByFunctions.size(); i < n; i++) {
@@ -961,7 +960,7 @@ public class GroupByUtils {
                     ? monotonic.getTimestampArg() : key;
             if (arg instanceof ColumnFunction column
                     && arg.getType() == base.getMetadata().getColumnType(column.getColumnIndex())
-                    && isAscendingKey(base, column.getColumnIndex())) {
+                    && isStreamableKeyColumn(base, column.getColumnIndex())) {
                 return i;
             }
         }
@@ -1047,6 +1046,17 @@ public class GroupByUtils {
             }
         }
         return true;
+    }
+
+    /**
+     * Returns true when {@code base} can feed a stream GROUP BY keyed on {@code columnIndex}: a
+     * stable forward scan that yields the column in ascending order. This covers only the
+     * factory side; {@link #getStreamGroupByKeyIndex} also checks the compiled functions.
+     */
+    public static boolean isStreamableKeyColumn(RecordCursorFactory base, int columnIndex) {
+        return base.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_FORWARD
+                && base.isStableWithinExecution()
+                && isAscendingKey(base, columnIndex);
     }
 
     public static void setAllocator(ObjList<GroupByFunction> functions, GroupByAllocator allocator) {
