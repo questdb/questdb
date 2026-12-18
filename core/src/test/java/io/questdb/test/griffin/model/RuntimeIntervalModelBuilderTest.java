@@ -28,10 +28,16 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
+import io.questdb.griffin.engine.functions.ScalarSubQueryTimestampFunction;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.model.IntervalOperation;
@@ -40,8 +46,10 @@ import io.questdb.griffin.model.IntrinsicModel;
 import io.questdb.griffin.model.RuntimeIntervalModel;
 import io.questdb.griffin.model.RuntimeIntervalModelBuilder;
 import io.questdb.griffin.model.RuntimeIntrinsicIntervalModel;
+import io.questdb.griffin.model.ScalarTimestampBoundHolder;
 import io.questdb.griffin.model.TimestampMonotonicInverter;
 import io.questdb.std.IntList;
+import io.questdb.std.Interval;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -1042,6 +1050,100 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMonotonicInverterSharedBoundHolderBranches() throws Exception {
+        final GenericRecordMetadata tsMetadata = new GenericRecordMetadata();
+        tsMetadata.add(new TableColumnMetadata("x", ColumnType.TIMESTAMP));
+
+        // 1. Neither bound is a ScalarSubQueryTimestampFunction
+        final CloseCountingFunction plainLo = new CloseCountingFunction(100);
+        final CloseCountingFunction plainHi = new CloseCountingFunction(200);
+        try (TimestampMonotonicInverter inv = newMonotonicInverter(new ShiftMonotonicFunction(0), plainLo, plainHi, true)) {
+            Assert.assertFalse(inv.hasSharedBoundHolder());
+            inv.initSharedBoundHolders(sqlExecutionContext);
+        }
+
+        // 2. ScalarSubQueryTimestampFunction bounds without publish holders
+        final CloseCountingCursorFunction loCursorNoHolder = new CloseCountingCursorFunction(tsMetadata);
+        final CloseCountingCursorFunction hiCursorNoHolder = new CloseCountingCursorFunction(tsMetadata);
+        final ScalarSubQueryTimestampFunction loNoHolder = new ScalarSubQueryTimestampFunction(loCursorNoHolder, 0);
+        final ScalarSubQueryTimestampFunction hiNoHolder = new ScalarSubQueryTimestampFunction(hiCursorNoHolder, 0);
+        try (TimestampMonotonicInverter inv = newMonotonicInverter(new ShiftMonotonicFunction(0), loNoHolder, hiNoHolder, true)) {
+            Assert.assertFalse(inv.hasSharedBoundHolder());
+            inv.initSharedBoundHolders(sqlExecutionContext);
+            Assert.assertEquals(0, loCursorNoHolder.initCount);
+            Assert.assertEquals(0, hiCursorNoHolder.initCount);
+        }
+
+        // 3. Only hiBound has a publish holder (loBound == null)
+        final CloseCountingCursorFunction hiOnlyCursor = new CloseCountingCursorFunction(tsMetadata);
+        final ScalarSubQueryTimestampFunction hiOnly = new ScalarSubQueryTimestampFunction(hiOnlyCursor, 0);
+        final ScalarTimestampBoundHolder hiOnlyHolder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
+        hiOnly.setPublishHolder(hiOnlyHolder);
+        try (TimestampMonotonicInverter inv = newMonotonicInverter(new ShiftMonotonicFunction(0), null, hiOnly, false)) {
+            Assert.assertTrue(inv.hasSharedBoundHolder());
+            inv.initSharedBoundHolders(sqlExecutionContext);
+            Assert.assertTrue(hiOnlyHolder.isPublished());
+            Assert.assertEquals(1, hiOnlyCursor.initCount);
+            inv.cursorClosed();
+            Assert.assertEquals(1, hiOnlyCursor.cursorClosedCount);
+        }
+        Assert.assertEquals(1, hiOnlyCursor.closeCount);
+
+        // 4. Only loBound has a publish holder (hiBound == null)
+        final CloseCountingCursorFunction loOnlyCursor = new CloseCountingCursorFunction(tsMetadata);
+        final ScalarSubQueryTimestampFunction loOnly = new ScalarSubQueryTimestampFunction(loOnlyCursor, 0);
+        final ScalarTimestampBoundHolder loOnlyHolder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
+        loOnly.setPublishHolder(loOnlyHolder);
+        try (TimestampMonotonicInverter inv = newMonotonicInverter(new ShiftMonotonicFunction(0), loOnly, null, false)) {
+            Assert.assertTrue(inv.hasSharedBoundHolder());
+            inv.initSharedBoundHolders(sqlExecutionContext);
+            Assert.assertTrue(loOnlyHolder.isPublished());
+            Assert.assertEquals(1, loOnlyCursor.initCount);
+            inv.cursorClosed();
+            Assert.assertEquals(1, loOnlyCursor.cursorClosedCount);
+        }
+        Assert.assertEquals(1, loOnlyCursor.closeCount);
+
+        // 5. Both distinct loBound and hiBound have publish holders
+        final CloseCountingCursorFunction bothLoCursor = new CloseCountingCursorFunction(tsMetadata);
+        final CloseCountingCursorFunction bothHiCursor = new CloseCountingCursorFunction(tsMetadata);
+        final ScalarSubQueryTimestampFunction bothLo = new ScalarSubQueryTimestampFunction(bothLoCursor, 0);
+        final ScalarSubQueryTimestampFunction bothHi = new ScalarSubQueryTimestampFunction(bothHiCursor, 0);
+        final ScalarTimestampBoundHolder bothLoHolder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
+        final ScalarTimestampBoundHolder bothHiHolder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
+        bothLo.setPublishHolder(bothLoHolder);
+        bothHi.setPublishHolder(bothHiHolder);
+        try (TimestampMonotonicInverter inv = newMonotonicInverter(new ShiftMonotonicFunction(0), bothLo, bothHi, true)) {
+            Assert.assertTrue(inv.hasSharedBoundHolder());
+            inv.initSharedBoundHolders(sqlExecutionContext);
+            Assert.assertTrue(bothLoHolder.isPublished());
+            Assert.assertTrue(bothHiHolder.isPublished());
+            Assert.assertEquals(1, bothLoCursor.initCount);
+            Assert.assertEquals(1, bothHiCursor.initCount);
+            inv.cursorClosed();
+            Assert.assertEquals(1, bothLoCursor.cursorClosedCount);
+            Assert.assertEquals(1, bothHiCursor.cursorClosedCount);
+        }
+        Assert.assertEquals(1, bothLoCursor.closeCount);
+        Assert.assertEquals(1, bothHiCursor.closeCount);
+
+        // 6. Aliased hiBound == loBound with publish holder must init, cursorClosed, and close once
+        final CloseCountingCursorFunction aliasCursor = new CloseCountingCursorFunction(tsMetadata);
+        final ScalarSubQueryTimestampFunction aliasBound = new ScalarSubQueryTimestampFunction(aliasCursor, 0);
+        final ScalarTimestampBoundHolder aliasHolder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
+        aliasBound.setPublishHolder(aliasHolder);
+        try (TimestampMonotonicInverter inv = newMonotonicInverter(new ShiftMonotonicFunction(0), aliasBound, aliasBound, false)) {
+            Assert.assertTrue(inv.hasSharedBoundHolder());
+            inv.initSharedBoundHolders(sqlExecutionContext);
+            Assert.assertTrue(aliasHolder.isPublished());
+            Assert.assertEquals(1, aliasCursor.initCount);
+            inv.cursorClosed();
+            Assert.assertEquals(1, aliasCursor.cursorClosedCount);
+        }
+        Assert.assertEquals(1, aliasCursor.closeCount);
+    }
+
+    @Test
     public void testTickStringAfterDynamicIntervalResolvesStatically() throws Exception {
         // A tick string after a run-time interval resolves with the static parser, which merges the
         // adjacent days into one interval, and the builder combines the whole list with the
@@ -1099,6 +1201,207 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
             Misc.free(model);
             Assert.assertEquals(1, adopted.closeCount);
         }
+    }
+
+    @Test
+    public void testTreeModeIntersectMonotonicTimestampAndLifecycle() throws Exception {
+        // 1. OrExpr (ts = 100 OR ts = 500) intersected with monotonic hiBound only: (ts + 10) <= 300 -> ts <= 290
+        final RuntimeIntervalModelBuilder builder = newBuilder();
+        final CloseCountingFunction or1 = new CloseCountingFunction(100);
+        final CloseCountingFunction or2 = new CloseCountingFunction(500);
+        addDynamicOr(builder, or1, or2);
+
+        final ShiftMonotonicFunction head = new ShiftMonotonicFunction(10);
+        final CloseCountingFunction hiBound = new CloseCountingFunction(300);
+        builder.intersectMonotonicTimestamp(newMonotonicInverter(head, null, hiBound, false));
+
+        try (RuntimeIntrinsicIntervalModel model = builder.build()) {
+            builder.clear();
+            Assert.assertEquals(0, head.closeCount);
+            Assert.assertEquals(0, hiBound.closeCount);
+
+            LongList intervals = model.calculateIntervals(sqlExecutionContext);
+            Assert.assertEquals(2, intervals.size());
+            Assert.assertEquals(100, intervals.getQuick(0));
+            Assert.assertEquals(100, intervals.getQuick(1));
+            Assert.assertEquals(1, hiBound.cursorClosedCount);
+            Assert.assertEquals(1, or1.cursorClosedCount);
+            Assert.assertEquals(1, or2.cursorClosedCount);
+
+            // Second execution with updated bound value: (ts + 10) <= 600 -> ts <= 590 keeps both 100 and 500
+            hiBound.value = 600;
+            intervals = model.calculateIntervals(sqlExecutionContext);
+            Assert.assertEquals(4, intervals.size());
+            Assert.assertEquals(100, intervals.getQuick(0));
+            Assert.assertEquals(100, intervals.getQuick(1));
+            Assert.assertEquals(500, intervals.getQuick(2));
+            Assert.assertEquals(500, intervals.getQuick(3));
+            Assert.assertEquals(2, hiBound.cursorClosedCount);
+        }
+        Assert.assertEquals(1, head.closeCount);
+        Assert.assertEquals(1, hiBound.closeCount);
+        Assert.assertEquals(1, or1.closeCount);
+        Assert.assertEquals(1, or2.closeCount);
+
+        // 2. OrExpr (ts = 100 OR ts = 300 OR ts = 500) intersected with monotonic BETWEEN (reversed bounds)
+        //    and a second chained monotonic inverter (hitting AndExpr left-hand branch in tree mode)
+        final RuntimeIntervalModelBuilder chained = newBuilder();
+        final CloseCountingFunction cOr1 = new CloseCountingFunction(100);
+        final CloseCountingFunction cOr2 = new CloseCountingFunction(300);
+        final CloseCountingFunction cOr3 = new CloseCountingFunction(500);
+        addDynamicOr(chained, cOr1, cOr2, cOr3);
+
+        final ShiftMonotonicFunction betweenHead = new ShiftMonotonicFunction(10);
+        // Reversed BETWEEN bounds: (ts + 10) BETWEEN 520 AND 210 -> ts in [200, 510] -> keeps 300 and 500
+        final CloseCountingFunction betweenLo = new CloseCountingFunction(520);
+        final CloseCountingFunction betweenHi = new CloseCountingFunction(210);
+        chained.intersectMonotonicTimestamp(newMonotonicInverter(betweenHead, betweenLo, betweenHi, true));
+
+        final ShiftMonotonicFunction secondHead = new ShiftMonotonicFunction(10);
+        // (ts + 10) <= 400 -> ts <= 390 -> narrows [300, 500] down to [300]
+        final CloseCountingFunction secondHi = new CloseCountingFunction(400);
+        chained.intersectMonotonicTimestamp(newMonotonicInverter(secondHead, null, secondHi, false));
+
+        try (RuntimeIntrinsicIntervalModel model = chained.build()) {
+            chained.clear();
+            final LongList intervals = model.calculateIntervals(sqlExecutionContext);
+            Assert.assertEquals(2, intervals.size());
+            Assert.assertEquals(300, intervals.getQuick(0));
+            Assert.assertEquals(300, intervals.getQuick(1));
+            Assert.assertEquals(1, betweenLo.cursorClosedCount);
+            Assert.assertEquals(1, betweenHi.cursorClosedCount);
+            Assert.assertEquals(1, secondHi.cursorClosedCount);
+        }
+        Assert.assertEquals(1, betweenHead.closeCount);
+        Assert.assertEquals(1, betweenLo.closeCount);
+        Assert.assertEquals(1, betweenHi.closeCount);
+        Assert.assertEquals(1, secondHead.closeCount);
+        Assert.assertEquals(1, secondHi.closeCount);
+        Assert.assertEquals(1, cOr1.closeCount);
+        Assert.assertEquals(1, cOr2.closeCount);
+        Assert.assertEquals(1, cOr3.closeCount);
+
+        // 3. Aliased hiBound == loBound in tree mode: cursorClosed and close must each run once
+        final RuntimeIntervalModelBuilder aliased = newBuilder();
+        final CloseCountingFunction aOr1 = new CloseCountingFunction(100);
+        final CloseCountingFunction aOr2 = new CloseCountingFunction(300);
+        addDynamicOr(aliased, aOr1, aOr2);
+
+        final ShiftMonotonicFunction aHead = new ShiftMonotonicFunction(10);
+        final CloseCountingFunction aBound = new CloseCountingFunction(310);
+        aliased.intersectMonotonicTimestamp(newMonotonicInverter(aHead, aBound, aBound, false));
+        try (RuntimeIntrinsicIntervalModel model = aliased.build()) {
+            aliased.clear();
+            final LongList intervals = model.calculateIntervals(sqlExecutionContext);
+            Assert.assertEquals(2, intervals.size());
+            Assert.assertEquals(300, intervals.getQuick(0));
+            Assert.assertEquals(300, intervals.getQuick(1));
+            Assert.assertEquals(1, aBound.cursorClosedCount);
+        }
+        Assert.assertEquals(1, aHead.closeCount);
+        Assert.assertEquals(1, aBound.closeCount);
+
+        // 4. Unbuilt rollback via clear() frees inverter and existing tree children exactly once
+        final RuntimeIntervalModelBuilder rollback = newBuilder();
+        final CloseCountingFunction rOr1 = new CloseCountingFunction(100);
+        final CloseCountingFunction rOr2 = new CloseCountingFunction(200);
+        addDynamicOr(rollback, rOr1, rOr2);
+        final ShiftMonotonicFunction rHead = new ShiftMonotonicFunction(5);
+        final CloseCountingFunction rLo = new CloseCountingFunction(50);
+        final CloseCountingFunction rHi = new CloseCountingFunction(150);
+        rollback.intersectMonotonicTimestamp(newMonotonicInverter(rHead, rLo, rHi, true));
+        rollback.clear();
+        Assert.assertEquals(1, rHead.closeCount);
+        Assert.assertEquals(1, rLo.closeCount);
+        Assert.assertEquals(1, rHi.closeCount);
+        Assert.assertEquals(1, rOr1.closeCount);
+        Assert.assertEquals(1, rOr2.closeCount);
+
+        // 5. Tree-mode AndExpr short-circuit: when the leading OrExpr evaluates to empty,
+        //    DynamicLeafExpr still detects and initializes the inverter's shared bound holders
+        final GenericRecordMetadata tsMetadata = new GenericRecordMetadata();
+        tsMetadata.add(new TableColumnMetadata("x", ColumnType.TIMESTAMP));
+        final RuntimeIntervalModelBuilder shortCircuit = newBuilder();
+        final CloseCountingFunction scOr1 = new CloseCountingFunction(Numbers.LONG_NULL);
+        final CloseCountingFunction scOr2 = new CloseCountingFunction(Numbers.LONG_NULL);
+        addDynamicOr(shortCircuit, scOr1, scOr2);
+
+        final CloseCountingCursorFunction scLoCursor = new CloseCountingCursorFunction(tsMetadata);
+        final CloseCountingCursorFunction scHiCursor = new CloseCountingCursorFunction(tsMetadata);
+        final ScalarSubQueryTimestampFunction scLo = new ScalarSubQueryTimestampFunction(scLoCursor, 0);
+        final ScalarSubQueryTimestampFunction scHi = new ScalarSubQueryTimestampFunction(scHiCursor, 0);
+        final ScalarTimestampBoundHolder scLoHolder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
+        final ScalarTimestampBoundHolder scHiHolder = new ScalarTimestampBoundHolder(ColumnType.TIMESTAMP);
+        scLo.setPublishHolder(scLoHolder);
+        scHi.setPublishHolder(scHiHolder);
+        final ShiftMonotonicFunction scHead = new ShiftMonotonicFunction(10);
+        shortCircuit.intersectMonotonicTimestamp(newMonotonicInverter(scHead, scLo, scHi, true));
+
+        try (RuntimeIntrinsicIntervalModel model = shortCircuit.build()) {
+            shortCircuit.clear();
+            final LongList intervals = model.calculateIntervals(sqlExecutionContext);
+            Assert.assertEquals(0, intervals.size());
+            Assert.assertTrue(scLoHolder.isPublished());
+            Assert.assertTrue(scHiHolder.isPublished());
+            Assert.assertEquals(1, scLoCursor.initCount);
+            Assert.assertEquals(1, scHiCursor.initCount);
+            Assert.assertEquals(1, scLoCursor.cursorClosedCount);
+            Assert.assertEquals(1, scHiCursor.cursorClosedCount);
+        }
+        Assert.assertEquals(1, scHead.closeCount);
+        Assert.assertEquals(1, scLoCursor.closeCount);
+        Assert.assertEquals(1, scHiCursor.closeCount);
+        Assert.assertEquals(1, scOr1.closeCount);
+        Assert.assertEquals(1, scOr2.closeCount);
+    }
+
+    @Test
+    public void testTreeModeIntersectMonotonicTimestampFreesInverterOnFailure() {
+        // 1. Tree-mode adoption failure closes the rejected inverter (head, loBound, hiBound) once
+        //    and leaves the existing tree-mode builder intact.
+        final ReservationFailingBuilder builder = newFailingBuilder();
+        final CloseCountingFunction or1 = new CloseCountingFunction(100);
+        final CloseCountingFunction or2 = new CloseCountingFunction(200);
+        addDynamicOr(builder, or1, or2);
+
+        final ShiftMonotonicFunction head = new ShiftMonotonicFunction(10);
+        final CloseCountingFunction lo = new CloseCountingFunction(50);
+        final CloseCountingFunction hi = new CloseCountingFunction(150);
+        builder.isNextTreeReserveFailing = true;
+        try {
+            builder.intersectMonotonicTimestamp(newMonotonicInverter(head, lo, hi, true));
+            Assert.fail("injected tree reservation failure expected");
+        } catch (RuntimeException e) {
+            Assert.assertEquals("injected tree reservation failure", e.getMessage());
+        }
+        Assert.assertEquals(1, head.closeCount);
+        Assert.assertEquals(1, lo.closeCount);
+        Assert.assertEquals(1, hi.closeCount);
+        Assert.assertEquals("existing tree children must stay open on rejected append", 0, or1.closeCount);
+        Assert.assertEquals("existing tree children must stay open on rejected append", 0, or2.closeCount);
+
+        // 2. When inverter.close() also throws during catch cleanup, all distinct owners still close
+        //    and close failures attach as suppressed onto the primary failure.
+        final ThrowingCloseFunction failHead = new ThrowingCloseFunction("head-close");
+        final ThrowingCloseFunction failLo = new ThrowingCloseFunction("lo-close");
+        final CloseCountingFunction okHi = new CloseCountingFunction(250);
+        builder.isNextTreeReserveFailing = true;
+        try {
+            builder.intersectMonotonicTimestamp(newMonotonicInverter(failHead, failLo, okHi, true));
+            Assert.fail("injected tree reservation failure expected");
+        } catch (RuntimeException e) {
+            Assert.assertEquals("injected tree reservation failure", e.getMessage());
+            Assert.assertEquals(1, e.getSuppressed().length);
+            Assert.assertSame(failHead.failure, e.getSuppressed()[0]);
+            Assert.assertArrayEquals(new Throwable[]{failLo.failure}, e.getSuppressed()[0].getSuppressed());
+        }
+        Assert.assertEquals(1, failHead.closeCount);
+        Assert.assertEquals(1, failLo.closeCount);
+        Assert.assertEquals(1, okHi.closeCount);
+
+        builder.clear();
+        Assert.assertEquals(1, or1.closeCount);
+        Assert.assertEquals(1, or2.closeCount);
     }
 
     @Test
@@ -1349,6 +1652,15 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         Assert.assertEquals(1, rf2.closeCount);
     }
 
+    private static void addDynamicOr(RuntimeIntervalModelBuilder builder, Function... terms) {
+        builder.intersectRuntimeTimestamp(terms[0], 0);
+        for (int i = 1; i < terms.length; i++) {
+            final RuntimeIntervalModelBuilder branch = newBuilder();
+            branch.intersectRuntimeTimestamp(terms[i], 0);
+            builder.unionBuilder(branch, 0);
+        }
+    }
+
     private static void assertBuildFailure(BuildFailingBuilder builder, BuildFailureStage stage) {
         builder.failAt = stage;
         try {
@@ -1381,6 +1693,25 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         ReservationFailingBuilder builder = new ReservationFailingBuilder();
         builder.of(ColumnType.TIMESTAMP, PartitionBy.DAY, new DefaultCairoConfiguration("."));
         return builder;
+    }
+
+    private static TimestampMonotonicInverter newMonotonicInverter(
+            Function head,
+            Function loBound,
+            Function hiBound,
+            boolean isBetween
+    ) {
+        return new TimestampMonotonicInverter(
+                head,
+                loBound,
+                (short) 0,
+                Long.MIN_VALUE,
+                hiBound,
+                (short) 0,
+                Long.MAX_VALUE,
+                isBetween,
+                ColumnType.getTimestampDriver(ColumnType.TIMESTAMP)
+        );
     }
 
     private static class BuildFailingBuilder extends RuntimeIntervalModelBuilder {
@@ -1431,9 +1762,15 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
 
     private static class CloseCountingCursorFunction extends CursorFunction {
         int closeCount;
+        int cursorClosedCount;
+        int initCount;
 
         CloseCountingCursorFunction() {
-            super(new EmptyTableRecordCursorFactory(new GenericRecordMetadata()));
+            this(new GenericRecordMetadata());
+        }
+
+        CloseCountingCursorFunction(GenericRecordMetadata metadata) {
+            super(new EmptyTableRecordCursorFactory(metadata));
         }
 
         @Override
@@ -1441,13 +1778,32 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
             closeCount++;
             super.close();
         }
+
+        @Override
+        public void cursorClosed() {
+            cursorClosedCount++;
+            super.cursorClosed();
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            initCount++;
+            super.init(symbolTableSource, executionContext);
+        }
     }
 
     private static class CloseCountingFunction extends TimestampFunction {
         int closeCount;
+        int cursorClosedCount;
+        long value;
 
         CloseCountingFunction() {
+            this(0);
+        }
+
+        CloseCountingFunction(long value) {
             super(ColumnType.TIMESTAMP);
+            this.value = value;
         }
 
         @Override
@@ -1456,8 +1812,13 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
         }
 
         @Override
+        public void cursorClosed() {
+            cursorClosedCount++;
+        }
+
+        @Override
         public long getTimestamp(Record rec) {
-            return 0;
+            return value;
         }
 
         @Override
@@ -1473,6 +1834,36 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
     private static class CursorPositionsExposingBuilder extends RuntimeIntervalModelBuilder {
         IntList cursorFunctionPositionsCopy() {
             return copyCursorFunctionPositions();
+        }
+    }
+
+    private static class ShiftMonotonicFunction extends TimestampFunction implements MonotonicTimestampFunction {
+        private final long shift;
+        int closeCount;
+
+        ShiftMonotonicFunction(long shift) {
+            super(ColumnType.TIMESTAMP);
+            this.shift = shift;
+        }
+
+        @Override
+        public void close() {
+            closeCount++;
+        }
+
+        @Override
+        public long getTimestamp(Record rec) {
+            return 0;
+        }
+
+        @Override
+        public Function getTimestampArg() {
+            return null;
+        }
+
+        @Override
+        public int invertTimestampInterval(Interval io) {
+            return MonotonicTimestampFunction.invertConstantShift(io, shift, shiftInputCeiling(ColumnType.TIMESTAMP));
         }
     }
 
@@ -1537,8 +1928,10 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
      */
     private static class ReservationFailingBuilder extends RuntimeIntervalModelBuilder {
         boolean failNextReservation;
+        boolean isNextTreeReserveFailing;
         int lastReservedIntervalCount = -1;
         private final RuntimeException reservationFailure = new RuntimeException("injected allocation failure");
+        private final RuntimeException treeReserveFailure = new RuntimeException("injected tree reservation failure");
 
         int dynamicRangeSize() {
             return copyDynamicRangeList().size();
@@ -1552,6 +1945,14 @@ public class RuntimeIntervalModelBuilderTest extends AbstractCairoTest {
                 throw reservationFailure;
             }
             super.reserveEncodedIntervals(intervalCount, cursorFunctionCount);
+        }
+
+        @Override
+        protected void reserveTreeNode() {
+            if (isNextTreeReserveFailing) {
+                isNextTreeReserveFailing = false;
+                throw treeReserveFailure;
+            }
         }
 
         LongList staticIntervals() {

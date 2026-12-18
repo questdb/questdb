@@ -1843,6 +1843,432 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRuntimeMonotonicPrecedingDynamicOr() throws Exception {
+        assertMemoryLeak(() -> {
+            createStandardTableWithNonDesignatedColumn("t");
+            createStandardTable("t_ns", "DAY", "TIMESTAMP_NS");
+            execute("CREATE TABLE sub (x TIMESTAMP)");
+            execute("INSERT INTO sub VALUES ('2024-01-02T01:00:00.000000Z'), ('2024-01-04T01:00:00.000000Z')");
+
+            final long jan1 = MicrosFormatUtils.parseTimestamp("2024-01-01T00:00:00.000000Z");
+            final long jan2 = MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z");
+            final long jan3 = MicrosFormatUtils.parseTimestamp("2024-01-03T00:00:00.000000Z");
+            final long jan4 = MicrosFormatUtils.parseTimestamp("2024-01-04T00:00:00.000000Z");
+            final long jan5 = MicrosFormatUtils.parseTimestamp("2024-01-05T00:00:00.000000Z");
+            final long jan6 = MicrosFormatUtils.parseTimestamp("2024-01-06T00:00:00.000000Z");
+
+            // 1. LHS runtime monotonic (<=, <, >=, >, =) preceding RHS dynamic OR:
+            //    WhereClauseParser extracts the RHS OR first (entering tree mode with intervalExpr != null)
+            //    and calls RuntimeIntervalModelBuilder.intersectMonotonicTimestamp() in tree mode; at
+            //    execution time RuntimeIntervalModel.calculateIntervals() invokes
+            //    TimestampMonotonicInverter.cursorClosed() on loBound/hiBound.
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, jan2);
+            bindVariableService.setTimestamp(1, jan5);
+            bindVariableService.setTimestamp(2, jan3);
+            final String leBeforeOr = "SELECT v, ts FROM t WHERE dateadd('h', 1, ts) <= $3 AND (ts = $1 OR ts = $2)";
+            final String leAfterOr = "SELECT v, ts FROM t WHERE (ts = $1 OR ts = $2) AND dateadd('h', 1, ts) <= $3";
+            assertQuery(leBeforeOr)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T00:00:00.000000Z
+                            """);
+            assertQuery(leAfterOr)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T00:00:00.000000Z
+                            """);
+
+            // Re-execute compiled factory across bind combinations (both match, one pruned, NULL OR, NULL bound)
+            assertFactoryMatchesNonDesignatedOracle(
+                    leBeforeOr,
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, nts) <= $3 AND (nts = $1 OR nts = $2)",
+                    new long[][]{
+                            {jan2, jan5, jan3},
+                            {jan2, jan5, jan6},
+                            {jan2, jan5, jan1},
+                            {Numbers.LONG_NULL, jan5, jan6},
+                            {Numbers.LONG_NULL, Numbers.LONG_NULL, jan6},
+                            {jan2, jan5, Numbers.LONG_NULL}
+                    }
+            );
+
+            // Strict <, >=, >, =, and strict > Long.MAX_VALUE
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, ts) < $3 AND (ts = $1 OR ts = $2)",
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, nts) < $3 AND (nts = $1 OR nts = $2)",
+                    new long[][]{
+                            {jan2, jan5, MicrosFormatUtils.parseTimestamp("2024-01-02T01:00:00.000000Z")},
+                            {jan2, jan5, MicrosFormatUtils.parseTimestamp("2024-01-02T01:00:00.000001Z")},
+                            {jan2, jan5, Numbers.LONG_NULL}
+                    }
+            );
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, ts) >= $3 AND (ts = $1 OR ts = $2)",
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, nts) >= $3 AND (nts = $1 OR nts = $2)",
+                    new long[][]{
+                            {jan2, jan5, MicrosFormatUtils.parseTimestamp("2024-01-02T01:00:00.000000Z")},
+                            {jan2, jan5, MicrosFormatUtils.parseTimestamp("2024-01-02T01:00:00.000001Z")},
+                            {jan2, jan5, Numbers.LONG_NULL}
+                    }
+            );
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, ts) > $3 AND (ts = $1 OR ts = $2)",
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, nts) > $3 AND (nts = $1 OR nts = $2)",
+                    new long[][]{
+                            {jan2, jan5, jan3},
+                            {jan2, jan5, Long.MAX_VALUE},
+                            {jan2, jan5, Numbers.LONG_NULL}
+                    }
+            );
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, ts) = $3 AND (ts = $1 OR ts = $2)",
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, nts) = $3 AND (nts = $1 OR nts = $2)",
+                    new long[][]{
+                            {jan2, jan5, MicrosFormatUtils.parseTimestamp("2024-01-05T01:00:00.000000Z")},
+                            {jan2, jan5, jan3},
+                            {jan2, jan5, Numbers.LONG_NULL}
+                    }
+            );
+
+            // 2. Runtime monotonic BETWEEN (distinct loBound and hiBound, normal and reversed, plus NULLs)
+            //    preceding dynamic OR, asserting pruned intervals as well as oracle equality.
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, jan1);
+            bindVariableService.setTimestamp(1, jan4);
+            bindVariableService.setTimestamp(2, jan5);
+            bindVariableService.setTimestamp(3, jan3);
+            final String betweenBeforeOr = "SELECT v, ts FROM t WHERE dateadd('h', 1, ts) BETWEEN $3 AND $4 AND (ts = $1 OR ts = $2)";
+            assertQuery(betweenBeforeOr)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2024-01-04T00:00:00.000000Z\",\"2024-01-04T00:00:00.000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            7\t2024-01-04T00:00:00.000000Z
+                            """);
+            assertFactoryMatchesNonDesignatedOracle(
+                    betweenBeforeOr,
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, nts) BETWEEN $3 AND $4 AND (nts = $1 OR nts = $2)",
+                    new long[][]{
+                            {jan1, jan4, jan3, jan5},
+                            {jan1, jan4, jan5, jan3},
+                            {jan1, jan4, jan1, jan6},
+                            {jan1, jan4, Numbers.LONG_NULL, jan5},
+                            {jan1, jan4, jan3, Numbers.LONG_NULL},
+                            {Numbers.LONG_NULL, Numbers.LONG_NULL, jan1, jan6}
+                    }
+            );
+
+            // 3. Chained monotonic filters + static range preceding dynamic OR (AndExpr in tree mode)
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, jan1);
+            bindVariableService.setTimestamp(1, jan4);
+            bindVariableService.setTimestamp(2, jan3);
+            bindVariableService.setTimestamp(3, jan5);
+            assertQuery("SELECT v, ts FROM t WHERE dateadd('h', 1, ts) >= $3 AND dateadd('h', 1, ts) <= $4 AND ts >= '2024-01-01' AND (ts = $1 OR ts = $2)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2024-01-04T00:00:00.000000Z\",\"2024-01-04T00:00:00.000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            7\t2024-01-04T00:00:00.000000Z
+                            """);
+
+            // 4. Runtime now() monotonic filter preceding dynamic OR
+            setCurrentMicros(jan3);
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, jan2);
+            bindVariableService.setTimestamp(1, jan5);
+            assertQuery("SELECT v, ts FROM t WHERE dateadd('h', 1, ts) <= now() AND (ts = $1 OR ts = $2)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T00:00:00.000000Z
+                            """);
+            assertMatchesOracleOn("t", "dateadd('h', 1, ts) <= now() AND (ts = $1 OR ts = $2)");
+
+            // 5. SUPERSET (month dateadd), NONE wrap-guard fallback, timezone, integer output (year), and TIMESTAMP_NS
+            final long nov1 = MicrosFormatUtils.parseTimestamp("2023-11-01T00:00:00.000000Z");
+            final long mar1 = MicrosFormatUtils.parseTimestamp("2024-03-01T00:00:00.000000Z");
+            final long feb3 = MicrosFormatUtils.parseTimestamp("2024-02-03T00:00:00.000000Z");
+            final long feb4 = MicrosFormatUtils.parseTimestamp("2024-02-04T00:00:00.000000Z");
+            final long dec3 = MicrosFormatUtils.parseTimestamp("2023-12-03T00:00:00.000000Z");
+
+            // Positive calendar shift with lower bound returns SUPERSET (widened lower bound 2023-12-03):
+            // prunes nov1, keeps jan2 in the widened interval for the residual filter to reject, and returns jan5.
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, nov1);
+            bindVariableService.setTimestamp(1, jan2);
+            bindVariableService.setTimestamp(2, jan5);
+            bindVariableService.setTimestamp(3, feb3);
+            final String monthGeBeforeOr = "SELECT v, ts FROM t WHERE dateadd('M', 1, ts) >= $4 AND (ts = $1 OR ts = $2 OR ts = $3)";
+            assertQuery(monthGeBeforeOr)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "filter: dateadd('M',1,ts)>=$3::timestamp",
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\"),(\"2024-01-05T00:00:00.000000Z\",\"2024-01-05T00:00:00.000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            9\t2024-01-05T00:00:00.000000Z
+                            """);
+            assertMatchesOracleOn("t", "dateadd('M', 1, ts) >= $4 AND (ts = $1 OR ts = $2 OR ts = $3)");
+
+            // Negative calendar shift with upper bound returns SUPERSET (widened upper bound 2024-02-03):
+            // prunes mar1, keeps jan5 in the widened interval for the residual filter to reject, and returns jan2.
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, jan2);
+            bindVariableService.setTimestamp(1, jan5);
+            bindVariableService.setTimestamp(2, mar1);
+            bindVariableService.setTimestamp(3, dec3);
+            assertQuery("SELECT v, ts FROM t WHERE dateadd('M', -1, ts) <= $4 AND (ts = $1 OR ts = $2 OR ts = $3)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "filter: $3::timestamp>=dateadd('M',-1,ts)",
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\"),(\"2024-01-05T00:00:00.000000Z\",\"2024-01-05T00:00:00.000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T00:00:00.000000Z
+                            """);
+            assertMatchesOracleOn("t", "dateadd('M', -1, ts) <= $4 AND (ts = $1 OR ts = $2 OR ts = $3)");
+
+            // Bounded calendar BETWEEN returns SUPERSET widening both ends ([2023-12-03, 2024-02-04]):
+            // prunes both nov1 and mar1, keeping only jan4.
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, nov1);
+            bindVariableService.setTimestamp(1, jan4);
+            bindVariableService.setTimestamp(2, mar1);
+            bindVariableService.setTimestamp(3, feb3);
+            bindVariableService.setTimestamp(4, feb4);
+            final String monthBetweenBeforeOr = "SELECT v, ts FROM t WHERE dateadd('M', 1, ts) BETWEEN $4 AND $5 AND (ts = $1 OR ts = $2 OR ts = $3)";
+            assertQuery(monthBetweenBeforeOr)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "filter: dateadd('M',1,ts) between $3::timestamp and $4::timestamp",
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2024-01-04T00:00:00.000000Z\",\"2024-01-04T00:00:00.000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            7\t2024-01-04T00:00:00.000000Z
+                            """);
+            assertFactoryMatchesNonDesignatedOracle(
+                    monthBetweenBeforeOr,
+                    "SELECT v, ts FROM t WHERE dateadd('M', 1, nts) BETWEEN $4 AND $5 AND (nts = $1 OR nts = $2 OR nts = $3)",
+                    new long[][]{
+                            {nov1, jan4, mar1, feb3, feb4},
+                            {nov1, jan4, mar1, feb4, feb3},
+                            {nov1, jan2, jan4, feb3, feb4},
+                            {nov1, jan4, mar1, Numbers.LONG_NULL, feb4},
+                            {nov1, jan4, mar1, feb3, Numbers.LONG_NULL}
+                    }
+            );
+
+            // Open-lower positive calendar shift hits calendarShiftWrapsIntoRange -> NONE fallback:
+            // keeps both OR intervals and relies on the residual filter.
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, jan2);
+            bindVariableService.setTimestamp(1, jan5);
+            bindVariableService.setTimestamp(2, feb3);
+            assertQuery("SELECT v, ts FROM t WHERE dateadd('M', 1, ts) <= $3 AND (ts = $1 OR ts = $2)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "filter: $2::timestamp>=dateadd('M',1,ts)",
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\"),(\"2024-01-05T00:00:00.000000Z\",\"2024-01-05T00:00:00.000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T00:00:00.000000Z
+                            """);
+            assertMatchesOracleOn("t", "dateadd('M', 1, ts) <= $3 AND (ts = $1 OR ts = $2)");
+
+            bindVariableService.setTimestamp(2, MicrosFormatUtils.parseTimestamp("2024-01-03T02:00:00.000000Z"));
+            assertQuery("SELECT v, ts FROM t WHERE to_timezone(ts, '+02:00') <= $3 AND (ts = $1 OR ts = $2)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T00:00:00.000000Z
+                            """);
+            assertMatchesOracleOn("t", "to_timezone(ts, '+02:00') <= $3 AND (ts = $1 OR ts = $2)");
+
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, jan2);
+            bindVariableService.setTimestamp(1, jan5);
+            bindVariableService.setInt(2, 2024);
+            assertQuery("SELECT v, ts FROM t WHERE year(ts) <= $3 AND (ts = $1 OR ts = $2)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2024-01-02T00:00:00.000000Z\",\"2024-01-02T00:00:00.000000Z\"),(\"2024-01-05T00:00:00.000000Z\",\"2024-01-05T00:00:00.000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T00:00:00.000000Z
+                            9\t2024-01-05T00:00:00.000000Z
+                            """);
+            assertMatchesOracleOn("t", "year(ts) <= $3 AND (ts = $1 OR ts = $2)");
+            bindVariableService.setInt(2, 2023);
+            assertQuery("SELECT v, ts FROM t WHERE year(ts) <= $3 AND (ts = $1 OR ts = $2)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "Interval forward scan on: t",
+                            "intervals: []"
+                    )
+                    .returns("""
+                            v\tts
+                            """);
+            assertMatchesOracleOn("t", "year(ts) <= $3 AND (ts = $1 OR ts = $2)");
+
+            // On uncapped TIMESTAMP_NS, an open-lower forward shift (dateadd('h', 1, ts) <= $3) can
+            // wrap near Long.MAX_VALUE, so inversion falls back to full-domain (NONE) and keeps both
+            // OR intervals while the residual filters accurately; a bounded BETWEEN inverts and prunes.
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, jan2);
+            bindVariableService.setTimestamp(1, jan5);
+            bindVariableService.setTimestamp(2, jan3);
+            assertQuery("SELECT v, ts FROM t_ns WHERE dateadd('h', 1, ts) <= $3 AND (ts = $1 OR ts = $2)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "Interval forward scan on: t_ns",
+                            "intervals: [(\"2024-01-02T00:00:00.000000000Z\",\"2024-01-02T00:00:00.000000000Z\"),(\"2024-01-05T00:00:00.000000000Z\",\"2024-01-05T00:00:00.000000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T00:00:00.000000000Z
+                            """);
+            bindVariableService.setTimestamp(2, jan1);
+            bindVariableService.setTimestamp(3, jan3);
+            assertQuery("SELECT v, ts FROM t_ns WHERE dateadd('h', 1, ts) BETWEEN $3 AND $4 AND (ts = $1 OR ts = $2)")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "Interval forward scan on: t_ns",
+                            "intervals: [(\"2024-01-02T00:00:00.000000000Z\",\"2024-01-02T00:00:00.000000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            3\t2024-01-02T00:00:00.000000000Z
+                            """);
+
+            // 6. Shared scalar subquery bounds in tree-mode (hiBound only, loBound only, BETWEEN)
+            //    and flat-mode short-circuiting, plus factory reuse across sub mutations and NULL ORs.
+            final String[] subqueryMonotonicQueries = {
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, ts) <= (SELECT max(x) FROM sub) AND (ts = $1 OR ts = $2)",
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, ts) >= (SELECT min(x) FROM sub) AND (ts = $1 OR ts = $2)",
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, ts) BETWEEN (SELECT min(x) FROM sub) AND (SELECT max(x) FROM sub) AND (ts = $1 OR ts = $2)"
+            };
+            final String[] subqueryOracleQueries = {
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, nts) <= (SELECT max(x) FROM sub) AND (nts = $1 OR nts = $2)",
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, nts) >= (SELECT min(x) FROM sub) AND (nts = $1 OR nts = $2)",
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, nts) BETWEEN (SELECT min(x) FROM sub) AND (SELECT max(x) FROM sub) AND (nts = $1 OR nts = $2)"
+            };
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, jan1);
+            bindVariableService.setTimestamp(1, jan4);
+            assertQuery(subqueryMonotonicQueries[2])
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining(
+                            "Interval forward scan on: t",
+                            "intervals: [(\"2024-01-04T00:00:00.000000Z\",\"2024-01-04T00:00:00.000000Z\")]"
+                    )
+                    .returns("""
+                            v\tts
+                            7\t2024-01-04T00:00:00.000000Z
+                            """);
+
+            for (int q = 0; q < subqueryMonotonicQueries.length; q++) {
+                // Bind NULL OR values before select() so neither compile-time JIT probing nor a
+                // prior run pre-publishes the shared ScalarTimestampBoundHolder; the very first
+                // open must short-circuit AndExpr and still publish the monotonic leaf's holder(s).
+                bindVariableService.clear();
+                bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+                bindVariableService.setTimestamp(1, Numbers.LONG_NULL);
+                try (
+                        RecordCursorFactory actual = select(subqueryMonotonicQueries[q]);
+                        RecordCursorFactory oracle = select(subqueryOracleQueries[q])
+                ) {
+                    // First open with both OR binds NULL -> AndExpr short-circuits
+                    assertCompiledFactoriesEqual(oracle, actual);
+
+                    // Non-NULL execution on the same compiled factory
+                    bindVariableService.setTimestamp(0, jan1);
+                    bindVariableService.setTimestamp(1, jan5);
+                    assertCompiledFactoriesEqual(oracle, actual);
+
+                    // Mutate sub and re-execute with active binds to confirm no stale holder or leaked cursor
+                    execute("TRUNCATE TABLE sub");
+                    execute("INSERT INTO sub VALUES ('2024-01-03T01:00:00.000000Z'), ('2024-01-05T01:00:00.000000Z')");
+                    bindVariableService.setTimestamp(0, jan2);
+                    bindVariableService.setTimestamp(1, jan5);
+                    assertCompiledFactoriesEqual(oracle, actual);
+
+                    // Return to NULL OR binds on the reused factory
+                    bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+                    bindVariableService.setTimestamp(1, Numbers.LONG_NULL);
+                    assertCompiledFactoriesEqual(oracle, actual);
+
+                    // Restore sub for next query
+                    execute("TRUNCATE TABLE sub");
+                    execute("INSERT INTO sub VALUES ('2024-01-02T01:00:00.000000Z'), ('2024-01-04T01:00:00.000000Z')");
+                }
+            }
+
+            // Flat-mode early-empty short-circuit with monotonic inverter shared subquery bounds
+            assertFactoryMatchesNonDesignatedOracle(
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, ts) BETWEEN (SELECT min(x) FROM sub) AND (SELECT max(x) FROM sub) AND ts = $1",
+                    "SELECT v, ts FROM t WHERE dateadd('h', 1, nts) BETWEEN (SELECT min(x) FROM sub) AND (SELECT max(x) FROM sub) AND nts = $1",
+                    new long[][]{
+                            {Numbers.LONG_NULL},
+                            {jan1},
+                            {jan3},
+                            {jan5}
+                    }
+            );
+        });
+    }
+
+    @Test
     public void testScalarSubqueriesSharingRollbackDriftAndJoinCopy() throws Exception {
         assertMemoryLeak(() -> {
             createStandardTable("t", "DAY", "TIMESTAMP");

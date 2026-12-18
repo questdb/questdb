@@ -1288,6 +1288,14 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         cursorFunctionPositions.checkCapacity(cursorFunctionPositions.size() + cursorFunctionCount);
     }
 
+    /**
+     * No-op test hook that {@link #intersectWithExpr(IntervalExpr)} calls before intersecting an
+     * incoming expression into the tree-mode {@code intervalExpr}. Subclasses may override this
+     * method to inject a deterministic allocation failure on the tree-mode intersection error path.
+     */
+    protected void reserveTreeNode() {
+    }
+
     private static long addSaturating(long value, long offset) {
         final long result = value + offset;
         if (((value ^ result) & (offset ^ result)) < 0) {
@@ -1477,6 +1485,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
 
     private void intersectWithExpr(IntervalExpr expr) {
         assert intervalExpr != null;
+        reserveTreeNode();
         final IntervalExpr combined = IntervalExpr.and(intervalExpr, expr);
         if (combined == IntervalExpr.StaticIntervalsExpr.EMPTY) {
             Throwable failure = freeIntervalStateBestEffort(null);
