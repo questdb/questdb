@@ -163,8 +163,13 @@ public final class QueryModelGenerationState implements Mutable {
         }
     }
 
-    private static boolean addColumns(ObjList<Object> edges, ObjList<QueryColumn> columns, @Nullable ObjList<ExpressionNode> pending) {
-        boolean hasWindowSubQuery = false;
+    private static boolean addColumns(
+            ObjList<Object> edges,
+            ObjList<QueryColumn> columns,
+            @Nullable ObjList<ExpressionNode> pending,
+            boolean scanAllColumns
+    ) {
+        boolean hasRecompiledSubQuery = false;
         for (int i = 0; i < columns.size(); i++) {
             QueryColumn column = columns.getQuick(i);
             final ExpressionNode ast = column.getAst();
@@ -174,11 +179,13 @@ public final class QueryModelGenerationState implements Mutable {
                     addWindow(edges, window);
                 }
                 if (pending != null) {
-                    hasWindowSubQuery |= containsSubQuery(ast, window, pending);
+                    hasRecompiledSubQuery |= containsSubQuery(ast, window, pending);
                 }
+            } else if (scanAllColumns && pending != null) {
+                hasRecompiledSubQuery |= containsSubQuery(ast, null, pending);
             }
         }
-        return hasWindowSubQuery;
+        return hasRecompiledSubQuery;
     }
 
     private static void addExpressions(ObjList<Object> edges, ObjList<ExpressionNode> expressions) {
@@ -203,10 +210,12 @@ public final class QueryModelGenerationState implements Mutable {
             add(edges, child);
         }
         // Window generation may compile an argument once for its streaming probe and
-        // again for the cached layout. Restore sub-query predicates on the second pass
-        // just as we do for explicitly shared models.
-        hasSharing |= addColumns(edges, model.getBottomUpColumns(), windowArguments);
-        hasSharing |= addColumns(edges, model.getTopDownColumns(), windowArguments);
+        // again for the cached layout, and SAMPLE BY generation may compile columns once
+        // for its streaming path and again on fallback or FILL(LINEAR) interpolation.
+        // Restore sub-query predicates on the second pass just as for explicitly shared models.
+        final boolean isRecompilingColumns = model.getSampleBy() != null;
+        hasSharing |= addColumns(edges, model.getBottomUpColumns(), windowArguments, isRecompilingColumns);
+        hasSharing |= addColumns(edges, model.getTopDownColumns(), windowArguments, isRecompilingColumns);
         addExpressions(edges, model.getExpressionModels());
         addExpressions(edges, model.getLatestBy());
         addExpressions(edges, model.getOrderBy());

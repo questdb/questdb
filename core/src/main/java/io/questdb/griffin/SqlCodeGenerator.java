@@ -15261,6 +15261,47 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 );
             }
 
+            final boolean isFillNone = fillCount == 0 || fillCount == 1 && Chars.equalsLowerCaseAscii(sampleByFill.getQuick(0).token, "none");
+            if (isFillNone) {
+                final RecordCursorFactory base = factory;
+                factory = null;
+                factory = generateSampleByStream(
+                        model,
+                        executionContext,
+                        base,
+                        timestampIndex,
+                        timestampType,
+                        timestampSampler,
+                        sampleByNode,
+                        sampleByUnits,
+                        unitChar,
+                        isFromTo,
+                        timezoneNameFunc,
+                        offsetFunc
+                );
+                if (factory != base) {
+                    final RecordCursorFactory streamFactory0 = factory;
+                    final Function timezoneNameFunc0 = timezoneNameFunc;
+                    final Function offsetFunc0 = offsetFunc;
+                    final Function sampleFromFunc0 = sampleFromFunc;
+                    final Function sampleToFunc0 = sampleToFunc;
+                    factory = null;
+                    timezoneNameFunc = null;
+                    offsetFunc = null;
+                    sampleFromFunc = null;
+                    sampleToFunc = null;
+                    Throwable cleanupFailure = Misc.freeBestEffort(null, timezoneNameFunc0);
+                    cleanupFailure = Misc.freeBestEffort(cleanupFailure, offsetFunc0);
+                    cleanupFailure = Misc.freeBestEffort(cleanupFailure, sampleFromFunc0);
+                    cleanupFailure = Misc.freeBestEffort(cleanupFailure, sampleToFunc0);
+                    if (cleanupFailure != null) {
+                        Misc.free(streamFactory0, cleanupFailure);
+                        CairoException.rethrowCleanupFailure(cleanupFailure);
+                    }
+                    return streamFactory0;
+                }
+            }
+
             valueTypes.add(timestampType); // first value is always timestamp
 
             final int columnCount = model.getColumns().size();
@@ -15299,7 +15340,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 guardAgainstGroupingFunctionWithoutGroupingSets(groupByFunctions);
             }
 
-            boolean isFillNone = fillCount == 0 || fillCount == 1 && Chars.equalsLowerCaseAscii(sampleByFill.getQuick(0).token, "none");
             // The first/last index optimisation reads values straight from raw page addresses
             // with no type-cast guard, so it cannot read a parquet column decoded in its
             // pre-conversion source type. Let the guarded SAMPLE BY group-by handle those.
@@ -15889,6 +15929,292 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(filter, th);
             Misc.free(base, th);
             throw th;
+        }
+    }
+
+    private RecordCursorFactory generateSampleByStream(
+            IQueryModel model,
+            SqlExecutionContext executionContext,
+            RecordCursorFactory base,
+            int timestampIndex,
+            int timestampType,
+            TimestampSampler timestampSampler,
+            ExpressionNode sampleByNode,
+            ExpressionNode sampleByUnits,
+            char unitChar,
+            boolean isFromTo,
+            Function timezoneNameFunc,
+            Function offsetFunc
+    ) throws SqlException {
+        if (!executionContext.isParallelGroupByEnabled()
+                || !executionContext.isStreamGroupByEnabled()
+                || model.hasGroupingSets()
+                || sampleByUnits != null
+                || !(timestampSampler instanceof SimpleTimestampSampler)
+                || (unitChar == 'n' && !ColumnType.isTimestampNano(timestampType))
+                || isFromTo
+                || model.getSampleByOffset() == null
+                || !timezoneNameFunc.isConstant()
+                || !isBaseTimestampAscending(base, timestampIndex)) {
+            return base;
+        }
+        final CharSequence tz = timezoneNameFunc.getStrA(null);
+        if (tz != null && !Chars.equalsIgnoreCase(tz, "UTC")) {
+            return base;
+        }
+        final long calendarOffset = offsetFunc.isConstant() && offsetFunc.getStrA(null) != null
+                ? Dates.parseOffset(offsetFunc.getStrA(null))
+                : Numbers.LONG_NULL;
+        if (calendarOffset == Numbers.LONG_NULL || Numbers.decodeLowInt(calendarOffset) != 0) {
+            return base;
+        }
+
+        ProjectedBaseMetadata peeled = null;
+        ObjList<Function> recordFunctions = null;
+        ObjList<Function> innerFunctions = null;
+        ObjList<ObjList<GroupByFunction>> perWorkerFunctions = null;
+        ObjList<ObjList<Function>> perWorkerKeys = null;
+        ObjList<Function> perWorkerFilters = null;
+        try {
+            RecordCursorFactory effectiveFactory = base;
+            RecordMetadata effectiveMetadata = base.getMetadata();
+            int effectiveTimestampIndex = timestampIndex;
+            if (!effectiveFactory.supportsPageFrameCursor() && !effectiveFactory.supportsFilterStealing()) {
+                peeled = peelProjectionForFilterStealing(base, false);
+                if (peeled == null) {
+                    return base;
+                }
+                effectiveFactory = peeled.getPeeledFactory();
+                effectiveMetadata = peeled;
+                effectiveTimestampIndex = peeled.mapColumnIndex(timestampIndex);
+            }
+            if (effectiveFactory instanceof AdaptiveSymbolPatternRecordCursorFactory) {
+                return base;
+            }
+
+            final RecordMetadata baseMetadata = base.getMetadata();
+            final ObjList<QueryColumn> modelColumns = model.getColumns();
+            final int originalColumnCount = modelColumns.size();
+            final ObjList<QueryColumn> columns = new ObjList<>(originalColumnCount + 1);
+            int outputTimestampColIndex = -1;
+            for (int i = 0; i < originalColumnCount; i++) {
+                final QueryColumn column = modelColumns.getQuick(i);
+                final ExpressionNode node = column.getAst();
+                if (node.type == LITERAL && SqlUtil.getColumnIndexQuiet(baseMetadata, node.token) == timestampIndex) {
+                    if (outputTimestampColIndex != -1) {
+                        return base;
+                    }
+                    outputTimestampColIndex = i;
+                    final ExpressionNode bucket = expressionNodePool.next().of(FUNCTION, "timestamp_floor", 0, sampleByNode.position);
+                    bucket.paramCount = 2;
+                    bucket.lhs = expressionNodePool.next().of(CONSTANT, "'" + sampleByNode.token + "'", 0, bucket.position);
+                    bucket.rhs = node;
+                    columns.add(queryColumnPool.next().of(column.getName(), bucket));
+                } else {
+                    columns.add(column);
+                }
+            }
+            final boolean hasHiddenBucket = outputTimestampColIndex == -1;
+            if (hasHiddenBucket) {
+                final String tsColName = baseMetadata.getColumnName(timestampIndex);
+                if (peeled == null && tsColName.isEmpty()) {
+                    // Implicit unnamed timestamp on an unpeeled SelectedRecordCursorFactory
+                    // (e.g. a subquery that omitted its timestamp column); cannot be named cleanly.
+                    return base;
+                }
+                final ExpressionNode bucket = expressionNodePool.next().of(FUNCTION, "timestamp_floor", 0, sampleByNode.position);
+                bucket.paramCount = 2;
+                bucket.lhs = expressionNodePool.next().of(CONSTANT, "'" + sampleByNode.token + "'", 0, bucket.position);
+                bucket.rhs = expressionNodePool.next().of(LITERAL, tsColName, 0, bucket.position);
+                String bucketAlias = "__sample_by_bucket";
+                while (model.getAliasToColumnMap().contains(bucketAlias)) {
+                    bucketAlias += '_';
+                }
+                columns.add(queryColumnPool.next().of(bucketAlias, bucket));
+            }
+
+            recordFunctions = new ObjList<>(columns.size());
+            innerFunctions = new ObjList<>(columns.size());
+            final ObjList<GroupByFunction> functions = new ObjList<>(columns.size());
+            final IntList flags = new IntList(columns.size());
+            final GenericRecordMetadata metadata = new GenericRecordMetadata();
+            final ArrayColumnTypes values = new ArrayColumnTypes();
+            final ArrayColumnTypes keys = new ArrayColumnTypes();
+            final ListColumnFilter columnFilter = new ListColumnFilter();
+            GroupByUtils.assembleGroupByFunctions(
+                    functionParser,
+                    sqlNodeStack,
+                    model,
+                    executionContext,
+                    effectiveMetadata,
+                    effectiveTimestampIndex,
+                    isBaseTimestampAscending(effectiveFactory, effectiveMetadata, effectiveTimestampIndex),
+                    true,
+                    functions,
+                    new IntList(),
+                    recordFunctions,
+                    innerFunctions,
+                    new IntList(),
+                    flags,
+                    metadata,
+                    values,
+                    keys,
+                    columnFilter,
+                    null,
+                    false,
+                    columns,
+                    null
+            );
+            guardAgainstGroupingFunctionWithoutGroupingSets(functions);
+
+            final int bucketColIndex = hasHiddenBucket ? originalColumnCount : outputTimestampColIndex;
+            int virtualKeysBeforeBucket = 0;
+            for (int i = 0; i < bucketColIndex; i++) {
+                if (flags.getQuick(i) == GroupByUtils.PROJECTION_FUNCTION_FLAG_VIRTUAL) {
+                    virtualKeysBeforeBucket++;
+                }
+            }
+            final int expectedStreamKeyIndex = columnFilter.getColumnCount() + virtualKeysBeforeBucket;
+            final ObjList<Function> keyFunctions = extractVirtualFunctionsFromProjection(innerFunctions, flags);
+            final int streamKeyIndex = GroupByUtils.getStreamGroupByKeyIndex(effectiveFactory, keys, columnFilter, keyFunctions, functions);
+            if (streamKeyIndex != expectedStreamKeyIndex
+                    || !SqlUtil.isParallelismSupported(keyFunctions)
+                    || !GroupByUtils.isParallelismSupported(functions)) {
+                final ObjList<Function> unusedRecordFunctions = recordFunctions;
+                final ObjList<Function> unusedInnerFunctions = innerFunctions;
+                recordFunctions = null;
+                innerFunctions = null;
+                GroupByUtils.freeAssembledProjectionFunctions(unusedRecordFunctions, unusedInnerFunctions);
+                return base;
+            }
+
+            final boolean stealFilter = !effectiveFactory.supportsPageFrameCursor();
+            final RecordCursorFactory filterFactory = stealFilter ? effectiveFactory : null;
+            final RecordCursorFactory scanBase = stealFilter ? filterFactory.getBaseFactory() : effectiveFactory;
+            assert scanBase.supportsPageFrameCursor();
+            final Function filter = stealFilter ? filterFactory.getFilter() : null;
+            final ExpressionNode filterExpr = stealFilter ? filterFactory.getStealFilterExpr() : null;
+            final RecordMetadata filterMetadata = scanBase.getMetadata();
+
+            // Compile per-worker clones before calling filterFactory.halfClose() so a failure here
+            // leaves base intact for catch-block cleanup.
+            final WorkerFunctionLists workers = compilePerWorkerInnerProjectionFunctions(
+                    executionContext,
+                    columns,
+                    innerFunctions,
+                    executionContext.getSharedQueryWorkerCount(),
+                    effectiveMetadata,
+                    flags
+            );
+            if (workers != null) {
+                perWorkerFunctions = workers.getGroupByFunctions();
+                perWorkerKeys = workers.getKeyFunctions();
+            }
+            perWorkerFilters = compileWorkerFiltersConditionally(
+                    executionContext,
+                    filter,
+                    executionContext.getSharedQueryWorkerCount(),
+                    filterExpr,
+                    filterMetadata
+            );
+
+            final Function streamKey = GroupByUtils.getGroupByKeyFunction(effectiveFactory, keys, columnFilter, keyFunctions, streamKeyIndex);
+            final GenericRecordMetadata outputMetadata;
+            boolean isDescending = false;
+            if (hasHiddenBucket) {
+                final Function hiddenColFunc = recordFunctions.getQuick(originalColumnCount);
+                recordFunctions.remove(originalColumnCount);
+                Misc.free(hiddenColFunc);
+                outputMetadata = new GenericRecordMetadata();
+                for (int i = 0; i < originalColumnCount; i++) {
+                    outputMetadata.add(metadata.getColumnMetadata(i));
+                }
+            } else {
+                outputMetadata = metadata;
+                outputMetadata.setTimestampIndex(outputTimestampColIndex);
+                ObjList<ExpressionNode> orderBy = model.getOrderBy();
+                IntList orderByDirection = model.getOrderByDirection();
+                if (orderBy.size() == 0) {
+                    orderBy = model.getOrderByAdvice();
+                    orderByDirection = model.getOrderByDirectionAdvice();
+                }
+                if (orderBy.size() > 0
+                        && SqlUtil.getColumnIndexQuiet(outputMetadata, orderBy.getQuick(0).token) == outputTimestampColIndex
+                        && orderByDirection.size() > 0
+                        && orderByDirection.getQuick(0) == IQueryModel.ORDER_DIRECTION_DESCENDING) {
+                    isDescending = true;
+                }
+            }
+
+            CompiledFilter compiledFilter = null;
+            MemoryCARW bindVarMemory = null;
+            ObjList<Function> bindVarFunctions = null;
+            IntHashSet filterColumns = null;
+            if (filterFactory != null) {
+                compiledFilter = filterFactory.getCompiledFilter();
+                bindVarMemory = filterFactory.getBindVarMemory();
+                bindVarFunctions = filterFactory.getBindVarFunctions();
+                filterColumns = new IntHashSet();
+                collectColumnIndexes(sqlNodeStack, filterMetadata, filterExpr, filterColumns);
+                filterFactory.halfClose();
+            }
+
+            final ObjList<Function> recordFunctions0 = recordFunctions;
+            final ObjList<ObjList<GroupByFunction>> perWorkerFunctions0 = perWorkerFunctions;
+            final ObjList<ObjList<Function>> perWorkerKeys0 = perWorkerKeys;
+            final ObjList<Function> perWorkerFilters0 = perWorkerFilters;
+            base = null;
+            recordFunctions = null;
+            innerFunctions = null;
+            perWorkerFunctions = null;
+            perWorkerKeys = null;
+            perWorkerFilters = null;
+            return new AsyncStreamGroupByRecordCursorFactory(
+                    executionContext.getCairoEngine(),
+                    asm,
+                    configuration,
+                    executionContext.getMessageBus(),
+                    scanBase,
+                    outputMetadata,
+                    columnFilter,
+                    keys,
+                    values,
+                    streamKeyIndex,
+                    streamKey,
+                    functions,
+                    perWorkerFunctions0,
+                    keyFunctions,
+                    perWorkerKeys0,
+                    recordFunctions0,
+                    compiledFilter,
+                    bindVarMemory,
+                    bindVarFunctions,
+                    filter,
+                    filterColumns,
+                    perWorkerFilters0,
+                    reduceTaskFactory,
+                    executionContext.getSharedQueryWorkerCount(),
+                    isDescending
+            );
+        } catch (Throwable th) {
+            GroupByUtils.freeAssembledProjectionFunctions(recordFunctions, innerFunctions, th);
+            if (perWorkerFunctions != null) {
+                for (int i = 0, n = perWorkerFunctions.size(); i < n; i++) {
+                    PerWorkerFunctionList.close(perWorkerFunctions.getQuick(i), th);
+                }
+            }
+            if (perWorkerKeys != null) {
+                for (int i = 0, n = perWorkerKeys.size(); i < n; i++) {
+                    PerWorkerFunctionList.close(perWorkerKeys.getQuick(i), th);
+                }
+            }
+            Misc.freeObjList(perWorkerFilters, th);
+            Misc.free(base, th);
+            throw th;
+        } finally {
+            if (peeled != null) {
+                releaseProjectedBaseMetadata();
+            }
         }
     }
 
@@ -16718,7 +17044,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             if (
                     enableParallelGroupBy
                             && !model.hasGroupingSets()
-                            && (streamKey == null || peeled == null)
                             && SqlUtil.isParallelismSupported(keyFunctions)
                             && GroupByUtils.isParallelismSupported(groupByFunctions)
             ) {
@@ -22385,6 +22710,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
 
         RecordCursorFactory getPeeledFactory() {
             return peeledFactory;
+        }
+
+        int mapColumnIndex(int projectedIndex) {
+            return crossIndex.getQuick(projectedIndex);
         }
 
         void of(

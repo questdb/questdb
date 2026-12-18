@@ -656,21 +656,48 @@ public class ParallelGroupBySubqueryTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testStreamingTimestampFloorOverFilteredViewStaysSerial() throws Exception {
+    public void testStreamingTimestampFloorOverFilteredViewParallelizes() throws Exception {
         assertMemoryLeak(() -> {
             createOrdersTable();
             execute("CREATE VIEW v_stream AS (SELECT ts, acct, qty FROM orders WHERE ex != 'XLON')");
 
-            assertQuery("SELECT timestamp_floor('1h', ts) bucket, sum(qty) s FROM v_stream GROUP BY bucket ORDER BY bucket")
+            String sql = "SELECT timestamp_floor('1h', ts) bucket, sum(qty) s FROM v_stream GROUP BY bucket ORDER BY bucket";
+            String expected = "bucket\ts\n" +
+                    "2024-01-01T00:00:00.000000Z\t2031\n";
+
+            assertQuery(sql)
                     .noLeakCheck()
                     .noRandomAccess()
                     .timestamp("bucket")
-                    .withPlanContaining("Stream Group By")
-                    .withPlanNotContaining("Async JIT Stream Group By", "Async Stream Group By")
-                    .returns(
-                            "bucket\ts\n" +
-                                    "2024-01-01T00:00:00.000000Z\t2031\n"
-                    );
+                    .withPlanContaining("Async JIT Stream Group By")
+                    .withPlanNotContaining("SelectedRecord")
+                    .returns(expected);
+
+            sqlExecutionContext.setStreamGroupByEnabled(false);
+            try {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .expectSize()
+                        .timestamp("bucket")
+                        .withPlanContaining("Async JIT Group By")
+                        .withPlanNotContaining("Stream Group By", "SelectedRecord")
+                        .returns(expected);
+            } finally {
+                sqlExecutionContext.setStreamGroupByEnabled(true);
+            }
+
+            sqlExecutionContext.setParallelGroupByEnabled(false);
+            try {
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("bucket")
+                        .withPlanContaining("Stream Group By", "SelectedRecord")
+                        .withPlanNotContaining("Async JIT Stream Group By", "Async Stream Group By")
+                        .returns(expected);
+            } finally {
+                sqlExecutionContext.setParallelGroupByEnabled(true);
+            }
         });
     }
 

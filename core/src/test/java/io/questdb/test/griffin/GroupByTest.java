@@ -3805,14 +3805,13 @@ public class GroupByTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .assertsPlan("""
-                            Stream Group By
+                            Async JIT Stream Group By workers: 1
                               keys: [y_utc_15m]
                               values: [sum(case([seller='sf',-1.0*volume_mw,buyer='sf',1.0*volume_mw,0.0]))]
-                                Async JIT Filter workers: 1
-                                  filter: (seller='sf' or buyer='sf')
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: trades
+                              filter: (seller='sf' or buyer='sf')
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: trades
                             """);
         });
     }

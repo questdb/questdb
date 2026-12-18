@@ -24,6 +24,7 @@
 package io.questdb.test.griffin.model;
 
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.QueryModelGenerationState;
 import io.questdb.griffin.model.QueryModelWrapper;
@@ -229,6 +230,74 @@ public class QueryModelGenerationStateTest {
         Assert.assertEquals(46, state.getPreparationCount());
         Assert.assertEquals(11, state.getWorkingCopyCount());
         state.clear();
+    }
+
+    @Test
+    public void testSampleByColumnSubQueryRestoresPredicate() throws Exception {
+        QueryModel root = model();
+        root.setSampleBy(node("1h"));
+        QueryModel bottomUpChild = model();
+        ExpressionNode bottomUpPredicate = node("bu_predicate");
+        bottomUpChild.setWhereClause(bottomUpPredicate);
+        ExpressionNode bottomUpQuery = node("bu_query");
+        bottomUpQuery.queryModel = bottomUpChild;
+        ExpressionNode sum = node("sum");
+        sum.rhs = bottomUpQuery;
+        sum.paramCount = 1;
+        root.addBottomUpColumn(QueryColumn.FACTORY.newInstance().of("s", sum));
+
+        QueryModel topDownChild = model();
+        ExpressionNode topDownPredicate = node("td_predicate");
+        topDownChild.setWhereClause(topDownPredicate);
+        ExpressionNode topDownQuery = node("td_query");
+        topDownQuery.queryModel = topDownChild;
+        root.addTopDownColumn(QueryColumn.FACTORY.newInstance().of("t", topDownQuery), "t");
+
+        QueryModelGenerationState state = new QueryModelGenerationState();
+        ObjectPool<ExpressionNode> pool = pool();
+        state.begin(root, pool);
+        Assert.assertTrue(state.isReady());
+        Assert.assertNotSame(bottomUpPredicate, bottomUpChild.getWhereClause());
+        Assert.assertNotSame(topDownPredicate, topDownChild.getWhereClause());
+        state.enterModel(root);
+        for (int i = 0; i < 2; i++) {
+            bottomUpChild.setWhereClause(null);
+            topDownChild.setWhereClause(null);
+            Assert.assertTrue(state.enterRegion(bottomUpChild, pool));
+            Assert.assertEquals("bu_predicate", bottomUpChild.getWhereClause().token);
+            state.exitRegion(true);
+            Assert.assertTrue(state.enterRegion(topDownChild, pool));
+            Assert.assertEquals("td_predicate", topDownChild.getWhereClause().token);
+            state.exitRegion(true);
+        }
+        state.exitModel(root);
+        state.clear();
+        Assert.assertEquals(0, state.getRetainedNodeCount());
+
+        // Snapshot.captureModel() also traverses SAMPLE BY column sub-queries without discovery pending list.
+        QueryModelGenerationState.Snapshot snapshot = QueryModelGenerationState.Snapshot.captureModel(root);
+        Assert.assertNotNull(snapshot);
+        bottomUpChild.setWhereClause(null);
+        topDownChild.setWhereClause(null);
+        snapshot.restore(pool);
+        Assert.assertEquals("bu_predicate", bottomUpChild.getWhereClause().token);
+        Assert.assertEquals("td_predicate", topDownChild.getWhereClause().token);
+    }
+
+    @Test
+    public void testSampleByWithoutSubQueryDoesNotSnapshotPredicates() throws Exception {
+        QueryModel root = model();
+        root.setSampleBy(node("1h"));
+        ExpressionNode predicate = node("predicate");
+        root.setWhereClause(predicate);
+        root.addBottomUpColumn(QueryColumn.FACTORY.newInstance().of("s", node("qty")));
+        QueryModelGenerationState state = new QueryModelGenerationState();
+        state.begin(root, pool());
+        Assert.assertFalse(state.isReady());
+        Assert.assertSame(predicate, root.getWhereClause());
+        Assert.assertEquals(0, state.getWorkingCopyCount());
+        Assert.assertEquals(0, state.getPreparationCount());
+        Assert.assertEquals(0, state.getRetainedNodeCount());
     }
 
     @Test
