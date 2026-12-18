@@ -65,6 +65,7 @@ import io.questdb.test.TestTimestampType;
 import io.questdb.test.cairo.TableModel;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.junit.AfterClass;
 import org.junit.Assert;
 import org.junit.BeforeClass;
@@ -74,6 +75,7 @@ import org.junit.runners.Parameterized;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.function.Consumer;
 
 @RunWith(Parameterized.class)
 public class WhereClauseParserTest extends AbstractCairoTest {
@@ -4123,6 +4125,153 @@ public class WhereClauseParserTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNestedScanFilterCopyStopsOperatorFlattening() throws Exception {
+        // flattenSameOperatorChain() must stop at nested AND/OR nodes with any non-NONE
+        // scanFilterCopyKind so extractTimestampSubtree() isolates throwing runtime-constant
+        // bounds without leaking isScanFilterCopy into subsequent non-copy siblings.
+        final byte[] copyKinds = {
+                ExpressionNode.SCAN_FILTER_COPY_RESCANNED,
+                ExpressionNode.SCAN_FILTER_COPY_DIRECT,
+                ExpressionNode.SCAN_FILTER_COPY_AMPLIFIED,
+        };
+        try {
+            // Controls (SCAN_FILTER_COPY_NONE): WhereClauseParser extracts a valid VARCHAR bind
+            // in the same nested AND / OR positions when the nested operator carries no copy tag.
+            bindVariableService.clear();
+            bindVariableService.setVarchar(0, new Utf8String("2024-01-15T10:00:00.000000Z"));
+            IntrinsicModel controlAnd = modelOf(
+                    "(timestamp in '2024-01-15' and (timestamp >= $1 and timestamp <= '2024-01-15T12:00:00.000000Z')) or timestamp in '2024-01-16'"
+            );
+            Assert.assertTrue(controlAnd.hasIntervalFilters());
+            Assert.assertFalse("untagged nested AND must extract VARCHAR bind", controlAnd.isStaticIntervalModel());
+            assertFilter(controlAnd, null);
+            assertInterval(
+                    controlAnd,
+                    "[{lo=2024-01-15T10:00:00.000000Z, hi=2024-01-15T12:00:00.000000Z},{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z}]"
+            );
+
+            bindVariableService.clear();
+            bindVariableService.setVarchar(0, new Utf8String("2024-01-17T00:00:00.000000Z"));
+            IntrinsicModel controlOr = modelOf(
+                    "timestamp in '2024-01-15' or (timestamp = $1 or timestamp in '2024-01-16')"
+            );
+            Assert.assertTrue(controlOr.hasIntervalFilters());
+            Assert.assertFalse("untagged nested OR must extract VARCHAR bind", controlOr.isStaticIntervalModel());
+            assertFilter(controlOr, null);
+            assertInterval(
+                    controlOr,
+                    "[{lo=2024-01-15T00:00:00.000000Z, hi=2024-01-15T23:59:59.999999Z},{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z},{lo=2024-01-17T00:00:00.000000Z, hi=2024-01-17T00:00:00.000000Z}]"
+            );
+
+            for (byte kind : copyKinds) {
+                final String kindPrefix = "scanFilterCopyKind=" + kind + ": ";
+
+                // Case 1: nested scan-filter-copy AND with a throwing VARCHAR bind and a static
+                // bound keeps the throwing bind in the residual filter while the static bound
+                // narrows the interval.
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, new Utf8String("not_a_timestamp"));
+                IntrinsicModel model = modelOfWithMutator(
+                        "(timestamp in '2024-01-15' and (timestamp >= $1 and timestamp <= '2024-01-15T12:00:00.000000Z')) or timestamp in '2024-01-16'",
+                        expr -> expr.lhs.rhs.scanFilterCopyKind = kind
+                );
+                Assert.assertTrue(kindPrefix + "expected interval filters", model.hasIntervalFilters());
+                Assert.assertTrue(kindPrefix + "nested scanFilterCopy AND must decline throwing VARCHAR bind", model.isStaticIntervalModel());
+                assertFilter(
+                        kindPrefix + "residual filter",
+                        model,
+                        "'2024-01-16' timestamp in '2024-01-15T12:00:00.000000Z' timestamp <= $1 timestamp >= and '2024-01-15' timestamp in and or"
+                );
+                assertInterval(
+                        kindPrefix + "intervals",
+                        model,
+                        "[{lo=2024-01-15T00:00:00.000000Z, hi=2024-01-15T12:00:00.000000Z},{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z}]"
+                );
+
+                // Case 2: nested scan-filter-copy AND with only throwing runtime-constant bounds
+                // (VARCHAR bind and throwing cast) becomes unconstrained without wiping enclosing
+                // intervals.
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, new Utf8String("not_a_timestamp"));
+                bindVariableService.setStr(1, "not_a_decimal");
+                model = modelOfWithMutator(
+                        "(timestamp in '2024-01-15' and (timestamp >= $1 and timestamp <= ($2::DECIMAL(6, 2))::LONG::TIMESTAMP)) or timestamp in '2024-01-16'",
+                        expr -> expr.lhs.rhs.scanFilterCopyKind = kind
+                );
+                Assert.assertTrue(kindPrefix + "expected interval filters", model.hasIntervalFilters());
+                Assert.assertTrue(kindPrefix + "nested scanFilterCopy AND must decline all throwing bounds", model.isStaticIntervalModel());
+                assertFilter(
+                        kindPrefix + "residual filter",
+                        model,
+                        "'2024-01-16' timestamp in TIMESTAMP LONG DECIMAL_6_2 $2 cast cast cast timestamp <= $1 timestamp >= and '2024-01-15' timestamp in and or"
+                );
+                assertInterval(
+                        kindPrefix + "intervals",
+                        model,
+                        "[{lo=2024-01-15T00:00:00.000000Z, hi=2024-01-15T23:59:59.999999Z},{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z}]"
+                );
+
+                // Case 3: nested scan-filter-copy AND before a non-copy sibling declines $1 inside
+                // the copy, then restores isScanFilterCopy so the enclosing AND extracts sibling $2.
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, new Utf8String("not_a_timestamp"));
+                bindVariableService.setVarchar(1, new Utf8String("2024-01-15T10:00:00.000000Z"));
+                model = modelOfWithMutator(
+                        "((timestamp >= $1 and timestamp <= '2024-01-15T12:00:00.000000Z') and timestamp >= $2) or timestamp in '2024-01-16'",
+                        expr -> expr.lhs.lhs.scanFilterCopyKind = kind
+                );
+                Assert.assertTrue(kindPrefix + "expected interval filters", model.hasIntervalFilters());
+                Assert.assertFalse(kindPrefix + "non-copy sibling $2 after nested scanFilterCopy AND must extract", model.isStaticIntervalModel());
+                assertFilter(
+                        kindPrefix + "residual filter",
+                        model,
+                        "'2024-01-16' timestamp in $2 timestamp >= '2024-01-15T12:00:00.000000Z' timestamp <= $1 timestamp >= and and or"
+                );
+                assertInterval(
+                        kindPrefix + "intervals",
+                        model,
+                        "[{lo=2024-01-15T10:00:00.000000Z, hi=2024-01-15T12:00:00.000000Z},{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z}]"
+                );
+
+                // Case 4: nested scan-filter-copy OR inside OR stops flattening so the copy
+                // declines the throwing VARCHAR bind and the enclosing OR declines extraction.
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, new Utf8String("not_a_timestamp"));
+                model = modelOfWithMutator(
+                        "timestamp in '2024-01-15' or (timestamp = $1 or timestamp in '2024-01-16')",
+                        expr -> expr.rhs.scanFilterCopyKind = kind
+                );
+                Assert.assertFalse(kindPrefix + "nested scanFilterCopy OR with throwing VARCHAR bind must decline extraction", model.hasIntervalFilters());
+                assertFilter(
+                        kindPrefix + "residual filter",
+                        model,
+                        "'2024-01-16' timestamp in $1 timestamp = or '2024-01-15' timestamp in or"
+                );
+
+                // Case 5: nested scan-filter-copy OR before a non-copy OR sibling restores
+                // isScanFilterCopy so the enclosing OR extracts the sibling's VARCHAR bind.
+                bindVariableService.clear();
+                bindVariableService.setVarchar(0, new Utf8String("2024-01-17T00:00:00.000000Z"));
+                model = modelOfWithMutator(
+                        "(timestamp in '2024-01-15' or timestamp in '2024-01-16') or timestamp = $1",
+                        expr -> expr.lhs.scanFilterCopyKind = kind
+                );
+                Assert.assertTrue(kindPrefix + "expected interval filters", model.hasIntervalFilters());
+                Assert.assertFalse(kindPrefix + "non-copy OR sibling after nested scanFilterCopy OR must extract", model.isStaticIntervalModel());
+                assertFilter(kindPrefix + "residual filter", model, null);
+                assertInterval(
+                        kindPrefix + "intervals",
+                        model,
+                        "[{lo=2024-01-15T00:00:00.000000Z, hi=2024-01-15T23:59:59.999999Z},{lo=2024-01-16T00:00:00.000000Z, hi=2024-01-16T23:59:59.999999Z},{lo=2024-01-17T00:00:00.000000Z, hi=2024-01-17T00:00:00.000000Z}]"
+                );
+            }
+        } finally {
+            bindVariableService.clear();
+            e.clear();
+        }
+    }
+
+    @Test
     public void testTimestampEqualsOrUnsupportedFunctionCloseFailureClosesOnce() throws Exception {
         ThrowingCloseFunction function = new ThrowingCloseFunction(false, false, null, new RuntimeException("injected close failure"));
         try {
@@ -5002,17 +5151,25 @@ public class WhereClauseParserTest extends AbstractCairoTest {
     }
 
     private void assertFilter(IntrinsicModel m, CharSequence expected) throws SqlException {
+        assertFilter("Filter", m, expected);
+    }
+
+    private void assertFilter(String message, IntrinsicModel m, CharSequence expected) throws SqlException {
         if (expected == null) {
             if (m.filter != null) {
-                Assert.assertNull("Filter", toRpn(m.filter));
+                Assert.assertNull(message, toRpn(m.filter));
             }
         } else {
-            TestUtils.assertEquals("Filter", expected, m.filter != null ? toRpn(m.filter) : null);
+            TestUtils.assertEquals(message, expected, m.filter != null ? toRpn(m.filter) : null);
         }
     }
 
     private void assertInterval(IntrinsicModel m, CharSequence expected) throws SqlException {
         TestUtils.assertEquals(replaceTimestampSuffix(expected.toString()), intervalToString(m));
+    }
+
+    private void assertInterval(String message, IntrinsicModel m, CharSequence expected) throws SqlException {
+        TestUtils.assertEquals(message, replaceTimestampSuffix(expected.toString()), intervalToString(m));
     }
 
     private CharSequence intervalToString(IntrinsicModel model) throws SqlException {
@@ -5052,16 +5209,28 @@ public class WhereClauseParserTest extends AbstractCairoTest {
     }
 
     private IntrinsicModel modelOf(CharSequence seq) throws SqlException {
-        return modelOf(seq, null);
+        return modelOf(seq, null, null);
     }
 
     private IntrinsicModel modelOf(CharSequence seq, String preferredColumn) throws SqlException {
+        return modelOf(seq, preferredColumn, null);
+    }
+
+    private IntrinsicModel modelOf(
+            CharSequence seq,
+            String preferredColumn,
+            @Nullable Consumer<ExpressionNode> nodeMutator
+    ) throws SqlException {
         queryModel.clear();
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             RecordMetadata m = ColumnType.isTimestampMicro(timestampType.getTimestampType()) ? metadata : metadataNanos;
+            ExpressionNode expr = compiler.testParseExpression(seq, queryModel);
+            if (nodeMutator != null) {
+                nodeMutator.accept(expr);
+            }
             return e.extract(
                     column -> column,
-                    compiler.testParseExpression(seq, queryModel),
+                    expr,
                     m,
                     preferredColumn,
                     m.getTimestampIndex(),
@@ -5095,6 +5264,10 @@ public class WhereClauseParserTest extends AbstractCairoTest {
                     expressionNodePool
             );
         }
+    }
+
+    private IntrinsicModel modelOfWithMutator(CharSequence seq, Consumer<ExpressionNode> nodeMutator) throws SqlException {
+        return modelOf(seq, null, nodeMutator);
     }
 
     private IntrinsicModel noDesignatedTimestampNotIdxModelOf(CharSequence seq) throws SqlException {
