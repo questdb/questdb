@@ -71,8 +71,9 @@ import java.util.concurrent.TimeUnit;
 public class OrderByNullsBenchmark {
     private static final int WORKERS = 4;
     @Param({
-            "x_desc_nulls_last_limit", "x_is_null_desc_limit", "x_desc_limit", "x_nulls_last_limit", "x_full",
-            "l_full", "l_limit", "l_nulls_last_full", "l_i_full", "l_i_limit", "v_nulls_last_full"
+            "x_desc_nulls_last_limit", "x_is_null_desc_limit", "x_desc_limit", "x_nulls_last_limit", "x_limit", "x_full",
+            "l_full", "l_limit", "l_nulls_last_full", "l_nulls_last_limit", "l_i_full", "l_i_limit",
+            "v_full", "v_limit", "v_nulls_last_full", "v_nulls_last_limit"
     })
     public String query;
     @Param({"1000000"})
@@ -142,13 +143,18 @@ public class OrderByNullsBenchmark {
             case "x_is_null_desc_limit" -> "select x from t order by x is null, x desc limit 10";
             case "x_desc_limit" -> "select x from t order by x desc limit 10";
             case "x_nulls_last_limit" -> "select x from t order by x nulls last limit 10";
+            case "x_limit" -> "select x from t order by x limit 10";
             case "x_full" -> "select x from t order by x";
             case "l_full" -> "select l from t order by l";
             case "l_limit" -> "select l from t order by l limit 10";
             case "l_nulls_last_full" -> "select l from t order by l nulls last";
+            case "l_nulls_last_limit" -> "select l from t order by l nulls last limit 10";
             case "l_i_full" -> "select l, i from t order by l, i";
             case "l_i_limit" -> "select l, i from t order by l, i limit 10";
+            case "v_full" -> "select v from t order by v";
+            case "v_limit" -> "select v from t order by v limit 10";
             case "v_nulls_last_full" -> "select v from t order by v nulls last";
+            case "v_nulls_last_limit" -> "select v from t order by v nulls last limit 10";
             default -> throw new IllegalArgumentException("unknown query: " + query);
         };
     }
