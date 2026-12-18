@@ -1960,11 +1960,44 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             IntHashSet outIndexes
     ) {
         sqlNodeStack.clear();
+        while (!sqlNodeStack.isEmpty() || node != null) {
+            if (node == null) {
+                node = sqlNodeStack.pop();
+                continue;
+            }
+            if (isAndOrOperation(node)) {
+                final boolean isAnd = isAndKeyword(node.token);
+                final byte lhsFolded = node.lhs.getFoldedBoolean();
+                if (lhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
+                    node = (lhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd ? node.rhs : null;
+                    continue;
+                }
+                final byte rhsFolded = node.rhs.getFoldedBoolean();
+                if (rhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
+                    node = (rhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd ? node.lhs : null;
+                    continue;
+                }
+                sqlNodeStack.push(node.rhs);
+                node = node.lhs;
+                continue;
+            }
+            collectColumnIndexesSubtree(sqlNodeStack, metadata, node, outIndexes);
+            node = null;
+        }
+    }
+
+    private static void collectColumnIndexesSubtree(
+            ArrayDeque<ExpressionNode> sqlNodeStack,
+            RecordMetadata metadata,
+            ExpressionNode node,
+            IntHashSet outIndexes
+    ) {
+        final int baseSize = sqlNodeStack.size();
 
         // pre-order iterative tree traversal
         // see: http://en.wikipedia.org/wiki/Tree_traversal
 
-        while (!sqlNodeStack.isEmpty() || node != null) {
+        while (sqlNodeStack.size() > baseSize || node != null) {
             if (node != null) {
                 if (node.type == LITERAL) {
                     int index = SqlUtil.getColumnIndexQuiet(metadata, node.token);
@@ -1986,24 +2019,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
                     node = null;
                     continue;
-                } else if (isAndOrOperation(node)) {
-                    final boolean isAnd = isAndKeyword(node.token);
-                    final byte lhsFolded = node.lhs.getFoldedBoolean();
-                    if (lhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
-                        node = (lhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd ? node.rhs : null;
-                        continue;
-                    }
-                    final byte rhsFolded = node.rhs.getFoldedBoolean();
-                    if (rhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
-                        node = (rhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd ? node.lhs : null;
-                        continue;
-                    }
-                    sqlNodeStack.push(node.rhs);
-                    node = node.lhs;
-                    continue;
                 } else {
                     for (int i = 0, n = node.args.size(); i < n; i++) {
-                        sqlNodeStack.add(node.args.getQuick(i));
+                        sqlNodeStack.push(node.args.getQuick(i));
                     }
                     if (node.rhs != null) {
                         sqlNodeStack.push(node.rhs);

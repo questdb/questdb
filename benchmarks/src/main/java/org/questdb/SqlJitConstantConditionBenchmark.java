@@ -97,50 +97,55 @@ public class SqlJitConstantConditionBenchmark {
 
     @Setup(Level.Trial)
     public void setUp() throws Exception {
-        configureQuietLogging();
-        tempRoot = Files.createTempDirectory("sqljitconstantconditionbench-");
-        final CairoConfiguration configuration = new DefaultCairoConfiguration(tempRoot.toString());
-        engine = new CairoEngine(configuration);
-        ctx = new SqlExecutionContextImpl(engine, 1) {
-            @Override
-            public boolean shouldLogSql() {
-                return false;
-            }
-        }.with(
-                configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(),
-                null,
-                null,
-                -1,
-                null
-        );
-        compiler = new SqlCompilerImpl(engine);
-        engine.execute("""
-                CREATE TABLE orders AS (
-                  SELECT ('C' || (x % 1000))::SYMBOL client,
-                         CASE WHEN x = 1 THEN 'A0' ELSE 'A' || (1 + (x % 2999)) END::SYMBOL account,
-                         ('X' || ((x / 1000) % 5))::SYMBOL exchange,
-                         ('I' || ((x / 5000) % 500))::SYMBOL instrument,
-                         x qty,
-                         timestamp_sequence('2024-01-01', 10_000) ts
-                  FROM long_sequence(5_000_000)
-                ), INDEX(account) TIMESTAMP(ts) PARTITION BY DAY
-                """, ctx);
-        ctx.setJitMode(jitMode == JitMode.ENABLED ? SqlJitMode.JIT_MODE_ENABLED : SqlJitMode.JIT_MODE_DISABLED);
-        countFactory = compiler.compile(filter.declare + "SELECT count() FROM orders" + filter.where, ctx).getRecordCursorFactory();
-        sumFactory = compiler.compile(filter.declare + "SELECT sum(qty) FROM orders" + filter.where, ctx).getRecordCursorFactory();
-        latestOnFactory = compiler.compile(
-                filter.declare + "SELECT count() FROM (SELECT qty FROM orders" + filter.where + " LATEST ON ts PARTITION BY account)",
-                ctx
-        ).getRecordCursorFactory();
-        final RecordCursorFactory latestOnBase = latestOnFactory.getBaseFactory();
-        System.out.println("filter=" + filter + " jitMode=" + jitMode
-                + " count usesCompiledFilter=" + countFactory.usesCompiledFilter()
-                + " sum usesCompiledFilter=" + sumFactory.usesCompiledFilter()
-                + " latestOn usesCompiledFilter=" + latestOnFactory.usesCompiledFilter()
-                + " latestOn usesIndex=" + (latestOnBase != null && latestOnBase.usesIndex())
-                + " count=" + testCount()
-                + " sum=" + testSum()
-                + " latestOn=" + testLatestOn());
+        try {
+            configureQuietLogging();
+            tempRoot = Files.createTempDirectory("sqljitconstantconditionbench-");
+            final CairoConfiguration configuration = new DefaultCairoConfiguration(tempRoot.toString());
+            engine = new CairoEngine(configuration);
+            ctx = new SqlExecutionContextImpl(engine, 1) {
+                @Override
+                public boolean shouldLogSql() {
+                    return false;
+                }
+            }.with(
+                    configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(),
+                    null,
+                    null,
+                    -1,
+                    null
+            );
+            compiler = new SqlCompilerImpl(engine);
+            engine.execute("""
+                    CREATE TABLE orders AS (
+                      SELECT ('C' || (x % 1000))::SYMBOL client,
+                             CASE WHEN x = 1 THEN 'A0' ELSE 'A' || (1 + (x % 2999)) END::SYMBOL account,
+                             ('X' || ((x / 1000) % 5))::SYMBOL exchange,
+                             ('I' || ((x / 5000) % 500))::SYMBOL instrument,
+                             x qty,
+                             timestamp_sequence('2024-01-01', 10_000) ts
+                      FROM long_sequence(5_000_000)
+                    ), INDEX(account) TIMESTAMP(ts) PARTITION BY DAY
+                    """, ctx);
+            ctx.setJitMode(jitMode == JitMode.ENABLED ? SqlJitMode.JIT_MODE_ENABLED : SqlJitMode.JIT_MODE_DISABLED);
+            countFactory = compiler.compile(filter.declare + "SELECT count() FROM orders" + filter.where, ctx).getRecordCursorFactory();
+            sumFactory = compiler.compile(filter.declare + "SELECT sum(qty) FROM orders" + filter.where, ctx).getRecordCursorFactory();
+            latestOnFactory = compiler.compile(
+                    filter.declare + "SELECT count() FROM (SELECT qty FROM orders" + filter.where + " LATEST ON ts PARTITION BY account)",
+                    ctx
+            ).getRecordCursorFactory();
+            final RecordCursorFactory latestOnBase = latestOnFactory.getBaseFactory();
+            System.out.println("filter=" + filter + " jitMode=" + jitMode
+                    + " count usesCompiledFilter=" + countFactory.usesCompiledFilter()
+                    + " sum usesCompiledFilter=" + sumFactory.usesCompiledFilter()
+                    + " latestOn usesCompiledFilter=" + latestOnFactory.usesCompiledFilter()
+                    + " latestOn usesIndex=" + (latestOnBase != null && latestOnBase.usesIndex())
+                    + " count=" + testCount()
+                    + " sum=" + testSum()
+                    + " latestOn=" + testLatestOn());
+        } catch (Throwable th) {
+            tearDown();
+            throw th;
+        }
     }
 
     @TearDown(Level.Trial)

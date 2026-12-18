@@ -407,6 +407,25 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
             } finally {
                 LatestByCompiledFilter.clearBatchObserverForTesting();
             }
+
+            assertQueryUsesJit(
+                    "SELECT k FROM x WHERE (k = 1) = (1 = 2 AND q = 20) LATEST ON ts PARTITION BY t",
+                    rows(11, 12),
+                    "jit: true",
+                    q -> q.expectSize()
+            );
+            assertQueryUsesJit(
+                    "SELECT k FROM x WHERE (k = 12) = (1 = 1 OR q = 20) LATEST ON ts PARTITION BY t",
+                    rows(12),
+                    "jit: true",
+                    q -> q.expectSize()
+            );
+            assertQueryUsesJit(
+                    "SELECT k FROM x WHERE q > 0 AND ((k = 1) = (1 = 2 AND q = 20)) LATEST ON ts PARTITION BY t",
+                    rows(11, 12),
+                    "jit: true",
+                    q -> q.expectSize()
+            );
         });
     }
 
@@ -548,11 +567,12 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                                      ('X' || (x % 5))::SYMBOL exchange,
                                      ('I' || (x % 20))::SYMBOL instrument,
                                      x qty,
+                                     x * 2 qty2,
                                      timestamp_sequence('2024-01-01', 1_000_000) ts
                               FROM long_sequence(200)
                             ) TIMESTAMP(ts) PARTITION BY DAY
                             """, ctx);
-                    engine.execute("INSERT INTO orders VALUES ('C999', 'A999', 'X9', 'I999', 0, '2024-01-02T00:00:00.000000Z')", ctx);
+                    engine.execute("INSERT INTO orders VALUES ('C999', 'A999', 'X9', 'I999', 0, 0, '2024-01-02T00:00:00.000000Z')", ctx);
                     engine.execute("ALTER TABLE orders CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'", ctx);
                     assertQuery("SELECT name, isParquet FROM table_partitions('orders')")
                             .withEngine(engine)
@@ -572,8 +592,6 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                             + " AND ('*' IN ('*') OR instrument IN ('*'))";
                     final String rhsOrFilter = "(client = 'C0' OR '*' IN ('x'))"
                             + " AND ('*' IN ('*') OR account IN ('*'))";
-                    final String absorbingFilter = "(client = 'C0') = ('*' IN ('*') OR account = 'A0')"
-                            + " AND (client = 'C0') = (exchange = 'X0' OR '*' IN ('*'))";
                     final String javaFallbackFilter = "length(client) = 2 AND client = 'C0'"
                             + " AND ('*' IN ('*') OR account IN ('*'))"
                             + " AND ('*' IN ('*') OR exchange IN ('*'))"
@@ -585,7 +603,6 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                     final String[][] cases = {
                             {"SELECT count() FROM orders WHERE " + optFilter, "count\n2\n", "Async JIT Filter"},
                             {"SELECT count() FROM orders WHERE " + rhsOrFilter, "count\n2\n", "Async JIT Filter"},
-                            {"SELECT count() FROM orders WHERE " + absorbingFilter, "count\n2\n", "Async Filter"},
                             {"SELECT sum(qty) s FROM orders WHERE " + optFilter, "s\n300\n", "Async JIT Group By"},
                             {"SELECT client, qty FROM orders WHERE " + optFilter + " ORDER BY qty DESC LIMIT 5", "client\tqty\nC0\t200\nC0\t100\n", "Async JIT Top K"},
                             {"SELECT sum(qty) s FROM orders WHERE " + javaFallbackFilter, "s\n300\n", "Async Group By"},
@@ -603,6 +620,45 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                         final long mask = decodedCols.get();
                         Assert.assertNotEquals(testCase[0], 0L, mask & clientBit);
                         Assert.assertEquals(testCase[0] + " mask=" + Long.toBinaryString(mask), 0L, mask & eliminatedBits);
+                    }
+
+                    decodedCols.set(0);
+                    assertQuery("SELECT count() FROM orders WHERE (qty = 100) = (1 = 2 AND qty2 = 20)")
+                            .withEngine(engine)
+                            .withContext(ctx)
+                            .noLeakCheck()
+                            .expectSize()
+                            .noRandomAccess()
+                            .withPlanContaining("Async JIT Filter")
+                            .returns("count\n200\n");
+                    Assert.assertNotEquals(0L, decodedCols.get() & (1L << 5));
+
+                    engine.execute("""
+                            CREATE TABLE orders_idx AS (
+                              SELECT ('a' || (x % 5))::SYMBOL client,
+                                     x qty,
+                                     timestamp_sequence('2024-01-01', 1_000_000) ts
+                              FROM long_sequence(100)
+                            ), INDEX(client) TIMESTAMP(ts) PARTITION BY DAY
+                            """, ctx);
+                    engine.execute("INSERT INTO orders_idx VALUES ('b0', 0, '2024-01-02T00:00:00.000000Z')", ctx);
+                    engine.execute("ALTER TABLE orders_idx CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-02'", ctx);
+                    final String[] absorbingPatternQueries = {
+                            "SELECT count() FROM orders_idx WHERE client LIKE 'a%' AND ('*' IN ('*') OR qty > 10)",
+                            "SELECT count() FROM orders_idx WHERE client LIKE 'a%' AND (qty > 10 OR '*' IN ('*'))",
+                    };
+                    for (String query : absorbingPatternQueries) {
+                        decodedCols.set(0);
+                        assertQuery(query)
+                                .withEngine(engine)
+                                .withContext(ctx)
+                                .noLeakCheck()
+                                .expectSize()
+                                .noRandomAccess()
+                                .withPlanContaining("AdaptiveSymbolPattern", "Async Filter")
+                                .returns("count\n100\n");
+                        Assert.assertNotEquals(query, 0L, decodedCols.get() & 1L);
+                        Assert.assertEquals(query, 0L, decodedCols.get() & (1L << 1));
                     }
                 },
                 parquetCountingConfig,
