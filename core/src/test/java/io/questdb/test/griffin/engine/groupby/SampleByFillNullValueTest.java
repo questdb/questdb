@@ -217,10 +217,10 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             v\tavg1
+                            null\t2024-01-01T02:00:00.000000Z
                             2.0\t2024-01-01T00:00:00.000000Z
                             4.0\t2024-01-01T01:00:00.000000Z
                             7.0\t2024-01-01T03:00:00.000000Z
-                            null\t2024-01-01T02:00:00.000000Z
                             """);
         });
     }
@@ -230,17 +230,13 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
         // Control for the chained-rename tests: the user floor over ets is aliased zz, so
         // only the bucket is renamed (avg to avg1) and nothing collides with avg1. The
         // fill keys on the bucket and treats the user floor as a second key: 4 buckets x
-        // the keys seen, with the real rows first under ORDER BY v and the gap rows after.
+        // the keys seen, with the gap rows first under ORDER BY v and the real rows after.
         assertMemoryLeak(() -> {
             createBucketAliasTable();
             assertQuery("SELECT avg(val) * 2 AS v, ts AS avg, timestamp_floor_utc('1h', ets, null, '00:00', null) AS zz FROM t SAMPLE BY 1h FILL(NULL) ORDER BY v")
                     .noLeakCheck()
                     .returns("""
                             v\tavg1\tzz
-                            2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T05:00:00.000000Z
-                            4.0\t2024-01-01T01:00:00.000000Z\t2024-01-01T04:00:00.000000Z
-                            6.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T03:00:00.000000Z
-                            8.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T00:00:00.000000Z\t2024-01-01T04:00:00.000000Z
                             null\t2024-01-01T00:00:00.000000Z\t2024-01-01T03:00:00.000000Z
                             null\t2024-01-01T00:00:00.000000Z\t2024-01-01T02:00:00.000000Z
@@ -253,6 +249,10 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                             null\t2024-01-01T02:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T03:00:00.000000Z\t2024-01-01T05:00:00.000000Z
                             null\t2024-01-01T03:00:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T05:00:00.000000Z
+                            4.0\t2024-01-01T01:00:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            6.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T03:00:00.000000Z
+                            8.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             """);
         });
     }
@@ -270,14 +270,14 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             v\tavg1\tavg11
-                            2.0\t2024-01-01T00:00:00.000000Z\tax
-                            4.0\t2024-01-01T01:00:00.000000Z\tbx
-                            6.0\t2024-01-01T03:00:00.000000Z\tax
-                            8.0\t2024-01-01T03:00:00.000000Z\tbx
                             null\t2024-01-01T00:00:00.000000Z\tbx
                             null\t2024-01-01T01:00:00.000000Z\tax
                             null\t2024-01-01T02:00:00.000000Z\tax
                             null\t2024-01-01T02:00:00.000000Z\tbx
+                            2.0\t2024-01-01T00:00:00.000000Z\tax
+                            4.0\t2024-01-01T01:00:00.000000Z\tbx
+                            6.0\t2024-01-01T03:00:00.000000Z\tax
+                            8.0\t2024-01-01T03:00:00.000000Z\tbx
                             """);
         });
     }
@@ -300,14 +300,14 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             v\tmax1\tmax11
-                            2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T05:00:00.000000Z
-                            6.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T00:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T01:00:00.000000Z\t2024-01-01T05:00:00.000000Z
                             null\t2024-01-01T01:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T02:00:00.000000Z\t2024-01-01T05:00:00.000000Z
                             null\t2024-01-01T02:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T03:00:00.000000Z\t2024-01-01T05:00:00.000000Z
+                            2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T05:00:00.000000Z
+                            6.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             """);
         });
     }
@@ -316,21 +316,21 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
     public void testFillNullBucketRenameKeepsTwoArgFloorKey() throws Exception {
         // The user key is a TIMESTAMP, a 2-argument timestamp_floor over ets with a 2h
         // stride, aliased avg1 and renamed avg11 behind the renamed bucket avg1. The fill
-        // must stay on the bucket: 4 buckets x 2 keys, real rows first under ORDER BY v.
+        // must stay on the bucket: 4 buckets x 2 keys, gap rows first under ORDER BY v.
         assertMemoryLeak(() -> {
             createBucketAliasTable();
             assertQuery("SELECT avg(val) * 2 AS v, ts AS avg, timestamp_floor('2h', ets) AS avg1 FROM t SAMPLE BY 1h FILL(NULL) ORDER BY v")
                     .noLeakCheck()
                     .returns("""
                             v\tavg1\tavg11
-                            2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T04:00:00.000000Z
-                            4.0\t2024-01-01T01:00:00.000000Z\t2024-01-01T04:00:00.000000Z
-                            7.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T00:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T01:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T02:00:00.000000Z\t2024-01-01T04:00:00.000000Z
                             null\t2024-01-01T02:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T03:00:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            4.0\t2024-01-01T01:00:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            7.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             """);
         });
     }
@@ -346,14 +346,14 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             v\tavg1\tAVG11
-                            2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T04:00:00.000000Z
-                            4.0\t2024-01-01T01:00:00.000000Z\t2024-01-01T04:00:00.000000Z
-                            7.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T00:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T01:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T02:00:00.000000Z\t2024-01-01T04:00:00.000000Z
                             null\t2024-01-01T02:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T03:00:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            4.0\t2024-01-01T01:00:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            7.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             """);
         });
     }
@@ -389,10 +389,6 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                             """)
                     .returns("""
                             v\tavg1\tavg11
-                            2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T05:00:00.000000Z
-                            4.0\t2024-01-01T01:00:00.000000Z\t2024-01-01T04:00:00.000000Z
-                            6.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T03:00:00.000000Z
-                            8.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T00:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T00:00:00.000000Z\t2024-01-01T03:00:00.000000Z
                             null\t2024-01-01T00:00:00.000000Z\t2024-01-01T04:00:00.000000Z
@@ -405,6 +401,10 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                             null\t2024-01-01T02:00:00.000000Z\t2024-01-01T05:00:00.000000Z
                             null\t2024-01-01T03:00:00.000000Z\t2024-01-01T04:00:00.000000Z
                             null\t2024-01-01T03:00:00.000000Z\t2024-01-01T05:00:00.000000Z
+                            2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T05:00:00.000000Z
+                            4.0\t2024-01-01T01:00:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            6.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T03:00:00.000000Z
+                            8.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             """);
         });
     }
@@ -434,14 +434,14 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             avg1\tv\tavg2
-                            ax\t2.0\t2024-01-01T00:00:00.000000Z
-                            bx\t4.0\t2024-01-01T01:00:00.000000Z
-                            ax\t6.0\t2024-01-01T03:00:00.000000Z
-                            bx\t8.0\t2024-01-01T03:00:00.000000Z
                             bx\tnull\t2024-01-01T00:00:00.000000Z
                             ax\tnull\t2024-01-01T01:00:00.000000Z
                             ax\tnull\t2024-01-01T02:00:00.000000Z
                             bx\tnull\t2024-01-01T02:00:00.000000Z
+                            ax\t2.0\t2024-01-01T00:00:00.000000Z
+                            bx\t4.0\t2024-01-01T01:00:00.000000Z
+                            ax\t6.0\t2024-01-01T03:00:00.000000Z
+                            bx\t8.0\t2024-01-01T03:00:00.000000Z
                             """);
         });
     }
@@ -456,14 +456,14 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             v\tavg1\tavg11
-                            2.0\t2024-01-01T00:00:00.000000Z\tax
-                            4.0\t2024-01-01T01:00:00.000000Z\tbx
-                            6.0\t2024-01-01T03:00:00.000000Z\tax
-                            8.0\t2024-01-01T03:00:00.000000Z\tbx
                             null\t2024-01-01T00:00:00.000000Z\tbx
                             null\t2024-01-01T01:00:00.000000Z\tax
                             null\t2024-01-01T02:00:00.000000Z\tax
                             null\t2024-01-01T02:00:00.000000Z\tbx
+                            2.0\t2024-01-01T00:00:00.000000Z\tax
+                            4.0\t2024-01-01T01:00:00.000000Z\tbx
+                            6.0\t2024-01-01T03:00:00.000000Z\tax
+                            8.0\t2024-01-01T03:00:00.000000Z\tbx
                             """);
         });
     }
@@ -479,14 +479,14 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             v\tw\tavg1\tavg11
-                            2.0\t2.0\t2024-01-01T00:00:00.000000Z\tax
-                            4.0\t4.0\t2024-01-01T01:00:00.000000Z\tbx
-                            6.0\t6.0\t2024-01-01T03:00:00.000000Z\tax
-                            8.0\t8.0\t2024-01-01T03:00:00.000000Z\tbx
                             null\tnull\t2024-01-01T00:00:00.000000Z\tbx
                             null\tnull\t2024-01-01T01:00:00.000000Z\tax
                             null\tnull\t2024-01-01T02:00:00.000000Z\tax
                             null\tnull\t2024-01-01T02:00:00.000000Z\tbx
+                            2.0\t2.0\t2024-01-01T00:00:00.000000Z\tax
+                            4.0\t4.0\t2024-01-01T01:00:00.000000Z\tbx
+                            6.0\t6.0\t2024-01-01T03:00:00.000000Z\tax
+                            8.0\t8.0\t2024-01-01T03:00:00.000000Z\tbx
                             """);
         });
     }
@@ -501,9 +501,6 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             v\tavg1\tavg11
-                            2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T04:00:00.000000Z
-                            4.0\t2024-01-01T01:00:00.000000Z\t2024-01-01T04:00:00.000000Z
-                            7.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T00:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T01:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T02:00:00.000000Z\t2024-01-01T04:00:00.000000Z
@@ -513,6 +510,9 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                             null\t2024-01-01T04:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T05:00:00.000000Z\t2024-01-01T04:00:00.000000Z
                             null\t2024-01-01T05:00:00.000000Z\t2024-01-01T02:00:00.000000Z
+                            2.0\t2024-01-01T00:00:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            4.0\t2024-01-01T01:00:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            7.0\t2024-01-01T03:00:00.000000Z\t2024-01-01T02:00:00.000000Z
                             """);
         });
     }
@@ -528,16 +528,16 @@ public class SampleByFillNullValueTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .returns("""
                             v\tavg1\tavg11
-                            2.0\t2023-12-31T23:15:00.000000Z\t2024-01-01T04:00:00.000000Z
-                            4.0\t2024-01-01T01:15:00.000000Z\t2024-01-01T04:00:00.000000Z
-                            6.0\t2024-01-01T02:15:00.000000Z\t2024-01-01T02:00:00.000000Z
-                            8.0\t2024-01-01T03:15:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2023-12-31T23:15:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T00:15:00.000000Z\t2024-01-01T04:00:00.000000Z
                             null\t2024-01-01T00:15:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T01:15:00.000000Z\t2024-01-01T02:00:00.000000Z
                             null\t2024-01-01T02:15:00.000000Z\t2024-01-01T04:00:00.000000Z
                             null\t2024-01-01T03:15:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            2.0\t2023-12-31T23:15:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            4.0\t2024-01-01T01:15:00.000000Z\t2024-01-01T04:00:00.000000Z
+                            6.0\t2024-01-01T02:15:00.000000Z\t2024-01-01T02:00:00.000000Z
+                            8.0\t2024-01-01T03:15:00.000000Z\t2024-01-01T02:00:00.000000Z
                             """);
         });
     }

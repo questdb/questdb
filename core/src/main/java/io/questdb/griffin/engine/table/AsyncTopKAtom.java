@@ -45,6 +45,7 @@ import io.questdb.griffin.engine.RecordComparator;
 import io.questdb.griffin.engine.orderby.EncodedTopKBuffer;
 import io.questdb.griffin.engine.orderby.LimitedSizeLongTreeChain;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
+import io.questdb.griffin.engine.orderby.SortColumn;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.engine.orderby.SortKeyType;
 import io.questdb.jit.CompiledFilter;
@@ -126,7 +127,9 @@ public class AsyncTopKAtom implements StatefulAtom, PerWorkerLockOwner, Reopenab
                 perWorkerRecordsB.extendAndSet(i, new PageFrameMemoryRecord(PageFrameMemoryRecord.RECORD_B_LETTER));
             }
 
-            this.isEncoded = configuration.isSqlOrderBySortEnabled()
+            // The generated comparator cannot place NULLs, so a NULL placement takes the encoded sort whatever the
+            // setting. The code generator has checked that the keys are encodable.
+            this.isEncoded = (configuration.isSqlOrderBySortEnabled() || SortColumn.hasNullOrder(orderByFilter))
                     && SortKeyEncoder.isSupported(orderByMetadata, orderByFilter);
             if (isEncoded) {
                 this.rankMaps = null;

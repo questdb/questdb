@@ -1664,6 +1664,28 @@ public class UpdateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUpdateFromOrderByNullsLast() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (id INT, v INT)");
+            execute("INSERT INTO t VALUES (1, 20), (2, NULL), (3, 10), (4, 30), (5, NULL)");
+            execute(
+                    "CREATE TABLE up (ts TIMESTAMP, k INT, l INT) TIMESTAMP(ts) PARTITION BY DAY"
+                            + (walEnabled ? " WAL" : "")
+            );
+            execute("INSERT INTO up VALUES ('2024-01-01', 1, 0)");
+            drainWalQueue();
+            final String update = "UPDATE up SET l = x.id FROM (SELECT id, 1 k FROM t ORDER BY v NULLS LAST LIMIT 1) x WHERE up.k = x.k";
+            if (walEnabled) {
+                // a WAL table takes no UPDATE with a join yet, whatever the sub-query holds
+                assertException(update, 0, "UPDATE statements with join are not supported yet for WAL tables");
+                return;
+            }
+            update(update);
+            assertQuery("SELECT l FROM up").noLeakCheck().inferRandomAccess().sizeMayVary().returns("l\n3\n");
+        });
+    }
+
+    @Test
     public void testUpdateGeohashColumnWithColumnTop() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table up as" +
