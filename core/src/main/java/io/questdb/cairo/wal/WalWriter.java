@@ -178,6 +178,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     private boolean isCommittingData;
     // A group flush fell due while a prepared commit sequenced; flushDueGroupCommit() runs it.
     private boolean isGroupFlushDue;
+    private boolean hasDirtySymbolMaps;
     private boolean hasRemoteWritesInTxn;
     private boolean isRemoteColumnarDirty;
     private byte lastDedupMode = WAL_DEDUP_MODE_DEFAULT;
@@ -1328,7 +1329,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                         hasRemoteWritesInTxn = false;
                         resetSymbolMaps();
                     }
-                } else if (hasDirtySymbolMaps()) {
+                } else if (hasDirtySymbolMaps) {
                     hasRemoteWritesInTxn = false;
                     resetSymbolMaps();
                 } else {
@@ -1507,7 +1508,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
     }
 
-    private static void configureNullSetters(
+    private void configureNullSetters(
             ObjList<Runnable> nullers,
             int type,
             MemoryMA dataMem,
@@ -1559,6 +1560,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                                 if (!symbolMapNullFlags.get(columnIndex)) {
                                     symbolMapNullFlags.setQuick(columnIndex, true);
                                     symbolMapNullFlagsChanged.setQuick(columnIndex, true);
+                                    hasDirtySymbolMaps = true;
                                 }
                             }
                     );
@@ -2621,23 +2623,6 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         return false;
     }
 
-    private boolean hasDirtySymbolMaps() {
-        for (int i = 0, n = symbolMaps.size(); i < n; i++) {
-            final DirectCharSequenceIntHashMap symbolMap = symbolMaps.getQuick(i);
-            if (symbolMap != null && symbolMap.size() > 0) {
-                return true;
-            }
-            final Utf8StringIntHashMap dbcsSymbolMap = utf8SymbolMaps.getQuick(i);
-            if (dbcsSymbolMap != null && dbcsSymbolMap.size() > 0) {
-                return true;
-            }
-            if (symbolMapReaders.getQuick(i) != null && symbolMapNullFlagsChanged.get(i)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private boolean inTransaction() {
         return segmentRowCount > currentTxnStartRowNum;
     }
@@ -2757,6 +2742,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             }
 
             segmentRowCount = 0;
+            hasDirtySymbolMaps = false;
             isRemoteColumnarDirty = false;
             hasRemoteWritesInTxn = false;
             metadata.switchTo(path, segmentPathLen, isTruncateFilesOnClose());
@@ -3023,6 +3009,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 symbolMapNullFlagsChanged.set(i, false);
             }
         }
+        hasDirtySymbolMaps = false;
     }
 
     private void rollLastWalEventRecord(int newSegmentId, long uncommittedRows) {
@@ -3823,6 +3810,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         if (!symbolMapNullFlags.get(columnIndex)) {
             symbolMapNullFlags.set(columnIndex, true);
             symbolMapNullFlagsChanged.set(columnIndex, true);
+            hasDirtySymbolMaps = true;
         }
     }
 
@@ -3854,6 +3842,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
             } else {
                 utf16Map.putAt(index, symbolValue, key, hashCode);
             }
+            hasDirtySymbolMaps = true;
             return key;
         } else {
             return utf16Map.valueAt(index);
@@ -3869,6 +3858,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         private IntList localSymbolIds;
         private DirectCharSequenceIntHashMap symbolHashMap;
         private SymbolMapReader symbolMapReader;
+        private WalWriter writer;
 
         @Override
         public int resolveSymbol(CharSequence value) {
@@ -3892,6 +3882,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     } else {
                         utf16Map.putAt(index, utf16Value, key, hashCode);
                     }
+                    writer.hasDirtySymbolMaps = true;
                 } else {
                     key = utf16Map.valueAt(index);
                 }
@@ -3902,6 +3893,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
 
         void of(WalWriter writer, int columnIndex) {
+            this.writer = writer;
             this.columnIndex = columnIndex;
             this.symbolMapReader = writer.getSymbolMapReader(columnIndex);
             this.symbolHashMap = writer.symbolMaps.getQuick(columnIndex);
@@ -4185,6 +4177,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                         if (ColumnType.isSymbol(columnType)) {
                             symbolMapNullFlagsChanged.set(columnIndex, true);
                             symbolMapNullFlags.set(columnIndex, true);
+                            hasDirtySymbolMaps = true;
                             // Rewrite the WAL event if it was already written without the null flag. That
                             // is only the case on a commit's NO_TXN path, where the last record is the
                             // commit's own and not sequenced yet. A writer adding the column itself has no
@@ -4750,6 +4743,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                             Utf8String.newInstance(value),
                             putSymUtf8Slow(columnIndex, value, symbolMapReader)
                     );
+                    hasDirtySymbolMaps = true;
                 }
             } else {
                 throw new UnsupportedOperationException();
@@ -4823,6 +4817,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                     } else {
                         utf16Map.putAt(index, utf16Value, key, hashCode);
                     }
+                    hasDirtySymbolMaps = true;
                 } else {
                     key = utf16Map.valueAt(index);
                 }
@@ -4831,6 +4826,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
                 if (!symbolMapNullFlags.get(columnIndex)) {
                     symbolMapNullFlags.set(columnIndex, true);
                     symbolMapNullFlagsChanged.set(columnIndex, true);
+                    hasDirtySymbolMaps = true;
                 }
             }
 
