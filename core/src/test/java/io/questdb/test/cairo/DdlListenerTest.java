@@ -24,23 +24,41 @@
 
 package io.questdb.test.cairo;
 
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DdlListener;
 import io.questdb.cairo.DefaultDdlListener;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.cairo.wal.WalWriter;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.log.Log;
 import io.questdb.metrics.QueryTracingJob;
 import io.questdb.std.Chars;
+import io.questdb.std.Files;
+import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cairo.wal.FailingWalSegmentMetaFilesFacade;
+import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.questdb.cairo.TableUtils.TABLE_DOES_NOT_EXIST;
 import static io.questdb.test.tools.TestUtils.assertContains;
@@ -123,6 +141,637 @@ public class DdlListenerTest extends AbstractCairoTest {
             for (int callbackCounter : callbackCounters) {
                 Assert.assertEquals(1, callbackCounter);
             }
+        });
+    }
+
+    @Test
+    public void testDdlListenerHearsOfColumnChangesTheWriterFailsToApply() throws Exception {
+        // A WAL writer applies a column change to itself only once the sequencer has committed it, so the change stands
+        // when the writer fails to apply it. No writer that replays the change calls the listener, see
+        // testDdlListenerNotCalledWhenWalWriterReplaysColumnChanges(), so the writer that fails does.
+        final FailingWalSegmentMetaFilesFacade ff = new FailingWalSegmentMetaFilesFacade();
+        // as the overload without a FilesFacade does, before the leak check counts the open files
+        engine.clear();
+        assertMemoryLeak(ff, () -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(newColumnChangeRecorder(calls, false));
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x INT, y INT, z INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("tab");
+            try (WalWriter laggingWriter = getWalWriter("tab")) {
+                // a row it has not committed keeps this writer busy, so each ALTER takes a writer of its own
+                final TableWriter.Row row = laggingWriter.newRow(0);
+                row.putInt(1, 42);
+                row.append();
+
+                ff.arm(tableToken, laggingWriter.getWalId());
+                assertExceptionNoLeakCheck("ALTER TABLE tab DROP COLUMN y", 0, "could not open read-write");
+                ff.arm(tableToken, laggingWriter.getWalId());
+                assertExceptionNoLeakCheck("ALTER TABLE tab RENAME COLUMN z TO v", 0, "could not open read-write");
+                Assert.assertEquals(2, ff.getFailureCount());
+                assertEquals(
+                        """
+                                dropped y
+                                renamed z to v
+                                """,
+                        calls
+                );
+
+                // replays both changes, and calls the listener for neither
+                laggingWriter.commit();
+            }
+            drainWalQueue();
+            assertEquals(
+                    """
+                            dropped y
+                            renamed z to v
+                            """,
+                    calls
+            );
+            assertQuery("SELECT * FROM tab").expectSize().timestamp("ts").returns("""
+                    ts\tx\tv
+                    1970-01-01T00:00:00.000000Z\t42\tnull
+                    """);
+        });
+    }
+
+    @Test
+    public void testDdlListenerFailureDoesNotHideTheWriterFailure() throws Exception {
+        // The writer that fails to apply a column change reports its own failure, with that of the listener it calls
+        // then, see testDdlListenerHearsOfColumnChangesTheWriterFailsToApply().
+        final FailingWalSegmentMetaFilesFacade ff = new FailingWalSegmentMetaFilesFacade();
+        // as the overload without a FilesFacade does, before the leak check counts the open files
+        engine.clear();
+        assertMemoryLeak(ff, () -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(newColumnChangeRecorder(calls, true));
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x INT, y INT, z INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("tab");
+            try (WalWriter laggingWriter = getWalWriter("tab")) {
+                // keeps this writer busy, see testDdlListenerHearsOfColumnChangesTheWriterFailsToApply()
+                final TableWriter.Row row = laggingWriter.newRow(0);
+                row.putInt(1, 42);
+                row.append();
+
+                ff.arm(tableToken, laggingWriter.getWalId());
+                assertWriterFailureWithListenerFailure("ALTER TABLE tab DROP COLUMN y", "onColumnDropped");
+                ff.arm(tableToken, laggingWriter.getWalId());
+                assertWriterFailureWithListenerFailure("ALTER TABLE tab RENAME COLUMN z TO v", "onColumnRenamed");
+                Assert.assertEquals(2, ff.getFailureCount());
+                laggingWriter.commit();
+            }
+            drainWalQueue();
+            assertEquals(
+                    """
+                            dropped y
+                            renamed z to v
+                            """,
+                    calls
+            );
+            assertQuery("SELECT * FROM tab").expectSize().timestamp("ts").returns("""
+                    ts\tx\tv
+                    1970-01-01T00:00:00.000000Z\t42\tnull
+                    """);
+        });
+    }
+
+    @Test
+    public void testDdlListenerNotCalledWhenWalWriterFailsToReplayColumnChanges() throws Exception {
+        // A writer that fails to replay a column change does not call the listener either, as the writer that made the
+        // change has, see testDdlListenerNotCalledWhenWalWriterReplaysColumnChanges().
+        final FailingWalSegmentMetaFilesFacade ff = new FailingWalSegmentMetaFilesFacade();
+        // as the overload without a FilesFacade does, before the leak check counts the open files
+        engine.clear();
+        assertMemoryLeak(ff, () -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(newColumnChangeRecorder(calls, false));
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x INT, y INT, z INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName("tab");
+            for (String alter : new String[]{"ALTER TABLE tab DROP COLUMN y", "ALTER TABLE tab RENAME COLUMN z TO v"}) {
+                try (WalWriter laggingWriter = getWalWriter("tab")) {
+                    final TableWriter.Row row = laggingWriter.newRow(0);
+                    row.putInt(1, 42);
+                    row.append();
+                    execute(alter);
+
+                    ff.armForWal(tableToken, laggingWriter.getWalId());
+                    try {
+                        laggingWriter.commit();
+                        Assert.fail("the replay of " + alter + " was expected to fail");
+                    } catch (CairoException e) {
+                        assertContains(e.getFlyweightMessage(), "could not open read-write");
+                    }
+                }
+            }
+            Assert.assertEquals(2, ff.getFailureCount());
+            drainWalQueue();
+            assertEquals(
+                    """
+                            dropped y
+                            renamed z to v
+                            """,
+                    calls
+            );
+            // the rows of the writers that failed are not committed
+            assertQuery("SELECT * FROM tab").expectSize().timestamp("ts").returns("""
+                    ts\tx\tv
+                    """);
+        });
+    }
+
+    @Test
+    public void testDdlListenerHearsOfDropStatementsBeforeAndAfter() throws Exception {
+        // The drop frees the name before it calls onTableOrViewOrMatViewDropped(), so a listener that keeps state by
+        // name hears of each DROP statement before it drops anything, and once it is done, whether it dropped an object,
+        // failed, or found nothing to drop. DROP ALL does so around the drop of each object.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    calls.put("finished ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    calls.put("started ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                    calls.put("dropped ").put(tableToken.getTableName()).put('\n');
+                }
+            });
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE tab_nw (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            drainWalQueue();
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, avg(x) AS avg FROM tab SAMPLE BY 1m) PARTITION BY DAY");
+            execute("CREATE VIEW v AS (SELECT ts, avg(x) FROM tab SAMPLE BY 1m)");
+            drainWalQueue();
+
+            execute("DROP VIEW V");
+            execute("DROP MATERIALIZED VIEW mv");
+            execute("DROP TABLE TAB_NW");
+            execute("DROP TABLE IF EXISTS missing");
+            assertException("DROP TABLE missing", 11, "table does not exist [table=missing]");
+            // refused as it compiles, so it drops nothing
+            assertException("DROP VIEW tab", 10, "view name expected, got table name");
+            execute("DROP TABLE tab");
+            drainWalQueue();
+            assertEquals(
+                    """
+                            started V
+                            dropped v
+                            finished V
+                            started mv
+                            dropped mv
+                            finished mv
+                            started TAB_NW
+                            dropped tab_nw
+                            finished TAB_NW
+                            started missing
+                            finished missing
+                            started missing
+                            finished missing
+                            started tab
+                            dropped tab
+                            finished tab
+                            """,
+                    calls
+            );
+
+            calls.clear();
+            execute("CREATE TABLE tab1 (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            execute("DROP ALL");
+            drainWalQueue();
+            assertEquals(
+                    """
+                            started tab1
+                            dropped tab1
+                            finished tab1
+                            """,
+                    calls
+            );
+        });
+    }
+
+    @Test
+    public void testDdlListenerHearsOfTheDropOfALiveViewOnceItsRefreshStops() throws Exception {
+        // The drop of a live view waits for an in-flight refresh turn, which commits under the role-switch read lock that
+        // it takes afresh, behind a pending role switch. A listener that took that lock at the start of the pair of calls
+        // around the drop, and kept it to the end, would make the drop wait for the turn under it, so the engine starts
+        // the pair only once the view is marked dropped and no turn runs, for DROP LIVE VIEW and DROP ALL alike, once per
+        // view.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                    calls.put("finished ").put(name).put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                    calls.put("started ").put(name);
+                    final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance(name);
+                    if (instance != null) {
+                        calls.put(instance.isDropped() ? ", view dropped" : ", view not dropped");
+                        if (instance.tryLockForRefresh()) {
+                            instance.unlockAfterRefresh();
+                            calls.put(", no refresh turn");
+                        } else {
+                            calls.put(", a refresh turn runs");
+                        }
+                    }
+                    calls.put('\n');
+                }
+
+                @Override
+                public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                    calls.put("dropped ").put(tableToken.getTableName()).put('\n');
+                }
+            });
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS (SELECT ts, x, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM tab)");
+            drainWalQueue();
+            execute("DROP LIVE VIEW lv");
+            // a live view that does not exist drops nothing, and the listener hears of nothing
+            execute("DROP LIVE VIEW IF EXISTS lv");
+            drainWalQueue();
+            assertEquals(
+                    """
+                            started lv, view dropped, no refresh turn
+                            dropped lv
+                            finished lv
+                            """,
+                    calls
+            );
+
+            calls.clear();
+            execute("CREATE LIVE VIEW lv2 FLUSH EVERY 1s START FROM NOW AS (SELECT ts, x, count(*) OVER (PARTITION BY x ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rn FROM tab)");
+            drainWalQueue();
+            execute("DROP ALL");
+            drainWalQueue();
+            // DROP ALL drops the objects in no particular order
+            final String[] lines = calls.toString().split("\n");
+            Arrays.sort(lines);
+            Assert.assertArrayEquals(
+                    new String[]{
+                            "dropped lv2",
+                            "dropped tab",
+                            "finished lv2",
+                            "finished tab",
+                            "started lv2, view dropped, no refresh turn",
+                            "started tab"
+                    },
+                    lines
+            );
+        });
+    }
+
+    @Test
+    public void testDdlListenerHearsOfTheDropOfAFailedCreateTableAsSelect() throws Exception {
+        // CREATE TABLE AS SELECT tells the listener of the table it creates before it copies the rows, and drops the table
+        // when the copy fails. The listener hears that the creation is rolled back, with the context of the creation,
+        // between the pair of calls of a DROP statement, so that one that keeps state by name takes back what the
+        // creation added rather than hand it to the next table of the name. A listener that does not tell a rolled back
+        // creation from a DROP statement hears of a drop.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                calls.clear();
+                engine.setDdlListener(newCreateAndDropRecorder(calls, null, false));
+                assertExceptionNoLeakCheck(
+                        "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
+                                + "TIMESTAMP(ts) PARTITION BY DAY " + walMode,
+                        13,
+                        "designated timestamp column cannot be NULL"
+                );
+                assertEquals(
+                        """
+                                created x
+                                started x
+                                dropped x
+                                finished x
+                                """,
+                        calls
+                );
+                Assert.assertNull(engine.getTableTokenIfExists("x"));
+
+                engine.setDdlListener(newCreateAndDropRecorder(calls, null));
+                calls.clear();
+                // the second row has no designated timestamp
+                assertExceptionNoLeakCheck(
+                        "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
+                                + "TIMESTAMP(ts) PARTITION BY DAY " + walMode,
+                        13,
+                        "designated timestamp column cannot be NULL"
+                );
+                // a value that the copy cannot cast
+                assertExceptionNoLeakCheck(
+                        "CREATE TABLE y AS (SELECT x::TIMESTAMP ts, x * 500 v FROM long_sequence(3)), CAST(v AS BYTE) "
+                                + "TIMESTAMP(ts) PARTITION BY DAY " + walMode,
+                        0,
+                        "inconvertible value: 500 [LONG -> BYTE]"
+                );
+                assertEquals(
+                        """
+                                created x
+                                started x
+                                rolled back x
+                                finished x
+                                created y
+                                started y
+                                rolled back y
+                                finished y
+                                """,
+                        calls
+                );
+                Assert.assertNull(engine.getTableTokenIfExists("x"));
+                Assert.assertNull(engine.getTableTokenIfExists("y"));
+
+                // the names are free again
+                execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY " + walMode);
+                execute("CREATE TABLE Y (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY " + walMode);
+                execute("DROP TABLE x");
+                execute("DROP TABLE Y");
+                drainWalQueue();
+            }
+        });
+    }
+
+    @Test
+    public void testDdlListenerFailureDoesNotHideTheFailureOfCreateTableAsSelect() throws Exception {
+        // The drop that undoes a CREATE TABLE AS SELECT whose copy fails adds a failure of the listener to the failure of
+        // the copy, which the statement reports, and drops the table all the same. A start of the pair of calls that
+        // fails takes nothing, so no finish follows it.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            for (String failingCall : new String[]{"started", "rolled back", "finished"}) {
+                engine.setDdlListener(newCreateAndDropRecorder(calls, failingCall));
+                for (String walMode : new String[]{"WAL", "BYPASS WAL"}) {
+                    calls.clear();
+                    try {
+                        execute(
+                                "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
+                                        + "TIMESTAMP(ts) PARTITION BY DAY " + walMode
+                        );
+                        Assert.fail("expected the copy to fail");
+                    } catch (CairoException e) {
+                        assertContains(e.getFlyweightMessage(), "designated timestamp column cannot be NULL");
+                        Assert.assertEquals(13, e.getPosition());
+                        final Throwable[] suppressed = e.getSuppressed();
+                        Assert.assertEquals(1, suppressed.length);
+                        Assert.assertEquals(failingCall, suppressed[0].getMessage());
+                    }
+                    assertEquals(
+                            "started".equals(failingCall)
+                                    ? """
+                                    created x
+                                    started x
+                                    rolled back x
+                                    """
+                                    : """
+                                    created x
+                                    started x
+                                    rolled back x
+                                    finished x
+                                    """,
+                            calls
+                    );
+                    Assert.assertNull(engine.getTableTokenIfExists("x"));
+                    drainWalQueue();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDdlListenerHearsTheEndOfAFailedDropOfAFailedCreateTableAsSelect() throws Exception {
+        // When the drop that undoes a CREATE TABLE AS SELECT fails, the table stays, and the listener hears of no drop,
+        // but the pair of calls around the drop ends all the same: a listener that holds the name back until then would
+        // otherwise hold it back for good.
+        final AtomicBoolean failNextTableRemoval = new AtomicBoolean();
+        ff = new TestFilesFacadeImpl() {
+            @Override
+            public boolean unlinkOrRemove(Path path, Log LOG) {
+                if (failNextTableRemoval.get()) {
+                    final String pathStr = path.toString();
+                    final String dirName = pathStr.substring(pathStr.lastIndexOf(Files.SEPARATOR) + 1);
+                    // the directory of the table, rather than one of its partitions
+                    if (dirName.equals("x") || dirName.startsWith("x~")) {
+                        failNextTableRemoval.set(false);
+                        return false;
+                    }
+                }
+                return super.unlinkOrRemove(path, LOG);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(newCreateAndDropRecorder(calls, null));
+            failNextTableRemoval.set(true);
+            try {
+                execute(
+                        "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
+                                + "TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL"
+                );
+                Assert.fail("expected the drop to fail");
+            } catch (CairoException e) {
+                assertContains(e.getFlyweightMessage(), "could not remove table");
+            }
+            Assert.assertFalse(failNextTableRemoval.get());
+            assertEquals(
+                    """
+                            created x
+                            started x
+                            finished x
+                            """,
+                    calls
+            );
+            Assert.assertNotNull(engine.getTableTokenIfExists("x"));
+            execute("DROP TABLE x");
+        });
+    }
+
+    @Test
+    public void testFailedCreateTableAsSelectLeavesTheNameLockOfAnotherCreate() throws Exception {
+        // The drop that undoes a CREATE TABLE AS SELECT whose copy fails frees the name, and a CREATE of the name in
+        // another session can lock it before the undo ends. The undo leaves that lock alone: the CREATE TABLE AS SELECT
+        // registered the name before it copied the rows, which ended its own lock of the name.
+        assertMemoryLeak(() -> {
+            final Thread ctasThread = Thread.currentThread();
+            final AtomicReference<Thread> createThread = new AtomicReference<>();
+            final CountDownLatch isNameLocked = new CountDownLatch(1);
+            final CountDownLatch isUndoDone = new CountDownLatch(1);
+            final AtomicReference<Throwable> createFailure = new AtomicReference<>();
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onTableOrViewOrMatViewCreated(SecurityContext securityContext, TableToken tableToken, int tableKind) {
+                    // The engine calls this once it has locked the name, and registers the name after it. The CREATE of
+                    // the other session holds its lock here until the undo has ended.
+                    if (Thread.currentThread() == createThread.get()) {
+                        isNameLocked.countDown();
+                        try {
+                            Assert.assertTrue(isUndoDone.await(60, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                }
+            });
+            final AtomicBoolean isArmed = new AtomicBoolean(true);
+            // runs on the thread of the drop of a WAL table, once the drop has freed the name
+            CairoEngine.setRoleSwitchMintObserver(() -> {
+                if (Thread.currentThread() == ctasThread && engine.getTableTokenIfExists("x") == null && isArmed.compareAndSet(true, false)) {
+                    final Thread thread = new Thread(() -> {
+                        try (SqlExecutionContext executionContext = TestUtils.createSqlExecutionCtx(engine)) {
+                            engine.execute("CREATE TABLE x (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL", executionContext);
+                        } catch (Throwable th) {
+                            createFailure.set(th);
+                        } finally {
+                            Path.clearThreadLocals();
+                        }
+                    });
+                    createThread.set(thread);
+                    thread.start();
+                    try {
+                        Assert.assertTrue(isNameLocked.await(60, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            });
+            try {
+                // the second row has no designated timestamp
+                assertExceptionNoLeakCheck(
+                        "CREATE TABLE x AS (SELECT CASE WHEN x = 2 THEN NULL ELSE x::TIMESTAMP END ts, x v FROM long_sequence(3)) "
+                                + "TIMESTAMP(ts) PARTITION BY DAY WAL",
+                        13,
+                        "designated timestamp column cannot be NULL"
+                );
+            } finally {
+                CairoEngine.setRoleSwitchMintObserver(null);
+                isUndoDone.countDown();
+            }
+            Assert.assertFalse(isArmed.get());
+            final Thread thread = createThread.get();
+            thread.join(60_000);
+            Assert.assertFalse(thread.isAlive());
+            if (createFailure.get() != null) {
+                throw new AssertionError("the CREATE of the other session failed", createFailure.get());
+            }
+            Assert.assertNotNull(engine.getTableTokenIfExists("x"));
+            execute("DROP TABLE x");
+            drainWalQueue();
+        });
+    }
+
+    @Test
+    public void testDdlListenerHearsOfTheDropOfARefusedMaterializedView() throws Exception {
+        // CREATE MATERIALIZED VIEW tells the listener of the view it creates before the engine registers the view, and
+        // drops the view when the engine refuses it, as it refuses a view that would close a dependency loop. The
+        // listener hears that the creation is rolled back, between the pair of calls of a DROP statement, and a failure
+        // of the listener is added to the refusal, which the statement reports.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW a AS (SELECT ts, avg(x) AS x FROM base SAMPLE BY 1h) PARTITION BY DAY");
+            execute("CREATE MATERIALIZED VIEW b AS (SELECT ts, avg(x) AS x FROM a SAMPLE BY 2h) PARTITION BY DAY");
+            execute("DROP MATERIALIZED VIEW a");
+            drainWalQueue();
+
+            final StringSink calls = new StringSink();
+            for (String failingCall : new String[]{null, "started", "rolled back", "finished"}) {
+                engine.setDdlListener(newCreateAndDropRecorder(calls, failingCall));
+                calls.clear();
+                try {
+                    // A, on b, which is on the dropped a, would close the loop A -> b -> A
+                    execute("CREATE MATERIALIZED VIEW A AS (SELECT ts, avg(x) AS x FROM b SAMPLE BY 4h) PARTITION BY DAY");
+                    Assert.fail("expected the loop to be refused");
+                } catch (CairoException e) {
+                    assertContains(e.getFlyweightMessage(), "circular dependency detected for materialized view [view=A, baseTable=b]");
+                    final Throwable[] suppressed = e.getSuppressed();
+                    Assert.assertEquals(failingCall == null ? 0 : 1, suppressed.length);
+                    if (failingCall != null) {
+                        Assert.assertEquals(failingCall, suppressed[0].getMessage());
+                    }
+                }
+                assertEquals(
+                        "started".equals(failingCall)
+                                ? """
+                                created A
+                                started A
+                                rolled back A
+                                """
+                                : """
+                                created A
+                                started A
+                                rolled back A
+                                finished A
+                                """,
+                        calls
+                );
+                Assert.assertNull(engine.getTableTokenIfExists("a"));
+                drainWalQueue();
+            }
+        });
+    }
+
+    @Test
+    public void testDdlListenerNotCalledWhenWalWriterReplaysColumnChanges() throws Exception {
+        // A WAL writer that lags behind changes to the columns of its table replays them from the sequencer when it
+        // commits next. Only the writer that made each change calls the listener: the column may have been added again
+        // since, here in another case, and the listener would drop or move what it holds for that column.
+        assertMemoryLeak(() -> {
+            final StringSink calls = new StringSink();
+            engine.setDdlListener(new DefaultDdlListener() {
+                @Override
+                public void onColumnAdded(SecurityContext securityContext, TableToken tableToken, CharSequence columnName) {
+                    calls.put("added ").put(columnName).put('\n');
+                }
+
+                @Override
+                public void onColumnDropped(TableToken tableToken, CharSequence columnName) {
+                    calls.put("dropped ").put(columnName).put('\n');
+                }
+
+                @Override
+                public void onColumnRenamed(TableToken tableToken, CharSequence oldColumnName, CharSequence newColumnName) {
+                    calls.put("renamed ").put(oldColumnName).put(" to ").put(newColumnName).put('\n');
+                }
+            });
+
+            execute("CREATE TABLE tab (ts TIMESTAMP, x INT, y INT, z INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            try (WalWriter walWriter = getWalWriter("tab")) {
+                final TableWriter.Row row = walWriter.newRow(0);
+                row.putInt(1, 42);
+                row.append();
+                execute("ALTER TABLE tab DROP COLUMN y");
+                execute("ALTER TABLE tab ADD COLUMN Y INT");
+                execute("ALTER TABLE tab RENAME COLUMN z TO v");
+                execute("ALTER TABLE tab ADD COLUMN z INT");
+                walWriter.commit();
+            }
+            drainWalQueue();
+            assertEquals(
+                    """
+                            dropped y
+                            added Y
+                            renamed z to v
+                            added z
+                            """,
+                    calls
+            );
+            assertQuery("SELECT * FROM tab").expectSize().timestamp("ts").returns("""
+                    ts\tx\tv\tY\tz
+                    1970-01-01T00:00:00.000000Z\t42\tnull\tnull\tnull
+                    """);
         });
     }
 
@@ -1016,6 +1665,93 @@ public class DdlListenerTest extends AbstractCairoTest {
             }
             Assert.fail("expected cause with message '" + expectedMessage + "' but got: " + t);
         }
+    }
+
+    private static void assertWriterFailureWithListenerFailure(String sql, String listenerMessage) throws Exception {
+        try {
+            execute(sql);
+            Assert.fail("expected the writer to fail: " + sql);
+        } catch (CairoException e) {
+            assertContains(e.getFlyweightMessage(), "could not open read-write");
+            final Throwable[] suppressed = e.getSuppressed();
+            Assert.assertEquals(1, suppressed.length);
+            Assert.assertEquals(listenerMessage, suppressed[0].getMessage());
+        }
+    }
+
+    // Records the column changes the listener hears of, and throws after each when isThrowing is set.
+    private static DdlListener newColumnChangeRecorder(StringSink calls, boolean isThrowing) {
+        return new DefaultDdlListener() {
+            @Override
+            public void onColumnDropped(TableToken tableToken, CharSequence columnName) {
+                calls.put("dropped ").put(columnName).put('\n');
+                if (isThrowing) {
+                    throw new RuntimeException("onColumnDropped");
+                }
+            }
+
+            @Override
+            public void onColumnRenamed(TableToken tableToken, CharSequence oldColumnName, CharSequence newColumnName) {
+                calls.put("renamed ").put(oldColumnName).put(" to ").put(newColumnName).put('\n');
+                if (isThrowing) {
+                    throw new RuntimeException("onColumnRenamed");
+                }
+            }
+        };
+    }
+
+    // Records the creations and the drops the listener hears of, and throws after recording the call that failingCall
+    // names, if any: started, dropped, rolled back or finished. A rollback of a creation is recorded with the context of
+    // the creation it rolls back.
+    private static DdlListener newCreateAndDropRecorder(StringSink calls, @Nullable String failingCall) {
+        return newCreateAndDropRecorder(calls, failingCall, true);
+    }
+
+    // isRollbackHeard false leaves onTableOrViewOrMatViewCreateRolledBack() to its default.
+    private static DdlListener newCreateAndDropRecorder(StringSink calls, @Nullable String failingCall, boolean isRollbackHeard) {
+        return new DefaultDdlListener() {
+            private SecurityContext creationContext;
+
+            @Override
+            public void onTableOrViewOrMatViewCreateRolledBack(SecurityContext securityContext, TableToken tableToken) {
+                if (!isRollbackHeard) {
+                    super.onTableOrViewOrMatViewCreateRolledBack(securityContext, tableToken);
+                    return;
+                }
+                record(
+                        securityContext == creationContext ? "rolled back" : "rolled back in another context",
+                        tableToken.getTableName()
+                );
+            }
+
+            @Override
+            public void onTableOrViewOrMatViewCreated(SecurityContext securityContext, TableToken tableToken, int tableKind) {
+                creationContext = securityContext;
+                record("created", tableToken.getTableName());
+            }
+
+            @Override
+            public void onTableOrViewOrMatViewDropFinished(CharSequence name) {
+                record("finished", name);
+            }
+
+            @Override
+            public void onTableOrViewOrMatViewDropStarted(CharSequence name) {
+                record("started", name);
+            }
+
+            @Override
+            public void onTableOrViewOrMatViewDropped(TableToken tableToken) {
+                record("dropped", tableToken.getTableName());
+            }
+
+            private void record(String call, CharSequence name) {
+                calls.put(call).put(' ').put(name).put('\n');
+                if (call.equals(failingCall)) {
+                    throw new RuntimeException(call);
+                }
+            }
+        };
     }
 
     @FunctionalInterface
