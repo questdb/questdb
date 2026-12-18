@@ -348,8 +348,9 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
      * memory limit frees the copy before it fails. Once the copy is freed or reaches its page budget, the cursor streams
      * the base, and a rewind runs the base again. A cursor that streams its first pass copies nothing until the first
      * rewind, after which it copies as it reads: a nested loop that reads its slave once, for a single master row,
-     * then holds no copy and counts the slave as the base does. A first pass that streams more rows than the copy can
-     * hold starts no copy at all.
+     * then holds no copy and counts the slave as the base does, unless a parent rewinds it before reading it, as a
+     * LIMIT and a projection of computed columns do when they open. A first pass that streams more rows than the copy
+     * can hold starts no copy at all.
      */
     private static class LaxRecordCursor implements DelegatingRecordCursor, MemoryTracker.Reclaimer {
         // The cursor reads the base and copies its rows; a thread that runs out of memory may free the copy.
@@ -371,9 +372,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         private RecordCursor baseCursor;
         private Record baseRecord;
         private boolean isBaseExhausted;
-        // Whether the cursor read the base since it opened, which a rewind needs to end the first pass, see toTop().
-        private boolean isBaseRead;
-        // Set while the cursor streams its first pass, which the first rewind after a read ends by starting the copy.
+        // Set while the cursor streams its first pass, which the first rewind ends by starting the copy.
         private boolean isCopyDeferred;
         // Set under copyLock while the owner copies a row, see reclaim().
         private boolean isOwnerCopying;
@@ -385,8 +384,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
         // A thread that frees the copy writes it under copyLock, as the owner does while the cursor is a reclaimer.
         // The owner reads it without the lock to choose its path, and again under the lock before it touches the copy.
         private volatile int state;
-        // The rows the cursor read from the base while it streamed, row by row or as calculateSize() and skipRows()
-        // pass them, which the rewind that ends the first pass reads to decide whether to copy.
+        // The rows the cursor streamed since it opened, which the first rewind reads to decide whether to copy.
         private long streamedRowCount;
 
         private LaxRecordCursor(RecordArray rows, boolean isFirstPassStreamed, long maxRowCount) {
@@ -414,10 +412,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
                 counter.inc();
             }
             stopReclaims();
-            isBaseRead = true;
-            final long countBefore = counter.get();
             baseCursor.calculateSize(circuitBreaker, counter);
-            streamedRowCount += counter.get() - countBefore;
         }
 
         @Override
@@ -464,7 +459,6 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             }
             // A thread may have freed the copy since the last row.
             stopReclaims();
-            isBaseRead = true;
             if (baseCursor.hasNext()) {
                 streamedRowCount++;
                 return true;
@@ -487,7 +481,6 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             baseRecord = baseCursor.getRecord();
             record.of(baseRecord);
             isBaseExhausted = false;
-            isBaseRead = false;
             streamedRowCount = 0;
             isCopyDeferred = isFirstPassStreamed;
             if (isCopyDeferred) {
@@ -552,10 +545,7 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             }
             if (state == STATE_STREAMING) {
                 stopReclaims();
-                final long requestedRowCount = rowCount.get();
-                isBaseRead |= requestedRowCount > 0;
                 baseCursor.skipRows(rowCount, maxRowsAfterSkip);
-                streamedRowCount += requestedRowCount - rowCount.get();
             }
         }
 
@@ -565,12 +555,12 @@ public class MaterializedRecordCursorFactory extends AbstractRecordCursorFactory
             if (state == STATE_STREAMING) {
                 baseCursor.toTop();
                 isBaseExhausted = false;
-                // A rewind before the first read, such as a LIMIT's, knows nothing of the rows: a copy from there would
-                // save a pass over rows that fit the copy and waste up to a page of copying on rows that do not, and
-                // only a row count of the base, which nothing holds before the read, tells the two apart. The copy
-                // waits for a read instead, so the cursor reads the base no more often than a nested loop without the
-                // copy, which reads it again for each master row.
-                if (isCopyDeferred && isBaseRead) {
+                // A rewind before the first read, as a LIMIT and a projection of computed columns make when they open,
+                // starts the copy too, though no row tells yet whether the rows fit: past the page the copy frees its
+                // rows, which costs at most a page of copying per run, while a copy that waited for a read would cost a
+                // whole further pass over the base whenever the rows fit. Only a count of the rows the base keeps,
+                // which nothing holds before the read, could tell the two apart.
+                if (isCopyDeferred) {
                     isCopyDeferred = false;
                     // the fixed-size parts of the first pass's rows alone would overflow the copy
                     if (streamedRowCount <= maxRowCount) {
