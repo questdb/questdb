@@ -28,12 +28,20 @@ import io.questdb.std.Chars;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class SqlKeywords {
     public static final int CAST_KEYWORD_LENGTH = 4;
     public static final String CONCAT_FUNC_NAME = "concat";
     public static final int DECIMAL_KEYWORD_LENGTH = 7;
     public static final int GEOHASH_KEYWORD_LENGTH = 7;
+    /**
+     * The name of the function the parser turns {@code x IN ALL} into: a one-argument function
+     * that holds for every {@code x}, NULL included. The colon keeps the name out of SQL text,
+     * the lexer splits {@code in:all} into three tokens, so only the parser writes a call to it.
+     * The optimiser removes the call from filters, and everywhere else it evaluates to TRUE.
+     */
+    public static final String IN_ALL_FUNC_NAME = "in:all";
     protected static final LowerCaseCharSequenceHashSet KEYWORDS = new LowerCaseCharSequenceHashSet();
     private static final LowerCaseCharSequenceHashSet TIMESTAMP_PART_SET = new LowerCaseCharSequenceHashSet();
 
@@ -1173,6 +1181,10 @@ public class SqlKeywords {
                 && (tok.charAt(6) | 32) == 'a'
                 && (tok.charAt(7) | 32) == 't'
                 && (tok.charAt(8) | 32) == 'e';
+    }
+
+    public static boolean isInAllFunction(@Nullable CharSequence tok) {
+        return Chars.equalsNc(IN_ALL_FUNC_NAME, tok);
     }
 
     public static boolean isInKeyword(CharSequence tok) {

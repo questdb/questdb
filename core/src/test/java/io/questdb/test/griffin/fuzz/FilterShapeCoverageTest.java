@@ -85,7 +85,9 @@ import java.util.regex.Pattern;
  * <p>
  * {@link #testAllNullCaseReachesAnOperand} pins one shape that stands for no
  * JIT defect: an all-NULL CASE as an operand, which threw from every read
- * until the compiler folded it to the NULL literal.
+ * until the compiler folded it to the NULL literal. Neither does
+ * {@link #testInAllPredicate}: the optimiser folds IN ALL out of the filter,
+ * and every shape of the fuzzer has to plan what the fold leaves.
  * <p>
  * The generator is random, so each assertion runs over a large corpus rather
  * than a single draw; the seed is fixed so a failure is reproducible.
@@ -439,6 +441,17 @@ public class FilterShapeCoverageTest {
     }
 
     @Test
+    public void testInAllPredicate() {
+        // The optimiser folds IN ALL, TRUE for every row, and NOT IN ALL, FALSE for every row, out of the filter
+        // through AND, OR and NOT, so the passes after the fold plan what is left of the filter in every shape
+        // of the fuzzer. Both spellings of the list, ALL and (ALL), parse to the same predicate.
+        assertCorpusMatches("IN ALL predicate", Pattern.compile("(?<!NOT) IN ALL"));
+        assertCorpusMatches("NOT IN ALL predicate", Pattern.compile("NOT IN ALL"));
+        assertCorpusMatches("IN (ALL) predicate", Pattern.compile("(?<!NOT) IN \\(ALL\\)"));
+        assertCorpusMatches("NOT IN (ALL) predicate", Pattern.compile("NOT IN \\(ALL\\)"));
+    }
+
+    @Test
     public void testIPv4ComparesWithOrderingOperator() {
         // ipv4Col < ipv4Col2 is the shape issue 7547 reported, and the two
         // operands have to be DISTINCT columns for the corpus to hold it --
@@ -493,7 +506,9 @@ public class FilterShapeCoverageTest {
 
     @Test
     public void testNotInPredicate() {
-        assertCorpusMatches("NOT IN predicate", Pattern.compile("NOT IN \\("));
+        // a list of values, which reaches the NOT IN branch of the JIT filter serializer; the optimiser folds
+        // NOT IN (ALL) to FALSE before any of it runs
+        assertCorpusMatches("NOT IN value list", Pattern.compile("NOT IN \\((?!ALL\\))"));
     }
 
     @Test

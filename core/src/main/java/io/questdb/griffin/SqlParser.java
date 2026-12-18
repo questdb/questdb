@@ -1381,8 +1381,13 @@ public class SqlParser {
     }
 
     private static void rejectValueList(ExpressionNode node) throws SqlException {
-        if (node != null && node.type == ExpressionNode.VALUE_LIST) {
-            throw SqlException.$(node.position, "declared list can only be used on the right-hand side of IN");
+        if (node != null) {
+            if (node.type == ExpressionNode.VALUE_LIST) {
+                throw SqlException.$(node.position, "declared list can only be used on the right-hand side of IN");
+            }
+            if (node.type == ExpressionNode.ALL_VALUES) {
+                throw SqlException.$(node.position, "ALL can only be used on the right-hand side of IN");
+            }
         }
     }
 
@@ -3093,6 +3098,10 @@ public class SqlParser {
                 alias = createConstColumnAlias(aliasMap);
             } else {
                 CharSequence tokenAlias = qc.getAst().token;
+                if (qc.getAst().type == ExpressionNode.FUNCTION && isInAllFunction(tokenAlias)) {
+                    // `x IN ALL` is named as `x IN (...)` is, not after the function the parser writes for it
+                    tokenAlias = "in";
+                }
                 if (qc.isWindowExpression() && ((WindowExpression) qc).isIgnoreNulls()) {
                     CharacterStoreEntry cse = characterStore.newEntry();
                     cse.put(tokenAlias);
@@ -3142,6 +3151,23 @@ public class SqlParser {
     private @Nullable TableToken getVisibleTableTokenIfExists(CharSequence tableName) {
         final TableToken tableToken = cairoEngine.getTableTokenIfExists(tableName);
         return tableToken != null && (securityContext == null || securityContext.isTableVisible(tableToken)) ? tableToken : null;
+    }
+
+    /**
+     * Looks ahead from {@code from}, just after {@code :=}, to decide whether the declared value is
+     * the keyword {@code ALL}, the list of every value. A quoted {@code "all"} names a column.
+     */
+    private boolean isAllAhead(CharSequence content, int from) {
+        final GenericLexer lookahead = borrowLookaheadLexer(content, from);
+        try {
+            final CharSequence tok = SqlUtil.fetchNext(lookahead);
+            return tok != null && isAllKeyword(tok);
+        } catch (SqlException e) {
+            // An unclosed quote, which the parse reports when it reads the same text.
+            return false;
+        } finally {
+            viewLexers.release(lookahead);
+        }
     }
 
     private boolean isCurrentRow(GenericLexer lexer, CharSequence tok) throws SqlException {
@@ -6359,6 +6385,9 @@ public class SqlParser {
             // value list for IN. Only a comma at the top level of the brackets makes it a list, so
             // look ahead for one before committing to either parse.
             final boolean isValueListRhs = isValueListAhead(lexer.getContent(), lexer.getPosition());
+            // ALL alone is the list of every value, see ExpressionNode.ALL_VALUES. It is not an
+            // operand of any expression, so it is read here, as a list is, rather than by expr().
+            final boolean isAllRhs = !isValueListRhs && isAllAhead(lexer.getContent(), lexer.getPosition());
 
             final ExpressionNode expr;
             final int valueQueriesLo = declaredValueQueryModels.size();
@@ -6381,6 +6410,14 @@ public class SqlParser {
                     expr.paramCount = 2;
                     expr.lhs = expressionNodePool.next().of(ExpressionNode.LITERAL, tok, 0, variablePosition);
                     expr.rhs = parseValueList(lexer, model, sqlParserCallback);
+                } else if (isAllRhs) {
+                    // The nodes take the positions a list declaration's nodes take, and the
+                    // marker the position of ALL, which a misplaced read of the variable reports.
+                    expr = expressionNodePool.next().of(ExpressionNode.OPERATION, ":=", 0, lexer.lastTokenPosition());
+                    expr.paramCount = 2;
+                    expr.lhs = expressionNodePool.next().of(ExpressionNode.LITERAL, tok, 0, variablePosition);
+                    optTok(lexer);
+                    expr.rhs = expressionNodePool.next().of(ExpressionNode.ALL_VALUES, "all", 0, lexer.lastTokenPosition());
                 } else {
                     // expr() parses the declaration again, from the variable on. A comment glued to
                     // DECLARE or a marker, as in `DECLARE--c`, leaves `pos` inside the comment: the
@@ -10667,8 +10704,13 @@ public class SqlParser {
      * list holds its elements in that same order, so expansion is a straight copy. The leftmost
      * argument is the value being tested rather than a list member, so it is carried across
      * untouched.
+     * <p>
+     * An {@link ExpressionNode#ALL_VALUES} has to be the whole list, as in {@code x IN @all} or
+     * {@code x IN (@all)}: the node becomes {@code x IN ALL}, the call the expression parser writes
+     * for that SQL. Beside other members, it fails, as ALL beside other values in a list the SQL
+     * writes out does.
      */
-    private void spliceIn(ExpressionNode node) {
+    private void spliceIn(ExpressionNode node) throws SqlException {
         final int n = node.paramCount;
         if (n < 2) {
             return;
@@ -10676,10 +10718,25 @@ public class SqlParser {
         boolean hasValueList = false;
         for (int i = 0; i < n - 1; i++) {
             final ExpressionNode arg = n == 2 ? (i == 0 ? node.rhs : node.lhs) : node.args.getQuick(i);
-            if (arg != null && arg.type == ExpressionNode.VALUE_LIST) {
-                hasValueList = true;
-                break;
+            if (arg == null) {
+                // A window function nested in the list of an IN in a window clause leaves the IN an
+                // argument short, see ExpressionParser.parseWindowExpr(). The check that refuses a
+                // window function there reports the statement.
+                continue;
             }
+            if (arg.type == ExpressionNode.ALL_VALUES) {
+                if (n > 2) {
+                    throw SqlException.$(arg.position, "ALL must be the whole list of IN, as in x IN ALL or x IN (ALL)");
+                }
+                node.type = ExpressionNode.FUNCTION;
+                node.token = SqlKeywords.IN_ALL_FUNC_NAME;
+                node.paramCount = 1;
+                node.rhs = node.lhs;
+                node.lhs = null;
+                node.args.clear();
+                return;
+            }
+            hasValueList |= arg.type == ExpressionNode.VALUE_LIST;
         }
         if (!hasValueList) {
             return;

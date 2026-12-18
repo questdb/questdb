@@ -75,6 +75,43 @@ public interface SqlCompiler extends QuietCloseable, Mutable {
     );
 
     /**
+     * Adds to the dependency map of a view the columns its {@code x IN ALL} predicates name, which the plan of the
+     * view's own SELECT does not scan: the optimiser folds such a predicate out of a filter, see
+     * {@code SqlOptimiser.isInAllFolded()}. A view that declares {@code OVERRIDABLE @clients := ALL} for
+     * {@code WHERE client IN @clients} filters nothing by default, and a read that sets a list for the variable
+     * makes the view filter on the column, as it does by default when the view declares a list. So the view lends
+     * the column to every read either way, as it lends the column of any other filter, which its plan scans even
+     * when the filter is false by default and the code generator folds the plan to an empty table.
+     * <p>
+     * This compiles the SELECT again with the predicates left in the filters, see
+     * {@code SqlOptimiser.setInAllKept()}, collects what that plan scans, and adds it to the dependencies as the
+     * compile that plans the SELECT adds what its plan scans, see {@link SqlUtil#collectTableColumnReads}. The view
+     * lends the columns of both plans: without the predicates, a sub-query a predicate names a column of may give
+     * its outer query no column, so the plan of the reads keeps the sub-query whole and scans more columns than the
+     * plan with the predicates does. Nothing opens the plan of this compile, which would check the permission of the
+     * principal on what it reads, so this checks that the principal may read the columns it reads from the tables
+     * the SELECT reads itself. Call it as {@link #collectOtherReadDependencies} is called, on a compiler of its own,
+     * with what the compile that optimised the SELECT recorded.
+     * <p>
+     * This also generates the plan with the predicates, and throws what generating it throws. The fold drops from
+     * the plan of the view's own SELECT the predicates an {@code x IN ALL} decides, such as the other side of
+     * {@code p OR client IN @clients}, which nothing compiles there, and a read that sets a list for the variable
+     * compiles them. So the view is refused where the same view with a list default is refused, rather than
+     * created with a filter that fails every such read.
+     *
+     * @param viewSql          the SELECT of the view
+     * @param executionContext the context to compile the SELECT in, whose principal records the view
+     * @param dependencies     the dependency map of the view, which this adds to
+     * @param compileRecord    what the compile that optimised the SELECT of the view to plan it recorded
+     */
+    void collectInAllFilterDependencies(
+            CharSequence viewSql,
+            SqlExecutionContext executionContext,
+            LowerCaseCharSequenceObjHashMap<LowerCaseCharSequenceHashSet> dependencies,
+            SqlUtil.ViewCompileRecord compileRecord
+    ) throws SqlException;
+
+    /**
      * Adds the bare select-list names of a materialized view's own SQL text to the sink: the unqualified column
      * references in the select lists of the text, which the view's refresh reads as calls to the zero-argument
      * functions of the same names when no column of that name exists. The models of a regular view that the SQL

@@ -65,6 +65,44 @@ public class PGDeclareSyntaxTest extends BasePGTest {
             }
         });
     }
+
+    @Test
+    public void testDeclaredAllWithPositionalBindVariablesExecutedTwice() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+            // The filter on ALL goes, and the plan re-executes with the values of the bind variables
+            // left in it, one in a filter and one tested against ALL in the SELECT list.
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "DECLARE @all := ALL SELECT x, ? IN ALL a FROM long_sequence(5) WHERE x IN @all AND x > ? AND x IN ALL"
+            )) {
+                ps.setString(1, "any");
+                ps.setLong(2, 3);
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertResultSet(
+                            """
+                                    x[BIGINT],a[BIT]
+                                    4,true
+                                    5,true
+                                    """,
+                            sink,
+                            rs
+                    );
+                }
+                ps.setString(1, null);
+                ps.setLong(2, 1);
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertResultSet(
+                            """
+                                    x[BIGINT],a[BIT]
+                                    2,true
+                                    3,true
+                                    4,true
+                                    5,true
+                                    """,
+                            sink,
+                            rs
+                    );
+                }
+            }
+        });
+    }
 }
-
-

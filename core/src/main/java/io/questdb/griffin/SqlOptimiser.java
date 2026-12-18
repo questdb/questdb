@@ -160,6 +160,13 @@ public class SqlOptimiser implements Mutable {
     private static final byte FORWARD_REF_FALSE = 1;
     private static final byte FORWARD_REF_TRUE = 2;
     private static final byte FORWARD_REF_UNCHECKED = 0;
+    // What foldInAll() folds a filter to: the constant FALSE, the constant TRUE, or a filter that still tests rows,
+    // and what foldInAllFilter() returns for a filter of a LATERAL body that it leaves to the fold after the LATERAL
+    // rewrite, see foldLateralInAllPredicates()
+    private static final int IN_ALL_DEFERRED = -1;
+    private static final int IN_ALL_FALSE = 0;
+    private static final int IN_ALL_KEPT = 1;
+    private static final int IN_ALL_TRUE = 2;
     private static final int JOIN_KEY_ENCODING_REJECTED = -2;
     private static final int JOIN_KEY_ENCODING_UNKNOWN = -1;
     // Tri-state entries of nullRejectionJoinStates, see isMasterNullingJoinNullRejected()
@@ -667,6 +674,12 @@ public class SqlOptimiser implements Mutable {
     // True when the order the outermost optimise() required of the result of the query changed its plan, see
     // hasTopLevelOrderChangedPlan().
     private boolean hasTopLevelOrderChangedPlan;
+    // The filter the last foldInAll() call that returned IN_ALL_KEPT leaves in place of the filter it folded.
+    private ExpressionNode inAllKeptFilter;
+    // True once the outermost optimise() has folded an x IN ALL predicate out of a filter, see isInAllFolded().
+    private boolean isInAllFolded;
+    // While true, optimise() leaves the x IN ALL predicates in the filters, see setInAllKept().
+    private boolean isInAllKept;
     // True while emitKeptWholeProjection() collects the join models the columns of a projection reach, which
     // addTopDownColumn() then records rather than gives a column.
     private boolean isKeptWholeDryRun;
@@ -1005,6 +1018,8 @@ public class SqlOptimiser implements Mutable {
         hasNonEquiNullingJoin = false;
         hasOptimiserAndOffsets = false;
         hasTopLevelOrderChangedPlan = false;
+        isInAllFolded = false;
+        isInAllKept = false;
         isNullingExecOrderValid = false;
         isOrderByCleared = false;
         isOrderByKept = false;
@@ -1058,6 +1073,7 @@ public class SqlOptimiser implements Mutable {
         groupingSetKeyClassMap.clear();
         groupingSetKeyClasses.clear();
         groupingSetSink.clear();
+        inAllKeptFilter = null;
         innerAliasWindowLiteralNames.clear();
         innerAliasWindowLiterals.clear();
         innerWindowModels.clear();
@@ -1664,6 +1680,22 @@ public class SqlOptimiser implements Mutable {
         }
     }
 
+    // Whether foldInAll() folds anything out of the filter: an `x IN ALL` it reaches through AND, OR and NOT.
+    private static boolean hasInAllPredicate(ExpressionNode node) {
+        if (isInAllPredicate(node)) {
+            return true;
+        }
+        if (node.type == OPERATION) {
+            if (isAndKeyword(node.token) || isOrKeyword(node.token)) {
+                return hasInAllPredicate(node.lhs) || hasInAllPredicate(node.rhs);
+            }
+            if (isNotKeyword(node.token)) {
+                return hasInAllPredicate(node.rhs);
+            }
+        }
+        return false;
+    }
+
     private static boolean hasJoinBarrier(IQueryModel parent) {
         final ObjList<IQueryModel> joinModels = parent.getJoinModels();
         for (int i = 1, n = joinModels.size(); i < n; i++) {
@@ -1890,6 +1922,11 @@ public class SqlOptimiser implements Mutable {
             }
         }
         return false;
+    }
+
+    // `x IN ALL`, as the parser writes it, see SqlKeywords.IN_ALL_FUNC_NAME
+    private static boolean isInAllPredicate(ExpressionNode node) {
+        return node.type == FUNCTION && node.paramCount == 1 && isInAllFunction(node.token);
     }
 
     // Returns true when the INNER join of the later of the two models has the key ai.an = bi.bn, and no
@@ -10250,6 +10287,216 @@ public class SqlOptimiser implements Mutable {
                 node = null;
             }
         }
+    }
+
+    /**
+     * Folds the {@code x IN ALL} predicates of a filter, which hold for every row, through the AND, OR and NOT
+     * around them: an AND keeps its other side, an OR around one is TRUE and a NOT around one FALSE. Nothing else
+     * folds, so a predicate under any other operator, as in {@code (x IN ALL) = y}, stays in the filter, where the
+     * function compiler evaluates it as TRUE, see {@code InAllFunctionFactory}, and so do the constants TRUE and
+     * FALSE the filter writes itself.
+     *
+     * @return {@link #IN_ALL_TRUE} or {@link #IN_ALL_FALSE} for a filter that folds to a constant, or
+     * {@link #IN_ALL_KEPT} for one that still tests rows, leaving that filter in {@link #inAllKeptFilter}
+     */
+    private int foldInAll(ExpressionNode node) {
+        if (isInAllPredicate(node)) {
+            return IN_ALL_TRUE;
+        }
+        // The operators are binary, and NOT is unary, as the expression parser builds them and
+        // SqlOptimiser.negate() writes NOT.
+        if (node.type == OPERATION) {
+            final boolean isAnd = isAndKeyword(node.token);
+            if (isAnd || isOrKeyword(node.token)) {
+                assert node.paramCount == 2;
+                final int lhs = foldInAll(node.lhs);
+                final ExpressionNode lhsKept = inAllKeptFilter;
+                final int rhs = foldInAll(node.rhs);
+                final ExpressionNode rhsKept = inAllKeptFilter;
+                // FALSE decides an AND and TRUE decides an OR, the other constant leaves the other side
+                final int deciding = isAnd ? IN_ALL_FALSE : IN_ALL_TRUE;
+                if (lhs == deciding || rhs == deciding) {
+                    return deciding;
+                }
+                if (lhs != IN_ALL_KEPT) {
+                    inAllKeptFilter = rhsKept;
+                    return rhs;
+                }
+                if (rhs != IN_ALL_KEPT) {
+                    inAllKeptFilter = lhsKept;
+                    return IN_ALL_KEPT;
+                }
+                node.lhs = lhsKept;
+                node.rhs = rhsKept;
+                inAllKeptFilter = node;
+                return IN_ALL_KEPT;
+            }
+            if (isNotKeyword(node.token)) {
+                assert node.paramCount == 1;
+                final int arg = foldInAll(node.rhs);
+                if (arg == IN_ALL_KEPT) {
+                    node.rhs = inAllKeptFilter;
+                    inAllKeptFilter = node;
+                    return IN_ALL_KEPT;
+                }
+                return arg == IN_ALL_TRUE ? IN_ALL_FALSE : IN_ALL_TRUE;
+            }
+        }
+        inAllKeptFilter = node;
+        return IN_ALL_KEPT;
+    }
+
+    /**
+     * Folds the {@code x IN ALL} predicates of a filter of the model, see {@link #foldInAll}, which returns what the
+     * filter folds to.
+     * <p>
+     * The fold drops predicates from the filter, and with them the column references the passes after this one
+     * would check. So this checks the column references of the whole filter first, against the model, as those
+     * passes check the ones it keeps: a filter that names a column the model does not have fails whatever folds.
+     * <p>
+     * Ahead of the LATERAL rewrite, lateralOuterModel is the model that joins the LATERAL body the filter sits in, at
+     * lateralJoinIndex, see foldLateralInAllPredicates(). The models resolve only some of the names then, so the
+     * filter folds only when each of its names provably reads a column, see
+     * {@code LateralJoinRewriter.isInAllFilterResolved()}, and is otherwise left to the fold after the rewrite, which
+     * checks it as above: this returns {@link #IN_ALL_DEFERRED} for it.
+     */
+    private int foldInAllFilter(
+            IQueryModel model,
+            ExpressionNode filter,
+            @Nullable IQueryModel lateralOuterModel,
+            int lateralJoinIndex
+    ) throws SqlException {
+        if (lateralOuterModel != null) {
+            return lateralJoinRewriter.isInAllFilterResolved(model, filter, lateralOuterModel, lateralJoinIndex)
+                    ? foldInAll(filter)
+                    : IN_ALL_DEFERRED;
+        }
+        literalCollector.withModel(model);
+        literalCollector.resetCounts();
+        tempIntHashSet.clear();
+        traversalAlgo.traverse(filter, literalCollector.to(tempIntHashSet));
+        return foldInAll(filter);
+    }
+
+    /**
+     * Folds the {@code x IN ALL} predicates out of the WHERE clause and the JOIN conditions of the model and of the
+     * models it reads. The parser writes {@code x IN ALL} for a variable that holds {@code ALL} as well, so a view
+     * can declare {@code @clients := ALL} for {@code WHERE client IN @clients} and filter nothing until a read sets a
+     * list. The predicate holds for every row, see {@link #foldInAll}, so a WHERE clause that folds to TRUE goes, and
+     * one that folds to FALSE becomes the constant {@code false}, which the code generator plans as an empty table.
+     * <p>
+     * This runs after rewriteSelectClause(), once the column references of the filters resolve against their models,
+     * and ahead of the passes that plan around the filters: the join analysis, the LATEST ON rewrites and
+     * moveWhereInsideSubQueries(). So a filter that tests nothing makes no plan worse, such as a LATEST ON that keeps a
+     * filter, and the scans no longer read the columns only the folded predicates name. A view still lends these
+     * columns to its readers, see isInAllFolded() and setInAllKept(). It leaves alone the WHERE
+     * clauses moveWhereInsideSubQueries() leaves alone, of a SELECT DISTINCT, window and HORIZON JOIN model, which the
+     * code generator compiles as they are.
+     * <p>
+     * A JOIN condition that folds to TRUE goes when the join without it is the same join: an inner join, which becomes
+     * the cross join it is, and the joins whose condition only names the keys to match, ASOF, LT, SPLICE, WINDOW and
+     * HORIZON. Any other join keeps the constant {@code true}: an outer join without a condition would no longer keep
+     * the rows that match nothing. A JOIN condition that folds to FALSE becomes the constant {@code false} for an inner
+     * or outer join, and stays as it is for a join whose condition only names keys, which reports it as one it does
+     * not support.
+     * <p>
+     * With lateralOuterModel, the model sits in the LATERAL body that lateralOuterModel joins at lateralJoinIndex,
+     * and this folds the filters of the body ahead of the LATERAL rewrite, see foldLateralInAllPredicates().
+     */
+    private void foldInAllPredicates(
+            IQueryModel model,
+            @Nullable IQueryModel lateralOuterModel,
+            int lateralJoinIndex
+    ) throws SqlException {
+        if (model == null || !model.isOptimisable()) {
+            return;
+        }
+        final int selectModelType = model.getSelectModelType();
+        if (selectModelType != SELECT_MODEL_DISTINCT
+                && selectModelType != SELECT_MODEL_WINDOW
+                && selectModelType != SELECT_MODEL_HORIZON_JOIN) {
+            final ExpressionNode where = model.getWhereClause();
+            if (where != null && hasInAllPredicate(where)) {
+                final int folded = foldInAllFilter(model, where, lateralOuterModel, lateralJoinIndex);
+                if (folded != IN_ALL_DEFERRED) {
+                    model.setWhereClause(switch (folded) {
+                        case IN_ALL_TRUE -> null;
+                        case IN_ALL_FALSE -> expressionNodePool.next().of(CONSTANT, "false", 0, where.position);
+                        default -> inAllKeptFilter;
+                    });
+                    isInAllFolded = true;
+                }
+            }
+        }
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            final IQueryModel joinModel = joinModels.getQuick(i);
+            final ExpressionNode criteria = joinModel.getJoinCriteria();
+            if (criteria != null && hasInAllPredicate(criteria)) {
+                final int joinType = joinModel.getJoinType();
+                final boolean isKeysOnlyJoin = joinType == JOIN_ASOF
+                        || joinType == JOIN_LT
+                        || joinType == JOIN_SPLICE
+                        || joinType == JOIN_WINDOW
+                        || joinType == JOIN_HORIZON;
+                switch (foldInAllFilter(model, criteria, lateralOuterModel, lateralJoinIndex)) {
+                    case IN_ALL_TRUE -> {
+                        joinModel.setJoinCriteria(
+                                joinType == JOIN_INNER || isKeysOnlyJoin
+                                        ? null
+                                        : expressionNodePool.next().of(CONSTANT, "true", 0, criteria.position)
+                        );
+                        isInAllFolded = true;
+                    }
+                    case IN_ALL_FALSE -> {
+                        if (!isKeysOnlyJoin) {
+                            joinModel.setJoinCriteria(expressionNodePool.next().of(CONSTANT, "false", 0, criteria.position));
+                            isInAllFolded = true;
+                        }
+                    }
+                    case IN_ALL_KEPT -> {
+                        joinModel.setJoinCriteria(inAllKeptFilter);
+                        isInAllFolded = true;
+                    }
+                    default -> {
+                        // IN_ALL_DEFERRED, the fold after the LATERAL rewrite folds it
+                    }
+                }
+            }
+            if (lateralOuterModel != null && IQueryModel.isLateralJoin(joinModel.getJoinType())) {
+                // a LATERAL body in this one reads the relations of this model as its outer query
+                foldInAllPredicates(joinModel, model, i);
+            } else {
+                foldInAllPredicates(joinModel, lateralOuterModel, lateralJoinIndex);
+            }
+        }
+        foldInAllPredicates(model.getNestedModel(), lateralOuterModel, lateralJoinIndex);
+        foldInAllPredicates(model.getUnionModel(), lateralOuterModel, lateralJoinIndex);
+    }
+
+    /**
+     * Folds the {@code x IN ALL} predicates of the filters of every LATERAL body that the model reads ahead of the
+     * LATERAL rewrite, which foldInAllPredicates() otherwise folds once rewriteSelectClause() has run. The rewrite reads
+     * a name of an outer column in a body as a correlation, and plans the body for every value of the column the outer
+     * query has. A predicate that holds for every row, which the fold drops later, would leave the body that work, as
+     * would any predicate it decides, such as the other side of {@code o.x > y OR o.s IN ALL}. A filter whose names do
+     * not resolve yet stays for the fold after the rewrite, see foldInAllFilter().
+     */
+    private void foldLateralInAllPredicates(IQueryModel model) throws SqlException {
+        if (model == null || !model.isOptimisable()) {
+            return;
+        }
+        final ObjList<IQueryModel> joinModels = model.getJoinModels();
+        for (int i = 1, n = joinModels.size(); i < n; i++) {
+            final IQueryModel joinModel = joinModels.getQuick(i);
+            if (IQueryModel.isLateralJoin(joinModel.getJoinType())) {
+                foldInAllPredicates(joinModel, model, i);
+            } else {
+                foldLateralInAllPredicates(joinModel);
+            }
+        }
+        foldLateralInAllPredicates(model.getNestedModel());
+        foldLateralInAllPredicates(model.getUnionModel());
     }
 
     // Resolves the type of a computed column (VIRTUAL, GROUP_BY/SAMPLE BY, WINDOW, WINDOW_JOIN,
@@ -24953,6 +25200,16 @@ public class SqlOptimiser implements Mutable {
     }
 
     /**
+     * Returns whether the last optimise() that is not nested in another folded an {@code x IN ALL} predicate out of a
+     * filter, see foldInAllPredicates(). The plan then scans no column for the predicate, while the plan of a read
+     * that sets the variable the predicate takes ALL from to a list scans the columns it names, see
+     * {@code SqlCompilerImpl.optimiseViewQuery()}.
+     */
+    boolean isInAllFolded() {
+        return isInAllFolded;
+    }
+
+    /**
      * Returns whether an optimise() since the last {@link #setOrderByKept} dropped the ORDER BY of a model whose
      * parent does not need its rows ordered, such as the ORDER BY of a sub-query the parent orders again. The plan
      * of a read that places the query on a side of a join other than the first keeps such an ORDER BY, see
@@ -24980,6 +25237,7 @@ public class SqlOptimiser implements Mutable {
     ) throws SqlException {
         if (optimiseDepth == 0) {
             hasTopLevelOrderChangedPlan = false;
+            isInAllFolded = false;
             nextScanFilterCopyId = 0;
             if (bareNoArgCallPositions != null) {
                 bareNoArgCallNames.clear();
@@ -25022,11 +25280,17 @@ public class SqlOptimiser implements Mutable {
             validateNoWindowFunctionsInWhereClauses(rewrittenModel);
             resolveWindowInheritance(rewrittenModel);
             resolveNamedWindows(rewrittenModel);
+            if (!isInAllKept) {
+                foldLateralInAllPredicates(rewrittenModel);
+            }
             lateralJoinRewriter.rewrite(rewrittenModel, sqlExecutionContext);
             rewrittenModel = rewriteDistinct(rewrittenModel);
             rewrittenModel = rewriteSelectClause(rewrittenModel, true, sqlExecutionContext, sqlParserCallback);
             lateralJoinRewriter.bindLiftedJoinCriteria();
             verifyNoResidualSubsample(rewrittenModel, true);
+            if (!isInAllKept) {
+                foldInAllPredicates(rewrittenModel, null, -1);
+            }
 
             detectTimestampOffsetsRecursive(rewrittenModel);
             rewriteSingleFirstLastGroupBy(rewrittenModel);
@@ -25127,6 +25391,17 @@ public class SqlOptimiser implements Mutable {
     void setBareNoArgCallSink(@Nullable ObjList<String> names, @Nullable IntList positions) {
         this.bareNoArgCallNames = names;
         this.bareNoArgCallPositions = positions;
+    }
+
+    /**
+     * Makes the next optimise() leave the {@code x IN ALL} predicates in the filters, or fold them out, see
+     * foldInAllPredicates(). The plan then scans the columns the predicates name, as the plan of a read that sets the
+     * variable a predicate takes ALL from to a list scans them, which is the plan a view lends these columns for, see
+     * {@code SqlCompilerImpl.collectInAllFilterDependencies()}. The setting holds for the sub-queries the optimise()
+     * compiles on the way. clear() unsets it; the caller that sets it unsets it as well.
+     */
+    void setInAllKept(boolean isInAllKept) {
+        this.isInAllKept = isInAllKept;
     }
 
     /**

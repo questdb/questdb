@@ -73,6 +73,18 @@ public class ExpressionNode implements Mutable, Sinkable {
      * has to treat it as a special case - see {@link #deepHashCode} and {@code compareArgsExact}.
      */
     public static final int VALUE_LIST = SET_OPERATION + 1;
+    /**
+     * The {@code ALL} keyword as the right-hand side of a {@code DECLARE @x := ALL}: the list of
+     * every value, which lets a variable that otherwise holds a {@link #VALUE_LIST} for an
+     * {@code IN} turn that {@code IN} off.
+     * <p>
+     * Like {@link #VALUE_LIST}, this is a parse-time marker, not a value.
+     * {@link io.questdb.griffin.SqlParser#spliceValueLists} rewrites an {@code IN} whose whole list
+     * it is into {@code x IN ALL}, which holds for every {@code x}, NULL included, see
+     * {@link io.questdb.griffin.SqlKeywords#IN_ALL_FUNC_NAME}, and reports the marker anywhere
+     * else, beside other members of a list included. It has no children.
+     */
+    public static final int ALL_VALUES = VALUE_LIST + 1;
     // Scan-filter-copy kinds set by SqlOptimiser.copyConjunctBeforeNullingJoin(). Ordered from
     // strictest (1) to most permissive (3) so nested pushdown keeps the stricter kind via Math.min().
     public static final byte SCAN_FILTER_COPY_NONE = 0;
@@ -744,6 +756,19 @@ public class ExpressionNode implements Mutable, Sinkable {
                 }
                 break;
             case 1:
+                if (type == FUNCTION && SqlKeywords.isInAllFunction(token)) {
+                    // printed as the SQL that wrote it: the function's name has no SQL spelling
+                    final boolean isRhsOperation = rhs.type == OPERATION;
+                    if (isRhsOperation) {
+                        sink.putAscii('(');
+                    }
+                    toSink(sink, rhs);
+                    if (isRhsOperation) {
+                        sink.putAscii(')');
+                    }
+                    sink.putAscii(" in all");
+                    break;
+                }
                 sink.put(token);
                 sink.putAscii(openBracket);
                 toSink(sink, rhs);

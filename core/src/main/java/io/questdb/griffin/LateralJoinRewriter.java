@@ -954,6 +954,13 @@ class LateralJoinRewriter implements Mutable {
                 && constLimitValue(tableNameExpr.rhs) == 1;
     }
 
+    // Returns whether the name, which starts at lo in the token, names a column of the table that the model reads.
+    // Before rewriteSelectClause(), such a model holds the columns of the table alone, see
+    // SqlOptimiser.copyColumnsFromMetadata(): the parser puts the SELECT list in the model around it.
+    private static boolean isTableColumn(IQueryModel model, CharSequence token, int lo) {
+        return model.getTableNameExpr() != null && !model.getAliasToColumnMap().excludes(token, lo, token.length());
+    }
+
     private static boolean isTransparentWildcardProjection(IQueryModel model) {
         if (model.getJoinModels().size() > 1) {
             return false;
@@ -4510,6 +4517,47 @@ class LateralJoinRewriter implements Mutable {
         }
         final int idB = equatedColumnIds.get(b);
         return idB >= 0 && findEquatedColumnRoot(idA) == findEquatedColumnRoot(idB);
+    }
+
+    // See isInAllFilterResolved(): whether the name, met in a filter of the model inside the LATERAL body that
+    // outerModel joins at lateralJoinIndex, names a column of a table that the model reads, or a column of a table
+    // of the outer query that collectCorrelatedRef() would read it as.
+    private boolean isInAllLiteralResolved(CharSequence token, IQueryModel model, IQueryModel outerModel, int lateralJoinIndex) {
+        final int dot = Chars.indexOf(token, '.');
+        if (dot != Chars.indexOfLastUnquoted(token, '.')) {
+            // the check after the rewrite and collectCorrelatedRef() split the name at different dots
+            return false;
+        }
+        if (dot > 0) {
+            final int index = model.getModelAliasIndex(token, 0, dot);
+            if (index > -1) {
+                return isTableColumn(model.getJoinModels().getQuick(index), token, dot + 1);
+            }
+            final int outerIndex = outerModel.getModelAliasIndex(token, 0, dot);
+            return outerIndex > -1
+                    && outerIndex < lateralJoinIndex
+                    && cannotResolveAliasLocally(token, dot, model)
+                    && isTableColumn(outerModel.getJoinModels().getQuick(outerIndex), token, dot + 1);
+        }
+        if (model.getJoinModels().size() > 1) {
+            // a name that several relations of the model may have is checked after the rewrite
+            return false;
+        }
+        if (isTableColumn(model, token, 0)) {
+            return true;
+        }
+        if (canResolveColumn(token, model)) {
+            // the model reads the name from something other than a table
+            return false;
+        }
+        for (int i = 0; i < lateralJoinIndex; i++) {
+            final IQueryModel outerJoinModel = outerModel.getJoinModels().getQuick(i);
+            if (canResolveColumnForOuter(token, outerJoinModel)) {
+                // the first relation of the outer query that has the name is the one the rewrite reads it from
+                return isTableColumn(outerJoinModel, token, 0);
+            }
+        }
+        return false;
     }
 
     private boolean isLiftableOuterRefColumn(QueryColumn col, CharSequence outerRefAlias) {
@@ -8947,6 +8995,36 @@ class LateralJoinRewriter implements Mutable {
             bindLiftedRefs(joinModel.getJoinCriteria(), null, joinModel);
         }
         liftBindingJoinModels.clear();
+    }
+
+    // Returns whether every name that a filter of the model reads, in the LATERAL body that outerModel joins at
+    // lateralJoinIndex, names a column of a table: one that the model reads, or one of the outer query, which the
+    // rewrite reads the name from as a correlated reference. SqlOptimiser folds the x IN ALL predicates of such a
+    // filter ahead of the rewrite, when only these names resolve, so that a predicate which holds for every row
+    // correlates the body with nothing. It folds any other filter after rewriteSelectClause(), which checks every
+    // name, see SqlOptimiser.foldLateralInAllPredicates().
+    boolean isInAllFilterResolved(IQueryModel model, ExpressionNode filter, IQueryModel outerModel, int lateralJoinIndex) {
+        if (filter == null) {
+            return true;
+        }
+        if (filter.type == ExpressionNode.LITERAL) {
+            return isInAllLiteralResolved(filter.token, model, outerModel, lateralJoinIndex);
+        }
+        // a sub-query reads names of its own, which its compile checks
+        if (filter.type == ExpressionNode.QUERY) {
+            return false;
+        }
+        assert filter.windowExpression == null : "SqlOptimiser.validateNoWindowFunctionsInWhereClauses() refuses a window function in a filter";
+        if (!isInAllFilterResolved(model, filter.lhs, outerModel, lateralJoinIndex)
+                || !isInAllFilterResolved(model, filter.rhs, outerModel, lateralJoinIndex)) {
+            return false;
+        }
+        for (int i = 0, n = filter.args.size(); i < n; i++) {
+            if (!isInAllFilterResolved(model, filter.args.getQuick(i), outerModel, lateralJoinIndex)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // All columns visible inside a LATERAL layer (both its own join models and active enclosing

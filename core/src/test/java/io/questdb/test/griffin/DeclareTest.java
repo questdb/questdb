@@ -6049,6 +6049,23 @@ public class DeclareTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testDeclaredVariablesKeepWindowFunctionErrorInInList() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x INT)");
+            // A window clause refuses a window function nested in it. In the list of an IN there, the nested
+            // function leaves the IN an argument short, and with a declared variable in scope the splice of the
+            // declared lists reaches that IN before the refusal does. The statement has to fail with the refusal,
+            // as it does with no variable declared.
+            assertQuery("SELECT row_number() OVER (PARTITION BY x IN (1, 2, row_number() OVER (PARTITION BY x))) FROM t")
+                    .fails(41, "window function is not allowed in PARTITION BY clause");
+            assertQuery("DECLARE @v := 1 SELECT row_number() OVER (PARTITION BY x IN (1, 2, row_number() OVER (PARTITION BY x))) FROM t")
+                    .fails(57, "window function is not allowed in PARTITION BY clause");
+            assertQuery("DECLARE @v := 1 SELECT row_number() OVER (ORDER BY x IN (1, 2, row_number() OVER (ORDER BY x))) FROM t")
+                    .fails(53, "window function is not allowed in ORDER BY clause of window specification");
+        });
+    }
+
+    @Test
     public void testDeclaredVariablesWithinExpansionBudget() throws Exception {
         assertMemoryLeak(() -> {
             // Declaring @v0 to @v14 copies 65,504 nodes, and the reads copy 34,496 more: 32,767
