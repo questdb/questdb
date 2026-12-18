@@ -3247,7 +3247,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
-     * Converts back to native, in a commit of its own, a parquet partition that an UPDATE is about to rewrite: one a
+     * Converts back to native, in a commit of its own, a parquet partition that an UPDATE is about to rewrite: any one
+     * of a WAL table, which this instance may have converted on its own, outside the WAL order, and outside WAL one a
      * storage policy converted under a conversion licence, see {@link TxReader#PARTITION_CONVERSION_LICENCE_BIT}. On the
      * WAL apply path, {@link #apply(AbstractOperation, long)} has already set the UPDATE's seqTxn: the conversion commits
      * under the seqTxn committed before it instead, so that the WAL applies the UPDATE again if it fails or the process

@@ -712,18 +712,22 @@ public class UpdateTest extends AbstractCairoTest {
             final TableToken tableToken = engine.verifyTableName("up");
             Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
 
-            // An UPDATE reaching the parquet partition is accepted and fails when applied.
+            // An UPDATE reaching the parquet partition is accepted, and converts the partition back to native when
+            // applied, as an instance that holds it native updates it.
             update("UPDATE up SET x = 20");
             drainWalQueue();
-            Assert.assertTrue(engine.getTableSequencerAPI().isSuspended(tableToken));
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(tableToken));
+            try (TableReader reader = getReader(tableToken)) {
+                Assert.assertFalse("the update must convert the partition back to native", reader.getTxFile().isPartitionParquet(0));
+            }
             assertQuery("up")
                     .noLeakCheck()
                     .expectSize()
                     .timestamp("ts")
                     .returns("""
                             ts\tx
-                            2024-01-01T00:00:00.000000Z\t1
-                            2024-01-02T00:00:00.000000Z\t10
+                            2024-01-01T00:00:00.000000Z\t20
+                            2024-01-02T00:00:00.000000Z\t20
                             """);
         });
     }

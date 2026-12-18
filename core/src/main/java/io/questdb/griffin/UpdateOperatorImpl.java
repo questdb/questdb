@@ -56,6 +56,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -78,6 +79,8 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
     private final ObjList<MemoryCMARW> dstColumns = new ObjList<>();
     private final FilesFacade ff;
     private final int fileOpenOpts;
+    // The parquet partitions the last pass of updateRows() reached, to convert back to native before the next pass.
+    private final LongList parquetPartitionTimestamps = new LongList();
     private final Path path;
     private final PurgingOperator purgingOperator;
     private final int rootLen;
@@ -85,8 +88,6 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
     private final TableWriter tableWriter;
     private final IntList updateColumnIndexes = new IntList();
     private IndexBuilder indexBuilder;
-    // The parquet partition at which the last pass of updateRows() stopped, to convert back to native.
-    private long licensedPartitionTimestamp = Numbers.LONG_NULL;
 
     public UpdateOperatorImpl(
             CairoConfiguration configuration,
@@ -127,23 +128,30 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                 tableWriter.commit();
             }
 
-            // A pass stops before it writes a parquet partition that a storage policy converted under a conversion
-            // licence, and rolls back. This instance converted that partition on its own, outside the WAL order, so
-            // another instance may still hold it native and update it there: convert it back and update again, from
-            // the same random seed, so that every instance updates the same rows to the same values. The WAL apply
-            // pins the clock as well, so the next pass selects the rows this one did, and so commits under the
-            // UPDATE's seqTxn. A conversion leaves one licensed partition fewer, so the passes end.
+            // Every instance of a WAL table applies the UPDATE, but each converts partitions to parquet on its own,
+            // outside the WAL order, as a storage policy's TO PARQUET does, and nothing marks such a conversion once the
+            // partition takes a write: the conversion licence lapses then. A partition the UPDATE reaches may thus be
+            // parquet on one instance and native on another, and the UPDATE must go through on both. So a pass that
+            // reaches a parquet partition writes nothing more, collects every parquet partition the UPDATE reaches, and
+            // rolls back. They go back to native, and the update runs again from the same random seed, so that every
+            // instance updates the same rows to the same values. The WAL apply pins the clock as well, so the next pass
+            // selects the rows this one did, and so commits under the UPDATE's seqTxn. Outside WAL, only a parquet
+            // partition that a storage policy converted under a conversion licence takes this path, see
+            // checkPartitionCanUpdate(). A conversion leaves one parquet partition fewer, so the passes end.
             final Rnd rnd = sqlExecutionContext.getRandom();
             final long rndSeed0 = rnd.getSeed0();
             final long rndSeed1 = rnd.getSeed1();
             final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(tableWriter.getTimestampType());
             long rowsUpdated;
             while ((rowsUpdated = updateRows(sqlExecutionContext, op, tableToken)) < 0) {
-                LOG.info().$("converting parquet partition back to native to update it [table=").$(tableToken)
-                        .$(", instance=").$(op.getCorrelationId())
-                        .$(", partition=").$ts(timestampDriver, licensedPartitionTimestamp)
-                        .I$();
-                tableWriter.convertPartitionParquetToNativeForUpdate(licensedPartitionTimestamp);
+                for (int i = 0, n = parquetPartitionTimestamps.size(); i < n; i++) {
+                    final long partitionTimestamp = parquetPartitionTimestamps.getQuick(i);
+                    LOG.info().$("converting parquet partition back to native to update it [table=").$(tableToken)
+                            .$(", instance=").$(op.getCorrelationId())
+                            .$(", partition=").$ts(timestampDriver, partitionTimestamp)
+                            .I$();
+                    tableWriter.convertPartitionParquetToNativeForUpdate(partitionTimestamp);
+                }
                 rnd.reset(rndSeed0, rndSeed1);
             }
             return rowsUpdated;
@@ -200,9 +208,11 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                             tableWriter.getPartitionTimestamp(rowPartitionIndex))
                     .put(']');
         }
-        // A parquet partition that a storage policy converted under a conversion licence goes back to native first, see
-        // executeUpdate().
-        if (tableWriter.isPartitionParquet(rowPartitionIndex) && !tableWriter.isPartitionConversionLicensed(rowPartitionIndex)) {
+        // A parquet partition goes back to native before the update writes it, see executeUpdate(): on a WAL table any
+        // one, and outside WAL one that a storage policy converted under a conversion licence.
+        if (tableWriter.isPartitionParquet(rowPartitionIndex)
+                && !tableToken.isWal()
+                && !tableWriter.isPartitionConversionLicensed(rowPartitionIndex)) {
             throw CairoException.nonCritical()
                     .put("cannot update parquet-format partition [table=").put(tableToken.getTableName())
                     .put(", partitionTimestamp=").ts(
@@ -844,9 +854,10 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
     }
 
     /**
-     * Runs one pass of the update: returns the number of rows it updated, or -1 when it stopped, before it wrote it, at a
-     * parquet partition that a storage policy converted under a conversion licence, whose timestamp it leaves in
-     * {@link #licensedPartitionTimestamp}. A pass that stops rolls back what it wrote.
+     * Runs one pass of the update: returns the number of rows it updated, or -1 when it reached a parquet partition
+     * that goes back to native first, see {@link #checkPartitionCanUpdate}. From the first such partition on, the pass
+     * writes nothing more and only collects the timestamps of the parquet partitions the update reaches, in
+     * {@link #parquetPartitionTimestamps}, and then rolls back what it wrote.
      */
     private long updateRows(SqlExecutionContext sqlExecutionContext, UpdateOperation op, TableToken tableToken) throws SqlException {
         final int tableId = op.getTableId();
@@ -855,6 +866,7 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
 
         // The old column versions of a pass that rolled back stay live.
         purgingOperator.clear();
+        parquetPartitionTimestamps.clear();
 
         // Partition to update
         int partitionIndex = -1;
@@ -902,6 +914,9 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                 long prevRow = 0;
                 long minRow = -1;
                 long lastRowId = Long.MIN_VALUE;
+                // The partition of the last row the cursor returned. The pass writes each partition it reaches, until the
+                // first parquet one.
+                int reachedPartitionIndex = -1;
                 while (recordCursor.hasNext()) {
                     long rowId = masterRecord.getUpdateRowId();
 
@@ -919,13 +934,22 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                     final int rowPartitionIndex = Rows.toPartitionIndex(rowId);
                     final long currentRow = Rows.toLocalRowID(rowId);
 
-                    if (rowPartitionIndex != partitionIndex) {
+                    if (rowPartitionIndex != reachedPartitionIndex) {
+                        reachedPartitionIndex = rowPartitionIndex;
+                        // Also past the first parquet partition, so the update fails before it converts anything when a
+                        // later partition refuses it.
                         checkPartitionCanUpdate(tableToken, rowPartitionIndex);
                         if (tableWriter.isPartitionParquet(rowPartitionIndex)) {
-                            // checkPartitionCanUpdate() lets through only a parquet partition a licence converted.
-                            licensedPartitionTimestamp = tableWriter.getPartitionTimestamp(rowPartitionIndex);
-                            return -1;
+                            // checkPartitionCanUpdate() lets through only a parquet partition that goes back to native.
+                            parquetPartitionTimestamps.add(tableWriter.getPartitionTimestamp(rowPartitionIndex));
                         }
+                    }
+                    if (parquetPartitionTimestamps.size() > 0) {
+                        op.testTimeout();
+                        continue;
+                    }
+
+                    if (rowPartitionIndex != partitionIndex) {
                         rewrittenPartitionTimestampHi = tableWriter.getPartitionTimestamp(rowPartitionIndex);
                         if (rewrittenPartitionTimestampLo == Numbers.LONG_NULL) {
                             rewrittenPartitionTimestampLo = rewrittenPartitionTimestampHi;
@@ -972,6 +996,9 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                     op.testTimeout();
                 }
 
+                if (parquetPartitionTimestamps.size() > 0) {
+                    return -1;
+                }
                 if (partitionIndex > -1) {
                     finishPartitionUpdate(partitionIndex, affectedColumnCount, prevRow, minRow, tableMetadata);
                 }

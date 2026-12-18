@@ -1569,7 +1569,8 @@ public interface CairoConfiguration {
     /**
      * When true, SQL compilation does not reject UPDATE, ALTER COLUMN TYPE and ADD INDEX on
      * tables whose partition layout (parquet, read-only or cold storage partitions) cannot
-     * support them. Such statements then fail when applied, which suspends a WAL table.
+     * support them. Such statements then fail when applied, which suspends a WAL table, except
+     * that a WAL table's UPDATE converts the parquet partitions it reaches back to native.
      */
     boolean isAllPartitionOperationsAllowed();
 
