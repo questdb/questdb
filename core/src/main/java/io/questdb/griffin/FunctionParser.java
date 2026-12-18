@@ -507,13 +507,18 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             mutableArgs.setPos(argCount);
             mutableArgPositions.clear();
             mutableArgPositions.setPos(argCount);
+            final boolean isAndOr = argCount == 2
+                    && node.type == ExpressionNode.OPERATION
+                    && (SqlKeywords.isAndKeyword(node.token) || SqlKeywords.isOrKeyword(node.token));
             boolean allArgsConst = true;
             for (int n = 0; n < argCount; n++) {
                 Function arg = functionStack.poll();
                 final int pos = positionStack.pop();
 
+                boolean argConst = false;
                 try {
                     if (arg != null && arg.isConstant()) {
+                        argConst = true;
                         if (arg.extendedOps() == null && !(arg instanceof TypeConstant)) {
                             arg = functionToConstant(arg);
                         }
@@ -530,6 +535,19 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
 
                 mutableArgs.setQuick(n, arg);
                 mutableArgPositions.setQuick(n, pos);
+
+                if (isAndOr) {
+                    final ExpressionNode child = n == 0 ? node.lhs : node.rhs;
+                    final byte folded;
+                    if (arg instanceof BooleanConstant) {
+                        folded = arg.getBool(null) ? ExpressionNode.FOLDED_BOOLEAN_TRUE : ExpressionNode.FOLDED_BOOLEAN_FALSE;
+                    } else if (argConst && arg.getType() == ColumnType.NULL) {
+                        folded = ExpressionNode.FOLDED_BOOLEAN_FALSE;
+                    } else {
+                        folded = ExpressionNode.FOLDED_BOOLEAN_NONE;
+                    }
+                    child.setFoldedBoolean(folded);
+                }
 
                 if (arg instanceof GroupByFunction) {
                     final SqlException ex = SqlException.position(pos).put("Aggregate function cannot be passed as an argument");

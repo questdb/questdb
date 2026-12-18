@@ -37,6 +37,28 @@ import org.junit.Test;
 public class ExpressionNodeTest {
 
     @Test
+    public void testClearResetsFoldedBoolean() {
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 1);
+        final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "=", 0, 0);
+        Assert.assertEquals(ExpressionNode.FOLDED_BOOLEAN_NONE, node.getFoldedBoolean());
+
+        for (byte value : new byte[]{ExpressionNode.FOLDED_BOOLEAN_TRUE, ExpressionNode.FOLDED_BOOLEAN_FALSE}) {
+            node.setFoldedBoolean(value);
+            node.clear();
+            Assert.assertEquals(ExpressionNode.FOLDED_BOOLEAN_NONE, node.getFoldedBoolean());
+
+            node.setFoldedBoolean(value);
+            node.of(ExpressionNode.LITERAL, "b", 0, 0);
+            Assert.assertEquals(ExpressionNode.FOLDED_BOOLEAN_NONE, node.getFoldedBoolean());
+
+            node.setFoldedBoolean(value);
+            pool.clear();
+            Assert.assertSame(node, pool.next());
+            Assert.assertEquals(ExpressionNode.FOLDED_BOOLEAN_NONE, node.getFoldedBoolean());
+        }
+    }
+
+    @Test
     public void testClearResetsInheritedTimestampOrder() {
         final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 1);
         final ExpressionNode node = pool.next().of(ExpressionNode.LITERAL, "ts", 0, 0);
@@ -153,6 +175,29 @@ public class ExpressionNodeTest {
             Assert.assertEquals(0, node.scanFilterOriginId);
             Assert.assertEquals(-1, node.scanFilterOriginExecPos);
             Assert.assertFalse(node.isNullExtensionFilter);
+        }
+    }
+
+    @Test
+    public void testDeepCloneAndCopyFromCarryFoldedBoolean() {
+        final ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 8);
+        final ExpressionNode node = pool.next().of(ExpressionNode.OPERATION, "=", 0, 0);
+
+        for (byte value : new byte[]{ExpressionNode.FOLDED_BOOLEAN_TRUE, ExpressionNode.FOLDED_BOOLEAN_FALSE}) {
+            node.setFoldedBoolean(value);
+
+            final ExpressionNode clone = ExpressionNode.deepClone(pool, node);
+            Assert.assertNotSame(node, clone);
+            Assert.assertEquals(value, clone.getFoldedBoolean());
+
+            final ExpressionNode copy = pool.next().copyFrom(node);
+            Assert.assertEquals(value, copy.getFoldedBoolean());
+
+            node.setFoldedBoolean(ExpressionNode.FOLDED_BOOLEAN_NONE);
+            Assert.assertEquals(value, clone.getFoldedBoolean());
+            copy.copyFrom(node);
+            Assert.assertEquals(ExpressionNode.FOLDED_BOOLEAN_NONE, copy.getFoldedBoolean());
+            Assert.assertEquals(ExpressionNode.FOLDED_BOOLEAN_NONE, ExpressionNode.deepClone(pool, node).getFoldedBoolean());
         }
     }
 

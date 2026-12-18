@@ -79,6 +79,9 @@ public class ExpressionNode implements Mutable, Sinkable {
     public static final byte SCAN_FILTER_COPY_RESCANNED = 1;
     public static final byte SCAN_FILTER_COPY_DIRECT = 2;
     public static final byte SCAN_FILTER_COPY_AMPLIFIED = 3;
+    public static final byte FOLDED_BOOLEAN_FALSE = 2;
+    public static final byte FOLDED_BOOLEAN_NONE = 0;
+    public static final byte FOLDED_BOOLEAN_TRUE = 1;
     public static final ExpressionNodeFactory FACTORY = new ExpressionNodeFactory();
     public static final int UNKNOWN = 0;
     static final int ITERATIVE_TRAVERSAL_DEPTH = 64;
@@ -151,6 +154,7 @@ public class ExpressionNode implements Mutable, Sinkable {
     // in O(1) instead of re-walking the accumulating constant chain at every level
     // (which is O(n^2) overall).
     private long constFoldLongValue;  // LONG-width fold, meaningful iff isConstFoldLongValid
+    private byte foldedBoolean;
     private boolean isConstFoldLongValid;
     private boolean isConstFoldWidening;
 
@@ -383,6 +387,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         windowExpression = null;
         lateralDepth = 0;
         constFoldLongValue = 0;
+        foldedBoolean = FOLDED_BOOLEAN_NONE;
         isConstFoldLongValid = false;
         isConstFoldWidening = false;
         scalarBoundHolder = null;
@@ -421,9 +426,14 @@ public class ExpressionNode implements Mutable, Sinkable {
         this.windowExpression = other.windowExpression;
         this.lateralDepth = other.lateralDepth;
         this.constFoldLongValue = other.constFoldLongValue;
+        this.foldedBoolean = other.foldedBoolean;
         this.isConstFoldLongValid = other.isConstFoldLongValid;
         this.isConstFoldWidening = other.isConstFoldWidening;
         return this;
+    }
+
+    public byte getFoldedBoolean() {
+        return foldedBoolean;
     }
 
     /**
@@ -515,6 +525,10 @@ public class ExpressionNode implements Mutable, Sinkable {
      */
     public boolean reassociateConstants(boolean cairoSqlLegacyOperatorPrecedence) {
         return reassociateConstants(cairoSqlLegacyOperatorPrecedence, 0);
+    }
+
+    public void setFoldedBoolean(byte foldedBoolean) {
+        this.foldedBoolean = foldedBoolean;
     }
 
     private boolean reassociateBinaryOp(
@@ -1092,6 +1106,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         copy.implemented = node.implemented;
         copy.lateralDepth = node.lateralDepth;
         copy.constFoldLongValue = node.constFoldLongValue;
+        copy.foldedBoolean = node.foldedBoolean;
         copy.isConstFoldLongValid = node.isConstFoldLongValid;
         copy.isConstFoldWidening = node.isConstFoldWidening;
         return copy;

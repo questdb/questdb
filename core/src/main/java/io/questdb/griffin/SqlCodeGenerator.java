@@ -2667,6 +2667,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         return node != null && node.paramCount == 2 && node.type == OPERATION && isAndKeyword(node.token);
     }
 
+    private static boolean isAndOrOperation(ExpressionNode node) {
+        return node.token != null && node.paramCount == 2 && (isAndKeyword(node.token) || isOrKeyword(node.token));
+    }
+
     private static boolean isSplittableDirectScanAnd(ExpressionNode node) {
         return node.scanFilterCopyKind == ExpressionNode.SCAN_FILTER_COPY_NONE
                 && node.paramCount == 2
@@ -5238,6 +5242,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 || !filter.isStableWithinExecution() || (model.isUpdate() && !executionContext.isWalApplication())) {
             return filter;
         }
+        assert expression != null;
+        final ExpressionNode reducedExpression = reduceConstantAndOr(expression);
+        if (SqlUtil.containsWithin(reducedExpression, sqlNodeStack)) {
+            return filter;
+        }
         CompiledFilter compiled = null;
         ObjList<Function> bindVariables = new ObjList<>();
         try {
@@ -5255,7 +5264,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     }
                 };
                 jitIRSerializer.of(jitIRMem, executionContext, metadata, symbolTableSource, bindVariables);
-                final int options = jitIRSerializer.serialize(expression,
+                final int options = jitIRSerializer.serialize(reducedExpression,
                         executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR, enableJitDebug, enableJitNullChecks);
                 compiled = new CompiledFilter();
                 compiled.compile(jitIRMem, options);
@@ -5266,7 +5275,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 clearJitScratch(failure);
             }
             final IntHashSet usedColumns = new IntHashSet();
-            collectColumnIndexes(sqlNodeStack, metadata, expression, usedColumns);
+            collectColumnIndexes(sqlNodeStack, metadata, reducedExpression, usedColumns);
             final IntList filterColumnIndexes = new IntList(usedColumns.size());
             for (int i = 0, n = usedColumns.size(); i < n; i++) {
                 filterColumnIndexes.add(usedColumns.get(i));
@@ -9043,10 +9052,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         int jitOptions;
                         Throwable jitScratchFailure = null;
                         try {
+                            final ExpressionNode jitFilterExpr = reduceConstantAndOr(filterExpr);
                             try (PageFrameCursor cursor = factory.getPageFrameCursor(executionContext, ORDER_ANY)) {
                                 final boolean forceScalar = executionContext.getJitMode() == SqlJitMode.JIT_MODE_FORCE_SCALAR;
                                 jitIRSerializer.of(jitIRMem, executionContext, factory.getMetadata(), cursor, bindVarFunctions);
-                                jitOptions = jitIRSerializer.serialize(filterExpr, forceScalar, enableJitDebug, enableJitNullChecks);
+                                jitOptions = jitIRSerializer.serialize(jitFilterExpr, forceScalar, enableJitDebug, enableJitNullChecks);
                             }
 
                             compiledFilter = new CompiledFilter();
@@ -13319,8 +13329,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             final boolean isIndexedKeyLookup = isSingleSymbolKey && indexed && intrinsicModel.keyColumn != null
                     && (intrinsicModel.keySubQuery != null || intrinsicModel.keyExcludedValueFuncs.size() == 0);
 
-            if (filter != null && !isIndexedKeyLookup && prefixes.size() == 0
-                    && !SqlUtil.containsWithin(intrinsicModel.filter, sqlNodeStack)) {
+            if (filter != null && !isIndexedKeyLookup && prefixes.size() == 0) {
                 filter = compileLatestByFilter(filter, intrinsicModel.filter, metadata, reader, columnIndexes, model, executionContext);
             }
 
@@ -21411,6 +21420,32 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             lastCondScanNeedsNullExtPrune = false;
             lastCondScanThrowingOnly = throwingOnly;
         }
+    }
+
+    private ExpressionNode reduceConstantAndOr(ExpressionNode node) {
+        if (!isAndOrOperation(node)) {
+            return node;
+        }
+        final boolean isAnd = isAndKeyword(node.token);
+        final byte lhsFolded = node.lhs.getFoldedBoolean();
+        if (lhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
+            assert (lhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd;
+            return reduceConstantAndOr(node.rhs);
+        }
+        final byte rhsFolded = node.rhs.getFoldedBoolean();
+        if (rhsFolded != ExpressionNode.FOLDED_BOOLEAN_NONE) {
+            assert (rhsFolded == ExpressionNode.FOLDED_BOOLEAN_TRUE) == isAnd;
+            return reduceConstantAndOr(node.lhs);
+        }
+        final ExpressionNode lhs = reduceConstantAndOr(node.lhs);
+        final ExpressionNode rhs = reduceConstantAndOr(node.rhs);
+        if (lhs == node.lhs && rhs == node.rhs) {
+            return node;
+        }
+        final ExpressionNode copy = expressionNodePool.next().copyFrom(node);
+        copy.lhs = lhs;
+        copy.rhs = rhs;
+        return copy;
     }
 
     // Gives each model on the build input's chain the WHERE clause that snapshotHashJoinFilters() took before
