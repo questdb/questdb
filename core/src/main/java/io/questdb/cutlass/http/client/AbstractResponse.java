@@ -62,6 +62,9 @@ public abstract class AbstractResponse implements Response, Fragment {
         this.contentLength = contentLength;
         this.bytesReceived = 0;
         this.receive = (lo == hi);
+        if (contentLength <= 0) {
+            onResponseComplete(hi > lo);
+        }
     }
 
     @Override
@@ -91,11 +94,15 @@ public abstract class AbstractResponse implements Response, Fragment {
             dataHi += len;
         }
         final long bodyBytesLeft = contentLength - bytesReceived;
-        if (dataHi - dataLo > bodyBytesLeft) {
+        final boolean hasTrailingBytes = dataHi - dataLo > bodyBytesLeft;
+        if (hasTrailingBytes) {
             dataHi = dataLo + bodyBytesLeft;
         }
         bytesReceived += dataHi - dataLo;
         receive = true;
+        if (bytesReceived >= contentLength) {
+            onResponseComplete(hasTrailingBytes);
+        }
         return this;
     }
 
@@ -110,6 +117,9 @@ public abstract class AbstractResponse implements Response, Fragment {
             throw HttpClientException.instance("timed out").flagAsTimeout();
         }
         return (int) Math.min((remainingNanos + 999_999L) / 1_000_000L, Integer.MAX_VALUE);
+    }
+
+    protected void onResponseComplete(boolean hasTrailingBytes) {
     }
 
     protected abstract int recvOrDie(long bufLo, long bufHi, int timeout);

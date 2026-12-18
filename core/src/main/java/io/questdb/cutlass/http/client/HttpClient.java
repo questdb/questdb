@@ -92,7 +92,11 @@ public abstract class HttpClient implements QuietCloseable {
     private long bufLo;
     private int bufferSize;
     private long contentStart = -1;
+    private boolean hasSentRequestOnConnection;
     private CharSequence host;
+    private boolean isConnectionCloseRequired;
+    private boolean isConnectionReused;
+    private boolean isResponseComplete = true;
     private boolean isTlsHandshakeBounded;
     private int port;
     private long ptr = bufLo;
@@ -161,8 +165,8 @@ public abstract class HttpClient implements QuietCloseable {
     public void connect(CharSequence host, int port, long addrInfo, int connectTimeout, int tlsTimeout) {
         checkStopped();
         if (!socket.isClosed()) {
-            if (Chars.equalsIgnoreCaseNc(host, this.host) && port == this.port
-                    && !socket.isPeerClosed() && !nf.testConnection(socket.getFd(), 0, 0)) {
+            if (canReuseConnection(host, port, true)) {
+                isConnectionReused = hasSentRequestOnConnection;
                 return;
             }
             disconnect();
@@ -170,27 +174,11 @@ public abstract class HttpClient implements QuietCloseable {
         connectWithAddrInfo(host, port, addrInfo, connectTimeout, tlsTimeout);
     }
 
-    private void connect(CharSequence host, int port, int connectTimeout, int tlsTimeout) {
-        checkStopped();
-        if (!socket.isClosed()) {
-            if (Chars.equalsIgnoreCaseNc(host, this.host) && port == this.port
-                    && (!fixBrokenConnection || (!socket.isPeerClosed() && !nf.testConnection(socket.getFd(), 0, 0)))) {
-                return;
-            }
-            disconnect();
-        }
-        final long addrInfo = nf.getAddrInfo(host, port);
-        if (addrInfo == -1) {
-            throw HttpClientException.instance("could not resolve host [host=").put(host).put(']');
-        }
-        try {
-            connectWithAddrInfo(host, port, addrInfo, connectTimeout, tlsTimeout);
-        } finally {
-            nf.freeAddrInfo(addrInfo);
-        }
-    }
-
     public void disconnect() {
+        hasSentRequestOnConnection = false;
+        isConnectionReused = false;
+        isConnectionCloseRequired = false;
+        isResponseComplete = true;
         Misc.free(socket);
     }
 
@@ -202,7 +190,7 @@ public abstract class HttpClient implements QuietCloseable {
     public Request newRequest(CharSequence host, int port) {
         if (!Chars.equalsIgnoreCaseNc(host, this.host) || port != this.port) {
             // Can't reuse the existing connection, if any.
-            socket.close();
+            disconnect();
         }
         this.host = host;
         this.port = port;
@@ -211,6 +199,10 @@ public abstract class HttpClient implements QuietCloseable {
         request.contentLengthHeaderReserved = 0;
         request.state = Request.STATE_REQUEST;
         return request;
+    }
+
+    public boolean wasConnectionReused() {
+        return isConnectionReused;
     }
 
     private static long deadlineNanos(int timeoutMillis) {
@@ -225,6 +217,17 @@ public abstract class HttpClient implements QuietCloseable {
             return errno == EINPROGRESS_LINUX || errno == Net.EWOULDBLOCK;
         }
         return errno == EINPROGRESS_DARWIN || errno == Net.EWOULDBLOCK;
+    }
+
+    private boolean canReuseConnection(CharSequence host, int port, boolean isProbeEnabled) {
+        if (!Chars.equalsIgnoreCaseNc(host, this.host) || port != this.port
+                || isConnectionCloseRequired || !isResponseComplete) {
+            return false;
+        }
+        if (!isProbeEnabled) {
+            return true;
+        }
+        return !socket.isPeerClosed() && !socket.isMorePlaintextBuffered() && !socket.wantsTlsWrite();
     }
 
     private void checkCapacity(long capacity) {
@@ -257,6 +260,26 @@ public abstract class HttpClient implements QuietCloseable {
                 responseParserBufLo = 0;
             }
             responseHeaders.free();
+        }
+    }
+
+    private void connect(CharSequence host, int port, int connectTimeout, int tlsTimeout) {
+        checkStopped();
+        if (!socket.isClosed()) {
+            if (canReuseConnection(host, port, fixBrokenConnection)) {
+                isConnectionReused = hasSentRequestOnConnection;
+                return;
+            }
+            disconnect();
+        }
+        final long addrInfo = nf.getAddrInfo(host, port);
+        if (addrInfo == -1) {
+            throw HttpClientException.instance("could not resolve host [host=").put(host).put(']');
+        }
+        try {
+            connectWithAddrInfo(host, port, addrInfo, connectTimeout, tlsTimeout);
+        } finally {
+            nf.freeAddrInfo(addrInfo);
         }
     }
 
@@ -331,11 +354,15 @@ public abstract class HttpClient implements QuietCloseable {
         }
         this.host = host;
         this.port = port;
+        this.hasSentRequestOnConnection = false;
+        this.isConnectionReused = false;
+        this.isConnectionCloseRequired = false;
+        this.isResponseComplete = true;
     }
 
     private int dieIfNegative(int byteCount) {
         if (byteCount < 0) {
-            throw HttpClientException.instance("peer disconnect [errno=").put(nf.errno()).put(']');
+            throw HttpClientException.instance("peer disconnect [errno=").put(nf.errno()).put(']').flagAsPeerDisconnect();
         }
         return byteCount;
     }
@@ -381,6 +408,13 @@ public abstract class HttpClient implements QuietCloseable {
             if (n < 0) {
                 throw HttpClientException.instance("queue error [errno=").put(nf.errno()).put(']');
             }
+        }
+    }
+
+    private void markResponseComplete(boolean hasTrailingBytes) {
+        isResponseComplete = true;
+        if (hasTrailingBytes || isConnectionCloseRequired) {
+            disconnect();
         }
     }
 
@@ -504,6 +538,11 @@ public abstract class HttpClient implements QuietCloseable {
     private class ChunkedResponseImpl extends AbstractChunkedResponse {
         public ChunkedResponseImpl(long bufLo, long bufHi, int defaultTimeout) {
             super(bufLo, bufHi, defaultTimeout);
+        }
+
+        @Override
+        protected void onResponseComplete(boolean hasTrailingBytes) {
+            markResponseComplete(hasTrailingBytes);
         }
 
         @Override
@@ -786,15 +825,20 @@ public abstract class HttpClient implements QuietCloseable {
                 putAsciiInternal("Host: ").put(host).putAscii(':').put(port).putEOL();
                 state = STATE_HEADER;
             }
+            if (contentStart == -1) {
+                eol();
+            }
 
+            hasSentRequestOnConnection = true;
+            isResponseComplete = false;
+            isConnectionCloseRequired = false;
+            responseHeaders.clear();
             if (contentStart > -1) {
                 assert state == STATE_CONTENT;
                 sendHeaderAndContent(Integer.MAX_VALUE, timeout);
             } else {
-                eol();
                 doSend(bufLo, ptr, deadlineNanos(timeout), timeout >= 0);
             }
-            responseHeaders.clear();
             return responseHeaders;
         }
 
@@ -807,6 +851,10 @@ public abstract class HttpClient implements QuietCloseable {
                 throw new IllegalStateException("No content to send");
             }
             HttpClient.this.connect(host, port, connectTimeout, timeout);
+            hasSentRequestOnConnection = true;
+            isResponseComplete = false;
+            isConnectionCloseRequired = false;
+            responseHeaders.clear();
             sendHeaderAndContent(maxContentLen, timeout);
         }
 
@@ -1156,6 +1204,10 @@ public abstract class HttpClient implements QuietCloseable {
 
         private void beginResponse(long lo, long hi) {
             activeResponse = null;
+            final Utf8Sequence protocolLine = getProtocolLine();
+            assert protocolLine != null;
+            isConnectionCloseRequired = HttpKeywords.isConnectionClose(getHeader(HEADER_CONNECTION))
+                    || !Utf8s.startsWithAscii(protocolLine, "HTTP/1.1 ");
             final Utf8Sequence statusCode = getStatusCode();
             if (statusCode != null && (Utf8s.equalsNcAscii(HTTP_NO_CONTENT, statusCode) || Utf8s.equalsNcAscii(HTTP_NOT_MODIFIED, statusCode))) {
                 response.begin(lo, hi, 0, maxFixedResponseBodySize);
@@ -1179,6 +1231,7 @@ public abstract class HttpClient implements QuietCloseable {
             if (isBoundedResponseFramingRequired) {
                 throw HttpClientException.instance("response missing Content-Length and Transfer-Encoding: chunked");
             }
+            isConnectionCloseRequired = true;
             response.begin(lo, hi, contentLength, maxFixedResponseBodySize);
             activeResponse = response;
         }
@@ -1191,6 +1244,11 @@ public abstract class HttpClient implements QuietCloseable {
     private class ResponseImpl extends AbstractResponse {
         public ResponseImpl(long bufLo, long bufHi, int defaultTimeout) {
             super(bufLo, bufHi, defaultTimeout);
+        }
+
+        @Override
+        protected void onResponseComplete(boolean hasTrailingBytes) {
+            markResponseComplete(hasTrailingBytes);
         }
 
         @Override

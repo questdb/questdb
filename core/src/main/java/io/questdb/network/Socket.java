@@ -56,8 +56,13 @@ public interface Socket extends QuietCloseable {
      */
     boolean isMorePlaintextBuffered();
 
+    /**
+     * Checks whether the remote peer has closed or broken this socket.
+     *
+     * @return true if the socket is closed or the peer closed the connection.
+     */
     default boolean isPeerClosed() {
-        return false;
+        return isClosed();
     }
 
     /**

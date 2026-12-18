@@ -36,6 +36,7 @@ public class HttpClientException extends RuntimeException implements Sinkable, F
     private static final FiberLocal<HttpClientException> tlInstance = new FiberLocal<>(HttpClientException::new);
     private final StringSink message = new StringSink(256);
     private int errno = Integer.MIN_VALUE;
+    private boolean isPeerDisconnect;
     private boolean isStopped;
     private boolean isTimeout;
 
@@ -52,6 +53,7 @@ public class HttpClientException extends RuntimeException implements Sinkable, F
         ex.message.clear();
         ex.message.put(message);
         ex.errno = Integer.MIN_VALUE;
+        ex.isPeerDisconnect = false;
         ex.isTimeout = false;
         ex.isStopped = false;
         return ex;
@@ -59,6 +61,11 @@ public class HttpClientException extends RuntimeException implements Sinkable, F
 
     public HttpClientException errno(int errno) {
         this.errno = errno;
+        return this;
+    }
+
+    public HttpClientException flagAsPeerDisconnect() {
+        isPeerDisconnect = true;
         return this;
     }
 
@@ -87,6 +94,10 @@ public class HttpClientException extends RuntimeException implements Sinkable, F
             return errNoRender;
         }
         return errNoRender + " " + message;
+    }
+
+    public boolean isPeerDisconnect() {
+        return isPeerDisconnect;
     }
 
     public boolean isStopped() {

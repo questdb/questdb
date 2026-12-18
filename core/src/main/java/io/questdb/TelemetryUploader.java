@@ -25,9 +25,7 @@
 package io.questdb;
 
 import io.questdb.cairo.CairoException;
-import io.questdb.cutlass.http.HttpConstants;
 import io.questdb.cutlass.http.HttpException;
-import io.questdb.cutlass.http.HttpKeywords;
 import io.questdb.cutlass.http.client.Fragment;
 import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.http.client.HttpClientException;
@@ -39,7 +37,6 @@ import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.DirectUtf8Sequence;
 import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8String;
-import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.function.BooleanSupplier;
@@ -219,6 +216,10 @@ public final class TelemetryUploader implements QuietCloseable {
         return post(configPath, addrInfo, body, true);
     }
 
+    private static int capTimeoutMillis(int configuredMillis, int remainingMillis) {
+        return configuredMillis < 0 ? remainingMillis : Math.min(configuredMillis, remainingMillis);
+    }
+
     private static int remainingTimeoutMillis(long deadlineNanos, boolean isBounded) {
         if (!isBounded) {
             return -1;
@@ -241,66 +242,87 @@ public final class TelemetryUploader implements QuietCloseable {
             disconnect();
             return SendResult.FAILED;
         }
-        HttpClient.ResponseHeaders headers = null;
-        try {
-            httpClient.connect(host, port, addrInfo, connectTimeoutMillis, tlsTimeoutMillis);
-            final boolean isBounded = requestTimeoutMillis >= 0;
-            final long deadlineNanos = isBounded ? System.nanoTime() + requestTimeoutMillis * 1_000_000L : 0L;
-            final HttpClient.Request request = httpClient.newRequest(host, port);
-            request.POST()
-                    .url(path)
-                    .header(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON)
-                    .header(HEADER_USER_AGENT, userAgent)
-                    .withContent();
-            if (body.size() > 0) {
-                request.putNonAscii(body.ptr(), body.ptr() + body.size());
-            }
-            headers = request.send(remainingTimeoutMillis(deadlineNanos, isBounded));
-            headers.await(remainingTimeoutMillis(deadlineNanos, isBounded));
-            final int statusCode = TelemetryCodec.parseStatusCode(headers.getProtocolLine(), headers.getStatusCode());
-            if (statusCode < 0) {
-                disconnect();
-                return SendResult.FAILED;
-            }
-            if (statusCode < 200 || statusCode >= 300) {
-                if (statusCode == 429 || statusCode == 503) {
-                    lastRetryAfterMillis = TelemetryCodec.parseRetryAfterMillis(headers.getHeader(HEADER_RETRY_AFTER));
+        final boolean isBounded = requestTimeoutMillis >= 0;
+        long deadlineNanos = 0L;
+        for (boolean isRetry = false; ; isRetry = true) {
+            HttpClient.ResponseHeaders headers = null;
+            try {
+                int attemptConnectTimeout = connectTimeoutMillis;
+                int attemptTlsTimeout = tlsTimeoutMillis;
+                if (isRetry && isBounded) {
+                    final int remainingMillis = remainingTimeoutMillis(deadlineNanos, true);
+                    if (remainingMillis <= 0) {
+                        disconnect();
+                        return SendResult.FAILED;
+                    }
+                    attemptConnectTimeout = capTimeoutMillis(connectTimeoutMillis, remainingMillis);
+                    attemptTlsTimeout = capTimeoutMillis(tlsTimeoutMillis, remainingMillis);
                 }
-                disconnect();
-                return SendResult.FAILED;
-            }
-            final Response response = headers.getResponse();
-            Fragment fragment;
-            while ((fragment = response.recv(remainingTimeoutMillis(deadlineNanos, isBounded))) != null) {
-                if (collectReplyBody) {
-                    replyBody.putNonAscii(fragment.lo(), fragment.hi());
+                httpClient.connect(host, port, addrInfo, attemptConnectTimeout, attemptTlsTimeout);
+                if (!isRetry) {
+                    deadlineNanos = isBounded ? System.nanoTime() + requestTimeoutMillis * 1_000_000L : 0L;
                 }
-            }
-            if (HttpKeywords.isConnectionClose(headers.getHeader(HttpConstants.HEADER_CONNECTION))
-                    || Utf8s.startsWithAscii(headers.getProtocolLine(), "HTTP/1.0 ")) {
-                // Close only the socket; disconnect() also resets replyBody, which callers read on OK.
-                httpClient.disconnect();
-            }
-            return SendResult.OK;
-        } catch (HttpClientException e) {
-            final boolean isStopped = e.isStopped() || stopCheck.getAsBoolean();
-            if (!isStopped && headers != null && !headers.isIncomplete()) {
+                final HttpClient.Request request = httpClient.newRequest(host, port);
+                request.POST()
+                        .url(path)
+                        .header(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON)
+                        .header(HEADER_USER_AGENT, userAgent)
+                        .withContent();
+                if (body.size() > 0) {
+                    request.putNonAscii(body.ptr(), body.ptr() + body.size());
+                }
+                headers = request.send(remainingTimeoutMillis(deadlineNanos, isBounded));
+                headers.await(remainingTimeoutMillis(deadlineNanos, isBounded));
                 final int statusCode = TelemetryCodec.parseStatusCode(headers.getProtocolLine(), headers.getStatusCode());
-                if (statusCode == 429 || statusCode == 503) {
-                    lastRetryAfterMillis = TelemetryCodec.parseRetryAfterMillis(headers.getHeader(HEADER_RETRY_AFTER));
+                if (statusCode < 0) {
+                    disconnect();
+                    return SendResult.FAILED;
                 }
+                if (statusCode < 200 || statusCode >= 300) {
+                    if (statusCode == 429 || statusCode == 503) {
+                        lastRetryAfterMillis = TelemetryCodec.parseRetryAfterMillis(headers.getHeader(HEADER_RETRY_AFTER));
+                    }
+                    disconnect();
+                    return SendResult.FAILED;
+                }
+                final Response response = headers.getResponse();
+                Fragment fragment;
+                while ((fragment = response.recv(remainingTimeoutMillis(deadlineNanos, isBounded))) != null) {
+                    if (collectReplyBody) {
+                        replyBody.putNonAscii(fragment.lo(), fragment.hi());
+                    }
+                }
+                return SendResult.OK;
+            } catch (HttpClientException e) {
+                final boolean isStopped = e.isStopped() || stopCheck.getAsBoolean();
+                final boolean isRetryable = !isRetry
+                        && !isStopped
+                        && !e.isTimeout()
+                        && e.isPeerDisconnect()
+                        && httpClient.wasConnectionReused()
+                        && (headers == null || headers.isIncomplete());
+                if (isRetryable) {
+                    httpClient.disconnect();
+                    continue;
+                }
+                if (!isStopped && headers != null && !headers.isIncomplete()) {
+                    final int statusCode = TelemetryCodec.parseStatusCode(headers.getProtocolLine(), headers.getStatusCode());
+                    if (statusCode == 429 || statusCode == 503) {
+                        lastRetryAfterMillis = TelemetryCodec.parseRetryAfterMillis(headers.getHeader(HEADER_RETRY_AFTER));
+                    }
+                }
+                replyBody.clear();
+                disconnect();
+                return isStopped ? SendResult.STOPPED : SendResult.FAILED;
+            } catch (HttpException e) {
+                replyBody.clear();
+                disconnect();
+                return stopCheck.getAsBoolean() ? SendResult.STOPPED : SendResult.FAILED;
+            } catch (Throwable th) {
+                replyBody.clear();
+                disconnect();
+                throw th;
             }
-            replyBody.clear();
-            disconnect();
-            return isStopped ? SendResult.STOPPED : SendResult.FAILED;
-        } catch (HttpException e) {
-            replyBody.clear();
-            disconnect();
-            return stopCheck.getAsBoolean() ? SendResult.STOPPED : SendResult.FAILED;
-        } catch (Throwable th) {
-            replyBody.clear();
-            disconnect();
-            throw th;
         }
     }
 

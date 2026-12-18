@@ -220,6 +220,7 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
                             // we had to consume the tail CRLF after the last chunk
                             // not to leave garbage in the recv buffer
                             if (size == 0) {
+                                onResponseComplete(dataLo < dataHi);
                                 return null;
                             }
                             break;
@@ -269,6 +270,9 @@ public abstract class AbstractChunkedResponse implements Response, Fragment {
         assert addr >= bufLo;
         assert addr < bufHi;
         return Unsafe.getByte(addr);
+    }
+
+    protected void onResponseComplete(boolean hasTrailingBytes) {
     }
 
     /**
