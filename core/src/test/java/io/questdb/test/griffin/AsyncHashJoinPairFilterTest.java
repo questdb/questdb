@@ -1014,9 +1014,12 @@ public class AsyncHashJoinPairFilterTest extends AbstractCairoTest {
                                             Frame forward scan on: d
                             """);
             // The ordinary plan of the same SQL prints the same filters.
-            final String ordinaryPlan = ordinaryPlan("SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.w > t.v WHERE d.w IS NULL OR d.s <> t.sym", sqlExecutionContext);
-            TestUtils.assertContains(ordinaryPlan, "filter: (d.w=null or d.s!=t.sym)");
-            TestUtils.assertContains(ordinaryPlan, "filter: t.v<d.w");
+            withOrdinaryPlan(
+                    sqlExecutionContext,
+                    () -> assertQuery("SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.w > t.v WHERE d.w IS NULL OR d.s <> t.sym")
+                            .noLeakCheck()
+                            .assertsPlanContaining("filter: (d.w=null or d.s!=t.sym)", "filter: t.v<d.w")
+            );
         });
     }
 

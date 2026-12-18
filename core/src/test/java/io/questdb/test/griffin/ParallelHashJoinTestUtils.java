@@ -522,6 +522,21 @@ public final class ParallelHashJoinTestUtils {
         AsyncHashJoinRecordCursorFactory.setStepperWarmUpRowsForTesting(isCopy ? 0 : AsyncHashJoinAtom.STEPPER_WARM_UP_ROWS);
     }
 
+    /**
+     * Runs the check with the operator off, under which every query compiles to its ordinary plan, then
+     * turns the operator back on or off as it was. The check asserts the ordinary plan through
+     * {@code assertQuery()}, which compiles the query in the same context.
+     */
+    public static void withOrdinaryPlan(SqlExecutionContext context, Checker check) throws Exception {
+        final boolean isEnabledBefore = context.isParallelHashJoinEnabled();
+        context.setParallelHashJoinEnabled(false);
+        try {
+            check.check();
+        } finally {
+            context.setParallelHashJoinEnabled(isEnabledBefore);
+        }
+    }
+
     @FunctionalInterface
     public interface Checker {
         void check() throws Exception;

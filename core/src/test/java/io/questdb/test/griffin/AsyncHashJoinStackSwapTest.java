@@ -468,7 +468,7 @@ public class AsyncHashJoinStackSwapTest extends AbstractCairoTest {
                 final String plan = assertSwappedStack(sql, 3, false);
                 Assert.assertFalse(plan, plan.contains(INPUT_SWAP));
                 Assert.assertFalse(plan, isSorted(plan));
-                Assert.assertFalse(isSorted(ordinaryPlan(sql, sqlExecutionContext)));
+                withOrdinaryPlan(sqlExecutionContext, () -> assertQuery(sql).noLeakCheck().assertsPlanNotContaining("Sort", "sort"));
                 try (RecordCursorFactory factory = select(sql)) {
                     final AsyncHashJoinRecordCursorFactory join = find(factory);
                     Assert.assertNotNull(join);

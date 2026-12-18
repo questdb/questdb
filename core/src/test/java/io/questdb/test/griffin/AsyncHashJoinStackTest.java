@@ -935,9 +935,7 @@ public class AsyncHashJoinStackTest extends AbstractCairoTest {
                             """);
             assertStack(sql, 3);
             // The ordinary plan prints the same filters.
-            final String ordinaryPlan = ordinaryPlan(sql, sqlExecutionContext);
-            TestUtils.assertContains(ordinaryPlan, "filter: t.v<d1.w");
-            TestUtils.assertContains(ordinaryPlan, "filter: x.w2<t.v*10");
+            withOrdinaryPlan(sqlExecutionContext, () -> assertQuery(sql).noLeakCheck().assertsPlanContaining("filter: t.v<d1.w", "filter: x.w2<t.v*10"));
             // A plan of eight stages.
             final String eight = assertStack(EIGHT_STAGES, 8);
             Assert.assertEquals(eight, 8, countMatches(eight, " Build "));

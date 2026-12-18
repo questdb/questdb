@@ -970,7 +970,7 @@ public class AsyncHashJoinBuildOnFilterTest extends AbstractCairoTest {
                                             Frame forward scan on: d
                             """);
             // The ordinary plan prints the residual as the join's filter.
-            TestUtils.assertContains(ordinaryPlan("SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.w % 3 = 0", sqlExecutionContext), "filter: d.w%3=0");
+            withOrdinaryPlan(sqlExecutionContext, () -> assertQuery("SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k AND d.w % 3 = 0").noLeakCheck().assertsPlanContaining("filter: d.w%3=0"));
         });
     }
 

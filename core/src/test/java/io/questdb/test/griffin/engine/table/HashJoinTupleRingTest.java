@@ -29,7 +29,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
-import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
@@ -1233,13 +1232,13 @@ public class HashJoinTupleRingTest extends AbstractCairoTest {
                 }
             }
             // The table still serves queries.
-            try (
-                    RecordCursorFactory countFactory = compiler.compile("SELECT count() FROM t", context).getRecordCursorFactory();
-                    RecordCursor cursor = countFactory.getCursor(context)
-            ) {
-                Assert.assertTrue(cursor.hasNext());
-                Assert.assertEquals(FRAME_COUNT * FRAME_ROWS, cursor.getRecord().getLong(0));
-            }
+            assertQuery("SELECT count() FROM t")
+                    .withEngine(engine)
+                    .withContext(context)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n" + FRAME_COUNT * FRAME_ROWS + "\n");
         }));
     }
 

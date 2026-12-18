@@ -547,14 +547,14 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
                     "SELECT t.k, t.v, i.w, i.s FROM t LEFT JOIN (SELECT * FROM ix WHERE s LIKE 'p1%') i ON t.k = i.k",
                     "SELECT i.s, i.w, d.w FROM ix i LEFT JOIN d ON i.k = d.k WHERE i.s LIKE 'p2%'",
             }) {
-                TestUtils.assertContains(ordinaryPlan(sql, sqlExecutionContext), "AdaptiveSymbolPattern");
+                withOrdinaryPlan(sqlExecutionContext, () -> assertQuery(sql).noLeakCheck().assertsPlanContaining("AdaptiveSymbolPattern"));
                 TestUtils.assertContains(assertParallelHashJoin(sql, sqlExecutionContext), "s like p");
             }
             // Under a count, whose order does not matter, the index route reads the rows key by key,
             // out of the scan's order, so the join keeps the ordinary plan.
             final String count = "SELECT count(*) c FROM (SELECT * FROM ix WHERE s LIKE 'p1%') i LEFT JOIN t ON t.k = i.k";
             sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
-            TestUtils.assertContains(ordinaryPlan(count, sqlExecutionContext), "Cursor-order scan");
+            withOrdinaryPlan(sqlExecutionContext, () -> assertQuery(count).noLeakCheck().assertsPlanContaining("Cursor-order scan"));
             assertOrdinaryPlan(count, sqlExecutionContext);
         });
     }
@@ -796,21 +796,23 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             sqlExecutionContext.changePageFrameSizes(1_000_000, 1_000_000);
             assertBuildPath(unpartitioned, "buildFilter: ", false);
             sqlExecutionContext.restoreToDefaultPageFrameSizes();
-            // An indexed SYMBOL: a filter that the join takes runs over the scan's frames, and builds in
-            // rounds over several of them; one that keeps its index route leaves the join no filter to
-            // run, and the owner builds.
+            // An indexed SYMBOL: a LIKE reads the rows in the table's order through whichever route an
+            // execution picks, so the join takes it as its build filter, which builds in rounds over bix's
+            // frames; an equality reads them through the index, so the query keeps the ordinary plan. No
+            // filter here runs as JIT code, a LIKE since it does not compile, an equality since it becomes
+            // the index lookup, so the plans hold with the JIT off too.
             execute("CREATE TABLE bix AS (SELECT * FROM bd) TIMESTAMP(ts) PARTITION BY DAY");
             execute("ALTER TABLE bix ALTER COLUMN sym ADD INDEX");
-            for (String filter : new String[]{"sym = 's1'", "sym LIKE 's1%'", "sym = 's1' AND vch LIKE '%a%'", "sym LIKE 's1%' AND vch LIKE '%o%'"}) {
-                final String sql = "SELECT p.k, p.v, b.w FROM pt p LEFT JOIN (SELECT * FROM bix WHERE " + filter + ") b ON p.k = b.k";
-                final String plan = planText(sql);
-                if (plan.contains("Hash Join workers:")) {
-                    final boolean isStolen = plan.contains("buildFilter: ");
-                    assertBuildPath(sql, isStolen ? "buildFilter: " : null, isStolen);
-                } else {
-                    assertOrdinaryPlan(sql, sqlExecutionContext);
+            for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                sqlExecutionContext.setJitMode(jitMode);
+                for (String filter : new String[]{"sym LIKE 's1%'", "sym LIKE 's1%' AND vch LIKE '%o%'"}) {
+                    assertBuildPath("SELECT p.k, p.v, b.w FROM pt p LEFT JOIN (SELECT * FROM bix WHERE " + filter + ") b ON p.k = b.k", "buildFilter: ", true);
+                }
+                for (String filter : new String[]{"sym = 's1'", "sym = 's1' AND vch LIKE '%a%'"}) {
+                    assertOrdinaryPlan("SELECT p.k, p.v, b.w FROM pt p LEFT JOIN (SELECT * FROM bix WHERE " + filter + ") b ON p.k = b.k", sqlExecutionContext);
                 }
             }
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
         });
     }
 
@@ -1089,14 +1091,14 @@ public class AsyncHashJoinFilterTest extends AbstractCairoTest {
             // A serial filter, which runs where parallel filters are off and keeps no expression to
             // compile worker copies from.
             sqlExecutionContext.setParallelFilterEnabled(false);
-            TestUtils.assertContains(ordinaryPlan("SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE t.v > 2", sqlExecutionContext), "Filter filter: 2<v");
+            withOrdinaryPlan(sqlExecutionContext, () -> assertQuery("SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE t.v > 2").noLeakCheck().assertsPlanContaining("Filter filter: 2<v"));
             assertOrdinaryPlan("SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE t.v > 2", sqlExecutionContext);
             assertOrdinaryPlan("SELECT t.k, d2.w FROM t LEFT JOIN (SELECT * FROM d WHERE w > 2) d2 ON t.k = d2.k", sqlExecutionContext);
             sqlExecutionContext.setParallelFilterEnabled(true);
             // A filter that applies a LIMIT: the build's own, and the probe's, which the optimiser
             // gives the query's LIMIT.
             assertOrdinaryPlan("SELECT t.k, d2.w FROM t LEFT JOIN (SELECT * FROM d WHERE w > 2 LIMIT 3) d2 ON t.k = d2.k", sqlExecutionContext);
-            TestUtils.assertContains(ordinaryPlan("SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE t.v > 20 LIMIT 4", sqlExecutionContext), "limit: 4");
+            withOrdinaryPlan(sqlExecutionContext, () -> assertQuery("SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE t.v > 20 LIMIT 4").noLeakCheck().assertsPlanContaining("limit: 4"));
             assertOrdinaryPlan("SELECT t.k, d.w FROM t LEFT JOIN d ON t.k = d.k WHERE t.v > 20 LIMIT 4", sqlExecutionContext);
         });
     }

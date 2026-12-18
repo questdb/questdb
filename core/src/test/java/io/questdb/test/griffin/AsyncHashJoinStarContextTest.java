@@ -233,18 +233,6 @@ public class AsyncHashJoinStarContextTest extends AbstractCairoTest {
         return names.toString();
     }
 
-    private static void assertSameRows(String expectedTable, String actualTable) throws Exception {
-        final String expected;
-        try (RecordCursorFactory factory = select("SELECT * FROM " + expectedTable)) {
-            expected = result(factory, sqlExecutionContext);
-        }
-        try (RecordCursorFactory factory = select("SELECT * FROM " + actualTable)) {
-            final String actual = result(factory, sqlExecutionContext);
-            TestUtils.assertEquals(actualTable, expected, actual);
-        }
-        TestUtils.assertContains(expected, "\n");
-    }
-
     // t holds 36 rows over six hours, d 15 rows, e 9 and g 5, with NULL keys in t and d.
     private static void createTables() throws Exception {
         execute("""
@@ -262,5 +250,25 @@ public class AsyncHashJoinStarContextTest extends AbstractCairoTest {
                 """);
         execute("CREATE TABLE e AS (SELECT (x % 6)::INT k, x ev FROM long_sequence(9))");
         execute("CREATE TABLE g AS (SELECT ('s' || (x % 3))::SYMBOL sym, x gw FROM long_sequence(5))");
+    }
+
+    // The table that the operator's plan wrote holds the rows of the table that the ordinary plan wrote,
+    // which holds some. result() compares the two exactly and in order, with their types, designated
+    // timestamp, symbol tables and B views, where assertSqlCursors() would pass timestamps of the same
+    // millisecond and rows of one timestamp in another order.
+    private void assertSameRows(String expectedTable, String actualTable) throws Exception {
+        final String expected;
+        try (RecordCursorFactory factory = select("SELECT * FROM " + expectedTable)) {
+            expected = result(factory, sqlExecutionContext);
+        }
+        try (RecordCursorFactory factory = select("SELECT * FROM " + actualTable)) {
+            final String actual = result(factory, sqlExecutionContext);
+            TestUtils.assertEquals(actualTable, expected, actual);
+        }
+        assertQuery("SELECT count() > 0 hasRows FROM " + expectedTable)
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("hasRows\ntrue\n");
     }
 }

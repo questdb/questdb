@@ -545,8 +545,8 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             }) {
                 assertOrdinaryPlan(sql, sqlExecutionContext);
             }
-            TestUtils.assertContains(ordinaryPlan("SELECT * FROM l JOIN (SELECT * FROM r WHERE (SELECT b FROM flag LIMIT 1)) r ON l.k = r.k", sqlExecutionContext), "Filter filter: ");
-            TestUtils.assertContains(ordinaryPlan("SELECT * FROM l JOIN (SELECT * FROM ix WHERE s = 's1') i ON l.k = i.k", sqlExecutionContext), "DeferredSingleSymbolFilterPageFrame");
+            withOrdinaryPlan(sqlExecutionContext, () -> assertQuery("SELECT * FROM l JOIN (SELECT * FROM r WHERE (SELECT b FROM flag LIMIT 1)) r ON l.k = r.k").noLeakCheck().assertsPlanContaining("Filter filter: "));
+            withOrdinaryPlan(sqlExecutionContext, () -> assertQuery("SELECT * FROM l JOIN (SELECT * FROM ix WHERE s = 's1') i ON l.k = i.k").noLeakCheck().assertsPlanContaining("DeferredSingleSymbolFilterPageFrame"));
             // Over such an input, a join whose ordinary plan never swaps takes the operator: a LEFT
             // join, or an INNER one whose other input scans an interval.
             for (String sql : new String[]{
@@ -906,7 +906,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
                 final String symbol = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x"
                         + " WHERE (test_throwing_filter() OR a.p < o.x) AND a.p::SYMBOL = (a.p + o.x - o.x)::SYMBOL";
                 assertOrdinaryPlan(symbol, sqlExecutionContext);
-                TestUtils.assertContains(ordinaryPlan(symbol, sqlExecutionContext), "Hash Join Light");
+                withOrdinaryPlan(sqlExecutionContext, () -> assertQuery(symbol).noLeakCheck().assertsPlanContaining("Hash Join Light"));
                 assertSortedRows(symbol, "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n4\t12\n");
                 final int ordinaryInstances;
                 final int ordinaryClosed;
@@ -1057,7 +1057,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             final String symbol = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x"
                     + " WHERE a.p::SYMBOL = (test_timestamp_counter(a.ts)::LONG + o.x - a.ts::LONG + a.p - o.x)::SYMBOL";
             assertOrdinaryPlan(symbol, sqlExecutionContext);
-            TestUtils.assertContains(ordinaryPlan(symbol, sqlExecutionContext), "Hash Join Light");
+            withOrdinaryPlan(sqlExecutionContext, () -> assertQuery(symbol).noLeakCheck().assertsPlanContaining("Hash Join Light"));
             assertSortedRows(symbol, "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n4\t12\n");
             Assert.assertEquals(3, evaluationsOf(symbol));
             // Frames of two or three rows, and a task cap of one tuple per probe row.
@@ -1271,7 +1271,7 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
             final String random = "SELECT o.id, a.id FROM o JOIN a ON o.x = a.x WHERE rnd_int(0, 9, 0) * 0 + a.p >= o.x AND " + RIGHT_ROW_CONDITION;
             final String randomPlan = assertParallelHashJoin(random, sqlExecutionContext);
             Assert.assertFalse(randomPlan, randomPlan.contains("rightRowFilter"));
-            Assert.assertFalse(ordinaryPlan(random, sqlExecutionContext), ordinaryPlan(random, sqlExecutionContext).contains("filter: a."));
+            withOrdinaryPlan(sqlExecutionContext, () -> assertQuery(random).noLeakCheck().assertsPlanNotContaining("filter: a."));
             assertSortedRows(random, "id\tid1\n1\t10\n1\t11\n2\t10\n2\t11\n3\t10\n3\t11\n");
             assertEvaluations(random, true, 7);
             // A build of one row per key, which positions its payload on the lookup: a12 fails the

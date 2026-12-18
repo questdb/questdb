@@ -263,7 +263,39 @@ public class AsyncHashJoinModesTest extends AbstractCairoTest {
         }
     }
 
-    private static void createStorageTables(String storage) throws Exception {
+    // Names the columns it writes, which the ALTER statements leave in place.
+    private static void insertBuild(int rows, String from) throws Exception {
+        execute("INSERT INTO d (k, w, s, dts) SELECT (x % 6)::INT, x::INT, 'd' || (x % 3), timestamp_sequence('" + from + "', 60_000_000) FROM long_sequence(" + rows + ")");
+    }
+
+    private static void insertProbe(int rows, String from, String symColumn) throws Exception {
+        execute("INSERT INTO t (k, v, " + symColumn + ", ts) SELECT (x % 8)::INT, x, 's' || (x % 4), timestamp_sequence('" + from + "', 60_000_000) FROM long_sequence(" + rows + ")");
+    }
+
+    // A cached factory whose tables changed their columns refuses to open, as the ordinary plan's
+    // does, and the caller compiles the query again.
+    private static RecordCursorFactory recompile(RecordCursorFactory factory, String sql, String alter) throws SqlException {
+        try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+            Assert.fail("expected a stale factory after " + alter);
+        } catch (TableReferenceOutOfDateException e) {
+            TestUtils.assertContains(e.getFlyweightMessage(), "cached query plan cannot be used because table schema has changed");
+        } finally {
+            factory.close();
+        }
+        Assert.assertEquals(0, engine.getBusyReaderCount());
+        return select(sql);
+    }
+
+    // The table's partitions, and the Parquet ones among them.
+    private void assertPartitions(String table, int partitions, int parquetPartitions) throws Exception {
+        assertQuery("SELECT count() c, sum(isParquet::INT) p FROM table_partitions('" + table + "')")
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("c\tp\n" + partitions + '\t' + parquetPartitions + '\n');
+    }
+
+    private void createStorageTables(String storage) throws Exception {
         execute("CREATE TABLE t_" + storage + " AS (" +
                 "SELECT CASE WHEN x % 13 = 0 THEN NULL ELSE (x % 9)::INT END k, x v, (x % 6)::LONG lk, " +
                 "('s' || (x % 5))::SYMBOL sym, timestamp_sequence('2024-01-01', 1_800_000_000) ts " +
@@ -285,50 +317,19 @@ public class AsyncHashJoinModesTest extends AbstractCairoTest {
             default -> {
             }
         }
-        for (String table : new String[]{"t_" + storage, "d_" + storage}) {
-            final long parquet = count("SELECT count() FROM table_partitions('" + table + "') WHERE isParquet");
-            final long partitions = count("SELECT count() FROM table_partitions('" + table + "')");
-            Assert.assertTrue(table, partitions >= 3);
-            // Every partition but the active one converts.
-            switch (storage) {
-                case "native" -> Assert.assertEquals(table, 0, parquet);
-                case "mixed" -> Assert.assertTrue(table + ": " + parquet, parquet > 0 && parquet < partitions - 1);
-                default -> Assert.assertEquals(table, partitions - 1, parquet);
-            }
-        }
-    }
-
-    // Names the columns it writes, which the ALTER statements leave in place.
-    private static void insertBuild(int rows, String from) throws Exception {
-        execute("INSERT INTO d (k, w, s, dts) SELECT (x % 6)::INT, x::INT, 'd' || (x % 3), timestamp_sequence('" + from + "', 60_000_000) FROM long_sequence(" + rows + ")");
-    }
-
-    private static void insertProbe(int rows, String from, String symColumn) throws Exception {
-        execute("INSERT INTO t (k, v, " + symColumn + ", ts) SELECT (x % 8)::INT, x, 's' || (x % 4), timestamp_sequence('" + from + "', 60_000_000) FROM long_sequence(" + rows + ")");
-    }
-
-    private static long count(String sql) throws SqlException {
-        try (
-                RecordCursorFactory factory = select(sql);
-                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
-        ) {
-            Assert.assertTrue(cursor.hasNext());
-            return cursor.getRecord().getLong(0);
-        }
-    }
-
-    // A cached factory whose tables changed their columns refuses to open, as the ordinary plan's
-    // does, and the caller compiles the query again.
-    private static RecordCursorFactory recompile(RecordCursorFactory factory, String sql, String alter) throws SqlException {
-        try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
-            Assert.fail("expected a stale factory after " + alter);
-        } catch (TableReferenceOutOfDateException e) {
-            TestUtils.assertContains(e.getFlyweightMessage(), "cached query plan cannot be used because table schema has changed");
-        } finally {
-            factory.close();
-        }
-        Assert.assertEquals(0, engine.getBusyReaderCount());
-        return select(sql);
+        // t's 160 rows, one every 30 minutes, fill four daily partitions, and d's 60 rows, one every
+        // 72 minutes, three. The LISTs convert the days they name, and the WHERE every partition but
+        // the active one, the last.
+        assertPartitions("t_" + storage, 4, switch (storage) {
+            case "mixed" -> 2;
+            case "parquet" -> 3;
+            default -> 0;
+        });
+        assertPartitions("d_" + storage, 3, switch (storage) {
+            case "mixed" -> 1;
+            case "parquet" -> 2;
+            default -> 0;
+        });
     }
 
 }

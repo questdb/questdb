@@ -52,6 +52,7 @@ import org.junit.Test;
 import static io.questdb.test.griffin.AsyncHashJoinSymbolKeyTranslationTest.*;
 import static io.questdb.test.griffin.ParallelHashJoinTestUtils.plan;
 import static io.questdb.test.griffin.ParallelHashJoinTestUtils.result;
+import static io.questdb.test.griffin.ParallelHashJoinTestUtils.withOrdinaryPlan;
 
 /**
  * The SYMBOL key translation of the fused GROUP BY over a hash join, by the rows that each
@@ -322,8 +323,23 @@ public class HashJoinGroupBySymbolKeyTranslationTest extends AbstractCairoTest {
                     assertTranslation(sql, HashJoinGroupBySymbolKeyTranslationTest::assertSlotCached);
                 }
             }
-            // The count over the INNER join: 1,092 pairs, see AsyncHashJoinSymbolKeyTranslationTest.
-            TestUtils.assertContains(nonFused("SELECT count() FROM f JOIN d ON f.sym = d.sym" + SELECTIVE, sqlExecutionContext), "1092");
+            // The count over the INNER join: 1,092 pairs, see AsyncHashJoinSymbolKeyTranslationTest, in the
+            // plan without the fused GROUP BY and without the parallel hash join.
+            final boolean isFusedBefore = sqlExecutionContext.isParallelHashJoinGroupByEnabled();
+            sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+            try {
+                withOrdinaryPlan(
+                        sqlExecutionContext,
+                        () -> assertQuery("SELECT count() FROM f JOIN d ON f.sym = d.sym" + SELECTIVE)
+                                .noLeakCheck()
+                                .noRandomAccess()
+                                .expectSize()
+                                .withPlanNotContaining("Hash Join Group By", "Hash Join workers:")
+                                .returns("count\n1092\n")
+                );
+            } finally {
+                sqlExecutionContext.setParallelHashJoinGroupByEnabled(isFusedBefore);
+            }
         });
     }
 

@@ -400,6 +400,9 @@ public class AsyncHashJoinPlanTest extends AbstractCairoTest {
             execute("UPDATE u SET v = d.w FROM d WHERE u.k = d.k");
             sqlExecutionContext.setParallelHashJoinEnabled(false);
             execute("UPDATE u2 SET v = d.w FROM d WHERE u2.k = d.k");
+            // u2, which the ordinary plan updated, gives the expected text, printed as the builder prints
+            // u: assertSqlCursors() would pass timestamps of the same millisecond and array cells within a
+            // tolerance, and run none of the builder's checks on u.
             assertQuery("SELECT * FROM u")
                     .noLeakCheck()
                     .timestamp("ts")
