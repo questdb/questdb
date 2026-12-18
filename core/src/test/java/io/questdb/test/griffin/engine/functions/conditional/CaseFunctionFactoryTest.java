@@ -48,6 +48,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.List;
 import java.util.regex.Pattern;
 
 public class CaseFunctionFactoryTest extends AbstractCairoTest {
@@ -1152,6 +1153,126 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCaseFoldedFunctionResults() throws Exception {
+        // Folding the CASE also makes its parent constant. The parent produces an
+        // apostrophe as its first character, which belongs to the result.
+        assertQuery("""
+                SELECT replace(CASE 1 WHEN 2 THEN x::VARCHAR ELSE 'x''abc'::VARCHAR END, 'x'::VARCHAR, ''::VARCHAR) v,
+                       to_str((CASE WHEN false THEN x ELSE 0 END)::DATE, '''yyyy') d,
+                       to_str((CASE WHEN false THEN x ELSE 0 END)::TIMESTAMP, '''yyyy') ts
+                FROM long_sequence(1)""")
+                .expectSize()
+                .returns("v\td\tts\n'abc\t'1970\t'1970\n");
+    }
+
+    @Test
+    public void testCaseFoldedStringFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (i INT, s STRING, a DOUBLE[])");
+            execute("INSERT INTO t VALUES (1, '''abc', ARRAY[1.0]), (2, 'ab', NULL)");
+            // Decoding the apostrophe twice would match the second row instead of the first.
+            for (String expr : List.of(
+                    "CASE WHEN 1 = 2 THEN s ELSE '''abc' END",
+                    "CASE 1 WHEN 2 THEN s ELSE '''abc' END",
+                    "CASE a WHEN ARRAY[[1.0]] THEN s ELSE '''abc' END"
+            )) {
+                assertQuery("SELECT i FROM t WHERE s = (" + expr + ")")
+                        .noLeakCheck()
+                        .returns("i\n1\n");
+            }
+        });
+    }
+
+    @Test
+    public void testCaseFoldedVarchar() throws Exception {
+        assertQuery("""
+                SELECT CASE WHEN false THEN v ELSE trim(' ''abc '::VARCHAR) END a,
+                       CASE 1 WHEN 2 THEN v ELSE '''abc' END b,
+                       CASE WHEN false THEN v END IS NULL c,
+                       CASE WHEN false THEN v ELSE NULL::STRING END IS NULL d
+                FROM t""")
+                .ddl("CREATE TABLE t AS (SELECT x::VARCHAR v FROM long_sequence(1))")
+                .expectSize()
+                .returns("a\tb\tc\td\n'abc\t'abc\ttrue\ttrue\n");
+    }
+
+    @Test
+    public void testCasePrunesConstantConditions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (flag BOOLEAN, i INT, d DOUBLE)");
+            execute("INSERT INTO t VALUES (true, 1, 2.5), (false, 2, NULL), (true, NULL, 3.5)");
+            // False arms still contribute to the type, even if the CASE only reads ELSE.
+            assertQuery("""
+                    SELECT CASE WHEN NULL::DECIMAL(4, 0) = 0.5m THEN i
+                                WHEN NULL::DECIMAL(4, 0) = 2.5m THEN d ELSE 5 END v
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("functions: [5.0]")
+                    .returns("v\n5.0\n5.0\n5.0\n");
+            // The first true condition supplies the fallback after the remaining variable conditions.
+            assertQuery("""
+                    SELECT CASE WHEN false THEN 1 WHEN flag THEN i WHEN 2 < 1 THEN 3
+                                WHEN true THEN 7 WHEN i > 0 THEN 8 ELSE 9 END v
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("functions: [case([flag,i,7])]")
+                    .returns("v\n1\n7\nnull\n");
+            assertQuery("SELECT CASE WHEN true THEN 5 WHEN flag THEN d END v FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("functions: [5.0]")
+                    .returns("v\n5.0\n5.0\n5.0\n");
+            assertQuery("SELECT * FROM t WHERE CASE WHEN false THEN flag END")
+                    .noLeakCheck()
+                    .withPlan("Empty table\n")
+                    .returns("flag\ti\td\n");
+        });
+    }
+
+    @Test
+    public void testCasePrunesOnlyCompileTimeConditions() throws Exception {
+        assertMemoryLeak(() -> {
+            // Opening any of these subqueries would fail because each returns two rows.
+            execute("CREATE TABLE t AS (SELECT x FROM long_sequence(2))");
+            final ObjList<BindVarTuple> cases = new ObjList<>();
+            cases.add(BindVarTuple.ok("$1 = 1", "v\ntrue\nfalse\n", binds -> binds.setLong(0, 1)));
+            cases.add(BindVarTuple.ok("$1 = 2", "v\nfalse\ntrue\n", binds -> binds.setLong(0, 2)));
+            assertQuery("""
+                    SELECT CASE WHEN false THEN x = (SELECT x FROM t)
+                                WHEN $1 = 1 THEN x = 1
+                                WHEN true THEN x = 2
+                                WHEN x = (SELECT x FROM t) THEN false
+                                ELSE x = (SELECT x FROM t) END v
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .assertBinds(cases);
+        });
+    }
+
+    @Test
+    public void testCasePrunesWithNativeBranches() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x FROM long_sequence(2))");
+            assertQuery("""
+                    SELECT CASE WHEN false THEN trim(x::VARCHAR) WHEN true THEN 'ok'::VARCHAR
+                                WHEN x = 1 THEN trim(x::VARCHAR) ELSE trim(x::VARCHAR) END v
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("functions: ['ok']")
+                    .returns("v\nok\nok\n");
+            final String bad = "SELECT CASE WHEN false THEN trim(x::VARCHAR) ELSE ARRAY[1.0] END FROM t";
+            assertQuery(bad).noLeakCheck().fails(bad.indexOf('['), "inconvertible types: DOUBLE[] -> VARCHAR");
+            assertQuery("SELECT CASE WHEN false THEN today() END FROM t")
+                    .noLeakCheck()
+                    .fails(7, "unsupported CASE value type 'INTERVAL'");
+        });
+    }
+
+    @Test
     public void testCaseWithNoElseInSelectClause() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("select case x when 1 then 0 end c from long_sequence(3)")
@@ -2099,6 +2220,29 @@ public class CaseFunctionFactoryTest extends AbstractCairoTest {
                     end\s
                 from tanc""")
                 .fails(106, "inconvertible types: DOUBLE -> VARCHAR [from=DOUBLE, to=VARCHAR]");
+    }
+
+    @Test
+    public void testFoldedNumberComparedWithSymbol() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL INDEX, n SYMBOL, i INT)");
+            execute("INSERT INTO t VALUES ('42', '42', 1), ('7', '7', 2), (NULL, NULL, 3)");
+            assertQuery("SELECT i FROM t WHERE k = (CASE WHEN false THEN k ELSE '42'::SYMBOL END)")
+                    .withPlanContaining("Index forward scan")
+                    .returns("i\n1\n");
+            assertQuery("SELECT i FROM t WHERE k = (CASE WHEN i = 1 THEN 42 ELSE 8 END)").returns("i\n1\n");
+            for (String key : List.of("k", "n")) {
+                for (String value : List.of(
+                        "(CASE WHEN false THEN i ELSE 42 END)",
+                        "(CASE 1 WHEN 2 THEN i ELSE 42L END)"
+                )) {
+                    assertQuery("SELECT i FROM t WHERE " + key + " = " + value).returns("i\n1\n");
+                    assertQuery("SELECT i FROM t WHERE " + value + " = " + key).returns("i\n1\n");
+                    assertQuery("SELECT i FROM t WHERE " + key + " != " + value).returns("i\n2\n3\n");
+                    assertQuery("SELECT i FROM t WHERE " + key + " = '7' AND " + key + " = " + value).returns("i\n");
+                }
+            }
+        });
     }
 
     @Test

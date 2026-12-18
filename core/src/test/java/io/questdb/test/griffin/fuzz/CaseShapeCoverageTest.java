@@ -49,6 +49,7 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.List;
 import java.util.regex.Pattern;
 
 /**
@@ -94,15 +95,42 @@ public class CaseShapeCoverageTest extends AbstractCairoTest {
     };
 
     @Test
+    public void testArrayKeysOfDifferentDimensionality() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            // Neither spelling needs to read c_array to rule out the two-dimensional key.
+            assertFoldedCastError(
+                    "inconvertible value: 490719 [LONG -> DECIMAL(2,2)]",
+                    "(CASE c_array WHEN ARRAY[ARRAY[1.0]] THEN 69::BYTE ELSE 490_719L END)::DECIMAL(2, 2)",
+                    "(CASE WHEN (c_array) = ARRAY[ARRAY[1.0]] THEN 69::BYTE ELSE 490_719L END)::DECIMAL(2, 2)"
+            );
+        });
+    }
+
+    @Test
+    public void testFractionalKeysOfScaleZeroDecimal() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            // Neither key fits a scale-zero operand, but c_double still determines the result type.
+            assertFoldedCastError(
+                    "inconvertible value: 5.0 [DOUBLE -> DECIMAL(2,2)]",
+                    """
+                    (CASE CAST((NULL % 10_000) AS DECIMAL(4, 0))
+                        WHEN 0.5m THEN c_long
+                        WHEN 2.5m THEN c_double
+                        ELSE length('ZWSOK'::VARCHAR) END)::DECIMAL(2, 2)""",
+                    """
+                    (CASE WHEN (((NULL % 10_000))::DECIMAL(4, 0)) = 0.5m THEN c_long
+                          WHEN (((NULL % 10_000))::DECIMAL(4, 0)) = 2.5m THEN c_double
+                          ELSE length('ZWSOK'::VARCHAR) END)::DECIMAL(2, 2)"""
+            );
+        });
+    }
+
+    @Test
     public void testKeywordAndPlainSpellingsAgree() throws Exception {
         assertMemoryLeak(() -> {
-            execute("""
-                    CREATE TABLE t (
-                        c_int INT, c_long LONG, c_double DOUBLE, c_varchar VARCHAR,
-                        c_bool BOOLEAN, c_date DATE, c_decimal DECIMAL(18, 2), c_uuid UUID,
-                        c_long256 LONG256, c_array DOUBLE[], ts TIMESTAMP
-                    ) TIMESTAMP(ts) PARTITION BY DAY
-                    """);
+            createTable();
             final ObjList<FuzzColumn> columns = new ObjList<>();
             columns.add(new FuzzColumn("c_int", IntType.INSTANCE));
             columns.add(new FuzzColumn("c_long", LongType.INSTANCE));
@@ -162,6 +190,33 @@ public class CaseShapeCoverageTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testNestedCaseConstantOperand() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable();
+            // A cast of a constant fails during compilation, even inside an outer branch
+            // that the row never takes. Both spellings must discover the constant.
+            assertFoldedCastError(
+                    "inconvertible value: 12732.0 [DOUBLE -> DECIMAL(4,4)]",
+                    """
+                    CASE WHEN c_int = 1 THEN
+                        (CASE -931_270 WHEN 0 THEN c_double WHEN 3 THEN -138_304 ELSE 12_732::SHORT END)::DECIMAL(4, 4)
+                    ELSE 0m END""",
+                    """
+                    CASE WHEN c_int = 1 THEN
+                        (CASE WHEN -931_270 = 0 THEN c_double WHEN -931_270 = 3 THEN -138_304 ELSE 12_732::SHORT END)::DECIMAL(4, 4)
+                    ELSE 0m END"""
+            );
+        });
+    }
+
+    private static void assertFoldedCastError(String expected, String keyword, String plain) {
+        for (String expression : List.of(keyword, plain)) {
+            final String sql = "SELECT " + expression + " FROM t";
+            Assert.assertEquals(sql, expected, compileError(sql));
+        }
+    }
+
     // constant folding can fail a cast at compile time, as in '2024::DECIMAL(2, 1)'
     private static String compileError(String sql) {
         try (RecordCursorFactory ignore = select(sql)) {
@@ -169,5 +224,15 @@ public class CaseShapeCoverageTest extends AbstractCairoTest {
         } catch (SqlException | ImplicitCastException e) {
             return e.getFlyweightMessage().toString();
         }
+    }
+
+    private static void createTable() throws SqlException {
+        execute("""
+                CREATE TABLE t (
+                    c_int INT, c_long LONG, c_double DOUBLE, c_varchar VARCHAR,
+                    c_bool BOOLEAN, c_date DATE, c_decimal DECIMAL(18, 2), c_uuid UUID,
+                    c_long256 LONG256, c_array DOUBLE[], ts TIMESTAMP
+                ) TIMESTAMP(ts) PARTITION BY DAY
+                """);
     }
 }

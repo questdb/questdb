@@ -34,6 +34,7 @@ import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.types.CharType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
+import io.questdb.test.griffin.fuzz.types.TimestampType;
 
 /**
  * Produces WHERE-clause predicates over a given column list. The
@@ -49,8 +50,9 @@ import io.questdb.test.griffin.fuzz.types.SymbolType;
  * admits {@code <}, {@code <=}, {@code >} and {@code >=} alongside
  * equality.
  * <p>
- * One leaf shape does not go through {@link ExpressionGenerator}: a SYMBOL
- * or CHAR column compared against a number spelled without quotes. Nothing
+ * Two leaf shapes bypass {@link ExpressionGenerator}. A timestamp can compare
+ * with a nanosecond constant just past the first generated row. A SYMBOL
+ * or CHAR column can compare against a number spelled without quotes. Nothing
  * in the typed grammar produces it, because the constant is not of the
  * column's type, yet QuestDB accepts both -- a symbol resolves its key from
  * the literal's text, a char takes the code point.
@@ -202,8 +204,8 @@ public final class PredicateGenerator {
         // 0-1: IS NULL / IS NOT NULL; 2: IN / NOT IN, unless the anchor is an
         // ARRAY; 3-4: unquoted number, but only when the anchor is a SYMBOL or a
         // CHAR; 5: a comparison nested as the operand of a comparison, unless the
-        // anchor is an ARRAY; 6-9, plus every draw above whose guard turned it
-        // down: a plain comparison, a boolean-alone predicate when the anchor is
+        // anchor is an ARRAY; 6: a sub-microsecond bound for TIMESTAMP.
+        // Other draws give a plain comparison, a boolean-alone predicate when the anchor is
         // BOOLEAN, or IS [NOT] NULL when it is an ARRAY.
         if (choice < 2) {
             exprGen.generateOfKind(kind).appendSql(sink, ctx);
@@ -223,6 +225,13 @@ public final class PredicateGenerator {
             // for each inner comparison, so the guard doubles as its
             // precondition.
             appendNestedComparisonPredicate(sink, columns, exprGen, ctx);
+            return;
+        }
+
+        if (choice == 6 && anchor.getType() == TimestampType.INSTANCE) {
+            // One nanosecond past the start of FuzzTableFactory's timestamp sequence.
+            new ColumnRefExpr(rnd, anchor, qualifier).appendSql(sink, ctx);
+            sink.put(' ').put(COMPARISON_OPS[rnd.nextInt(COMPARISON_OPS.length)]).put(" '2024-01-01T00:00:00.000000001Z'::TIMESTAMP_NS");
             return;
         }
 

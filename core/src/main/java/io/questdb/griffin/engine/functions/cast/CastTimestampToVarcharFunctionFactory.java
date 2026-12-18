@@ -32,7 +32,6 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
-import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -57,15 +56,16 @@ public class CastTimestampToVarcharFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        Function func = args.getQuick(0);
+        final Function func = args.getQuick(0);
+        final int timestampType = ColumnType.getTimestampType(func.getType());
         if (func.isConstant()) {
-            StringSink sink = Misc.getThreadLocalSink();
-            sink.put(func.getTimestamp(null));
-            final Function result = new VarcharConstant(Chars.toString(sink));
+            final StringSink sink = Misc.getThreadLocalSink();
+            ColumnType.getTimestampDriver(timestampType).append(sink, func.getTimestamp(null));
+            final Function result = VarcharConstant.newUnquotedInstance(sink);
             Misc.freeObjList(args);
             return result;
         }
-        final Function result = new Func(args.getQuick(0), ColumnType.getTimestampType(args.getQuick(0).getType()));
+        final Function result = new Func(func, timestampType);
         Misc.free(args.getQuick(1));
         return result;
     }

@@ -86,7 +86,7 @@ public class ReplaceVarcharFunctionFactory implements FunctionFactory {
 
             if (lookFor.isConstant() && replaceWith.isConstant()) {
                 try {
-                    final VarcharConstant result = new VarcharConstant(
+                    final VarcharConstant result = VarcharConstant.newUnquotedInstance(
                             replace(
                                     valueValue,
                                     lookFor.getVarcharA(null),

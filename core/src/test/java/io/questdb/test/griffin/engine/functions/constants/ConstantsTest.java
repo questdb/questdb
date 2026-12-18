@@ -27,6 +27,11 @@ package io.questdb.test.griffin.engine.functions.constants;
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8String;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -52,5 +57,21 @@ public class ConstantsTest {
                         + "', id = " + i + " is not null, function: " + nullConstant, nullConstant.isNullConstant());
             }
         }
+    }
+
+    @Test
+    public void testTextConstants() {
+        Assert.assertSame(StrConstant.NULL, StrConstant.newUnquotedInstance(null));
+        Assert.assertSame(VarcharConstant.NULL, VarcharConstant.newUnquotedInstance((CharSequence) null));
+        Assert.assertSame(VarcharConstant.NULL, VarcharConstant.newUnquotedInstance((Utf8Sequence) null));
+
+        // SQL literals need decoding. A function can return the very same text as data.
+        final String text = "'abc'";
+        final Utf8String utf8 = new Utf8String(text);
+        TestUtils.assertEquals("abc", VarcharConstant.newInstance(text).getStrA(null));
+        TestUtils.assertEquals("abc", VarcharConstant.newInstance(utf8).getStrA(null));
+        TestUtils.assertEquals("abc", VarcharConstant.newInstance(new Utf8String("abc")).getStrA(null));
+        TestUtils.assertEquals(text, VarcharConstant.newUnquotedInstance(text).getStrA(null));
+        TestUtils.assertEquals(text, VarcharConstant.newUnquotedInstance(utf8).getStrA(null));
     }
 }

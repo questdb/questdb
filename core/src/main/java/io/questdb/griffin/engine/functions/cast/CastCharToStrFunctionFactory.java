@@ -50,7 +50,7 @@ public class CastCharToStrFunctionFactory implements FunctionFactory {
                 Misc.freeObjList(args);
                 return StrConstant.NULL;
             }
-            final Function result = new StrConstant(String.valueOf(value));
+            final Function result = StrConstant.newUnquotedInstance(String.valueOf(value));
             Misc.freeObjList(args);
             return result;
         }

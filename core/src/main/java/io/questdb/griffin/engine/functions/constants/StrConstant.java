@@ -64,7 +64,7 @@ public class StrConstant extends StrFunction implements ConstantFunction {
     }
 
     public static StrConstant newUnquotedInstance(CharSequence value) {
-        return new StrConstant(value, false);
+        return value != null ? new StrConstant(value, false) : NULL;
     }
 
     @Override

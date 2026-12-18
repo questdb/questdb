@@ -505,6 +505,14 @@ public class FilterShapeCoverageTest {
     }
 
     @Test
+    public void testTimestampComparesWithSubMicrosecondBound() {
+        assertCorpusMatches(
+                "timestamp comparison with a sub-microsecond bound",
+                Pattern.compile("ts (?:=|!=|<|<=|>|>=) '2024-01-01T00:00:00\\.000000001Z'::TIMESTAMP_NS")
+        );
+    }
+
+    @Test
     public void testUuidComparesWithOrderingOperator() {
         // uuidCol > uuidCol2 is the shape issue 7546 crashed the JVM on.
         assertCorpusMatches("UUID ordering over two columns", orderingOverColumns("c_uuid", "c_uuid2"));

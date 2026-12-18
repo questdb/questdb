@@ -292,21 +292,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     public void intersectRuntimeTimestamp(Function function, int functionPosition) {
-        if (isEmptySet()) {
-            // the model is already an empty set, but this builder owns the incoming function
-            Misc.free(function);
-            return;
-        }
-
-        try {
-            final boolean isCursor = function.getType() == ColumnType.CURSOR;
-            reserveEncodedIntervals(1, isCursor ? 1 : 0);
-            IntervalUtils.encodeInterval(0, 0, (short) 0, IntervalDynamicIndicator.IS_LO_HI_DYNAMIC, IntervalOperation.INTERSECT, staticIntervals);
-            addDynamicFunction(function, functionPosition, isCursor);
-            intervalApplied = true;
-        } catch (Throwable th) {
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, function));
-        }
+        addRuntimeTimestamp(function, functionPosition, IntervalOperation.INTERSECT, TimestampRounding.EXACT);
     }
 
     public void intersectTimestamp(CharSequence seq, int lo, int lim, int position) throws SqlException {
@@ -561,21 +547,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     public void subtractEquals(Function function, int functionPosition) {
-        if (isEmptySet()) {
-            // the model is already an empty set, but this builder owns the incoming function
-            Misc.free(function);
-            return;
-        }
-
-        try {
-            final boolean isCursor = function.getType() == ColumnType.CURSOR;
-            reserveEncodedIntervals(1, isCursor ? 1 : 0);
-            IntervalUtils.encodeInterval(0, 0, (short) 0, IntervalDynamicIndicator.IS_LO_HI_DYNAMIC, IntervalOperation.SUBTRACT, staticIntervals);
-            addDynamicFunction(function, functionPosition, isCursor);
-            intervalApplied = true;
-        } catch (Throwable th) {
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, function));
-        }
+        addRuntimeTimestamp(function, functionPosition, IntervalOperation.SUBTRACT, TimestampRounding.EXACT);
     }
 
     public void subtractInterval(long lo, long hi) {
@@ -707,21 +679,7 @@ public class RuntimeIntervalModelBuilder implements Mutable {
     }
 
     public void unionRuntimeTimestamp(Function function, int functionPosition) {
-        if (isEmptySet()) {
-            // the model is already an empty set, but this builder owns the incoming function
-            Misc.free(function);
-            return;
-        }
-
-        try {
-            final boolean isCursor = function.getType() == ColumnType.CURSOR;
-            reserveEncodedIntervals(1, isCursor ? 1 : 0);
-            IntervalUtils.encodeInterval(0, 0, (short) 0, IntervalDynamicIndicator.IS_LO_HI_DYNAMIC, IntervalOperation.UNION, staticIntervals);
-            addDynamicFunction(function, functionPosition, isCursor);
-            intervalApplied = true;
-        } catch (Throwable th) {
-            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(th, function));
-        }
+        addRuntimeTimestamp(function, functionPosition, IntervalOperation.UNION, TimestampRounding.EXACT);
     }
 
     /**
@@ -780,6 +738,28 @@ public class RuntimeIntervalModelBuilder implements Mutable {
         staticIntervals.checkCapacity(staticIntervals.size() + intervalCount * IntervalUtils.STATIC_LONGS_PER_DYNAMIC_INTERVAL);
         dynamicRangeList.checkCapacity(dynamicRangeList.size() + intervalCount);
         cursorFunctionPositions.checkCapacity(cursorFunctionPositions.size() + cursorFunctionCount);
+    }
+
+    void addRuntimeTimestamp(Function function, int functionPosition, short operation, TimestampRounding rounding) {
+        if (isEmptySet()) {
+            // the model is already an empty set, but this builder owns the incoming function
+            Misc.free(function);
+            return;
+        }
+
+        try {
+            final boolean isCursor = function.getType() == ColumnType.CURSOR;
+            reserveEncodedIntervals(1, isCursor ? 1 : 0);
+            final short indicator = rounding == TimestampRounding.EXACT
+                    ? IntervalDynamicIndicator.IS_LO_HI_DYNAMIC
+                    : IntervalDynamicIndicator.IS_IN_DYNAMIC;
+            IntervalUtils.encodeInterval(0, 0, (short) 0, indicator, operation, staticIntervals);
+            addDynamicFunction(function, functionPosition, isCursor);
+            intervalApplied = true;
+        } catch (Throwable th) {
+            Misc.free(function, th);
+            throw th;
+        }
     }
 
     private static long addSaturating(long value, long offset) {

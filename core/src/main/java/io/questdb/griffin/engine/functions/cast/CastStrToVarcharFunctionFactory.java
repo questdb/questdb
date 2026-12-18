@@ -53,7 +53,7 @@ public class CastStrToVarcharFunctionFactory implements FunctionFactory {
     ) {
         final Function arg = args.getQuick(0);
         if (arg.isConstant()) {
-            final Function result = VarcharConstant.newInstance(arg.getStrA(null));
+            final Function result = VarcharConstant.newUnquotedInstance(arg.getStrA(null));
             Misc.freeObjList(args);
             return result;
         }

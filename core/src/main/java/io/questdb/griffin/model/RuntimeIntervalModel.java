@@ -305,7 +305,14 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                     final int functionType = dynamicFunction.getType();
 
                     if (operation != IntervalOperation.INTERSECT_INTERVALS && operation != IntervalOperation.SUBTRACT_INTERVALS) {
-                        long dynamicValue = getTimestamp(dynamicFunction, functionType, sqlExecutionContext, cursorFunctionIndex);
+                        final boolean isBetween = operation == IntervalOperation.INTERSECT_BETWEEN || operation == IntervalOperation.SUBTRACT_BETWEEN;
+                        final TimestampRounding rounding = isBetween ? TimestampRounding.TRUNCATE : switch (dynamicHiLo) {
+                            case IntervalDynamicIndicator.IS_LO_DYNAMIC -> TimestampRounding.lowerBound(adjustment == 0);
+                            case IntervalDynamicIndicator.IS_HI_DYNAMIC -> TimestampRounding.upperBound(adjustment == 0);
+                            case IntervalDynamicIndicator.IS_LO_HI_DYNAMIC -> TimestampRounding.EXACT;
+                            default -> TimestampRounding.TRUNCATE;
+                        };
+                        long dynamicValue = getTimestamp(dynamicFunction, functionType, sqlExecutionContext, cursorFunctionIndex, rounding);
                         if (functionType == ColumnType.CURSOR) {
                             cursorFunctionIndex++;
                         }
@@ -321,7 +328,8 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                                     dynamicFunction,
                                     functionType2,
                                     sqlExecutionContext,
-                                    cursorFunctionIndex
+                                    cursorFunctionIndex,
+                                    rounding
                             );
                             if (functionType2 == ColumnType.CURSOR) {
                                 cursorFunctionIndex++;
@@ -376,7 +384,7 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                             }
                         }
 
-                        if (operation == IntervalOperation.INTERSECT_BETWEEN || operation == IntervalOperation.SUBTRACT_BETWEEN) {
+                        if (isBetween) {
                             long tempHi = Math.max(hi, lo);
                             lo = Math.min(hi, lo);
                             hi = tempHi;
@@ -480,7 +488,8 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
             Function dynamicFunction,
             int functionType,
             SqlExecutionContext sqlExecutionContext,
-            int cursorFunctionIndex
+            int cursorFunctionIndex,
+            TimestampRounding rounding
     ) throws SqlException {
         if (ColumnType.isString(functionType)) {
             final CharSequence value = dynamicFunction.getStrA(null);
@@ -501,14 +510,9 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
                     sqlExecutionContext,
                     getCursorFunctionPosition(cursorFunctionIndex)
             );
-            return value == Numbers.LONG_NULL
-                    ? Numbers.LONG_NULL
-                    : timestampDriver.from(
-                    value,
-                    ColumnType.getTimestampType(factory.getMetadata().getColumnType(0))
-            );
+            return rounding.convert(timestampDriver, value, ColumnType.getTimestampType(factory.getMetadata().getColumnType(0)));
         } else {
-            return timestampDriver.from(dynamicFunction.getTimestamp(null), ColumnType.getTimestampType(functionType));
+            return rounding.convert(timestampDriver, dynamicFunction.getTimestamp(null), ColumnType.getTimestampType(functionType));
         }
     }
 

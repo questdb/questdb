@@ -50,11 +50,11 @@ public class CastDateToVarcharFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        Function func = args.getQuick(0);
+        final Function func = args.getQuick(0);
         if (func.isConstant()) {
-            StringSink sink = Misc.getThreadLocalSink();
-            sink.put(func.getDate(null));
-            final Function result = new VarcharConstant(Chars.toString(sink));
+            final StringSink sink = Misc.getThreadLocalSink();
+            sink.putISODateMillis(func.getDate(null));
+            final Function result = VarcharConstant.newUnquotedInstance(sink);
             Misc.freeObjList(args);
             return result;
         }

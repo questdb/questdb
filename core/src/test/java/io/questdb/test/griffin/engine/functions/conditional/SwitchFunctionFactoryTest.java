@@ -53,6 +53,7 @@ import org.junit.Test;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.List;
 
 public class SwitchFunctionFactoryTest extends AbstractCairoTest {
 
@@ -172,6 +173,54 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                             k\teq
                             empty\ttrue
                             """);
+        });
+    }
+
+    @Test
+    public void testArrayKeyImpossibleDimensions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (i INT, a DOUBLE[])");
+            execute("INSERT INTO t VALUES (1, ARRAY[1.0]), (2, NULL)");
+            assertQuery("SELECT CASE a WHEN ARRAY[[1.0]] THEN i WHEN ARRAY[[2.0]] THEN 3 ELSE 42L END v FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlanContaining("functions: [42L]")
+                    .returns("v\n42\n42\n");
+            assertQuery("SELECT * FROM t WHERE CASE a WHEN ARRAY[[1.0]] THEN i = 1 END")
+                    .noLeakCheck()
+                    .withPlan("Empty table\n")
+                    .returns("i\ta\n");
+            assertQuery("SELECT CASE a WHEN ARRAY[[1.0]] THEN trim(i::VARCHAR) ELSE i::VARCHAR END v FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\n1\n2\n");
+            assertQuery("SELECT CASE a WHEN ARRAY[[1.0]] THEN today() END FROM t")
+                    .noLeakCheck()
+                    .fails(7, "unsupported CASE value type 'INTERVAL'");
+        });
+    }
+
+    @Test
+    public void testArrayKeyImpossibleDimensionsSkipOperand() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x LONG)");
+            execute("INSERT INTO t VALUES (10_000), (NULL)");
+            // Reading the array would overflow DECIMAL(4,0). Equality can decide from the types alone.
+            final String array = "array_cum_sum(ARRAY[(x::DECIMAL(4,0))::DOUBLE])";
+            for (String operand : List.of(array, "a")) {
+                final String from = operand.equals("a") ? " FROM (SELECT " + array + " a FROM t)" : " FROM t";
+                assertQuery("SELECT CASE " + operand + " WHEN ARRAY[[1.0]] THEN 1 ELSE 42 END v" + from)
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining("functions: [42]")
+                        .returns("v\n42\n42\n");
+            }
+            assertQuery("SELECT CASE " + array + " WHEN ARRAY[1.0] THEN 1 ELSE 42 END FROM t")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: 10000 [LONG -> DECIMAL(4,0)]");
+            assertQuery("SELECT CASE x::DECIMAL(4,0) WHEN 0.5m THEN 1 ELSE 42 END FROM t")
+                    .noLeakCheck()
+                    .failsWith("inconvertible value: 10000 [LONG -> DECIMAL(4,0)]");
         });
     }
 
@@ -999,6 +1048,55 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
                         1970-01-01T00:08:55.106Z\tJ\tG\tE\tG
                         1970-01-01T02:04:44.767Z\tJ\tR\tS\tR
                         """);
+    }
+
+    @Test
+    public void testConstantKeyReleasesUnusedArrays() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x FROM long_sequence(2))");
+            // Both the operand and its keys own native buffers. An all-NULL result frees
+            // them too. Opening the subquery in the unreachable ELSE would fail.
+            assertQuery("""
+                    SELECT CASE ARRAY[1.0] WHEN ARRAY[1.0] THEN NULL END a,
+                           CASE ARRAY[1.0] WHEN ARRAY[1.0] THEN x = 1 ELSE x = (SELECT x FROM t) END b
+                    FROM t""")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            a\tb
+                            null\ttrue
+                            null\tfalse
+                            """);
+        });
+    }
+
+    @Test
+    public void testConstantOperandDropsUnselectedBranches() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x FROM long_sequence(2))");
+            // Even a column in an unselected branch cannot keep this filter from folding.
+            for (String condition : List.of(
+                    "1 WHEN 2 THEN x = 1 ELSE false",
+                    "1L WHEN 1 THEN false ELSE x = 1",
+                    "1.5 WHEN 2 THEN x = 1 ELSE false",
+                    "true WHEN false THEN x = 1 ELSE false",
+                    "false WHEN false THEN false WHEN true THEN x = 1",
+                    "'one' WHEN 'two' THEN x = 1 ELSE false",
+                    "NULL WHEN NULL THEN false ELSE x = 1",
+                    "NULL::TIMESTAMP WHEN NULL THEN false ELSE x = 1",
+                    "34::DECIMAL(2,0) WHEN -2 THEN x = 1 ELSE false",
+                    "ARRAY[1.0] WHEN ARRAY[1.0] THEN false ELSE x = 1"
+            )) {
+                assertQuery("SELECT x FROM t WHERE CASE " + condition + " END")
+                        .noLeakCheck()
+                        .withPlan("Empty table\n")
+                        .returns("x\n");
+            }
+            assertQuery("SELECT CASE 1 WHEN 1 THEN x = 1 ELSE x = (SELECT x FROM t) END v FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\ntrue\nfalse\n");
+        });
     }
 
     @Test

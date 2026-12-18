@@ -82,7 +82,7 @@ public class ToStrDateFunctionFactory implements FunctionFactory {
             sink.clear();
             dateFormat.format(value, configuration.getDefaultDateLocale(), "Z", sink);
             Misc.freeObjList(args);
-            return new StrConstant(sink);
+            return StrConstant.newUnquotedInstance(sink);
         }
 
         final Function result = new ToCharDateVCFFunc(args.getQuick(0), DateFormatFactory.INSTANCE.get(format), configuration.getDefaultDateLocale(), format);

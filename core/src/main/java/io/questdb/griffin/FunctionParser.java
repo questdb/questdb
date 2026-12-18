@@ -2347,23 +2347,24 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                 } else {
                     return DateConstant.newInstance(function.getDate(null));
                 }
+            // Getters return the decoded value. Only the parser should strip SQL quotes.
             case ColumnType.STRING:
                 if (function instanceof StrConstant) {
                     return function;
                 } else {
-                    return StrConstant.newInstance(function.getStrA(null));
+                    return StrConstant.newUnquotedInstance(function.getStrA(null));
                 }
             case ColumnType.VARCHAR:
                 if (function instanceof VarcharConstant) {
                     return function;
                 } else {
-                    return VarcharConstant.newInstance(function.getVarcharA(null));
+                    return VarcharConstant.newUnquotedInstance(function.getVarcharA(null));
                 }
             case ColumnType.SYMBOL:
                 if (function instanceof SymbolConstant) {
                     return function;
                 }
-                return SymbolConstant.newInstance(function.getSymbol(null));
+                return SymbolConstant.newUnquotedInstance(function.getSymbol(null));
             case ColumnType.TIMESTAMP:
                 if (function instanceof TimestampConstant) {
                     return function;

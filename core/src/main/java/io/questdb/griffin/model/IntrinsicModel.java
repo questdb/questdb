@@ -53,6 +53,13 @@ public class IntrinsicModel implements Mutable {
     public ObjList<ExpressionNode> keyExcludedNodes = new ObjList<>();
     public IQueryModel keySubQuery;
 
+    public void addRuntimeTimestamp(Function function, int functionPosition, short operation, TimestampRounding rounding) {
+        runtimeIntervalBuilder.addRuntimeTimestamp(function, functionPosition, operation, rounding);
+        if (runtimeIntervalBuilder.isEmptySet()) {
+            intrinsicValue = FALSE;
+        }
+    }
+
     public RuntimeIntrinsicIntervalModel buildIntervalModel() {
         return runtimeIntervalBuilder.build();
     }
@@ -141,13 +148,6 @@ public class IntrinsicModel implements Mutable {
         }
     }
 
-    public void intersectRuntimeTimestamp(Function function, int functionPosition) {
-        runtimeIntervalBuilder.intersectRuntimeTimestamp(function, functionPosition);
-        if (runtimeIntervalBuilder.isEmptySet()) {
-            intrinsicValue = FALSE;
-        }
-    }
-
     public void intersectTimestamp(CharSequence seq, int lo, int lim, int position) throws SqlException {
         runtimeIntervalBuilder.intersectTimestamp(seq, lo, lim, position);
         if (runtimeIntervalBuilder.isEmptySet()) {
@@ -228,13 +228,6 @@ public class IntrinsicModel implements Mutable {
 
     public void setBetweenNegated(boolean isNegated) {
         runtimeIntervalBuilder.setBetweenNegated(isNegated);
-    }
-
-    public void subtractEquals(Function function, int functionPosition) {
-        runtimeIntervalBuilder.subtractEquals(function, functionPosition);
-        if (runtimeIntervalBuilder.isEmptySet()) {
-            intrinsicValue = FALSE;
-        }
     }
 
     public void subtractIntervals(long lo, long hi) {

@@ -1,0 +1,23 @@
+# QuestDB uses TIMESTAMP(ts) to designate the timestamp column for interval scans.
+statement ok
+create table t (ts timestamp, i int) timestamp(ts);
+
+statement ok
+insert into t values (0, 0), (1, 1), (2, 2);
+
+# 1,001 nanoseconds falls strictly between the last two timestamps.
+query I
+select i from t where ts < 1001::timestamp_ns order by i;
+----
+0
+1
+
+query I
+select i from t where ts >= 1001::timestamp_ns order by i;
+----
+2
+
+query I
+select count(*) from t where ts = 1001::timestamp_ns;
+----
+0

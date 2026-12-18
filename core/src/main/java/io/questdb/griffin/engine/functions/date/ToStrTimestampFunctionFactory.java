@@ -83,7 +83,7 @@ public class ToStrTimestampFunctionFactory implements FunctionFactory {
             sink.clear();
             timestampFormat.format(value, configuration.getDefaultDateLocale(), "Z", sink);
             Misc.freeObjList(args);
-            return new StrConstant(sink);
+            return StrConstant.newUnquotedInstance(sink);
         }
 
         Misc.free(fmt);

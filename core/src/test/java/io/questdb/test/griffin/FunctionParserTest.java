@@ -63,6 +63,7 @@ import io.questdb.griffin.engine.functions.bool.NotFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.OrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastIntToDecimalFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
+import io.questdb.griffin.engine.functions.cast.CastStrToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.catalogue.CursorDereferenceFunctionFactory;
 import io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
@@ -1664,6 +1665,26 @@ public class FunctionParserTest extends BaseFunctionFactoryTest {
 
         Function function = parseFunction("x()", new GenericRecordMetadata(), createFunctionParser());
         assertTrue(function instanceof SymbolConstant);
+    }
+
+    @Test
+    public void testImplicitConstantQuotedSymbol() throws SqlException {
+        functions.add(new FunctionFactory() {
+            @Override
+            public String getSignature() {
+                return "x()";
+            }
+
+            @Override
+            public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+                return new CastStrToSymbolFunctionFactory.Func(StrConstant.newUnquotedInstance("'abc'"));
+            }
+        });
+
+        try (Function function = parseFunction("x()", new GenericRecordMetadata(), createFunctionParser())) {
+            assertTrue(function instanceof SymbolConstant);
+            TestUtils.assertEquals("'abc'", function.getSymbol(null));
+        }
     }
 
     @Test

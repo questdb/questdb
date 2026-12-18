@@ -30,8 +30,10 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.constants.Constants;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 
@@ -52,8 +54,6 @@ public class CaseFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         int n = args.size();
         int returnType = -1;
-        final ObjList<Function> vars = new ObjList<>(n);
-        final ObjList<Function> argsToPoke = new ObjList<>(n);
 
         Function elseBranch;
         int elseBranchPosition;
@@ -66,7 +66,7 @@ public class CaseFunctionFactory implements FunctionFactory {
             elseBranchPosition = 0;
         }
 
-        // compute return type in this loop
+        // Even unreachable branches contribute to the type of the result.
         for (int i = 0; i < n; i += 2) {
             final Function bool = args.getQuick(i);
             if (!ColumnType.isBoolean(bool.getType())) {
@@ -75,9 +75,6 @@ public class CaseFunctionFactory implements FunctionFactory {
 
             final Function value = args.getQuick(i + 1);
             returnType = CaseCommon.getCommonType(returnType, value.getType(), argPositions.getQuick(i + 1), "CASE values cannot be bind variables");
-
-            vars.add(bool);
-            vars.add(value);
         }
 
         if (elseBranch != null) {
@@ -87,16 +84,29 @@ public class CaseFunctionFactory implements FunctionFactory {
         // Next calculate cast functions. A cast can close the value it replaces, so it replaces the
         // value in args too: when this method throws, the caller closes the casts, not the values
         // they replaced.
-        for (int i = 1; i < n; i += 2) {
+        final ObjList<Function> live = new ObjList<>(args.size());
+        Function firstTrue = null;
+        for (int i = 0; i < n; i += 2) {
+            final Function condition = args.getQuick(i);
             final Function cast = CaseCommon.getCastToCommonTypeFunction(
-                    vars.getQuick(i),
-                    argPositions.getQuick(i),
+                    args.getQuick(i + 1),
+                    argPositions.getQuick(i + 1),
                     returnType,
                     configuration,
                     sqlExecutionContext
             );
-            args.setQuick(i, cast);
-            vars.setQuick(i, cast);
+            args.setQuick(i + 1, cast);
+            // The first constant true becomes the fallback for earlier, row-dependent WHENs.
+            // Keep runtime constants (including bind variables) for the next execution.
+            if (firstTrue != null || condition == BooleanConstant.FALSE) {
+                args.setQuick(i, Misc.free(condition));
+                args.setQuick(i + 1, Misc.free(cast));
+            } else if (condition == BooleanConstant.TRUE) {
+                firstTrue = cast;
+            } else {
+                live.add(condition);
+                live.add(cast);
+            }
         }
 
         if (elseBranch != null) {
@@ -104,27 +114,31 @@ public class CaseFunctionFactory implements FunctionFactory {
             args.setQuick(n, elseBranch);
         }
 
-        // args() holds what the picker evaluates, the casts to the common type rather than the
-        // values they wrap: isThreadSafe(), init() and close() read it, and a decimal cast is
-        // not thread-safe.
-        argsToPoke.addAll(vars);
-        if (elseBranch != null) {
-            argsToPoke.add(elseBranch);
+        if (firstTrue != null) {
+            if (elseBranch != null) {
+                args.setQuick(n, Misc.free(elseBranch));
+            }
+            elseBranch = firstTrue;
         }
 
-        final int argsLen = vars.size();
-        final Function elseB = elseBranch != null ? elseBranch : Constants.getNullConstant(returnType);
+        // args() drives constant folding, init(), isThreadSafe() and close(). Keep exactly
+        // the conditions and cast values the picker can still reach.
+        final int argsLen = live.size();
+        if (elseBranch != null) {
+            live.add(elseBranch);
+        }
 
+        final Function elseB = elseBranch != null ? elseBranch : Constants.getNullConstant(returnType);
         final CaseFunctionPicker picker = record -> {
             for (int i = 0; i < argsLen; i += 2) {
-                if (vars.getQuick(i).getBool(record)) {
-                    return vars.getQuick(i + 1);
+                if (live.getQuick(i).getBool(record)) {
+                    return live.getQuick(i + 1);
                 }
             }
             return elseB;
         };
 
-        return CaseCommon.getCaseFunction(position, returnType, picker, argsToPoke);
+        return CaseCommon.getCaseFunction(position, returnType, picker, live);
     }
 
     @Override

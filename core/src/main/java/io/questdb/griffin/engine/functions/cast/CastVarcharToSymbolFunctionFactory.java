@@ -69,8 +69,7 @@ public class CastVarcharToSymbolFunctionFactory implements FunctionFactory {
                 Misc.freeObjList(args);
                 return SymbolConstant.NULL;
             }
-            final String symbol = utf8ToString(value);
-            final Function result = symbol != null ? SymbolConstant.newInstance(symbol) : SymbolConstant.NULL;
+            final Function result = SymbolConstant.newUnquotedInstance(utf8ToString(value));
             Misc.freeObjList(args);
             return result;
         }

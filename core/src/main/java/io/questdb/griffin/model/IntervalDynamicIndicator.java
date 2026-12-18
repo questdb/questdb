@@ -29,5 +29,7 @@ public final class IntervalDynamicIndicator {
     public final static short IS_LO_DYNAMIC = 0x1;
     public final static short IS_LO_HI_DYNAMIC = IS_LO_DYNAMIC | IS_HI_DYNAMIC;
     public final static short IS_LO_SEPARATE_DYNAMIC = 0x4;
+    // IN converts its keys to the left operand's precision, even for a single point.
+    public final static short IS_IN_DYNAMIC = IS_LO_HI_DYNAMIC | 0x8;
     public final static short NONE = 0;
 }

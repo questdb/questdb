@@ -41,11 +41,11 @@ public class CastDateToStrFunctionFactory implements FunctionFactory {
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
-        Function func = args.getQuick(0);
+        final Function func = args.getQuick(0);
         if (func.isConstant()) {
-            StringSink sink = Misc.getThreadLocalSink();
-            sink.put(func.getDate(null));
-            final Function result = new StrConstant(Chars.toString(sink));
+            final StringSink sink = Misc.getThreadLocalSink();
+            sink.putISODateMillis(func.getDate(null));
+            final Function result = StrConstant.newUnquotedInstance(sink);
             Misc.freeObjList(args);
             return result;
         }

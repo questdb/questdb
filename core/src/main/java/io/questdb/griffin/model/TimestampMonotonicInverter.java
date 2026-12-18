@@ -105,9 +105,10 @@ public class TimestampMonotonicInverter extends UntypedFunction {
      * result to the empty set.
      */
     public void evaluate(LongList out) {
+        final boolean isPoint = !isBetween && loBound != null && hiBound != null;
         long lo;
         if (loBound != null) {
-            lo = resolveBound(loBound);
+            lo = resolveBound(loBound, isPoint ? TimestampRounding.EXACT : TimestampRounding.lowerBound(loBoundAdjustment == 0));
             if (lo == Numbers.LONG_NULL) {
                 return;
             }
@@ -129,8 +130,10 @@ public class TimestampMonotonicInverter extends UntypedFunction {
         }
 
         long hi;
-        if (hiBound != null) {
-            hi = resolveBound(hiBound);
+        if (isPoint) {
+            hi = lo;
+        } else if (hiBound != null) {
+            hi = resolveBound(hiBound, TimestampRounding.upperBound(hiBoundAdjustment == 0));
             if (hi == Numbers.LONG_NULL) {
                 return;
             }
@@ -197,11 +200,10 @@ public class TimestampMonotonicInverter extends UntypedFunction {
         sink.val("monotonic_ts_interval");
     }
 
-    private long resolveBound(Function f) {
+    private long resolveBound(Function f, TimestampRounding rounding) {
         final int type = f.getType();
         if (ColumnType.isTimestamp(type)) {
-            final long v = f.getTimestamp(null);
-            return v == Numbers.LONG_NULL ? Numbers.LONG_NULL : timestampDriver.from(v, ColumnType.getTimestampType(type));
+            return (isBetween ? TimestampRounding.TRUNCATE : rounding).convert(timestampDriver, f.getTimestamp(null), type);
         }
         // int and long bounds both read as long: IntFunction.getLong() widens and
         // maps INT_NULL to LONG_NULL, the no-rows sentinel checked by the caller.

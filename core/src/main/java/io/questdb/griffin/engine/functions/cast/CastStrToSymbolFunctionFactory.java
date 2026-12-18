@@ -52,7 +52,7 @@ public class CastStrToSymbolFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function arg = args.getQuick(0);
         if (arg.isConstant()) {
-            final Function result = SymbolConstant.newInstance(arg.getStrA(null));
+            final Function result = SymbolConstant.newUnquotedInstance(arg.getStrA(null));
             Misc.freeObjList(args);
             return result;
         }

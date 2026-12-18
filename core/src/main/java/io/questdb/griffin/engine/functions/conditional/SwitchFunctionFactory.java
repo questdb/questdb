@@ -195,7 +195,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
             }
             argsToPoke.add(elseB);
             argsToPoke.add(keyFunction);
-            caseFunction = CaseCommon.getCaseFunction(position, returnType, record -> branch, argsToPoke);
+            caseFunction = getKeyedCaseFunction(position, returnType, keyFunction, record -> branch, argsToPoke);
         } else if (isEqualityKeyed) {
             caseFunction = getEqualityKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, sqlExecutionContext);
         } else {
@@ -289,6 +289,35 @@ public class SwitchFunctionFactory implements FunctionFactory {
 
     private static CharSequence getString(Function function, Record record) {
         return function.getStrA(record);
+    }
+
+    private static Function getKeyedCaseFunction(
+            int position,
+            int valueType,
+            Function operand,
+            CaseFunctionPicker picker,
+            ObjList<Function> inputs
+    ) throws SqlException {
+        if (!operand.isConstant() || ColumnType.isNull(valueType)) {
+            return CaseCommon.getCaseFunction(position, valueType, picker, inputs);
+        }
+
+        // All keys are constant. Use the same lookup as a row would, after checking every
+        // key for duplicates. Keep the CASE wrapper for widening (e.g. INT to DOUBLE).
+        final Function branch = picker.pick(null);
+        final Function result = CaseCommon.getCaseFunction(position, valueType, r -> branch, inputs);
+        // Only release the other inputs once construction succeeds. On failure the caller
+        // still owns them. The CASE keeps this list for init(), isConstant() and close().
+        for (int i = 0, n = inputs.size(); i < n; i++) {
+            final Function input = inputs.getQuick(i);
+            if (input != branch) {
+                Misc.free(input);
+            }
+            inputs.setQuick(i, null);
+        }
+        inputs.setPos(1);
+        inputs.setQuick(0, branch);
+        return result;
     }
 
     // the keys that '=' compares with a value of the operand's type as a value of that type
@@ -574,7 +603,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
         }
         argsToPoke.add(elseB);
         argsToPoke.add(keyFunction);
-        return CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
+        return getKeyedCaseFunction(position, valueType, keyFunction, picker, argsToPoke);
     }
 
     /**
@@ -606,7 +635,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
         final ObjList<Function> argsToPoke = new ObjList<>(values);
         argsToPoke.add(elseB);
         argsToPoke.add(keyFunction);
-        return CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
+        return getKeyedCaseFunction(position, valueType, keyFunction, picker, argsToPoke);
     }
 
     private Function getElseFunction(int valueType, Function elseBranch) {
@@ -656,6 +685,15 @@ public class SwitchFunctionFactory implements FunctionFactory {
         }
 
         final Function elseB = getElseFunction(valueType, elseBranch);
+        if (keys.size() == 0 && ColumnType.isArray(operandType)) {
+            // Like array equality, rule out incompatible dimensions without reading the
+            // operand. Other types (e.g. a cast to DECIMAL) still evaluate the operand.
+            branches.add(elseB);
+            final Function result = CaseCommon.getCaseFunction(position, valueType, r -> elseB, branches);
+            Misc.free(keyFunction);
+            Misc.freeObjList(unreachableBranches);
+            return result;
+        }
         final EqualityKeyedPicker picker = new EqualityKeyedPicker(keyFunction, finder, keys, branches, elseB);
         final ObjList<Function> argsToPoke = new ObjList<>();
         argsToPoke.addAll(branches);
@@ -664,7 +702,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
         argsToPoke.add(picker);
         final Function caseFunction;
         try {
-            caseFunction = CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
+            caseFunction = getKeyedCaseFunction(position, valueType, keyFunction, picker, argsToPoke);
         } catch (Throwable th) {
             // the caller frees the operand with the rest of args
             Misc.freeObjList(keys);
@@ -729,7 +767,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
             throw SqlException.$(argPositions.getQuick(5), "too many branches");
         }
 
-        final Function caseFunction = CaseCommon.getCaseFunction(position, returnType, picker, argsToPoke);
+        final Function caseFunction = getKeyedCaseFunction(position, returnType, keyFunction, picker, argsToPoke);
         if (n == 5) {
             // WHEN true and WHEN false leave the ELSE nothing to match, and the CASE does not hold
             // it. Free it once the CASE exists: on an earlier error the caller frees it with args.
@@ -776,7 +814,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
         argsToPoke.add(elseB);
         argsToPoke.add(keyFunction);
 
-        return CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
+        return getKeyedCaseFunction(position, valueType, keyFunction, picker, argsToPoke);
     }
 
     private Function getLongKeyedFunction(
@@ -816,7 +854,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
         argsToPoke.add(elseB);
         argsToPoke.add(keyFunction);
 
-        return CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
+        return getKeyedCaseFunction(position, valueType, keyFunction, picker, argsToPoke);
     }
 
     private Function getSymbolKeyedFunction(
@@ -941,7 +979,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
         argsToPoke.add(elseB);
         argsToPoke.add(keyFunction);
 
-        return CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
+        return getKeyedCaseFunction(position, valueType, keyFunction, picker, argsToPoke);
     }
 
     @FunctionalInterface

@@ -30,7 +30,6 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
-import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -53,7 +52,7 @@ public class CastSymbolToVarcharFunctionFactory implements FunctionFactory {
     ) {
         Function func = args.getQuick(0);
         if (func.isConstant()) {
-            final Function result = new VarcharConstant(Chars.toString(func.getSymbol(null)));
+            final Function result = VarcharConstant.newUnquotedInstance(func.getSymbol(null));
             Misc.freeObjList(args);
             return result;
         }

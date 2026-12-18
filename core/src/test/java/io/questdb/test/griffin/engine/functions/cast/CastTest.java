@@ -30,6 +30,8 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.CreateTableTestUtils;
 import org.junit.Test;
 
+import java.util.List;
+
 public class CastTest extends AbstractCairoTest {
 
     @Test
@@ -1681,6 +1683,62 @@ public class CastTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstantCharCastsPreserveApostrophe() throws Exception {
+        assertQuery("SELECT (39::CHAR)::STRING s, (39::CHAR)::VARCHAR v")
+                .expectSize()
+                .returns("s\tv\n'\t'\n");
+    }
+
+    @Test
+    public void testConstantTemporalCastsMatchRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x LONG)");
+            execute("INSERT INTO t VALUES (-1)");
+            bindVariableService.setLong(0, -1);
+            // The final tick before the epoch has a different width for each timestamp type.
+            for (String type : List.of("DATE", "TIMESTAMP", "TIMESTAMP_NS")) {
+                final String expected = switch (type) {
+                    case "DATE" -> "1969-12-31T23:59:59.999Z";
+                    case "TIMESTAMP" -> "1969-12-31T23:59:59.999999Z";
+                    default -> "1969-12-31T23:59:59.999999999Z";
+                };
+                for (String target : List.of("STRING", "VARCHAR")) {
+                    assertQuery("""
+                            SELECT (x::%1$s)::%2$s col, ($1::%1$s)::%2$s bound,
+                                   (CASE WHEN false THEN x::%1$s ELSE (-1)::%1$s END)::%2$s searched,
+                                   (CASE 1 WHEN 2 THEN x::%1$s ELSE (-1)::%1$s END)::%2$s simple,
+                                   (CASE WHEN false THEN x::%1$s END)::%2$s IS NULL missing,
+                                   (((-1)::%1$s)::LONG)::%2$s raw
+                            FROM t""".formatted(type, target))
+                            .noLeakCheck()
+                            .expectSize()
+                            .returns("col\tbound\tsearched\tsimple\tmissing\traw\n" + (expected + "\t").repeat(4) + "true\t-1\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testConstantTextCastsPreserveData() throws Exception {
+        assertMemoryLeak(() -> {
+            // The parser has already decoded the apostrophes when the cast reads the value.
+            for (String value : List.of("'abc", "'é🐬'", "'", "It's", "TRUE", "FaLsE", "")) {
+                final String literal = "'" + value.replace("'", "''") + "'";
+                bindVariableService.clear();
+                bindVariableService.setStr(0, value);
+                assertQuery("""
+                        SELECT $1::VARCHAR bound, %1$s::VARCHAR v, (%1$s::VARCHAR)::STRING s,
+                               %1$s::SYMBOL sym, (%1$s::VARCHAR)::SYMBOL vs,
+                               (%1$s::SYMBOL)::STRING ss, (%1$s::SYMBOL)::VARCHAR sv
+                        FROM long_sequence(1)""".formatted(literal))
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("bound\tv\ts\tsym\tvs\tss\tsv\n" + (value + "\t").repeat(6) + value + "\n");
+            }
+        });
+    }
+
+    @Test
     public void testDateToBoolean() throws Exception {
         assertQuery("select a from tab")
                 .ddl("create table tab (a boolean)")
@@ -1947,19 +2005,7 @@ public class CastTest extends AbstractCairoTest {
                 .ddl("create table tab (a string)")
                 .mutateWith("insert into tab select cast(cast(334l as date) as string) from long_sequence(10)")
                 .expectSize()
-                .returns("a\n", """
-                        a
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        """);
+                .returns("a\n", "a\n" + "1970-01-01T00:00:00.334Z\n".repeat(10));
     }
 
     @Test
@@ -2154,19 +2200,7 @@ public class CastTest extends AbstractCairoTest {
                 .ddl("create table tab (a varchar)")
                 .mutateWith("insert into tab select cast(cast(334l as date) as varchar) from long_sequence(10)")
                 .expectSize()
-                .returns("a\n", """
-                        a
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        """);
+                .returns("a\n", "a\n" + "1970-01-01T00:00:00.334Z\n".repeat(10));
     }
 
     @Test
@@ -6676,19 +6710,7 @@ public class CastTest extends AbstractCairoTest {
                 .ddl("create table tab (a varchar)")
                 .mutateWith("insert into tab select cast(cast(334l as timestamp_ns) as varchar) from long_sequence(10)")
                 .expectSize()
-                .returns("a\n", """
-                        a
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        """);
+                .returns("a\n", "a\n" + "1970-01-01T00:00:00.000000334Z\n".repeat(10));
     }
 
     @Test
@@ -7194,19 +7216,7 @@ public class CastTest extends AbstractCairoTest {
                 .ddl("create table tab (a varchar)")
                 .mutateWith("insert into tab select cast(cast(334l as timestamp) as varchar) from long_sequence(10)")
                 .expectSize()
-                .returns("a\n", """
-                        a
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        334
-                        """);
+                .returns("a\n", "a\n" + "1970-01-01T00:00:00.000334Z\n".repeat(10));
     }
 
     @Test

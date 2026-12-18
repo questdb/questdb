@@ -52,3 +52,23 @@ query TT
 select case null when 1 then 'one' else 'other' end, case null when null then 'null' else 'other' end;
 ----
 other	null
+
+# Unreachable branches still contribute to the output type. Keep the first matching arm.
+query III
+select case when false then x when x > 0 then x when true then 7 else 9 end,
+       case 1 when 2 then x else 7 end,
+       case when 1 = 2 then x end
+from t order by ts;
+----
+1	7	NULL
+2	7	NULL
+7	7	NULL
+7	7	NULL
+
+# A leading apostrophe belongs to the value, including after constant folding.
+query TT
+select case 1 when 2 then x::varchar else '''abc' end,
+       case when 1 = 2 then x::varchar else '''abc' end
+from t order by ts limit 1;
+----
+'abc	'abc

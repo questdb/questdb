@@ -58,7 +58,7 @@ public class CastCharToVarcharFunctionFactory implements FunctionFactory {
                 Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             }
-            final Function result = new VarcharConstant(String.valueOf(value));
+            final Function result = VarcharConstant.newUnquotedInstance(String.valueOf(value));
             Misc.freeObjList(args);
             return result;
         }

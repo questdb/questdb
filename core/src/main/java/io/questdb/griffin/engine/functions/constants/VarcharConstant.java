@@ -41,12 +41,20 @@ public class VarcharConstant extends VarcharFunction implements ConstantFunction
     private final Utf8String value;
 
     public VarcharConstant(Utf8Sequence value) {
+        this(value, true);
+    }
+
+    public VarcharConstant(CharSequence utf16Value) {
+        this(utf16Value, true);
+    }
+
+    private VarcharConstant(Utf8Sequence value, boolean isSqlLiteral) {
         if (value == null) {
             this.value = null;
             this.utf16Value = null;
             this.length = TableUtils.NULL_LEN;
         } else {
-            if (Utf8s.startsWithAscii(value, "'")) {
+            if (isSqlLiteral && Utf8s.startsWithAscii(value, "'")) {
                 this.utf16Value = Utf8s.toString(value, 1, value.size() - 1, value.byteAt(0));
                 this.value = new Utf8String(utf16Value);
             } else {
@@ -57,19 +65,18 @@ public class VarcharConstant extends VarcharFunction implements ConstantFunction
         }
     }
 
-    public VarcharConstant(CharSequence utf16Value) {
+    private VarcharConstant(CharSequence utf16Value, boolean isSqlLiteral) {
         if (utf16Value == null) {
             this.utf16Value = null;
             this.value = null;
             this.length = TableUtils.NULL_LEN;
         } else {
-            if (Chars.startsWith(utf16Value, '\'')) {
+            if (isSqlLiteral && Chars.startsWith(utf16Value, '\'')) {
                 this.utf16Value = Chars.toString(utf16Value, 1, utf16Value.length() - 1, utf16Value.charAt(0));
-                this.value = new Utf8String(this.utf16Value);
             } else {
                 this.utf16Value = Chars.toString(utf16Value);
-                this.value = new Utf8String(utf16Value);
             }
+            this.value = new Utf8String(this.utf16Value);
             this.length = this.utf16Value.length();
         }
     }
@@ -80,6 +87,14 @@ public class VarcharConstant extends VarcharFunction implements ConstantFunction
 
     public static VarcharConstant newInstance(Utf8Sequence value) {
         return value != null ? new VarcharConstant(value) : NULL;
+    }
+
+    public static VarcharConstant newUnquotedInstance(CharSequence value) {
+        return value != null ? new VarcharConstant(value, false) : NULL;
+    }
+
+    public static VarcharConstant newUnquotedInstance(Utf8Sequence value) {
+        return value != null ? new VarcharConstant(value, false) : NULL;
     }
 
     @Override
