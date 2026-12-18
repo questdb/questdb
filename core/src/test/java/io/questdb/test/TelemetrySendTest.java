@@ -56,6 +56,7 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.lifecycle.LifecycleStartupException;
 import io.questdb.mp.Job;
 import io.questdb.network.Net;
 import io.questdb.network.NetworkFacade;
@@ -180,11 +181,8 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                 occupied.setReuseAddress(true);
                 occupied.bind(new InetSocketAddress("127.0.0.1", HTTP_PORT));
                 try (ServerMain serverMain = new ServerMain(getServerMainArgs())) {
-                    try {
-                        serverMain.start();
-                        Assert.fail("expected startup failure on occupied HTTP port");
-                    } catch (Throwable expected) {
-                    }
+                    final LifecycleStartupException startFailure = Assert.assertThrows(LifecycleStartupException.class, serverMain::start);
+                    TestUtils.assertContains(startFailure.getMessage(), "could not bind socket");
                     Assert.assertNull(findThread(WORKER_THREAD));
                     Assert.assertNull(findThread(DNS_THREAD));
                 }
@@ -699,16 +697,18 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                         }
                     }
 
-                    engine.execute("INSERT INTO \"" + walTable + "\" VALUES (" + h0 + "::timestamp, 1, 1, 1, 1, 500, 500, 1000.0, 0, 0)", sqlCtx);
-                    engine.execute("INSERT INTO \"" + walTable + "\" VALUES (" + (h1 + 1000L) + "::timestamp, 1, 1, 1, 2, 1500, 1500, 2500.0, 0, 0)", sqlCtx);
-                    engine.execute("INSERT INTO \"" + walTable + "\" VALUES (" + (h1 + 2000L) + "::timestamp, 1, 1, 1, 3, 2000, 2000, 4000.0, 0, 0)", sqlCtx);
-                    engine.execute("INSERT INTO \"" + walTable + "\" VALUES (" + (h1 + 3000L) + "::timestamp, 1, 1, 1, 4, 0, 0, 99999.0, 0, 0)", sqlCtx);
-                    engine.execute("INSERT INTO \"" + walTable + "\" VALUES (" + (h2 + 1000L) + "::timestamp, 1, 1, 1, 5, 50000000, 50000000, 50000000.0, 0, 0)", sqlCtx);
-                    engine.execute("INSERT INTO \"" + walTable + "\" VALUES (" + h3 + "::timestamp, 1, 1, 1, 6, 9000, 9000, 5000.0, 0, 0)", sqlCtx);
+                    engine.execute("INSERT INTO \"" + walTable + "\" VALUES "
+                            + "(" + h0 + "::timestamp, 1, 1, 1, 1, 500, 500, 1000.0, 0, 0), "
+                            + "(" + (h1 + 1000L) + "::timestamp, 1, 1, 1, 2, 1500, 1500, 2500.0, 0, 0), "
+                            + "(" + (h1 + 2000L) + "::timestamp, 1, 1, 1, 3, 2000, 2000, 4000.0, 0, 0), "
+                            + "(" + (h1 + 3000L) + "::timestamp, 1, 1, 1, 4, 0, 0, 99_999, 0, 0), "
+                            + "(" + (h2 + 1000L) + "::timestamp, 1, 1, 1, 5, 50_000_000, 50_000_000, 50_000_000, 0, 0), "
+                            + "(" + h3 + "::timestamp, 1, 1, 1, 6, 9000, 9000, 5000.0, 0, 0)", sqlCtx);
 
-                    engine.execute("INSERT INTO telemetry VALUES (" + h0 + "::timestamp, 10, 1)", sqlCtx);
-                    engine.execute("INSERT INTO telemetry VALUES (" + (h1 + 500L) + "::timestamp, 20, 2)", sqlCtx);
-                    engine.execute("INSERT INTO telemetry VALUES (" + h3 + "::timestamp, 30, 3)", sqlCtx);
+                    engine.execute("INSERT INTO telemetry VALUES "
+                            + "(" + h0 + "::timestamp, 10, 1), "
+                            + "(" + (h1 + 500L) + "::timestamp, 20, 2), "
+                            + "(" + h3 + "::timestamp, 30, 3)", sqlCtx);
 
                     Assert.assertEquals(ReadStatus.EMPTY, reader.readUsageRows(h2, h2, collect, Job.RUNNING_STATUS));
                     Assert.assertEquals(ReadStatus.EMPTY, reader.readUsageRows(h3, Long.MIN_VALUE, collect, Job.RUNNING_STATUS));
@@ -931,10 +931,11 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     handlerRef.set(req -> "/config".equals(req.path)
                             ? WireReply.ok("{\"lastUpdated\":\"" + lastUpdatedBeforeRow + "\"}")
                             : WireReply.ok("{}"));
-                    engine.execute("INSERT INTO telemetry VALUES (" + earlierHour + "::timestamp, 6, 1)", sqlCtx);
-                    engine.execute("INSERT INTO telemetry VALUES (" + partialHourTs + "::timestamp, 19, 1)", sqlCtx);
+                    engine.execute("INSERT INTO telemetry VALUES "
+                            + "(" + earlierHour + "::timestamp, 6, 1), "
+                            + "(" + partialHourTs + "::timestamp, 19, 1), "
+                            + "(" + rowHour + "::timestamp, 7, 1)", sqlCtx);
                     engine.execute("INSERT INTO \"" + walTable + "\" VALUES (" + partialHourTs + "::timestamp, 1, 1, 1, 1, 1000, 1000, 2000.0, 0, 0)", sqlCtx);
-                    engine.execute("INSERT INTO telemetry VALUES (" + rowHour + "::timestamp, 7, 1)", sqlCtx);
                     monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
                     Assert.assertFalse(job.run(Job.RUNNING_STATUS));
                     Assert.assertEquals(3, resolveCalls.get());
@@ -1005,22 +1006,37 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     Assert.assertFalse(job.run(Job.RUNNING_STATUS));
                     Assert.assertEquals(10, collector.requests.size());
 
+                    // A lookup that times out, a lookup that fails and a cycle that throws back off like failed
+                    // requests: as the third, fourth and fifth consecutive failures they wait 8h, 16h and the 24h cap.
                     forcedResolveResult.set(TestSendJob.PENDING);
                     monoNanos.addAndGet(1L);
                     Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(8, resolveCalls.get());
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(8) - 1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(8, resolveCalls.get());
 
                     forcedResolveResult.set(TestSendJob.UNRESOLVED);
-                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(8));
+                    monoNanos.addAndGet(1L);
                     Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(9, resolveCalls.get());
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(16) - 1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(9, resolveCalls.get());
                     forcedResolveResult.set(0L);
 
                     injectedRuntime.set(new RuntimeException("boom"));
-                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(16));
+                    monoNanos.addAndGet(1L);
                     Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertNull(injectedRuntime.get());
+                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(24) - 1L);
+                    Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(9, resolveCalls.get());
 
                     handlerRef.set(req -> WireReply.status(429, "Retry-After: 172800\r\n", "{}"));
-                    monoNanos.addAndGet(TimeUnit.HOURS.toNanos(24));
+                    monoNanos.addAndGet(1L);
                     Assert.assertFalse(job.run(Job.RUNNING_STATUS));
+                    Assert.assertEquals(10, resolveCalls.get());
                     monoNanos.addAndGet(TimeUnit.HOURS.toNanos(24) - 1L);
                     Assert.assertFalse(job.run(Job.RUNNING_STATUS));
 
@@ -1184,8 +1200,9 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     wallMicros.addAndGet(Micros.HOUR_MICROS);
                     engine.execute("DROP TABLE telemetry", sqlCtx);
                     engine.execute(TELEMETRY_DDL, sqlCtx);
-                    engine.execute("INSERT INTO telemetry VALUES (" + (baseHour - 30L * Micros.MINUTE_MICROS) + "::timestamp, 12, 1)", sqlCtx);
-                    engine.execute("INSERT INTO telemetry VALUES (" + (baseHour + 10L * Micros.MINUTE_MICROS) + "::timestamp, 13, 2)", sqlCtx);
+                    engine.execute("INSERT INTO telemetry VALUES "
+                            + "(" + (baseHour - 30L * Micros.MINUTE_MICROS) + "::timestamp, 12, 1), "
+                            + "(" + (baseHour + 10L * Micros.MINUTE_MICROS) + "::timestamp, 13, 2)", sqlCtx);
                     monoNanos.addAndGet(TimeUnit.HOURS.toNanos(1));
                     Assert.assertFalse(recoveryJob.run(Job.RUNNING_STATUS));
                     Assert.assertEquals(reqBeforeDrop + 3, collector.requests.size());
@@ -1520,6 +1537,23 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
                     Assert.assertEquals(3, tlsCollector.connectionsAccepted.get());
 
                     uploader.disconnect();
+
+                    // The production constructor validates against the JDK trust store, which does not trust the
+                    // test certificate: the handshake fails and no request reaches the collector.
+                    final int requestsBeforeRejects = tlsCollector.requests.size();
+                    try (TelemetryUploader productionUploader = new TelemetryUploader(ep, cfg, "10.3.1", () -> false)) {
+                        Assert.assertEquals(TelemetryUploader.SendResult.FAILED, productionUploader.sendConfig(addrInfo, body));
+                    }
+                    Assert.assertEquals(4, tlsCollector.connectionsAccepted.get());
+                    Assert.assertEquals(requestsBeforeRejects, tlsCollector.requests.size());
+
+                    // Validation also checks the host name: the trusted certificate names localhost, not 127.0.0.1.
+                    final TelemetryEndpoint ipEp = TelemetryEndpoint.parse("https://127.0.0.1:" + tlsCollector.port());
+                    try (TelemetryUploader ipUploader = new TelemetryUploader(ipEp, cfg, "10.3.1", () -> false, trustConfig)) {
+                        Assert.assertEquals(TelemetryUploader.SendResult.FAILED, ipUploader.sendConfig(addrInfo, body));
+                    }
+                    Assert.assertEquals(5, tlsCollector.connectionsAccepted.get());
+                    Assert.assertEquals(requestsBeforeRejects, tlsCollector.requests.size());
                 } finally {
                     Net.freeAddrInfo(addrInfo);
                 }
