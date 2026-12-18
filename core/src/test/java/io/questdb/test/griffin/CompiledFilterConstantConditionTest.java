@@ -386,7 +386,7 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                         .returns(rows(3));
                 Assert.assertTrue(javaFallbackFrames.get() > 0);
             } finally {
-                LatestByCompiledFilter.setBatchObserverForTesting(null);
+                LatestByCompiledFilter.clearBatchObserverForTesting();
             }
 
             bindVariableService.clear();

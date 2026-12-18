@@ -21495,9 +21495,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             assert scanFilterResultStack.size() == 0;
             return result;
         } finally {
-            scanFilterNodeStack.clear();
-            scanFilterResultStack.clear();
-            scanFilterStateStack.clear();
+            clearScanFilterRewriteStacks();
         }
     }
 
