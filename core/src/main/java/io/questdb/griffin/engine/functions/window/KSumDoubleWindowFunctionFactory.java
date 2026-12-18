@@ -137,6 +137,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                     framingMode == WindowExpression.FRAMING_RANGE,
                     partitionByRecord);
         }
+        validateRowsBounds(windowContext);
 
         if (partitionByRecord != null) {
             if (framingMode == WindowExpression.FRAMING_RANGE) {
@@ -573,12 +574,10 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                 capacity = mapValue.getLong(5);
                 firstIdx = mapValue.getLong(6);
 
-                long newFirstIdx = firstIdx;
-
                 if (frameLoBounded) {
                     // find new bottom border of range frame and remove unneeded elements
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                             if (frameSize > 0) {
@@ -590,14 +589,14 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 sum = t;
                                 frameSize--;
                             }
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 // add new element if not null
                 if (Numbers.isFinite(d)) {
@@ -609,15 +608,16 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                         firstIdx = memoryDesc.firstIdx;
                     }
 
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putDouble(slotOffset + Long.BYTES, d);
                     size++;
                 }
 
                 // find new top border of range frame and add new elements
                 if (frameLoBounded) {
+                    long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                     for (long i = frameSize; i < size; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
@@ -629,14 +629,14 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                             c = (t - sum) - y;
                             sum = t;
                             frameSize++;
+                            idx = nextRingIndex(idx, capacity);
                         } else {
                             break;
                         }
                     }
                 } else {
-                    newFirstIdx = firstIdx;
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                             double val = memory.getDouble(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -646,13 +646,13 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                             c = (t - sum) - y;
                             sum = t;
                             frameSize++;
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
-                    firstIdx = newFirstIdx;
+                    firstIdx = idx;
                 }
 
                 if (frameSize != 0) {
@@ -855,7 +855,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                 startOffset = value.getLong(4);
 
                 // compute value using top frame element
-                double hiValue = frameIncludesCurrentValue ? d : memory.getDouble(startOffset + ((loIdx + frameSize - 1) % bufferSize) * Double.BYTES);
+                double hiValue = frameIncludesCurrentValue ? d : memory.getDouble(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Double.BYTES);
                 if (Numbers.isFinite(hiValue)) {
                     count++;
                     // Kahan addition
@@ -888,7 +888,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
             value.putDouble(0, sum);
             value.putDouble(1, c);
             value.putLong(2, count);
-            value.putLong(3, (loIdx + 1) % bufferSize);
+            value.putLong(3, advanceRingIndex(loIdx, bufferSize));
             value.putLong(4, startOffset);
             memory.putDouble(startOffset + loIdx * Double.BYTES, d);
         }
@@ -1117,12 +1117,10 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
             long timestamp = record.getTimestamp(timestampIndex);
             double d = arg.getDouble(record);
 
-            long newFirstIdx = firstIdx;
-
             if (frameLoBounded) {
                 // find new bottom border of range frame and remove unneeded elements
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
                         if (frameSize > 0) {
@@ -1134,14 +1132,14 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                             sum = t;
                             frameSize--;
                         }
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             // add new element if not null
             if (Numbers.isFinite(d)) {
@@ -1149,15 +1147,16 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                 // removals keep size bounded by window size, which is <= initial capacity
                 assert size < capacity : "buffer overflow in KSumOverRangeFrameFunction";
 
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDouble(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDouble(slotOffset + Long.BYTES, d);
                 size++;
             }
 
             // find new top border of range frame and add new elements
             if (frameLoBounded) {
+                long idx = wrapRingIndex(firstIdx + frameSize, capacity);
                 for (long i = frameSize, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     long diff = Numbers.saturatedAbsDiff(ts, timestamp);
 
@@ -1169,14 +1168,14 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                         c = (t - sum) - y;
                         sum = t;
                         frameSize++;
+                        idx = nextRingIndex(idx, capacity);
                     } else {
                         break;
                     }
                 }
             } else {
-                newFirstIdx = firstIdx;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
                         double val = memory.getDouble(startOffset + idx * RECORD_SIZE + Long.BYTES);
@@ -1186,13 +1185,13 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                         c = (t - sum) - y;
                         sum = t;
                         frameSize++;
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
-                firstIdx = newFirstIdx;
+                firstIdx = idx;
             }
 
             if (frameSize != 0) {
@@ -1325,9 +1324,9 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
             // compute value using top frame element
             double hiValue = d;
             if (frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getDouble((long) ((loIdx + frameSize - 1) % bufferSize) * Double.BYTES);
+                hiValue = buffer.getDouble(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Double.BYTES);
             } else if (!frameLoBounded && !frameIncludesCurrentValue) {
-                hiValue = buffer.getDouble((long) (loIdx % bufferSize) * Double.BYTES);
+                hiValue = buffer.getDouble((long) loIdx * Double.BYTES);
             }
             if (Numbers.isFinite(hiValue)) {
                 // Kahan addition
@@ -1358,7 +1357,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
 
             // overwrite oldest element
             buffer.putDouble((long) loIdx * Double.BYTES, d);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override

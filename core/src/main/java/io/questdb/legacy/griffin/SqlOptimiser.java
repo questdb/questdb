@@ -14594,16 +14594,12 @@ public class SqlOptimiser implements Mutable {
                     // Long.MIN_VALUE + 1, and Math.abs() of that is the width the user wrote.
                     rowsHi = ac.getRowsHiExpr() != null ? -rowsHi : Long.MIN_VALUE;
                 } else {
-                    // A ROWS frame counts rows instead of measuring time, and every bounded ROWS
-                    // family sizes its ring buffer with (int) Math.abs(rowsHi), which carries no
-                    // width above Integer.MAX_VALUE - 3000000000 PRECEDING reads past that buffer
-                    // today and always has. Keep folding the widest width onto the sentinel here:
-                    // the fold is what turns that one width into a deterministic error instead of
-                    // an out-of-bounds read, and discriminating on the expression would take the
-                    // error away without making any ROWS width answer correctly. Correcting the
-                    // ROWS path calls for the over-int rejection that
-                    // NthValueWindowFunctionFactoryHelper already applies, which rejects finite
-                    // widths that compile today and so belongs to a change of its own.
+                    // A ROWS frame counts rows instead of measuring time. Ring-buffered ROWS
+                    // factories call AbstractWindowFunctionFactory.validateRowsBounds() to reject
+                    // any frame end exceeding Integer.MAX_VALUE at compile time (catching both
+                    // Long.MIN_VALUE and -Long.MAX_VALUE). Keeping the fold onto Long.MIN_VALUE
+                    // preserves existing ROWS normalization for buffer-free paths such as count(*)
+                    // and the rowsHi < rowsLo empty-frame shortcut.
                     rowsHi = rowsHi != Long.MAX_VALUE ? -rowsHi : Long.MIN_VALUE;
                 }
                 break;

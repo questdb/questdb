@@ -69,7 +69,12 @@ public class CountConstWindowFunctionFactory extends AbstractWindowFunctionFacto
             CairoConfiguration configuration,
             BindCallContext bindContext
     ) throws SqlException {
-        return bindStandardFrameWindow(position, windowContext, supportNullsDesc());
+        windowContext.validate(position, supportNullsDesc());
+        if (windowContext.getRowsHi() < windowContext.getRowsLo()) {
+            return 0;
+        }
+        // count(*) counts the rows of a ROWS frame without keeping them, so the frame takes any width
+        return bindFrameWindowBody(position, windowContext);
     }
 
     @Override

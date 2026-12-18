@@ -1479,9 +1479,10 @@ final class WindowBinder implements Mutable {
 
     /**
      * Resolves the frame bounds of the window to their offsets, see {@link SqlUtil#normalizeWindowFrame}; each bound
-     * must be a constant, non-negative integer, see {@link #constantBoundValue}, and a ROWS frame must fit its row
-     * buffers, see {@link WindowContextImpl#validateRowsFrameWidth}. A frame end of Long.MAX_VALUE FOLLOWING fails as
-     * any other number FOLLOWING at the frame's end does, rather than read as UNBOUNDED FOLLOWING.
+     * must be a constant, non-negative integer, see {@link #constantBoundValue}. A frame end of Long.MAX_VALUE
+     * FOLLOWING fails as any other number FOLLOWING at the frame's end does, rather than read as UNBOUNDED FOLLOWING.
+     * The functions that keep the rows of a ROWS frame check its width when they bind, see
+     * {@code AbstractWindowFunctionFactory.validateRowsBounds()}.
      */
     void normalizeWindowFrame(WindowExpression syntax, SqlExecutionContext executionContext) throws SqlException {
         final long rowsLo = frameBoundValue(syntax.getRowsLoExpr(), executionContext);
@@ -1490,8 +1491,6 @@ final class WindowBinder implements Mutable {
             throw WindowContextImpl.unsupportedFrameEnd(syntax.getRowsHiKindPos());
         }
         SqlUtil.normalizeWindowFrame(syntax, rowsLo, rowsHi);
-        WindowContextImpl.validateRowsFrameWidth(syntax.getFramingMode(), syntax.getRowsLo(), syntax.getRowsLoKindPos(),
-                syntax.getRowsHi(), syntax.getRowsHiKindPos());
     }
 
     /**

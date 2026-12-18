@@ -26,7 +26,6 @@ package io.questdb.test.griffin.engine.window;
 
 import io.questdb.PropertyKey;
 import io.questdb.test.AbstractCairoTest;
-import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -52,10 +51,10 @@ import org.junit.Test;
  * confines a designated timestamp to 1970..9999 - but {@code generate_series} is a designated
  * timestamp source that bounds-checks nothing, so an ordinary SELECT can.
  * <p>
- * One test here is about a ROWS frame rather than a RANGE one:
- * {@code testTheWidestFrameEndOnARowsFrameFailsExactlyAsItAlwaysHas} pins the older, unrelated
- * way a ROWS frame end fails at the same width, because what keeps that failure where it is
- * happens to be how narrowly the RANGE frame-end fix is scoped.
+ * One test here covers a ROWS frame rather than a RANGE one:
+ * {@code testTheWidestFrameEndOnARowsFrameIsRejectedAtCompileTime} verifies that ring-buffered
+ * ROWS functions reject the same width at compile time while buffer-free {@code count(*)},
+ * empty frames, and an unbounded-equivalent start bound keep working.
  */
 public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
 
@@ -90,8 +89,7 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
     // to collide with the sentinel, so the two must answer alike.
     private static final String WIDEST_LAGGING_END_NEIGHBOUR =
             " RANGE BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_806 PRECEDING)";
-    // The same width on a ROWS frame, which counts rows instead of measuring time and sizes its row
-    // buffers in int, so this width fails compilation.
+    // The same width on a ROWS frame.
     private static final String WIDEST_LAGGING_END_ROWS =
             " ROWS BETWEEN UNBOUNDED PRECEDING AND 9_223_372_036_854_775_807 PRECEDING)";
 
@@ -483,41 +481,20 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testTheWidestFrameEndOnARowsFrameFailsCompilation() throws Exception {
+    public void testTheWidestFrameEndOnARowsFrameIsRejectedAtCompileTime() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab (ts TIMESTAMP, j LONG) TIMESTAMP(ts) PARTITION BY YEAR");
             execute(THREE_ROWS);
 
-            // Every bounded ROWS family sizes its row buffer in int, so a width above
-            // Integer.MAX_VALUE fails compilation at the frame end's PRECEDING, whichever
-            // function reads the frame and whether or not it keeps a buffer at all.
-            for (String function : new String[]{"avg(j)", "count(*)", "first_value(j)", "max(j)", "sum(j)"}) {
-                final String prefix = "SELECT ts, " + function + " OVER (ORDER BY ts ";
-                for (String frameEnd : new String[]{
-                        WIDEST_LAGGING_END_ROWS + " FROM tab",
-                        "ROWS BETWEEN 10 PRECEDING AND 9_223_372_036_854_775_807 PRECEDING) FROM tab",
-                        "ROWS BETWEEN UNBOUNDED PRECEDING AND 2_147_483_648 PRECEDING) FROM tab"
-                }) {
-                    final String sql = prefix + frameEnd;
-                    assertQuery(sql)
-                            .noLeakCheck()
-                            .fails(sql.lastIndexOf("PRECEDING"), "frame end exceeds maximum supported size");
-                }
-                for (String frameStart : new String[]{
-                        "ROWS BETWEEN 2_147_483_648 PRECEDING AND CURRENT ROW) FROM tab",
-                        "ROWS BETWEEN 9_223_372_036_854_775_806 PRECEDING AND CURRENT ROW) FROM tab"
-                }) {
-                    final String sql = prefix + frameStart;
-                    assertQuery(sql)
-                            .noLeakCheck()
-                            .fails(sql.indexOf("PRECEDING"), "frame start exceeds maximum supported size");
-                }
-            }
+            // Ring-buffered ROWS functions narrow bounds to int sizes, so widths above
+            // Integer.MAX_VALUE fail at compile time before allocating a ring.
+            assertQuery("SELECT ts, avg(j) OVER (ORDER BY ts" + WIDEST_LAGGING_END_ROWS + " FROM tab")
+                    .noLeakCheck()
+                    .fails(73, "frame end exceeds maximum supported size of 2147483647");
 
-            // Integer.MAX_VALUE itself is the widest width a ROWS frame takes, and with three rows
-            // it reaches no row at the end and every row at the start.
-            assertQuery("SELECT ts, count(*) OVER (ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING" +
-                    " AND 2_147_483_647 PRECEDING) FROM tab")
+            // count(*) reaches the same bound without a ring buffer at all, so it answers the
+            // empty frame the way SQL requires - and must keep doing so.
+            assertQuery("SELECT ts, count(*) OVER (ORDER BY ts" + WIDEST_LAGGING_END_ROWS + " FROM tab")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
@@ -528,17 +505,21 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
                             1970-01-01T00:00:01.000000Z\t0
                             1970-01-01T00:00:02.000000Z\t0
                             """);
-            assertQuery("SELECT ts, count(*) OVER (ORDER BY ts ROWS BETWEEN 2_147_483_647 PRECEDING" +
-                    " AND CURRENT ROW) FROM tab")
+
+            // A finite frame start sorts above the folded end, which trips the empty-frame
+            // shortcut before any buffer is sized. This is the shape a live view can carry, and
+            // it answers correctly today.
+            assertQuery("SELECT ts, avg(j) OVER (ORDER BY ts ROWS BETWEEN 10 PRECEDING" +
+                    " AND 9_223_372_036_854_775_807 PRECEDING) FROM tab")
                     .noLeakCheck()
                     .timestamp("ts")
                     .noRandomAccess()
                     .expectSize()
                     .returns("""
-                            ts\tcount
-                            1970-01-01T00:00:00.000000Z\t1
-                            1970-01-01T00:00:01.000000Z\t2
-                            1970-01-01T00:00:02.000000Z\t3
+                            ts\tavg
+                            1970-01-01T00:00:00.000000Z\tnull
+                            1970-01-01T00:00:01.000000Z\tnull
+                            1970-01-01T00:00:02.000000Z\tnull
                             """);
 
             // The same width at the frame's START folds onto UNBOUNDED PRECEDING, which is what

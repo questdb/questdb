@@ -743,20 +743,27 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
                 );
             }
 
-            // A ROWS frame takes no width above Integer.MAX_VALUE, so a Long.MAX_VALUE PRECEDING
-            // end never reaches the classifier as the Long.MIN_VALUE encoding an unbounded
-            // look-behind uses - and the classifier's own Long.MIN_VALUE test is what keeps it
-            // out if that rejection ever goes.
+            // A ROWS end of Long.MAX_VALUE PRECEDING folds onto the Long.MIN_VALUE encoding of an
+            // unbounded look-behind, which count(*) takes, as it keeps no row of the frame. The
+            // classifier reads no finite lag in it.
+            final Metadata farEnd = compileMetadata(
+                    "select ts, sym, count(*) over (partition by sym order by ts "
+                            + "rows between unbounded preceding and 9223372036854775807 preceding) c from base",
+                    0
+            );
+            Assert.assertEquals(DependencyKind.FOLLOWING_OR_DATA_DEPENDENT, farEnd.dependency.getKind());
+
+            // A frame that keeps rows takes no ROWS end wider than Integer.MAX_VALUE.
             try {
                 compileMetadata(
                         "select ts, sym, sum(x) over (partition by sym order by ts "
-                                + "rows between 10 preceding and 9223372036854775807 preceding) s from base",
+                                + "rows between unbounded preceding and 9223372036854775807 preceding) s from base",
                         0
                 );
                 Assert.fail("expected over-int ROWS frame end rejection");
             } catch (SqlException e) {
-                Assert.assertEquals(108, e.getPosition());
-                TestUtils.assertEquals("frame end exceeds maximum supported size", e.getFlyweightMessage());
+                Assert.assertEquals(95, e.getPosition());
+                TestUtils.assertEquals("frame end exceeds maximum supported size of 2147483647", e.getFlyweightMessage());
             }
         });
     }

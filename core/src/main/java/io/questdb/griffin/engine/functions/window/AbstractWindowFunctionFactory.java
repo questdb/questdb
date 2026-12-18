@@ -56,6 +56,26 @@ import org.jetbrains.annotations.Nullable;
 
 public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
 
+    // Branchless per-row ring advance for 0 <= idx < capacity <= MAX_VALUE.
+    // Avoids C2 compiling a mispredicting branch on small interleaved partitioned rings
+    // when other callers skew the shared branch profile.
+    public static int advanceRingIndex(int idx, int capacity) {
+        final int next = idx + 1;
+        return next & ((next - capacity) >> 31);
+    }
+
+    public static long advanceRingIndex(long idx, long capacity) {
+        final long next = idx + 1;
+        return next & ((next - capacity) >> 63);
+    }
+
+    // Branchless single-wrap for 0 <= idx < 2 * capacity (idx <= Long.MAX_VALUE)
+    // and 1 <= capacity <= Long.MAX_VALUE.
+    public static long wrapRingIndex(long idx, long capacity) {
+        final long wrapped = idx - capacity;
+        return wrapped + (capacity & (wrapped >> 63));
+    }
+
     @Override
     public boolean isWindow() {
         return true;
@@ -71,9 +91,17 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         return bindStandardFrameWindowBody(position, windowContext);
     }
 
-    // Validates framing mode, designated-timestamp RANGE requirements, and pass count after
-    // windowContext.validate(...) and the empty-frame (rowsHi < rowsLo) short-circuit have run.
+    // Validates the frame after windowContext.validate(...) and the empty-frame (rowsHi < rowsLo)
+    // short-circuit have run, for a function that keeps the rows of a ROWS frame in int-sized
+    // buffers, see validateRowsBounds().
     static int bindStandardFrameWindowBody(int position, WindowContext windowContext) throws SqlException {
+        validateRowsBounds(windowContext);
+        return bindFrameWindowBody(position, windowContext);
+    }
+
+    // Validates framing mode, designated-timestamp RANGE requirements, and pass count of a frame of
+    // any width, after the empty-frame short-circuit.
+    static int bindFrameWindowBody(int position, WindowContext windowContext) throws SqlException {
         final int framingMode = windowContext.getFramingMode();
         final long rowsLo = windowContext.getRowsLo();
         final long rowsHi = windowContext.getRowsHi();
@@ -297,6 +325,37 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         }
 
         desc.startOffset = newAddress - memory.getPageAddress(0);
+    }
+
+    // Conditional step for sequential inner loops, where a single partition wraps at most
+    // once per scan and a predicted branch avoids a loop-carried bit-shift dependency.
+    static long nextRingIndex(long idx, long capacity) {
+        final long next = idx + 1;
+        return next == capacity ? 0 : next;
+    }
+
+    static int nextRingIndex(int idx, int capacity) {
+        final int next = idx + 1;
+        return next == capacity ? 0 : next;
+    }
+
+    static long prevRingIndex(long idx, long capacity) {
+        return idx == 0 ? capacity - 1 : idx - 1;
+    }
+
+    // Rejects ROWS bounds whose magnitude exceeds Integer.MAX_VALUE: ring-buffered ROWS
+    // functions narrow bounds to int sizes and require 1 <= frameSize <= bufferSize.
+    static void validateRowsBounds(WindowContext windowContext) throws SqlException {
+        if (windowContext.getFramingMode() == WindowExpression.FRAMING_ROWS) {
+            final long rowsLo = windowContext.getRowsLo();
+            final long rowsHi = windowContext.getRowsHi();
+            if (rowsLo != Long.MIN_VALUE && rowsLo < -Integer.MAX_VALUE) {
+                throw SqlException.$(windowContext.getRowsLoExprPos(), "frame start exceeds maximum supported size of ").put(Integer.MAX_VALUE);
+            }
+            if (rowsHi != Long.MAX_VALUE && rowsHi < -Integer.MAX_VALUE) {
+                throw SqlException.$(windowContext.getRowsHiExprPos(), "frame end exceeds maximum supported size of ").put(Integer.MAX_VALUE);
+            }
+        }
     }
 
     protected boolean supportNullsDesc() {

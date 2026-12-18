@@ -61,9 +61,13 @@ public interface WindowContext {
 
     long getRowsHi();
 
+    int getRowsHiExprPos();
+
     int getRowsHiKindPos();
 
     long getRowsLo();
+
+    int getRowsLoExprPos();
 
     int getRowsLoKindPos();
 

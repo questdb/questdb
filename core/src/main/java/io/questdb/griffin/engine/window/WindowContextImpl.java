@@ -54,8 +54,10 @@ public class WindowContextImpl implements WindowContext, Mutable {
     private VirtualRecord partitionByRecord;
     private RecordSink partitionBySink;
     private long rowsHi;
+    private int rowsHiExprPos;
     private int rowsHiKindPos;
     private long rowsLo;
+    private int rowsLoExprPos;
     private int rowsLoKindPos;
     private int timestampIndex;
     private int timestampType;
@@ -123,31 +125,6 @@ public class WindowContextImpl implements WindowContext, Mutable {
         return SqlException.$(rowsHiKindPos, "frame end supports _number_ PRECEDING and CURRENT ROW only");
     }
 
-    /**
-     * Rejects a ROWS frame bound that reaches more than Integer.MAX_VALUE rows before the current row: a ROWS frame
-     * sizes its row buffers in int. The bounds are normalised, see
-     * {@link io.questdb.griffin.SqlUtil#normalizeWindowFrame}: a PRECEDING bound is negative, and a start of
-     * Long.MIN_VALUE is UNBOUNDED PRECEDING, which reaches past every row without a buffer. A RANGE frame takes any
-     * width.
-     */
-    public static void validateRowsFrameWidth(
-            int framingMode,
-            long rowsLo,
-            int rowsLoKindPos,
-            long rowsHi,
-            int rowsHiKindPos
-    ) throws SqlException {
-        if (framingMode != WindowExpression.FRAMING_ROWS) {
-            return;
-        }
-        if (rowsLo < -Integer.MAX_VALUE && rowsLo != Long.MIN_VALUE) {
-            throw SqlException.$(rowsLoKindPos, "frame start exceeds maximum supported size");
-        }
-        if (rowsHi < -Integer.MAX_VALUE) {
-            throw SqlException.$(rowsHiKindPos, "frame end exceeds maximum supported size");
-        }
-    }
-
     @Override
     public void clear() {
         this.empty = true;
@@ -162,7 +139,9 @@ public class WindowContextImpl implements WindowContext, Mutable {
         this.rowsLo = Long.MIN_VALUE;
         this.rowsHi = Long.MAX_VALUE;
         this.exclusionKind = WindowExpression.EXCLUDE_NO_OTHERS;
+        this.rowsLoExprPos = 0;
         this.rowsLoKindPos = 0;
+        this.rowsHiExprPos = 0;
         this.rowsHiKindPos = 0;
         this.exclusionKindPos = 0;
         this.timestampIndex = -1;
@@ -236,12 +215,22 @@ public class WindowContextImpl implements WindowContext, Mutable {
     }
 
     @Override
+    public int getRowsHiExprPos() {
+        return rowsHiExprPos;
+    }
+
+    @Override
     public int getRowsHiKindPos() {
         return rowsHiKindPos;
     }
 
     public long getRowsLo() {
         return rowsLo;
+    }
+
+    @Override
+    public int getRowsLoExprPos() {
+        return rowsLoExprPos;
     }
 
     @Override
@@ -358,8 +347,10 @@ public class WindowContextImpl implements WindowContext, Mutable {
         this.orderByPos = orderByPos;
         this.framingMode = framingMode;
         this.rowsLo = convertedRowsLo;
+        this.rowsLoExprPos = rowsLoExprPos;
         this.rowsLoKindPos = rowsLoKindPos;
         this.rowsHi = convertedRowsHi;
+        this.rowsHiExprPos = rowsHiExprPos;
         this.rowsHiKindPos = rowsHiKindPos;
         this.exclusionKind = exclusionKind;
         this.exclusionKindPos = exclusionKindPos;

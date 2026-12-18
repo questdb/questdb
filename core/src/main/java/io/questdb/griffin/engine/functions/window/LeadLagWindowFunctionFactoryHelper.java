@@ -59,6 +59,8 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
+import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.advanceRingIndex;
+
 public class LeadLagWindowFunctionFactoryHelper {
 
     public static final ArrayColumnTypes LAG_COLUMN_TYPES;
@@ -273,7 +275,7 @@ public class LeadLagWindowFunctionFactoryHelper {
         @Override
         public void computeNext(Record record) {
             if (computeNext0(record)) {
-                loIdx = (int) ((loIdx + 1) % offset);
+                loIdx = (int) advanceRingIndex(loIdx, offset);
                 count++;
             }
         }
@@ -447,11 +449,11 @@ public class LeadLagWindowFunctionFactoryHelper {
             }
 
             if (computeNext0(count, offset, startOffset, firstIdx, record)) {
-                firstIdx++;
+                firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
             mapValue.putLong(0, startOffset);
-            mapValue.putLong(1, firstIdx % offset);
+            mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
 
@@ -734,7 +736,7 @@ public class LeadLagWindowFunctionFactoryHelper {
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             if (doPass1(record, recordOffset, spi)) {
-                loIdx = (int) ((loIdx + 1) % offset);
+                loIdx = (int) advanceRingIndex(loIdx, offset);
                 count++;
             }
         }
@@ -901,12 +903,12 @@ public class LeadLagWindowFunctionFactoryHelper {
             }
 
             if (doPass1(count, offset, startOffset, firstIdx, record, recordOffset, spi)) {
-                firstIdx++;
+                firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
 
             mapValue.putLong(0, startOffset);
-            mapValue.putLong(1, firstIdx % offset);
+            mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
 
