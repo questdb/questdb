@@ -421,7 +421,7 @@ public class CompiledFilterConstantConditionTest extends AbstractCairoTest {
                     q -> q.expectSize()
             );
             assertQueryUsesJit(
-                    "SELECT k FROM x WHERE q > 0 AND ((k = 1) = (1 = 2 AND q = 20)) LATEST ON ts PARTITION BY t",
+                    "SELECT k FROM x WHERE k > 0 AND ((k = 1) = (1 = 2 AND q = 20)) LATEST ON ts PARTITION BY t",
                     rows(11, 12),
                     "jit: true",
                     q -> q.expectSize()

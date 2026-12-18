@@ -143,7 +143,11 @@ public class SqlJitConstantConditionBenchmark {
                     + " sum=" + testSum()
                     + " latestOn=" + testLatestOn());
         } catch (Throwable th) {
-            tearDown();
+            try {
+                tearDown();
+            } catch (Throwable cleanup) {
+                th.addSuppressed(cleanup);
+            }
             throw th;
         }
     }
