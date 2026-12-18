@@ -77,6 +77,9 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactory {
     private static final UnorderedPageFrameReducer FILTER_AND_LATEST_BY = AsyncLatestByRecordCursorFactory::filterAndLatestBy;
     private static final UnorderedPageFrameReducer LATEST_BY = AsyncLatestByRecordCursorFactory::latestBy;
+    // Check whether sharding should engage mid-frame so workers shard in parallel instead of
+    // leaving full unsharded maps for the owner to shard sequentially in shardAll().
+    private static final long SHARD_CHECK_MASK = 4095;
     private final ListColumnFilter keyColumnFilter;
     private final int workerCount;
     private RecordCursorFactory base;
@@ -280,11 +283,13 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             }
             final long baseRowId = Rows.toRowID(frameIndex, 0);
             if (fragment.isNotSharded()) {
-                updateFilteredNonSharded(record, rows, baseRowId, fragment, mapSink);
+                updateFilteredNonSharded(record, rows, baseRowId, fragment, mapSink, atom);
             } else {
-                updateFilteredSharded(record, rows, baseRowId, fragment, mapSink);
+                updateFilteredSharded(record, rows, 0, baseRowId, fragment, mapSink);
             }
-            atom.maybeEnableSharding(fragment);
+            if (atom.maybeEnableSharding(fragment) && fragment.isNotSharded()) {
+                fragment.shard();
+            }
         } catch (Throwable th) {
             frameSequence.onReducerError(th);
             throw th;
@@ -318,6 +323,9 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             final PageFrameMemory frameMemory = frameMemoryPool.navigateTo(frameIndex, atom.getKeyColumnIndexes());
             // A frame whose row count is inexact reports its decoded count once decoded.
             final long frameRowCount = frameMemory.getRowCount();
+            if (frameRowCount == 0) {
+                return;
+            }
             record.init(frameMemory);
 
             final GroupByMapFragment fragment = atom.getFragment(slotId);
@@ -327,11 +335,13 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             }
             final long baseRowId = Rows.toRowID(frameIndex, 0);
             if (fragment.isNotSharded()) {
-                updateNonSharded(record, frameRowCount, baseRowId, fragment, mapSink);
+                updateNonSharded(record, frameRowCount, baseRowId, fragment, mapSink, atom);
             } else {
-                updateSharded(record, frameRowCount, baseRowId, fragment, mapSink);
+                updateSharded(record, 0, frameRowCount, baseRowId, fragment, mapSink);
             }
-            atom.maybeEnableSharding(fragment);
+            if (atom.maybeEnableSharding(fragment) && fragment.isNotSharded()) {
+                fragment.shard();
+            }
         } catch (Throwable th) {
             frameSequence.onReducerError(th);
             throw th;
@@ -358,7 +368,8 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             DirectLongList rows,
             long baseRowId,
             GroupByMapFragment fragment,
-            RecordSink mapSink
+            RecordSink mapSink,
+            AsyncLatestByAtom atom
     ) {
         final Map map = fragment.reopenMap();
         for (long p = 0, n = rows.size(); p < n; p++) {
@@ -367,19 +378,25 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             final MapKey key = map.withKey();
             mapSink.copy(record, key);
             update(key.createValue(), record, baseRowId + r);
+            if ((p & SHARD_CHECK_MASK) == SHARD_CHECK_MASK && atom.maybeEnableSharding(fragment)) {
+                fragment.shard();
+                updateFilteredSharded(record, rows, p + 1, baseRowId, fragment, mapSink);
+                return;
+            }
         }
     }
 
     private static void updateFilteredSharded(
             PageFrameMemoryRecord record,
             DirectLongList rows,
+            long startPos,
             long baseRowId,
             GroupByMapFragment fragment,
             RecordSink mapSink
     ) {
         // The first shard is used to write the keys.
         final Map lookupShard = fragment.getShards().getQuick(0);
-        for (long p = 0, n = rows.size(); p < n; p++) {
+        for (long p = startPos, n = rows.size(); p < n; p++) {
             final long r = rows.get(p);
             record.setRowIndex(r);
             update(createShardValue(record, lookupShard, fragment, mapSink), record, baseRowId + r);
@@ -391,7 +408,8 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             long frameRowCount,
             long baseRowId,
             GroupByMapFragment fragment,
-            RecordSink mapSink
+            RecordSink mapSink,
+            AsyncLatestByAtom atom
     ) {
         final Map map = fragment.reopenMap();
         for (long r = 0; r < frameRowCount; r++) {
@@ -399,11 +417,17 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
             final MapKey key = map.withKey();
             mapSink.copy(record, key);
             update(key.createValue(), record, baseRowId + r);
+            if ((r & SHARD_CHECK_MASK) == SHARD_CHECK_MASK && atom.maybeEnableSharding(fragment)) {
+                fragment.shard();
+                updateSharded(record, r + 1, frameRowCount, baseRowId, fragment, mapSink);
+                return;
+            }
         }
     }
 
     private static void updateSharded(
             PageFrameMemoryRecord record,
+            long startRow,
             long frameRowCount,
             long baseRowId,
             GroupByMapFragment fragment,
@@ -411,7 +435,7 @@ public class AsyncLatestByRecordCursorFactory extends AbstractRecordCursorFactor
     ) {
         // The first shard is used to write the keys.
         final Map lookupShard = fragment.getShards().getQuick(0);
-        for (long r = 0; r < frameRowCount; r++) {
+        for (long r = startRow; r < frameRowCount; r++) {
             record.setRowIndex(r);
             update(createShardValue(record, lookupShard, fragment, mapSink), record, baseRowId + r);
         }

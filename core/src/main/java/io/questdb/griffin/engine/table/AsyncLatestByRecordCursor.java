@@ -201,6 +201,15 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         circuitBreaker.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         frameSequence.prepareForDispatch();
         final AsyncLatestByAtom atom = frameSequence.getAtom();
+        final GroupByShardingContext shardingCtx = atom.getShardingContext();
+        final int frameCount = frameSequence.getFrameCount();
+        if (frameCount == 0) {
+            shardingCtx.resetShardedHint();
+            isRowsBuilt = true;
+            return;
+        }
+        // A single frame runs on one slot only, so sharding its map adds no parallel merge work.
+        atom.setShardingAllowed(frameCount > 1);
         atom.getFilterContext().initMemoryPools(
                 frameSequence.getPageFrameAddressCache(),
                 frameSequence.getMemoryTracker(),
@@ -208,10 +217,12 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
         );
         frameSequence.dispatchAndAwait();
 
-        final GroupByShardingContext shardingCtx = atom.getShardingContext();
         if (!atom.isSharded()) {
-            // The maps stayed small, so the owner merges them on its own.
-            collectRowIds(shardingCtx.mergeOwnerMap());
+            // Collect directly from a single non-empty map or merge the small maps on the owner.
+            final Map merged = shardingCtx.mergeUnshardedOrSingleMap();
+            if (merged != null) {
+                collectRowIds(merged);
+            }
         } else {
             // The shards hold disjoint key sets and merge in parallel.
             final ObjList<Map> shards = shardingCtx.mergeShards(

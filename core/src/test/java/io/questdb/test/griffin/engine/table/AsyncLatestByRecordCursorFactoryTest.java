@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.mv.MatViewRefreshSqlExecutionContext;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.RecordCursor;
@@ -37,12 +38,15 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.table.AsyncLatestByAtom;
 import io.questdb.griffin.engine.table.AsyncLatestByRecordCursorFactory;
+import io.questdb.griffin.engine.table.GroupByMapFragment;
 import io.questdb.griffin.engine.table.LatestByAllFilteredRecordCursorFactory;
 import io.questdb.jit.JitUtil;
 import io.questdb.mp.Sequence;
+import io.questdb.std.Numbers;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
@@ -240,6 +244,14 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                 final String runtimeConstant = "SELECT * FROM tab WHERE (SELECT max(c_int) FROM keys) > 2 LATEST ON ts PARTITION BY c_varchar";
                 assertQuery(runtimeConstant).noLeakCheck().assertsPlanContaining("Async Latest By");
                 assertParallelMatchesSerial(sqlExecutionContext, runtimeConstant);
+                // A bind-only comparison has isRuntimeConstant() == true and must stay on the Java path.
+                bindVariableService.clear();
+                bindVariableService.setLong("lo", 5);
+                final String bindRuntimeConstant = "SELECT * FROM tab WHERE :lo > 2 LATEST ON ts PARTITION BY c_varchar";
+                assertQuery(bindRuntimeConstant).noLeakCheck().assertsPlanContaining("Async Latest By");
+                assertParallelMatchesSerial(sqlExecutionContext, bindRuntimeConstant);
+                bindVariableService.setLong("lo", 1);
+                assertParallelMatchesSerial(sqlExecutionContext, bindRuntimeConstant);
                 assertQuery("SELECT * FROM tab WHERE rnd_long(0, 9, 0) > c_long LATEST ON ts PARTITION BY c_varchar")
                         .noLeakCheck()
                         .assertsPlanContaining("Async Latest By", "filter: c_long<rnd_long(0,9,0)");
@@ -268,6 +280,28 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                     assertParallelMatchesSerial(ctx, "SELECT * FROM tab WHERE y < 90 LATEST ON ts PARTITION BY v, k2");
                 }
             });
+        });
+    }
+
+    @Test
+    public void testJitBindVariableFilterReusesFactory() throws Exception {
+        Assume.assumeTrue(JitUtil.isJitSupported());
+        assertMemoryLeak(() -> {
+            createMatrixTable(1_000);
+            final int jitMode = sqlExecutionContext.getJitMode();
+            sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            try {
+                assertJitBindVariableReuse(sqlExecutionContext, bindVariableService, "s_new_1", "1970-01-02T00:00:00.000000Z");
+                withPool(ctx -> {
+                    final BindVariableServiceImpl bvs = new BindVariableServiceImpl(configuration);
+                    ctx.with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), bvs, null);
+                    ctx.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                    ctx.changePageFrameSizes(1, 200);
+                    assertJitBindVariableReuse(ctx, bvs, "s_new_2", "1970-01-03T00:00:00.000000Z");
+                });
+            } finally {
+                sqlExecutionContext.setJitMode(jitMode);
+            }
         });
     }
 
@@ -340,6 +374,68 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
             }
             Assert.assertTrue(breachCount > 0);
             Assert.assertTrue(successCount > 0);
+        });
+    }
+
+    @Test
+    public void testMidFrameShardingAndIdleFragments() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 100);
+        assertMemoryLeak(() -> {
+            // Two partitions of 10,000 rows each exceed the 4,096-row mid-frame sharding check interval
+            // and cross the 100-key threshold mid-frame. With 4 workers and 2 frames, at least 2 worker
+            // fragments stay idle and must never allocate shards.
+            execute("CREATE TABLE tab (v STRING, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tab SELECT ('k' || (x % 5_000))::STRING, x, timestamp_sequence(0, 1_000_000) FROM long_sequence(10_000)");
+            execute("INSERT INTO tab SELECT ('k' || (x % 5_000))::STRING, x + 10_000, timestamp_sequence(86_400_000_000, 1_000_000) FROM long_sequence(10_000)");
+
+            withPool(ctx -> {
+                // Keep each 10,000-row partition as a single frame so both frames exceed the 4,096-row
+                // mid-frame sharding check and at least 3 of the 5 slots stay idle.
+                ctx.changePageFrameSizes(10_000, 10_000);
+                try {
+                    for (String query : new String[]{
+                            "SELECT * FROM tab LATEST ON ts PARTITION BY v",
+                            "SELECT * FROM tab WHERE x > 0 LATEST ON ts PARTITION BY v"
+                    }) {
+                        try (RecordCursorFactory factory = select(query, ctx)) {
+                            assertAsync(factory, query);
+                            final StringSink expected = new StringSink();
+                            ctx.setParallelLatestByEnabled(false);
+                            try {
+                                TestUtils.printSql(engine, ctx, query, expected);
+                            } finally {
+                                ctx.setParallelLatestByEnabled(true);
+                            }
+                            final Sequence mergePubSeq = engine.getMessageBus().getGroupByMergeShardPubSeq();
+                            final long mergePubBefore = mergePubSeq.current();
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertTrue(query + " should merge shards", mergePubSeq.current() > mergePubBefore);
+                                final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                                int shardedFragments = 0;
+                                int idleUnsharded = 0;
+                                for (int slot = -1; slot < WORKER_COUNT; slot++) {
+                                    final GroupByMapFragment fragment = atom.getFragment(slot);
+                                    if (fragment.getShards().size() == 0) {
+                                        idleUnsharded++;
+                                    } else {
+                                        Assert.assertEquals(GroupByMapFragment.NUM_SHARDS, fragment.getShards().size());
+                                        shardedFragments++;
+                                    }
+                                }
+                                Assert.assertTrue("expected at least one sharded fragment", shardedFragments > 0);
+                                Assert.assertTrue("expected at least one idle unsharded fragment", idleUnsharded > 0);
+                            }
+                            // Second execution verifies exact parity with serial on the reused factory.
+                            assertFactory(factory).withContext(ctx).timestamp("ts").expectSize().returns(expected);
+                        }
+                    }
+                    // Multi-frame filtered query with zero matching rows exercises the empty unsharded path.
+                    assertParallelMatchesSerial(ctx, "SELECT * FROM tab WHERE x < 0 LATEST ON ts PARTITION BY v");
+                } finally {
+                    ctx.restoreToDefaultPageFrameSizes();
+                }
+            });
         });
     }
 
@@ -640,6 +736,80 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSingleFrameStaysUnsharded() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 10);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (v STRING, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO tab SELECT ('k' || (x % 100))::STRING, x, timestamp_sequence(0, 1_000_000) FROM long_sequence(200)");
+            execute("INSERT INTO tab SELECT ('k' || (x % 100))::STRING, x + 200, timestamp_sequence(86_400_000_000, 1_000_000) FROM long_sequence(200)");
+
+            withPool(ctx -> {
+                final BindVariableServiceImpl bvs = new BindVariableServiceImpl(configuration);
+                ctx.with(configuration.getFactoryProvider().getSecurityContextFactory().getRootContext(), bvs, null);
+
+                // Fresh single-frame factory with keys > shardingThreshold stays unsharded and opens no shards.
+                final Sequence mergePubSeq = engine.getMessageBus().getGroupByMergeShardPubSeq();
+                final String singleFrameQuery = "SELECT * FROM tab WHERE ts >= 86_400_000_000L LATEST ON ts PARTITION BY v";
+                try (RecordCursorFactory factory = select(singleFrameQuery, ctx)) {
+                    assertAsync(factory, singleFrameQuery);
+                    final long mergePubBefore = mergePubSeq.current();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals("single-frame query must not merge shards", mergePubBefore, mergePubSeq.current());
+                        final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, singleFrameQuery);
+                        for (int slot = -1; slot < WORKER_COUNT; slot++) {
+                            final GroupByMapFragment fragment = atom.getFragment(slot);
+                            Assert.assertTrue(fragment.isNotSharded());
+                            Assert.assertEquals(0, fragment.getShards().size());
+                        }
+                    }
+                    assertFactoryMatchesSerial(factory, ctx, singleFrameQuery);
+                }
+
+                // Reused factory: multi-frame sets shardedHint=true, then single-frame disables sharding,
+                // then zero-frame returns empty and resets the hint.
+                final String bindQuery = "SELECT * FROM tab WHERE ts >= :lo LATEST ON ts PARTITION BY v";
+                bvs.setTimestamp("lo", 0L);
+                try (RecordCursorFactory factory = select(bindQuery, ctx)) {
+                    assertAsync(factory, bindQuery);
+
+                    // Run 1: 2 frames -> shards and records shardedHint=true.
+                    long mergePubBefore = mergePubSeq.current();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertTrue("multi-frame query should merge shards", mergePubSeq.current() > mergePubBefore);
+                    }
+                    assertFactoryMatchesSerial(factory, ctx, bindQuery);
+
+                    // Run 2: 1 frame on the same factory -> disables sharding despite shardedHint=true.
+                    bvs.setTimestamp("lo", 86_400_000_000L);
+                    mergePubBefore = mergePubSeq.current();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals("single-frame reuse must not merge shards", mergePubBefore, mergePubSeq.current());
+                    }
+                    assertFactoryMatchesSerial(factory, ctx, bindQuery);
+
+                    // Run 3: 0 frames on the same factory -> empty result and resets shardedHint.
+                    bvs.setTimestamp("lo", 2 * 86_400_000_000L);
+                    mergePubBefore = mergePubSeq.current();
+                    try (RecordCursor cursor = factory.getCursor(ctx)) {
+                        Assert.assertFalse(cursor.hasNext());
+                        Assert.assertEquals("zero-frame reuse must not merge shards", mergePubBefore, mergePubSeq.current());
+                    }
+                    assertFactoryMatchesSerial(factory, ctx, bindQuery);
+
+                    // Run 4: back to 1 frame after 0 frames -> still matches serial and stays unsharded.
+                    bvs.setTimestamp("lo", 86_400_000_000L);
+                    mergePubBefore = mergePubSeq.current();
+                    assertFactoryMatchesSerial(factory, ctx, bindQuery);
+                    Assert.assertEquals("single-frame after zero-frame must not merge shards", mergePubBefore, mergePubSeq.current());
+                }
+            });
+        });
+    }
+
+    @Test
     public void testSubQueryFilter() throws Exception {
         assertMemoryLeak(() -> {
             createMatrixTable(1_000);
@@ -847,6 +1017,71 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
                 ctx.setParallelLatestByEnabled(true);
             }
             assertFactory(factory).withContext(ctx).timestamp("ts").expectSize().returns(expected);
+        }
+    }
+
+    private void assertFactoryMatchesSerial(RecordCursorFactory factory, SqlExecutionContext ctx, String query) throws Exception {
+        final StringSink expected = new StringSink();
+        ctx.setParallelLatestByEnabled(false);
+        try {
+            TestUtils.printSql(engine, ctx, query, expected);
+        } finally {
+            ctx.setParallelLatestByEnabled(true);
+        }
+        assertFactory(factory).withContext(ctx).timestamp("ts").expectSize().returns(expected);
+    }
+
+    private void assertJitBindVariableReuse(SqlExecutionContext ctx, BindVariableService bvs, String newSym, String newTs) throws Exception {
+        bvs.clear();
+        bvs.setLong("lo", 2);
+        bvs.setDouble("hi", 4.0);
+        final String numericQuery = "SELECT * FROM tab WHERE c_long > :lo AND c_double <= :hi LATEST ON ts PARTITION BY c_varchar";
+        assertQuery(numericQuery).withContext(ctx).noLeakCheck().assertsPlanContaining("Async JIT Latest By");
+        try (RecordCursorFactory factory = select(numericQuery, ctx)) {
+            assertAsync(factory, numericQuery);
+            Assert.assertTrue(numericQuery + " should use compiled filter", factory.usesCompiledFilter());
+            assertFactoryMatchesSerial(factory, ctx, numericQuery);
+
+            bvs.setLong("lo", 0);
+            bvs.setDouble("hi", 1.0);
+            assertFactoryMatchesSerial(factory, ctx, numericQuery);
+
+            bvs.setLong("lo", Numbers.LONG_NULL);
+            bvs.setDouble("hi", Double.NaN);
+            assertFactoryMatchesSerial(factory, ctx, numericQuery);
+
+            bvs.setLong("lo", -100);
+            bvs.setDouble("hi", 100.0);
+            assertFactoryMatchesSerial(factory, ctx, numericQuery);
+        }
+
+        bvs.clear();
+        bvs.setStr("sym", "s1");
+        bvs.setLong("lo", 1);
+        final String symbolQuery = "SELECT * FROM tab WHERE c_sym = :sym AND c_long > :lo LATEST ON ts PARTITION BY c_varchar";
+        assertQuery(symbolQuery).withContext(ctx).noLeakCheck().assertsPlanContaining("Async JIT Latest By");
+        try (RecordCursorFactory factory = select(symbolQuery, ctx)) {
+            assertAsync(factory, symbolQuery);
+            Assert.assertTrue(symbolQuery + " should use compiled filter", factory.usesCompiledFilter());
+            assertFactoryMatchesSerial(factory, ctx, symbolQuery);
+
+            bvs.setStr("sym", "s2");
+            bvs.setLong("lo", 3);
+            assertFactoryMatchesSerial(factory, ctx, symbolQuery);
+
+            bvs.setStr("sym", null);
+            bvs.setLong("lo", 0);
+            assertFactoryMatchesSerial(factory, ctx, symbolQuery);
+
+            bvs.setStr("sym", "missing_sym");
+            bvs.setLong("lo", 0);
+            assertFactoryMatchesSerial(factory, ctx, symbolQuery);
+
+            // Insert a brand-new symbol value and reuse the same compiled JIT factory.
+            execute("INSERT INTO tab (c_sym, c_long, c_varchar, ts) VALUES ('" + newSym + "', 99, 'a', '" + newTs + "')");
+            bvs.setStr("sym", newSym);
+            bvs.setLong("lo", 50);
+            assertFactoryMatchesSerial(factory, ctx, symbolQuery);
         }
     }
 

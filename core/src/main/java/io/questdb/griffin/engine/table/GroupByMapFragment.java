@@ -209,6 +209,23 @@ public class GroupByMapFragment implements QuietCloseable {
     }
 
     private void reopenShards() {
+        int initKeyCapacity = shardKeyCapacity;
+        long initPageSize = shardPageSize;
+        final long mapSize = map.size();
+        if (mapSize > 0) {
+            // Size shards from the populated unsharded map so sharding does not
+            // rehash and reallocate every shard from tiny defaults.
+            final int divisor = Math.max(workerCount, 1);
+            final long capLimit = configuration.getGroupByPresizeMaxCapacity() / divisor;
+            final long estKeys = Math.min(capLimit, mapSize / NUM_SHARDS);
+            initKeyCapacity = Math.max(initKeyCapacity, (int) estKeys);
+            final long usedHeap = map.getUsedHeapSize();
+            if (usedHeap > 0) {
+                final long heapLimit = configuration.getGroupByPresizeMaxHeapSize() / divisor;
+                final long estHeap = Math.min(heapLimit, usedHeap / NUM_SHARDS);
+                initPageSize = Math.max(initPageSize, estHeap);
+            }
+        }
         int size = shards.size();
         if (size == 0) {
             // Phase 1: create + register + bind tracker. No native allocation here, so the
@@ -228,14 +245,20 @@ public class GroupByMapFragment implements QuietCloseable {
             }
             // Phase 2: open. The only place a per-query OOM can fire; on a breach the list is
             // already full (size == NUM_SHARDS), so reuse never indexes past the end.
+            final boolean isPresized = initKeyCapacity > shardKeyCapacity || initPageSize > shardPageSize;
             for (int i = 0; i < NUM_SHARDS; i++) {
-                shards.getQuick(i).reopen();
+                final Map shard = shards.getQuick(i);
+                if (isPresized) {
+                    shard.reopen(initKeyCapacity, initPageSize);
+                } else {
+                    shard.reopen();
+                }
             }
         } else {
             for (int i = 0; i < NUM_SHARDS; i++) {
                 GroupByMapStats stats = shardStats.getQuick(i);
-                int keyCapacity = targetKeyCapacity(configuration, workerCount, stats, false, shardKeyCapacity);
-                long heapSize = targetHeapSize(configuration, workerCount, stats, false, shardPageSize);
+                int keyCapacity = targetKeyCapacity(configuration, workerCount, stats, false, initKeyCapacity);
+                long heapSize = targetHeapSize(configuration, workerCount, stats, false, initPageSize);
                 final Map shard = shards.getQuick(i);
                 shard.setMemoryTracker(memoryTracker);
                 shard.reopen(keyCapacity, heapSize);
