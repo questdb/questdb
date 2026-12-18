@@ -460,6 +460,8 @@ public class HttpClientReconnectTest {
                     } catch (HttpClientException expected) {
                         Assert.assertTrue(expected.isStopped());
                     }
+                    // The stopped connect completes in the accept backlog; wait for the fixture to accept it before closing the server.
+                    TestUtils.assertEventually(() -> Assert.assertEquals(8, accepted.get()), 10);
                     Assert.assertEquals(0, getAddrInfoCalls.get());
                 } finally {
                     Net.freeAddrInfo(addrInfo);
@@ -1018,6 +1020,8 @@ public class HttpClientReconnectTest {
                     Assert.assertFalse(expected.isStopped());
                     Assert.assertFalse(expected.isPeerDisconnect());
                 }
+                // The timed-out request needs no server reply; wait for the fixture to accept it before closing the server.
+                TestUtils.assertEventually(() -> Assert.assertEquals(5, accepted2.get()), 10);
             } finally {
                 closeServer2Conn2.countDown();
                 releaseAll.countDown();
