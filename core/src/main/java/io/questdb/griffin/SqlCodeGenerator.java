@@ -1970,6 +1970,13 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         }
     }
 
+    private static void clearPublishedIntervalModel(SqlExecutionContext executionContext) {
+        if (executionContext.hasInterval() == 0) {
+            executionContext.popIntervalModel();
+            executionContext.pushIntervalModel(null);
+        }
+    }
+
     private static void coerceRuntimeConstantType(Function func, int type, SqlExecutionContext context, CharSequence message, int pos) throws SqlException {
         if (isUndefined(func.getType())) {
             func.assignType(type, context.getBindVariableService());
@@ -10773,6 +10780,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         // The loop below pushes the timestamp requirement of each join operand. Capture the
         // requirement of the enclosing query first: it applies to the output of the joins.
         final boolean isOutputTimestampRequired = executionContext.isTimestampRequired();
+        // For successive JOIN operations, if the left table requires timestamp,
+        // it must be the timestamp from the first table in the JOIN chain.
+        executionContext.pushHasInterval(0);
+        executionContext.pushIntervalModel(null);
 
         try {
             int n = ordered.size();
@@ -10835,10 +10846,6 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         }
                     }
                     executionContext.pushTimestampRequiredFlag(isTimestampRequired);
-                    // For successive JOIN operations, if the left table requires timestamp,
-                    // it must be the timestamp from the first table in the JOIN chain
-                    executionContext.pushHasInterval(0);
-                    executionContext.pushIntervalModel(null);
                 }
 
                 RecordCursorFactory slaveToFree = null;
@@ -12464,6 +12471,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     executionContext.popTimestampRequiredFlag();
                 }
 
+                if (i > 0 && master.getMetadata().getTimestampIndex() == -1) {
+                    executionContext.popIntervalModel();
+                    executionContext.pushIntervalModel(null);
+                }
+
                 final OuterJoinRecordSource nullExtensionSource =
                         i > 0 && !downgradedThisJoin && master instanceof OuterJoinRecordSource ojs ? ojs : null;
                 if (i > 0
@@ -13218,9 +13230,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             return master;
         } catch (Throwable e) {
             Misc.free(master, e);
+            throw e;
+        } finally {
             executionContext.popIntervalModel();
             executionContext.popHasInterval();
-            throw e;
         }
     }
 
@@ -13234,9 +13247,11 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             SqlExecutionContext executionContext
     ) throws SqlException {
         executionContext.pushTimestampRequiredFlag(false);
+        executionContext.pushHasInterval(1);
         try {
             return generate(intrinsicModel.keySubQuery, executionContext);
         } finally {
+            executionContext.popHasInterval();
             executionContext.popTimestampRequiredFlag();
         }
     }
@@ -15018,6 +15033,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 } else {
                     orderedMetadata = GenericRecordMetadata.copyOfSansTimestamp(metadata);
                     orderedMetadata.setTimestampIndex(orderedByTimestampIndex);
+                    clearPublishedIntervalModel(executionContext);
                 }
                 loFunc = getLoFunction(model, executionContext);
                 hiFunc = getHiFunction(model, executionContext);
@@ -15277,11 +15293,16 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     private RecordCursorFactory generateQuery(IQueryModel model, SqlExecutionContext executionContext, boolean processJoins) throws SqlException {
-        final RecordCursorFactory factory = generateQuery0(model, executionContext, processJoins);
         if (model.getUnionModel() != null) {
-            return generateSetFactory(model, factory, executionContext, null);
+            executionContext.pushHasInterval(1);
+            try {
+                final RecordCursorFactory factory = generateQuery0(model, executionContext, processJoins);
+                return generateSetFactory(model, factory, executionContext, null);
+            } finally {
+                executionContext.popHasInterval();
+            }
         }
-        return factory;
+        return generateQuery0(model, executionContext, processJoins);
     }
 
     // Builds a place that reads a shared model: a QueryModelWrapper, or the model itself, which holds the primary as
@@ -15393,6 +15414,9 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             factory = generateConditionalScanFilter(factory, model, executionContext);
             factory = generateOrderBy(factory, model, executionContext);
             factory = generateLimit(factory, model, executionContext);
+            if (factory.getMetadata().getTimestampIndex() == -1) {
+                clearPublishedIntervalModel(executionContext);
+            }
 
             return factory;
         } finally {
@@ -16622,6 +16646,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 columnCrossIndex.add(timestampIndex);
             }
 
+            if (timestampIndex != metadata.getTimestampIndex() || queryMetadata.getTimestampIndex() == -1) {
+                clearPublishedIntervalModel(executionContext);
+            }
+
             return new SelectedRecordCursorFactory(queryMetadata, columnCrossIndex, factory);
         } catch (Throwable th) {
             Misc.free(factory);
@@ -16684,6 +16712,15 @@ public class SqlCodeGenerator implements Mutable, Closeable {
     }
 
     private RecordCursorFactory generateSelectGroupBy(IQueryModel model, SqlExecutionContext executionContext) throws SqlException {
+        executionContext.pushHasInterval(1);
+        try {
+            return generateSelectGroupBy0(model, executionContext);
+        } finally {
+            executionContext.popHasInterval();
+        }
+    }
+
+    private RecordCursorFactory generateSelectGroupBy0(IQueryModel model, SqlExecutionContext executionContext) throws SqlException {
         RecordCursorFactory fused = generateHashJoinGroupBy(model, executionContext);
         if (fused != null) {
             return fused;
@@ -17617,6 +17654,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 timestampColumn = null;
             }
 
+            boolean isTimestampFromBaseColumn = false;
             for (int i = 0; i < columnCount; i++) {
                 final QueryColumn column = columns.getQuick(i);
                 final ExpressionNode node = column.getAst();
@@ -17638,6 +17676,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                     // the same column and matches too. The exact spelling still wins when the
                     // projection selects the column more than once.
                     virtualMetadata.setTimestampIndex(i);
+                    isTimestampFromBaseColumn = true;
                 }
 
                 Function function = functionParser.parseFunction(
@@ -17815,6 +17854,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                 }
                 if (timestampSource != null) {
                     virtualMetadata.setTimestampIndex(virtualMetadata.getColumnCount());
+                    isTimestampFromBaseColumn = true;
                     TableColumnMetadata m;
                     m = new TableColumnMetadata(
                             SqlUtil.toColumnName(timestampSource.getAlias()),
@@ -17896,6 +17936,10 @@ public class SqlCodeGenerator implements Mutable, Closeable {
                         }
                     }
                 }
+            }
+
+            if (!isTimestampFromBaseColumn) {
+                clearPublishedIntervalModel(executionContext);
             }
 
             return new VirtualRecordCursorFactory(

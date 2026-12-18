@@ -1414,6 +1414,9 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         }
         // Make sure to override timestamp required flag from base query.
         sqlExecutionContext.pushTimestampRequiredFlag(false);
+        // Sub-queries inside expressions or filters must not publish their timestamp
+        // interval into an enclosing join level (e.g. for WINDOW JOIN slave pruning).
+        sqlExecutionContext.pushHasInterval(1);
         boolean hasPushedWindowContext = false;
         final SqlExecutionContext.TableFunctionView previousView = sqlExecutionContext.getTableFunctionView();
         final IdentityHashMap<IQueryModel, RecordCursorFactory> prevBorrowed = borrowedSubQueryFactories;
@@ -1457,6 +1460,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
             if (hasPushedWindowContext) {
                 sqlExecutionContext.popWindowContext();
             }
+            sqlExecutionContext.popHasInterval();
             sqlExecutionContext.popTimestampRequiredFlag();
         }
     }

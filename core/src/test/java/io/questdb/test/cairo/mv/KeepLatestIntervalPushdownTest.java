@@ -2861,6 +2861,257 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testWindowJoinKeepLatestMasterReorderedOrShiftedTimestampDoesNotMisPruneSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            final String tsType = timestampType.getTypeName();
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            execute("CREATE TABLE base ("
+                    + "ts " + tsType + ", "
+                    + "event_ts " + tsType + ", "
+                    + "k SYMBOL, "
+                    + "v INT"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS KEEP LATEST PARTITION BY k");
+            execute("CREATE TABLE slave ("
+                    + "ts " + tsType + ", "
+                    + "k SYMBOL, "
+                    + "sv INT"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY");
+
+            execute("""
+                    INSERT INTO base VALUES
+                    ('2026-01-20T12:00:00.000000Z', '2026-01-10T12:00:00.000000Z', 'k1', 1)
+                    """);
+            drainWalAndMatViewQueues();
+            execute("""
+                    INSERT INTO slave VALUES
+                    ('2026-01-10T12:00:00.000000Z', 'k1', 100),
+                    ('2026-01-12T12:00:00.000000Z', 'k1', 200),
+                    ('2026-01-20T12:00:00.000000Z', 'k1', 300)
+                    """);
+
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+                for (boolean isKeyed : new boolean[]{false, true}) {
+                    final String onClause = isKeyed ? " ON m.k = s.k" : "";
+
+                    // 1. KEEP LATEST MV with static outer lower bound, re-ordered by another timestamp column
+                    assertQuery("SELECT m.k, m.event_ts, sum(s.sv) AS total "
+                            + "FROM (SELECT ts, event_ts, k FROM mv WHERE ts >= '2026-01-18' ORDER BY event_ts) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("event_ts")
+                            .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: slave")
+                            .returns("k\tevent_ts\ttotal\nk1\t2026-01-10T12:00:00" + tsSuffix + "\t100\n");
+
+                    // 2. LATEST ON subquery with static outer lower bound, re-ordered by another timestamp column
+                    assertQuery("SELECT m.k, m.event_ts, sum(s.sv) AS total "
+                            + "FROM (SELECT ts, event_ts, k FROM (SELECT * FROM base LATEST ON ts PARTITION BY k) "
+                            + "WHERE ts >= '2026-01-18' ORDER BY event_ts) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("event_ts")
+                            .withPlanContaining("Interval backward scan on: base", "Frame forward scan on: slave")
+                            .returns("k\tevent_ts\ttotal\nk1\t2026-01-10T12:00:00" + tsSuffix + "\t100\n");
+
+                    // 3. Post-join WHERE m.ts >= '2026-01-18' with master re-ordered by event_ts
+                    assertQuery("SELECT m.k, m.event_ts, sum(s.sv) AS total "
+                            + "FROM (SELECT ts, event_ts, k FROM mv ORDER BY event_ts) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING "
+                            + "WHERE m.ts >= '2026-01-18'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("event_ts")
+                            .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: slave")
+                            .returns("k\tevent_ts\ttotal\nk1\t2026-01-10T12:00:00" + tsSuffix + "\t100\n");
+
+                    // 4. Shifted virtual timestamp via dateadd without ORDER BY
+                    assertQuery("SELECT m.k, m.ts_shifted, sum(s.sv) AS total "
+                            + "FROM (SELECT dateadd('d', -8, ts) AS ts_shifted, k FROM mv WHERE ts >= '2026-01-18') m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts_shifted")
+                            .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: slave")
+                            .returns("k\tts_shifted\ttotal\nk1\t2026-01-12T12:00:00" + tsSuffix + "\t200\n");
+
+                    // 5. Shifted virtual timestamp via dateadd with ORDER BY ts_shifted
+                    assertQuery("SELECT m.k, m.ts_shifted, sum(s.sv) AS total "
+                            + "FROM (SELECT dateadd('d', -8, ts) AS ts_shifted, k FROM mv WHERE ts >= '2026-01-18' ORDER BY ts_shifted) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts_shifted")
+                            .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: slave")
+                            .returns("k\tts_shifted\ttotal\nk1\t2026-01-12T12:00:00" + tsSuffix + "\t200\n");
+
+                    // 6. Shifted virtual timestamp as ordering timestamp with post-join WHERE m.ts >= '2026-01-18'
+                    assertQuery("SELECT m.k, m.ts_shifted, sum(s.sv) AS total "
+                            + "FROM (SELECT dateadd('d', -8, ts) AS ts_shifted, ts, k FROM mv ORDER BY ts_shifted) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING "
+                            + "WHERE m.ts >= '2026-01-18'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts_shifted")
+                            .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: slave")
+                            .returns("k\tts_shifted\ttotal\nk1\t2026-01-12T12:00:00" + tsSuffix + "\t200\n");
+
+                    // 6b. Shifted virtual timestamp with TIMESTAMP(ts_shifted) and post-join WHERE m.ts >= '2026-01-18'
+                    assertQuery("SELECT m.k, m.ts_shifted, sum(s.sv) AS total "
+                            + "FROM ((SELECT dateadd('d', -8, ts) AS ts_shifted, ts, k FROM mv) TIMESTAMP(ts_shifted)) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING "
+                            + "WHERE m.ts >= '2026-01-18'")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts_shifted")
+                            .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: slave")
+                            .returns("k\tts_shifted\ttotal\nk1\t2026-01-12T12:00:00" + tsSuffix + "\t200\n");
+
+                    // 7. Explicit TIMESTAMP(event_ts) designation on KEEP LATEST MV
+                    assertQuery("SELECT m.k, m.event_ts, sum(s.sv) AS total "
+                            + "FROM ((SELECT ts, event_ts, k FROM mv WHERE ts >= '2026-01-18') TIMESTAMP(event_ts)) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("event_ts")
+                            .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: slave")
+                            .returns("k\tevent_ts\ttotal\nk1\t2026-01-10T12:00:00" + tsSuffix + "\t100\n");
+
+                    // 8. Positive control: unmodified designated ts (with virtual non-ts column and ORDER BY ts)
+                    //    preserves valid static Interval forward scan on slave.
+                    assertQuery("SELECT m.k, m.ts, sum(s.sv) AS total "
+                            + "FROM (SELECT ts, k, v + 1 AS v2 FROM mv WHERE ts >= '2026-01-18' ORDER BY ts) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .withPlanContaining("Interval backward scan on: mv", "Interval forward scan on: slave")
+                            .returns("k\tts\ttotal\nk1\t2026-01-20T12:00:00" + tsSuffix + "\t300\n");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testWindowJoinMasterSubqueryOverKeepLatestDoesNotMisPruneSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            final String tsType = timestampType.getTypeName();
+            final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
+            execute("CREATE TABLE base ("
+                    + "ts " + tsType + ", "
+                    + "k SYMBOL, "
+                    + "v INT"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM base) EXPIRE ROWS KEEP LATEST PARTITION BY k");
+            execute("CREATE TABLE trades ("
+                    + "ts " + tsType + ", "
+                    + "k SYMBOL, "
+                    + "k_idx SYMBOL INDEX, "
+                    + "v INT"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE quotes ("
+                    + "ts " + tsType + ", "
+                    + "k SYMBOL, "
+                    + "sv INT"
+                    + ") TIMESTAMP(ts) PARTITION BY DAY");
+
+            execute("INSERT INTO base VALUES ('2026-01-20T12:00:00.000000Z', 'k1', 1)");
+            drainWalAndMatViewQueues();
+            execute("INSERT INTO trades VALUES ('2026-01-10T12:00:00.000000Z', 'k1', 'k1', 1)");
+            execute("""
+                    INSERT INTO quotes VALUES
+                    ('2026-01-10T12:00:00.000000Z', 'k1', 100),
+                    ('2026-01-20T12:00:00.000000Z', 'k1', 200)
+                    """);
+
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+
+                // 1. Non-indexed IN (SELECT ... FROM mv WHERE ts >= ...)
+                assertQuery("""
+                        SELECT m.k, m.ts, sum(s.sv) AS total
+                        FROM trades m
+                        WINDOW JOIN quotes s ON m.k = s.k
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.k IN (SELECT k FROM mv WHERE ts >= '2026-01-18')
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: quotes")
+                        .returns("k\tts\ttotal\nk1\t2026-01-10T12:00:00" + tsSuffix + "\t100\n");
+
+                // 2. Indexed IN (SELECT ... FROM mv WHERE ts >= ...) (goes through generateKeySubQuery)
+                assertQuery("""
+                        SELECT m.k, m.ts, sum(s.sv) AS total
+                        FROM trades m
+                        WINDOW JOIN quotes s ON m.k = s.k
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.k_idx IN (SELECT k FROM mv WHERE ts >= '2026-01-18')
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: quotes")
+                        .returns("k\tts\ttotal\nk1\t2026-01-10T12:00:00" + tsSuffix + "\t100\n");
+
+                // 3. Scalar subquery over KEEP LATEST MV
+                assertQuery("""
+                        SELECT m.k, m.ts, sum(s.sv) AS total
+                        FROM trades m
+                        WINDOW JOIN quotes s ON m.k = s.k
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.v = (SELECT max(v) FROM mv WHERE ts >= '2026-01-18')
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval backward scan on: mv", "Frame forward scan on: quotes")
+                        .returns("k\tts\ttotal\nk1\t2026-01-10T12:00:00" + tsSuffix + "\t100\n");
+
+                // 4. IN (SELECT ... FROM LATEST ON subquery WHERE ts >= ...)
+                assertQuery("""
+                        SELECT m.k, m.ts, sum(s.sv) AS total
+                        FROM trades m
+                        WINDOW JOIN quotes s ON m.k = s.k
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.k IN (SELECT k FROM (SELECT * FROM base LATEST ON ts PARTITION BY k) WHERE ts >= '2026-01-18')
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval backward scan on: base", "Frame forward scan on: quotes")
+                        .returns("k\tts\ttotal\nk1\t2026-01-10T12:00:00" + tsSuffix + "\t100\n");
+
+                // 5. Master ALSO has its own timestamp filter: slave keeps master's interval, NOT mv's stricter cutoff
+                assertQuery("""
+                        SELECT m.k, m.ts, sum(s.sv) AS total
+                        FROM trades m
+                        WINDOW JOIN quotes s ON m.k = s.k
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.ts >= '2026-01-09' AND m.k_idx IN (SELECT k FROM mv WHERE ts >= '2026-01-18')
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval backward scan on: mv", "Interval forward scan on: quotes")
+                        .returns("k\tts\ttotal\nk1\t2026-01-10T12:00:00" + tsSuffix + "\t100\n");
+            }
+        });
+    }
+
     private static TestFilesFacadeImpl failOpenForPartitions(String... partitions) {
         return new TestFilesFacadeImpl() {
             @Override

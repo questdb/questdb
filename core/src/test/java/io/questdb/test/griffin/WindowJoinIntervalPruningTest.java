@@ -268,4 +268,286 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
             }
         });
     }
+
+    @Test
+    public void testMasterSubqueryFilterDoesNotMisPruneSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE master (sym SYMBOL, sym_idx SYMBOL INDEX, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE other (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO master VALUES ('a', 'a', 1, '2026-01-10T12:00:00.000000Z')");
+            execute("INSERT INTO other VALUES ('a', 1, '2026-01-20T12:00:00.000000Z')");
+            execute("""
+                    INSERT INTO slave VALUES
+                        ('a', 100.0, '2026-01-10T12:00:00.000000Z'),
+                        ('a', 200.0, '2026-01-20T12:00:00.000000Z')
+                    """);
+
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+
+                // Non-indexed IN subquery with timestamp filter
+                assertQuery("""
+                        SELECT m.sym, m.ts, sum(s.val) AS total
+                        FROM master m
+                        WINDOW JOIN slave s ON m.sym = s.sym
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.sym IN (SELECT sym FROM other WHERE ts >= '2026-01-18')
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: slave")
+                        .returns("""
+                                sym\tts\ttotal
+                                a\t2026-01-10T12:00:00.000000Z\t100.0
+                                """);
+
+                // Indexed IN subquery with timestamp filter (generateKeySubQuery)
+                assertQuery("""
+                        SELECT m.sym, m.ts, sum(s.val) AS total
+                        FROM master m
+                        WINDOW JOIN slave s ON m.sym = s.sym
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.sym_idx IN (SELECT sym FROM other WHERE ts >= '2026-01-18')
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: slave")
+                        .returns("""
+                                sym\tts\ttotal
+                                a\t2026-01-10T12:00:00.000000Z\t100.0
+                                """);
+
+                // Scalar subquery with timestamp filter
+                assertQuery("""
+                        SELECT m.sym, m.ts, sum(s.val) AS total
+                        FROM master m
+                        WINDOW JOIN slave s ON m.sym = s.sym
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.v = (SELECT max(v) FROM other WHERE ts >= '2026-01-18')
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: slave")
+                        .returns("""
+                                sym\tts\ttotal
+                                a\t2026-01-10T12:00:00.000000Z\t100.0
+                                """);
+
+                // Master has its own interval AND a subquery with a stricter interval: slave keeps master's interval
+                assertQuery("""
+                        SELECT m.sym, m.ts, sum(s.val) AS total
+                        FROM master m
+                        WINDOW JOIN slave s ON m.sym = s.sym
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.ts >= '2026-01-09' AND m.sym_idx IN (SELECT sym FROM other WHERE ts >= '2026-01-18')
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: slave")
+                        .returns("""
+                                sym\tts\ttotal
+                                a\t2026-01-10T12:00:00.000000Z\t100.0
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testMasterTimestampReplacementOrTransformDoesNotMisPruneSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE master (sym SYMBOL, v INT, event_ts TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE master2 (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO master VALUES ('a', 1, '2026-01-10T12:00:00.000000Z', '2026-01-20T12:00:00.000000Z')");
+            execute("INSERT INTO master2 VALUES ('a', 1, '2026-01-10T12:00:00.000000Z')");
+            execute("""
+                    INSERT INTO slave VALUES
+                        ('a', 100.0, '2026-01-10T12:00:00.000000Z'),
+                        ('a', 200.0, '2026-01-12T12:00:00.000000Z'),
+                        ('a', 300.0, '2026-01-20T00:00:00.000000Z'),
+                        ('a', 400.0, '2026-01-20T12:00:00.000000Z')
+                    """);
+
+            for (boolean isParallel : new boolean[]{false, true}) {
+                sqlExecutionContext.setParallelWindowJoinEnabled(isParallel);
+                for (boolean isKeyed : new boolean[]{false, true}) {
+                    final String onClause = isKeyed ? " ON m.sym = s.sym" : "";
+
+                    // 1. Master re-ordered by another timestamp column
+                    assertQuery("SELECT m.sym, m.event_ts, sum(s.val) AS total "
+                            + "FROM (SELECT ts, event_ts, sym FROM master WHERE ts >= '2026-01-18' ORDER BY event_ts) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("event_ts")
+                            .withPlanContaining("Frame forward scan on: slave")
+                            .returns("""
+                                    sym\tevent_ts\ttotal
+                                    a\t2026-01-10T12:00:00.000000Z\t100.0
+                                    """);
+
+                    // 2. Explicit TIMESTAMP(event_ts) designation
+                    assertQuery("SELECT m.sym, m.event_ts, sum(s.val) AS total "
+                            + "FROM ((SELECT ts, event_ts, sym FROM master WHERE ts >= '2026-01-18') TIMESTAMP(event_ts)) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("event_ts")
+                            .withPlanContaining("Frame forward scan on: slave")
+                            .returns("""
+                                    sym\tevent_ts\ttotal
+                                    a\t2026-01-10T12:00:00.000000Z\t100.0
+                                    """);
+
+                    // 3. Alias-swapped TIMESTAMP(ts) where ts refers to event_ts
+                    assertQuery("SELECT m.sym, m.ts, sum(s.val) AS total "
+                            + "FROM ((SELECT event_ts AS ts, ts AS orig_ts, sym FROM master WHERE ts >= '2026-01-18') TIMESTAMP(ts)) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .withPlanContaining("Frame forward scan on: slave")
+                            .returns("""
+                                    sym\tts\ttotal
+                                    a\t2026-01-10T12:00:00.000000Z\t100.0
+                                    """);
+
+                    // 4. Shifted virtual timestamp (with and without ORDER BY)
+                    assertQuery("SELECT m.sym, m.ts_shifted, sum(s.val) AS total "
+                            + "FROM (SELECT dateadd('d', -8, ts) AS ts_shifted, sym FROM master WHERE ts >= '2026-01-18') m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts_shifted")
+                            .withPlanContaining("Frame forward scan on: slave")
+                            .returns("""
+                                    sym\tts_shifted\ttotal
+                                    a\t2026-01-12T12:00:00.000000Z\t200.0
+                                    """);
+
+                    assertQuery("SELECT m.sym, m.ts_shifted, sum(s.val) AS total "
+                            + "FROM (SELECT dateadd('d', -8, ts) AS ts_shifted, sym FROM master WHERE ts >= '2026-01-18' ORDER BY ts_shifted) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts_shifted")
+                            .withPlanContaining("Frame forward scan on: slave")
+                            .returns("""
+                                    sym\tts_shifted\ttotal
+                                    a\t2026-01-12T12:00:00.000000Z\t200.0
+                                    """);
+
+                    // 5. UNION ALL master: first branch filtered by ts >= '2026-01-18', second branch unfiltered
+                    assertQuery("SELECT m.sym, m.ts, sum(s.val) AS total "
+                            + "FROM ((SELECT sym, ts FROM master WHERE ts >= '2026-01-18' "
+                            + "UNION ALL SELECT sym, ts FROM master2) ORDER BY ts) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .withPlanContaining("Frame forward scan on: slave")
+                            .returns("""
+                                    sym\tts\ttotal
+                                    a\t2026-01-10T12:00:00.000000Z\t100.0
+                                    a\t2026-01-20T12:00:00.000000Z\t400.0
+                                    """);
+
+                    // 6. SAMPLE BY 1d master: floor shifts 2026-01-20T12:00:00Z back to 2026-01-20T00:00:00Z
+                    assertQuery("SELECT m.sym, m.ts, sum(s.val) AS total "
+                            + "FROM (SELECT sym, ts, count() AS c FROM master WHERE ts >= '2026-01-20T11:30:00.000000Z' SAMPLE BY 1d) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .withPlanContaining("Frame forward scan on: slave")
+                            .returns("""
+                                    sym\tts\ttotal
+                                    a\t2026-01-20T00:00:00.000000Z\t300.0
+                                    """);
+
+                    // 7. Nested join in master where inner operand 0 has a stricter filter than outer master timestamp
+                    assertQuery("SELECT m.sym, m.ts, sum(s.val) AS total "
+                            + "FROM (SELECT m2.sym, m2.ts FROM master m1 JOIN master2 m2 ON m1.sym = m2.sym "
+                            + "WHERE m1.ts >= '2026-01-18' ORDER BY m2.ts) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .withPlanContaining("Frame forward scan on: slave")
+                            .returns("""
+                                    sym\tts\ttotal
+                                    a\t2026-01-10T12:00:00.000000Z\t100.0
+                                    """);
+
+                    // 8. Positive control: ORDER BY ts, TIMESTAMP(ts), and unmodified virtual projection preserve static pruning
+                    assertQuery("SELECT m.sym, m.ts, sum(s.val) AS total "
+                            + "FROM ((SELECT ts, sym, v + 1 AS v2 FROM master WHERE ts >= '2026-01-18' ORDER BY ts) TIMESTAMP(ts)) m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .timestamp("ts")
+                            .withPlanContaining("Interval forward scan on: slave")
+                            .returns("""
+                                    sym\tts\ttotal
+                                    a\t2026-01-20T12:00:00.000000Z\t400.0
+                                    """);
+
+                    // 9. Positive control: outer query omits m.ts so virtual projection prunes and implicitly restores
+                    //    unmodified base ts, preserving static Interval forward scan on slave.
+                    assertQuery("SELECT m.sym, m.v2, sum(s.val) AS total "
+                            + "FROM (SELECT ts, sym, v + 1 AS v2 FROM master WHERE ts >= '2026-01-18') m "
+                            + "WINDOW JOIN slave s" + onClause + " "
+                            + "RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .withPlanContaining("Interval forward scan on: slave")
+                            .returns("""
+                                    sym\tv2\ttotal
+                                    a\t2\t400.0
+                                    """);
+                }
+            }
+
+            // 10. Failed join compilation must still pop interval state so a subsequent WINDOW JOIN is unaffected
+            assertException(
+                    """
+                    SELECT m.sym, sum(s.val) AS total
+                    FROM master m
+                    WINDOW JOIN slave s ON m.sym = s.sym
+                    RANGE BETWEEN 1 HOUR PRECEDING AND 2 HOURS PRECEDING EXCLUDE PREVAILING
+                    WHERE m.ts >= '2026-01-18'
+                    """,
+                    120,
+                    "WINDOW join hi value cannot be less than lo value"
+            );
+            assertQuery("""
+                    SELECT m.sym, m.ts, sum(s.val) AS total
+                    FROM master2 m
+                    WINDOW JOIN slave s ON m.sym = s.sym
+                    RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                    """)
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .timestamp("ts")
+                    .withPlanContaining("Frame forward scan on: slave")
+                    .returns("""
+                            sym\tts\ttotal
+                            a\t2026-01-10T12:00:00.000000Z\t100.0
+                            """);
+        });
+    }
 }
