@@ -692,6 +692,185 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSwappedRightRowFilterKeyTypes() throws Exception {
+        // o, smaller than a, hashes in an execution of o JOIN a, which swaps the inputs; its first two
+        // partitions are Parquet, in row groups of 4 rows, and its key holds NULL and five values. The
+        // conjunct a.k2 != o.k moves onto a's key when the two keys have one type whose equal values
+        // are the same, and a swapped execution checks it once per row of a; o.id + a.id > 0 stays
+        // and reads o.id over each pair, which the stage then walks. The readers of o's payload then
+        // decode o.id alone. FLOAT and DOUBLE keys match by their bits, so the comparison stays with
+        // the pairs and reads o.k there; a VARCHAR or STRING key, which the comparison reads as
+        // written, keeps the ordinary plan over a Parquet build.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 4);
+        assertMemoryLeak(() -> {
+            for (String[] type : AsyncHashJoinTest.KEY_TYPES) {
+                final String keyType = type[0];
+                execute("CREATE TABLE o AS (SELECT x::INT id, " + keyValue(type, "x % 6") + " k, " +
+                        "timestamp_sequence('2024-01-01', 7_200_000_000) ts FROM long_sequence(30)) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("ALTER TABLE o CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-03'");
+                execute("CREATE TABLE a AS (SELECT x::INT id, " + keyValue(type, "x % 6") + " k, " + keyValue(type, "(x / 6) % 6") + " k2 " +
+                        "FROM long_sequence(90))");
+                final String sql = "SELECT o.id, a.id FROM o JOIN a ON o.k = a.k WHERE a.k2 != o.k AND o.id + a.id > 0";
+                if (keyType.equals("VARCHAR") || keyType.equals("STRING")) {
+                    assertOrdinaryPlan(sql, sqlExecutionContext);
+                } else {
+                    final boolean isMoved = !keyType.equals("FLOAT") && !keyType.equals("DOUBLE");
+                    final String plan = assertParallelHashJoin(sql, sqlExecutionContext);
+                    Assert.assertEquals(keyType + '\n' + plan, isMoved, plan.contains("rightRowFilter: "));
+                    TestUtils.assertContains(plan, "postJoinFilter: ");
+                    if (isMoved) {
+                        assertProbeProjection(sql, 0, true, "id");
+                    } else {
+                        assertProbeProjection(sql, 0, true, "id", "k");
+                    }
+                }
+                execute("DROP TABLE o");
+                execute("DROP TABLE a");
+            }
+        });
+    }
+
+    @Test
+    public void testSwappedRightRowFilterProbeProjection() throws Exception {
+        // b, smaller than a, hashes in an execution of b JOIN a, which swaps the inputs, and the probe
+        // readers of its build decode the columns of b that the workers read. A WHERE conjunct that
+        // reads a and b's key moves into the first stage, rewritten onto a's key, and a swapped
+        // execution checks it once per row of a, before it reads any match: the readers decode b.k
+        // only when another filter or a later join reads it. b's 8 Parquet row groups of 50 rows fit
+        // a reader's share of the decode budget, so a reader decodes each of them once at most, 200
+        // bytes for an INT column.
+        setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 50);
+        setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 512 * 1024);
+        assertMemoryLeak(() -> {
+            createWideParquetTables();
+            // The moved conjunct alone leaves the stage no match to walk: its readers decode nothing.
+            final String moved = "SELECT b.v, a.id FROM b JOIN a ON b.k = a.k WHERE a.y > b.k % 10";
+            assertQuery(moved).noLeakCheck().assertsPlanContaining("rightRowFilter: a.k%10<a.y");
+            assertProbeDecodeBounds(moved, true, 0, 1, 350 * 1024, false);
+            // A conjunct that stays reads b.x over each pair, which the stage walks: the readers decode
+            // b.x alone, in every context of the query.
+            final String walked = moved + " AND b.x + a.y > 3";
+            assertQuery(walked).noLeakCheck().assertsPlanContaining("rightRowFilter: a.k%10<a.y", "postJoinFilter: 3<b.x+a.y");
+            assertProbeDecodeBounds(walked, true, 8, 8 * 200 + 1, 350 * 1024, false, "x");
+            assertProbeDecodeBounds(walked + " LIMIT 10", true, 8, 8 * 200 + 1, 0, false, "x");
+            assertProbeDecodeBounds(
+                    "SELECT count(*) FROM b JOIN a ON b.k = a.k WHERE a.y > b.k % 10 AND b.x + a.y > 3",
+                    true, 8, 8 * 200 + 1, 0, true, "x"
+            );
+            assertProbeDecodeBounds(
+                    "SELECT s.v, a.id FROM (SELECT v, x, k, lk FROM b) s JOIN a ON s.k = a.k WHERE a.y > s.k % 10 AND s.x + a.y > 3",
+                    true, 8, 8 * 200 + 1, 350 * 1024, false, "x"
+            );
+            assertProbeDecodeBounds(
+                    "WITH s AS (SELECT v, k AS k2, x, k FROM b) SELECT s.v, a.id FROM s JOIN a ON s.k = a.k WHERE a.y > s.k % 10 AND s.x + a.y > 3",
+                    true, 8, 8 * 200 + 1, 350 * 1024, false, "x"
+            );
+            sqlExecutionContext.getBindVariableService().clear();
+            sqlExecutionContext.getBindVariableService().setInt(0, 10);
+            try {
+                assertProbeDecodeBounds(
+                        "SELECT b.v, a.id FROM b JOIN a ON b.k = a.k WHERE a.y > b.k % $1 AND b.x + a.y > 3",
+                        true, 8, 8 * 200 + 1, 350 * 1024, false, "x"
+                );
+            } finally {
+                sqlExecutionContext.getBindVariableService().clear();
+            }
+            // A later join's key reads b.lk off the first stage's payload, and its post-join filter b.x.
+            final String stacked = "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.lk = c.lk WHERE a.y > b.k % 10";
+            assertProbeDecodeBounds(stacked, true, 8, 8 * 200 + 1, 350 * 1024, false, "lk");
+            final String stackedWalked = stacked + " AND b.x > c.ew";
+            assertProbeDecodeBounds(stackedWalked, true, 8, 2 * 8 * 200 + 1, 350 * 1024, false, "lk", "x");
+            assertProbeProjection(stackedWalked, 1, true, "ew");
+
+            // The readers keep b.k when a filter that stays reads it, or a later join's key or filter.
+            assertProbeDecodeBounds(
+                    "SELECT b.v, a.id FROM b JOIN a ON b.k = a.k WHERE a.y > b.k % 10 AND b.k + b.x > a.y",
+                    true, 8, 2 * 8 * 200 + 1, 350 * 1024, false, "k", "x"
+            );
+            assertProbeDecodeBounds(
+                    "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.k = c.lk WHERE a.y > b.k % 10",
+                    true, 8, 8 * 200 + 1, 0, false, "k"
+            );
+            final String laterFilter = "SELECT b.v, a.id, c.ew FROM b JOIN a ON b.k = a.k JOIN c ON b.lk = c.lk WHERE a.y > b.k % 10 AND b.k > c.ew";
+            assertProbeDecodeBounds(laterFilter, true, 8, 2 * 8 * 200 + 1, 350 * 1024, false, "k", "lk");
+            assertProbeProjection(laterFilter, 1, true, "ew");
+            // An execution that keeps the inputs' roles runs the conjunct as written over each pair:
+            // it reads b.z off the build's payload and a's key off the probe row, where the rewritten
+            // form reads b.k.
+            assertProbeDecodeBounds(
+                    "SELECT a.id, b.v FROM a JOIN b ON a.k = b.k WHERE b.z > a.k % 10",
+                    false, 8, 8 * 200 + 1, 350 * 1024, false, "z"
+            );
+            assertProbeDecodeBounds(
+                    "SELECT a.id, b.v FROM a JOIN b ON a.k = b.k WHERE b.z > a.k % 10 AND b.x + a.y > 3",
+                    false, 8, 2 * 8 * 200 + 1, 350 * 1024, false, "x", "z"
+            );
+
+            // A composite key, over tables whose rows match on both keys: l, smaller than r and over
+            // the same Parquet row groups as b, and r, whose key k holds each of l's keys twice.
+            execute("CREATE TABLE l AS (" +
+                    "SELECT x::INT k, (x % 7)::INT k2, (x % 10)::INT x, rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) lts FROM long_sequence(401)) TIMESTAMP(lts) PARTITION BY DAY");
+            execute("ALTER TABLE l CONVERT PARTITION TO PARQUET WHERE lts < '2024-01-03'");
+            execute("CREATE TABLE r AS (" +
+                    "SELECT x id, ((x * 53) % 400 + 1)::INT k, (((x * 53) % 400 + 1) % 7)::INT k2, (x % 10)::INT y, " +
+                    "timestamp_sequence('2024-01-01', 60_000_000) ts FROM long_sequence(800)) TIMESTAMP(ts) PARTITION BY DAY");
+            assertProbeDecodeBounds(
+                    "SELECT l.v, r.id FROM l JOIN r ON l.k = r.k AND l.k2 = r.k2 WHERE r.y > (l.k + l.k2) % 10 AND l.x + r.y > 3",
+                    true, 8, 8 * 200 + 1, 350 * 1024, false, "x"
+            );
+
+            // Native frames: bn, a native copy of b.
+            execute("CREATE TABLE bn AS (SELECT * FROM b) TIMESTAMP(bts) PARTITION BY DAY");
+            assertProbeProjection("SELECT bn.v, a.id FROM bn JOIN a ON bn.k = a.k WHERE a.y > bn.k % 10 AND bn.x + a.y > 3", 0, true, "x");
+
+            // A key column that bt adds after its first partition became Parquet, which reads NULL
+            // there and joins no row of a; the rows of the partition after, which turns Parquet once
+            // they hold the column's values, join.
+            execute("CREATE TABLE bt AS (" +
+                    "SELECT x::INT k, (x % 10)::INT x, rpad('v' || x, 1000, 'x')::VARCHAR v, " +
+                    "timestamp_sequence('2024-01-01', 432_000_000) bts FROM long_sequence(201)) TIMESTAMP(bts) PARTITION BY DAY");
+            execute("ALTER TABLE bt CONVERT PARTITION TO PARQUET WHERE bts < '2024-01-02'");
+            execute("ALTER TABLE bt ADD COLUMN tk INT");
+            execute("INSERT INTO bt SELECT (200 + x)::INT, (x % 10)::INT, rpad('w' || x, 1000, 'x')::VARCHAR, " +
+                    "timestamp_sequence('2024-01-02', 432_000_000), x::INT FROM long_sequence(201)");
+            execute("ALTER TABLE bt CONVERT PARTITION TO PARQUET WHERE bts >= '2024-01-02' AND bts < '2024-01-03'");
+            assertProbeDecodeBounds(
+                    "SELECT bt.v, a.id FROM bt JOIN a ON bt.tk = a.k WHERE a.y > bt.tk % 10 AND bt.x + a.y > 3",
+                    true, 9, 9 * 200 + 1, 0, false, "x"
+            );
+
+            // Query memory limits from a few bytes up fail the walking query at each allocation in
+            // turn, each failure leaving no slot and no reader behind, and the first limit that admits
+            // the query reads its rows, with the same readers.
+            final String expectedWalked = ordinary(walked, sqlExecutionContext);
+            try (RecordCursorFactory factory = select(walked)) {
+                final AsyncHashJoinRecordCursorFactory join = find(factory);
+                Assert.assertNotNull(walked, join);
+                try {
+                    final int failures = assertMemoryLimitSweep(
+                            expectedWalked,
+                            limit -> setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, limit),
+                            () -> result(factory, sqlExecutionContext),
+                            null,
+                            () -> {
+                                Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                                Assert.assertEquals(0, engine.getBusyReaderCount());
+                            }
+                    );
+                    Assert.assertTrue(failures > 0);
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                }
+                assertCursorResultAndCheck(factory, sqlExecutionContext, expectedWalked, walked, false, () -> {
+                    Assert.assertTrue(walked, join.getAtom().isSwapped());
+                    assertStageDecodeBounds(walked, join, sqlExecutionContext.getSharedQueryWorkerCount(), 8, 8 * 200 + 1, 350 * 1024, false, "x");
+                });
+            }
+        });
+    }
+
+    @Test
     public void testAllVarSizeTypesAndFixedSizePredicates() throws Exception {
         // 8 row groups of 50 rows each across 2 non-active daily partitions (plus 1 row in day 3);
         // 4 unreferenced ~1000-byte var-size columns (VARCHAR, STRING, BINARY, DOUBLE[]) plus a
@@ -1551,6 +1730,42 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
         }
     }
 
+    // Asserts that the query runs the operator in the given orientation, with the ordinary plan's rows
+    // in order, read twice through one cursor and once through another, and that the probe readers of
+    // the given stage, every slot's, decode the named columns of the stage's build input and no
+    // other, whether its frames are native or Parquet.
+    private static void assertProbeProjection(String sql, int stageIndex, boolean isSwapped, String... expectedProbeColumns) throws SqlException {
+        final String expected = ordinary(sql, sqlExecutionContext);
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            Assert.assertTrue(sql + " expected stageCount > " + stageIndex, join.getSpec().getStageCount() > stageIndex);
+            final Runnable check = () -> {
+                Assert.assertEquals(sql, isSwapped, join.getAtom().isSwapped());
+                final HashJoinInput buildInput = stageIndex == 0 && isSwapped
+                        ? join.getSpec().getLeftInput()
+                        : join.getSpec().getStage(stageIndex).getBuildInput();
+                final RecordMetadata buildMeta = buildInput.getFactory().getMetadata();
+                final int[] expectedProjection = new int[expectedProbeColumns.length];
+                for (int i = 0; i < expectedProbeColumns.length; i++) {
+                    expectedProjection[i] = buildMeta.getColumnIndex(expectedProbeColumns[i]);
+                }
+                final HashJoinBuildStage stage = join.getAtom().getStage(stageIndex);
+                int probeReaderCount = 0;
+                for (int slot = -1, n = sqlExecutionContext.getSharedQueryWorkerCount(); slot < n; slot++) {
+                    final HashJoinPayloadSource.Reader reader = stage.getPayloadReader(slot);
+                    if (reader != null) {
+                        probeReaderCount++;
+                        assertIntSetEquals(sql + " slot=" + slot + " projection", expectedProjection, HashJoinBuildFrames.getReaderProjection(reader));
+                    }
+                }
+                Assert.assertTrue(sql + " expected non-null probe readers", probeReaderCount > 0);
+            };
+            assertCursorResultAndCheck(factory, sqlExecutionContext, expected, sql, true, check);
+            assertCursorResultAndCheck(factory, sqlExecutionContext, expected, sql + " (re-exec)", false, check);
+        }
+    }
+
     private static void createWideParquetTables() throws Exception {
         execute("CREATE TABLE a AS (" +
                 "SELECT x id, ((x * 53) % 400 + 1)::INT k, (x % 4)::INT lk, (x % 10)::INT y, " +
@@ -1578,6 +1793,15 @@ public class AsyncHashJoinParquetVarSizeTest extends AbstractCairoTest {
             );
             Assert.assertTrue(Files.exists(path.$()));
         }
+    }
+
+    // A value of the key type for each remainder of x: NULL for 0, and the type's values for the rest.
+    private static String keyValue(String[] type, String remainder) {
+        final StringBuilder sb = new StringBuilder("CAST(CASE ").append(remainder).append(" WHEN 0 THEN NULL");
+        for (int i = 1; i < type.length; i++) {
+            sb.append(" WHEN ").append(i).append(" THEN ").append(type[i]);
+        }
+        return sb.append(" END AS ").append(type[0]).append(')').toString();
     }
 
     private static boolean isOnStack(String methodName) {

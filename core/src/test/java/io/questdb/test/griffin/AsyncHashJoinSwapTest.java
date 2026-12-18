@@ -45,11 +45,13 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestThrowingFilterFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
+import io.questdb.griffin.engine.join.HashJoinPayloadSource;
 import io.questdb.griffin.engine.join.JoinRecordMetadata;
 import io.questdb.griffin.engine.table.AsyncFilterContext;
 import io.questdb.griffin.engine.table.AsyncHashJoinAtom;
 import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHashJoinSpec;
+import io.questdb.griffin.engine.table.HashJoinBuildFrames;
 import io.questdb.griffin.engine.table.HashJoinBuildStage;
 import io.questdb.griffin.engine.table.HashJoinInput;
 import io.questdb.griffin.engine.table.HashJoinStageSpec;
@@ -1666,6 +1668,38 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
         }
     }
 
+    // Asserts that an execution of the query, which runs one parallel hash join, swaps its inputs, and
+    // that the readers through which the first stage's probes read its build's payload, the owner's
+    // and each worker's, decode the named columns of the left input, which the swapped stage hashes,
+    // and no other.
+    private static void assertSwappedProbeProjection(String sql, String... columns) throws SqlException {
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            final RecordMetadata leftMetadata = join.getSpec().getLeftInput().getFactory().getMetadata();
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                //noinspection StatementWithEmptyBody
+                while (cursor.hasNext()) {
+                }
+                Assert.assertTrue(sql, join.getAtom().isSwapped());
+                final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                int readerCount = 0;
+                for (int slot = -1, n = sqlExecutionContext.getSharedQueryWorkerCount(); slot < n; slot++) {
+                    final HashJoinPayloadSource.Reader reader = stage.getPayloadReader(slot);
+                    if (reader != null) {
+                        readerCount++;
+                        final IntHashSet projection = HashJoinBuildFrames.getReaderProjection(reader);
+                        Assert.assertEquals(sql + " slot=" + slot + " projection: " + projection, columns.length, projection.size());
+                        for (String column : columns) {
+                            Assert.assertTrue(sql + " slot=" + slot + " projection: " + projection, projection.contains(leftMetadata.getColumnIndex(column)));
+                        }
+                    }
+                }
+                Assert.assertTrue(sql, readerCount > 0);
+            }
+        }
+    }
+
     // o, the left input, holds 4 rows, three of key 1 and one of key 2; a, the right input, 6 rows, two
     // of key 1, one of key 2 and three of key 3, which o lacks. o is the smaller, so an INNER join of
     // the two hashes o and streams a. a.ts holds 10, 11, 1, 13, 14 and 15 microseconds, so
@@ -1813,7 +1847,11 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
     // as a value. Per row of o, the rows of a whose key matches and whose k2 differs from it: a5 and
     // a6 for v1, a1 for v2 and a2 for NULL, as DuckDB returns them with IS [NOT] DISTINCT FROM, or a5
     // and a1 for a type that holds no NULL. The join hashes o, the smaller input, and moves the
-    // condition onto a's key when the two keys have one type whose equal values are the same.
+    // condition onto a's key when the two keys have one type whose equal values are the same. A
+    // conjunct after it, o.id + a.id > 0, holds for every pair, since o's ids are 1 and up and a's 0
+    // and up, and stays with the pairs, which the first stage then walks, reading o.id off o's
+    // payload: the swapped execution checks the moved condition against a's key alone, so the
+    // payload's readers decode o.id and never o.k.
     private void assertKeyTypeRows(String oType, String aType, String v1, String v2, boolean isMoved, boolean hasNull) throws Exception {
         final String label = oType + " = " + aType;
         execute("CREATE TABLE o (id INT, k " + oType + ")");
@@ -1837,7 +1875,14 @@ public class AsyncHashJoinSwapTest extends AbstractCairoTest {
         Assert.assertEquals(label + '\n' + plan, !isMoved, plan.contains("postJoinFilter: "));
         assertSwapped(sql);
         if (isMoved) {
-            assertSortedRows(sql, hasNull ? "id\tid1\n1\t5\n1\t6\n2\t1\n3\t2\n" : "id\tid1\n1\t5\n2\t1\n");
+            final String expected = hasNull ? "id\tid1\n1\t5\n1\t6\n2\t1\n3\t2\n" : "id\tid1\n1\t5\n2\t1\n";
+            assertSortedRows(sql, expected);
+            final String walked = sql + " AND o.id + a.id > 0";
+            final String walkedPlan = assertParallelHashJoin(walked, sqlExecutionContext);
+            TestUtils.assertContains(walkedPlan, "rightRowFilter: ");
+            TestUtils.assertContains(walkedPlan, "postJoinFilter: 0<o.id+a.id");
+            assertSortedRows(walked, expected);
+            assertSwappedProbeProjection(walked, "id");
         }
         execute("DROP TABLE o");
         execute("DROP TABLE a");

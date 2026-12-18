@@ -257,13 +257,18 @@ public final class HashJoinStageSpec implements Plannable, QuietCloseable {
 
     /**
      * Adds to the sink the joined row's columns that the stage's ON residual and post-join filter
-     * read, and those that its right row filter reads as written, by their index in the joined rows'
-     * metadata, and returns true; returns false, and leaves the sink in no defined state, when the
-     * stage has a filter whose columns the planner did not record.
+     * read, and those that the form of its right row filter that an execution of the given
+     * orientation runs reads, see {@link #getRightRowFilter(int, boolean)}, by their index in the
+     * joined rows' metadata, and returns true; returns false, and leaves the sink in no defined
+     * state, when the stage has a filter whose columns the planner did not record.
+     *
+     * @param isSwapped true for an execution that swaps the first join's inputs; only the first
+     *                  stage of a swap candidate has a right row filter, so the flag changes
+     *                  nothing for any other stage
      */
-    public boolean addFilterColumns(IntHashSet sink) {
+    public boolean addFilterColumns(IntHashSet sink, boolean isSwapped) {
         if (rightRowFilter != null) {
-            sink.addAll(rightRowFilter.pairFilterColumns);
+            sink.addAll(isSwapped ? rightRowFilter.filterColumns : rightRowFilter.pairFilterColumns);
         }
         if (onFilter != null) {
             if (onFilterColumns == null) {

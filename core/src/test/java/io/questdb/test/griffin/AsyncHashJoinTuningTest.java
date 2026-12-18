@@ -459,6 +459,58 @@ public class AsyncHashJoinTuningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPayloadCopyRuleOfSwappedRightRowFilter() throws Exception {
+        // dp holds 16 rows over keys 0 to 7, 12 of them in Parquet partitions, and t, the probe, 32
+        // rows, so an execution of dp JOIN t hashes dp, swapping the inputs. A WHERE conjunct over t
+        // and dp's key moves into the first stage, rewritten onto t's key, which a swapped execution
+        // checks once per row of t, before it reads any match: the probe readers of dp decode none of
+        // its columns, and the payload copy decides as for the same join without the conjunct. A
+        // copy ratio that no probe reaches leaves the copy to the Parquet decode budget B alone: with
+        // one worker, each probe reader, the owner's and the worker's, takes a share of B / 3 bytes,
+        // which its projection of the 12 Parquet rows must fit, while the output reader's, the whole
+        // payload of those rows, must fit B.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_BUILD_PARALLEL_MIN_ROWS, Long.MAX_VALUE);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_GROUPBY_PAYLOAD_COPY_MIN_PROBE_RATIO, "1000000");
+        assertMemoryLeak(() -> {
+            Assert.assertEquals(1, sqlExecutionContext.getSharedQueryWorkerCount());
+            createProbeTable();
+            createBuildTable("dp", true);
+            // dpl and tl, as dp and t with LONG keys.
+            execute("CREATE TABLE dpl AS (SELECT (x % 8)::LONG k, x * 10 w, timestamp_sequence('2024-01-01', 14_400_000_000) dts " +
+                    "FROM long_sequence(16)) TIMESTAMP(dts) PARTITION BY DAY");
+            execute("ALTER TABLE dpl CONVERT PARTITION TO PARQUET WHERE dts < '2024-01-03'");
+            execute("CREATE TABLE tl AS (SELECT (x % 10)::LONG k, x v, timestamp_sequence('2024-01-01', 60_000_000) ts " +
+                    "FROM long_sequence(32)) TIMESTAMP(ts) PARTITION BY DAY");
+
+            // B = 128, a share of 42 bytes: the INT key, 12 * 4 = 48 bytes, would not fit it, while the
+            // payload, the key alone, fits B. No copy, as without the conjunct, under a LIMIT too.
+            setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 128);
+            final String intKey = "SELECT t.v FROM dp d JOIN t ON d.k = t.k WHERE t.v >= d.k";
+            assertCopySize(intKey, true, 0);
+            assertCopySize(intKey + " LIMIT 3", true, 0);
+            assertCopySize("SELECT t.v FROM dp d JOIN t ON d.k = t.k", true, 0);
+
+            // B = 256, a share of 85 bytes: the LONG key, 12 * 8 = 96 bytes, would not fit it, while
+            // the payload, the key and d.w, 12 * 16 = 192 bytes, fits B. No copy, as without the
+            // conjunct. An execution that keeps the inputs' roles runs the conjunct as written over
+            // each pair, which reads d.w, 96 bytes, past the share: it copies dpl's 16 rows of 16
+            // bytes.
+            setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 256);
+            final String longKey = "SELECT t.v, d.w FROM dpl d JOIN tl t ON d.k = t.k WHERE t.v >= d.k";
+            final String longKeyUnfiltered = "SELECT t.v, d.w FROM dpl d JOIN tl t ON d.k = t.k";
+            assertCopySize(longKey, true, 0);
+            assertCopySize(longKeyUnfiltered, true, 0);
+            assertCopySize("SELECT t.v, d.w FROM tl t JOIN dpl d ON t.k = d.k WHERE d.w >= t.k", false, 16 * 16);
+
+            // B = 160: the payload, 192 bytes, does not fit B, so both copy, with the conjunct and
+            // without.
+            setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, 160);
+            assertCopySize(longKey, true, 16 * 16);
+            assertCopySize(longKeyUnfiltered, true, 16 * 16);
+        });
+    }
+
+    @Test
     public void testPayloadCopyRulePastTheReaderShare() throws Exception {
         // dp holds 12 Parquet rows with k (INT, 4B), w (LONG, 8B), w2 (LONG, 8B) -> 20B/row (240B
         // total for k+w+w2, 144B for k+w). A copy ratio that no probe reaches keeps native builds
@@ -592,6 +644,25 @@ public class AsyncHashJoinTuningTest extends AbstractCairoTest {
                     Assert.assertEquals(sql + ", stage " + k, isCopied[k], stage.isPayloadCopied());
                     Assert.assertEquals(sql + ", stage " + k, isCopied[k] ? copyRowBytes * stage.getFrozenBuild().getRowCount() : 0, stage.getPayloadCopySize());
                 }
+            }
+        }
+    }
+
+    // Asserts that the query, which runs a parallel hash join of one stage, reads the ordinary plan's
+    // rows, and that an execution takes the given orientation and copies its build's payload into the
+    // given bytes, none when it copies nothing.
+    private static void assertCopySize(String sql, boolean isSwapped, long copySize) throws SqlException {
+        assertParallelHashJoin(sql, sqlExecutionContext);
+        try (RecordCursorFactory factory = select(sql)) {
+            final AsyncHashJoinRecordCursorFactory join = find(factory);
+            Assert.assertNotNull(sql, join);
+            Assert.assertEquals(sql, 1, join.getSpec().getStageCount());
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(sql, cursor.hasNext());
+                Assert.assertEquals(sql, isSwapped, join.getAtom().isSwapped());
+                final HashJoinBuildStage stage = join.getAtom().getStage(0);
+                Assert.assertEquals(sql, copySize > 0, stage.isPayloadCopied());
+                Assert.assertEquals(sql, copySize, stage.getPayloadCopySize());
             }
         }
     }
