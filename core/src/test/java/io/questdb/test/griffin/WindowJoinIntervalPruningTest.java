@@ -25,7 +25,12 @@
 package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
+import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.std.Misc;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -272,11 +277,15 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
     @Test
     public void testMasterSubqueryFilterDoesNotMisPruneSlave() throws Exception {
         assertMemoryLeak(() -> {
-            execute("CREATE TABLE master (sym SYMBOL, sym_idx SYMBOL INDEX, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE master (sym SYMBOL, sym_idx SYMBOL INDEX, v INT, event_ts TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE other (sym SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO master VALUES ('a', 'a', 1, '2026-01-10T12:00:00.000000Z')");
-            execute("INSERT INTO other VALUES ('a', 1, '2026-01-20T12:00:00.000000Z')");
+            execute("INSERT INTO master VALUES ('a', 'a', 1, '2026-01-20T12:00:00.000000Z', '2026-01-10T12:00:00.000000Z')");
+            execute("""
+                    INSERT INTO other VALUES
+                        ('a', 1, '2026-01-05T12:00:00.000000Z'),
+                        ('a', 1, '2026-01-20T12:00:00.000000Z')
+                    """);
             execute("""
                     INSERT INTO slave VALUES
                         ('a', 100.0, '2026-01-10T12:00:00.000000Z'),
@@ -320,7 +329,7 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                                 a\t2026-01-10T12:00:00.000000Z\t100.0
                                 """);
 
-                // Scalar subquery with timestamp filter
+                // Scalar subquery with timestamp filter (GROUP BY)
                 assertQuery("""
                         SELECT m.sym, m.ts, sum(s.val) AS total
                         FROM master m
@@ -337,7 +346,75 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                                 a\t2026-01-10T12:00:00.000000Z\t100.0
                                 """);
 
-                // Master has its own interval AND a subquery with a stricter interval: slave keeps master's interval
+                // Scalar subquery retaining designated timestamp (FunctionParser.createCursorFunction guard)
+                assertQuery("""
+                        SELECT m.sym, m.ts, sum(s.val) AS total
+                        FROM master m
+                        WINDOW JOIN slave s ON m.sym = s.sym
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.event_ts = (SELECT ts FROM other WHERE ts >= '2026-01-18' LIMIT 1)
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: slave")
+                        .returns("""
+                                sym\tts\ttotal
+                                a\t2026-01-10T12:00:00.000000Z\t100.0
+                                """);
+
+                // Scalar subquery retaining designated timestamp with upper bound under default INCLUDE PREVAILING
+                assertQuery("""
+                        SELECT m.sym, m.ts, sum(s.val) AS total
+                        FROM master m
+                        WINDOW JOIN slave s ON m.sym = s.sym
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING
+                        WHERE m.event_ts >= (SELECT ts FROM other WHERE ts IN '2026-01-05' LIMIT -1)
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: slave")
+                        .returns("""
+                                sym\tts\ttotal
+                                a\t2026-01-10T12:00:00.000000Z\t100.0
+                                """);
+
+                // Non-indexed IN subquery retaining designated timestamp (FunctionParser.createCursorFunction guard)
+                assertQuery("""
+                        SELECT m.sym, m.ts, sum(s.val) AS total
+                        FROM master m
+                        WINDOW JOIN slave s ON m.sym = s.sym
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.sym IN (SELECT sym, ts FROM other WHERE ts >= '2026-01-18')
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Frame forward scan on: slave")
+                        .returns("""
+                                sym\tts\ttotal
+                                a\t2026-01-10T12:00:00.000000Z\t100.0
+                                """);
+
+                // Master has its own interval AND a non-indexed IN subquery: slave keeps master's interval
+                assertQuery("""
+                        SELECT m.sym, m.ts, sum(s.val) AS total
+                        FROM master m
+                        WINDOW JOIN slave s ON m.sym = s.sym
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.ts >= '2026-01-09' AND m.sym IN (SELECT sym FROM other WHERE ts >= '2026-01-18')
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: slave")
+                        .returns("""
+                                sym\tts\ttotal
+                                a\t2026-01-10T12:00:00.000000Z\t100.0
+                                """);
+
+                // Master has its own interval AND an indexed IN subquery: slave keeps master's interval
                 assertQuery("""
                         SELECT m.sym, m.ts, sum(s.val) AS total
                         FROM master m
@@ -353,6 +430,74 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                                 sym\tts\ttotal
                                 a\t2026-01-10T12:00:00.000000Z\t100.0
                                 """);
+            }
+        });
+    }
+
+    @Test
+    public void testNestedJoinInMasterFilterPreservesSlaveIntervalPruning() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE master (sym SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE slave (sym SYMBOL, val DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE a (id INT, sym SYMBOL)");
+            execute("CREATE TABLE b (id INT)");
+            execute("INSERT INTO master VALUES ('a', '2026-01-10T12:00:00.000000Z')");
+            execute("""
+                    INSERT INTO slave VALUES
+                        ('a', 100.0, '2026-01-10T12:00:00.000000Z'),
+                        ('a', 200.0, '2026-01-20T12:00:00.000000Z')
+                    """);
+            execute("INSERT INTO a VALUES (1, 'a')");
+            execute("INSERT INTO b VALUES (1)");
+
+            final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
+            for (boolean isParallel : new boolean[]{false, true}) {
+                context.setParallelWindowJoinEnabled(isParallel);
+                assertQuery("""
+                        SELECT m.sym, m.ts, sum(s.val) AS total
+                        FROM master m
+                        WINDOW JOIN slave s ON m.sym = s.sym
+                        RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                        WHERE m.ts >= '2026-01-09' AND m.sym IN (SELECT a.sym FROM a JOIN b ON a.id = b.id)
+                        """)
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .timestamp("ts")
+                        .withPlanContaining("Interval forward scan on: slave")
+                        .returns("""
+                                sym\tts\ttotal
+                                a\t2026-01-10T12:00:00.000000Z\t100.0
+                                """);
+                Assert.assertEquals(0, context.getIntervalModelStackSize());
+                Assert.assertEquals(0, context.getHasIntervalStackSize());
+            }
+        });
+    }
+
+    @Test
+    public void testRepeatedJoinCompilationsDoNotLeakIntervalStack() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (id INT, sym SYMBOL)");
+            execute("CREATE TABLE b (id INT, sym SYMBOL)");
+            execute("CREATE TABLE c (id INT, sym SYMBOL)");
+            execute("INSERT INTO a VALUES (1, 'a')");
+            execute("INSERT INTO b VALUES (1, 'a')");
+            execute("INSERT INTO c VALUES (1, 'a')");
+
+            final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
+            context.reset();
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                for (int i = 0; i < 100; i++) {
+                    final String sql = (i & 1) == 0
+                            ? "SELECT a.id + " + i + ", b.sym FROM a JOIN b ON a.id = b.id"
+                            : "SELECT a.id + " + i + ", b.sym, c.sym FROM a JOIN b ON a.id = b.id JOIN c ON b.id = c.id";
+                    final CompiledQuery cq = compiler.compile(sql, context);
+                    Misc.free(cq.getRecordCursorFactory());
+                    Assert.assertEquals(0, context.getIntervalModelStackSize());
+                    Assert.assertEquals(0, context.getHasIntervalStackSize());
+                    Assert.assertEquals(-1, context.hasInterval());
+                    Assert.assertNull(context.peekIntervalModel());
+                }
             }
         });
     }
@@ -522,8 +667,9 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                 }
             }
 
-            // 10. Failed join compilation must still pop interval state so a subsequent WINDOW JOIN is unaffected
-            assertException(
+            // 10. Failed join compilations must pop both interval stacks cleanly on the exception path
+            final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
+            assertExceptionNoLeakCheck(
                     """
                     SELECT m.sym, sum(s.val) AS total
                     FROM master m
@@ -534,6 +680,28 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                     120,
                     "WINDOW join hi value cannot be less than lo value"
             );
+            Assert.assertEquals(-1, context.hasInterval());
+            Assert.assertNull(context.peekIntervalModel());
+            Assert.assertEquals(0, context.getHasIntervalStackSize());
+            Assert.assertEquals(0, context.getIntervalModelStackSize());
+
+            // Also verify failure during master (i == 0) compilation leaves both stacks empty
+            assertExceptionNoLeakCheck(
+                    """
+                    SELECT m.sym, sum(s.val) AS total
+                    FROM master m
+                    WINDOW JOIN slave s ON m.sym = s.sym
+                    RANGE BETWEEN 1 HOUR PRECEDING AND 1 HOUR FOLLOWING EXCLUDE PREVAILING
+                    WHERE m.ts >= 'not-a-timestamp'
+                    """,
+                    170,
+                    "Invalid date"
+            );
+            Assert.assertEquals(-1, context.hasInterval());
+            Assert.assertNull(context.peekIntervalModel());
+            Assert.assertEquals(0, context.getHasIntervalStackSize());
+            Assert.assertEquals(0, context.getIntervalModelStackSize());
+
             assertQuery("""
                     SELECT m.sym, m.ts, sum(s.val) AS total
                     FROM master2 m
@@ -548,6 +716,8 @@ public class WindowJoinIntervalPruningTest extends AbstractCairoTest {
                             sym\tts\ttotal
                             a\t2026-01-10T12:00:00.000000Z\t100.0
                             """);
+            Assert.assertEquals(0, context.getHasIntervalStackSize());
+            Assert.assertEquals(0, context.getIntervalModelStackSize());
         });
     }
 }

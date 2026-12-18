@@ -57,7 +57,6 @@ import io.questdb.std.IntStack;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import io.questdb.std.ObjStack;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import io.questdb.std.datetime.MicrosecondClock;
@@ -67,6 +66,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -81,7 +81,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private final int defaultPageFrameMinRows;
     private final ExecutionState executionState;
     private final IntStack hasIntervalStack = new IntStack();
-    private final ObjStack<RuntimeIntrinsicIntervalModel> intervalModelObjStack = new ObjStack<>();
+    private final ObjList<RuntimeIntrinsicIntervalModel> intervalModelStack = new ObjList<>();
     private final MicrosecondClock microClock;
     private final NanosecondClock nanoClock;
     private final ObjList<PageFrameSequence<?>> pageFrameSequences = new ObjList<>();
@@ -352,9 +352,19 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         return executionState;
     }
 
+    @TestOnly
+    public int getHasIntervalStackSize() {
+        return hasIntervalStack.size();
+    }
+
     @Override
     public int getIntervalFunctionType() {
         return intervalFunctionType;
+    }
+
+    @TestOnly
+    public int getIntervalModelStackSize() {
+        return intervalModelStack.size();
     }
 
     @Override
@@ -629,7 +639,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     @Override
     public RuntimeIntrinsicIntervalModel peekIntervalModel() {
-        return intervalModelObjStack.peek();
+        return intervalModelStack.getLast();
     }
 
     @Override
@@ -639,7 +649,9 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     @Override
     public void popIntervalModel() {
-        intervalModelObjStack.pop();
+        if (intervalModelStack.size() > 0) {
+            intervalModelStack.popLast();
+        }
     }
 
     @Override
@@ -663,7 +675,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     @Override
     public void pushIntervalModel(RuntimeIntrinsicIntervalModel intervalModel) {
-        intervalModelObjStack.push(intervalModel);
+        intervalModelStack.add(intervalModel);
     }
 
     @Override
@@ -1082,7 +1094,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         this.intervalFunctionType = IntervalUtils.getIntervalType(nowTimestampType);
         this.timestampRequiredStack.clear();
         this.hasIntervalStack.clear();
-        this.intervalModelObjStack.clear();
+        this.intervalModelStack.clear();
         Misc.clear(securityContext);
     }
 

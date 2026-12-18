@@ -25,16 +25,92 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.DenyAllSecurityContext;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.model.RuntimeIntervalModel;
+import io.questdb.std.LongList;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class SqlExecutionContextImplTest extends AbstractCairoTest {
+
+    @Test
+    public void testIntervalModelStackPushesAndPopsNulls() throws Exception {
+        assertMemoryLeak(() -> {
+            final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
+            context.reset();
+            Assert.assertEquals(0, context.getIntervalModelStackSize());
+            Assert.assertEquals(0, context.getHasIntervalStackSize());
+            Assert.assertEquals(-1, context.hasInterval());
+            Assert.assertNull(context.peekIntervalModel());
+
+            // Popping empty stacks is a safe no-op.
+            context.popIntervalModel();
+            context.popHasInterval();
+            Assert.assertEquals(0, context.getIntervalModelStackSize());
+            Assert.assertEquals(0, context.getHasIntervalStackSize());
+            Assert.assertNull(context.peekIntervalModel());
+
+            // Pushing and popping null must not leave stale null entries on the stack.
+            for (int i = 0; i < 64; i++) {
+                context.pushIntervalModel(null);
+                Assert.assertEquals(1, context.getIntervalModelStackSize());
+                Assert.assertNull(context.peekIntervalModel());
+                context.popIntervalModel();
+                Assert.assertEquals(0, context.getIntervalModelStackSize());
+            }
+
+            // Nested null on top of a non-null model must restore the outer model when popped.
+            final RuntimeIntervalModel outer = new RuntimeIntervalModel(
+                    MicrosTimestampDriver.INSTANCE,
+                    PartitionBy.DAY,
+                    new LongList()
+            );
+            final RuntimeIntervalModel inner = new RuntimeIntervalModel(
+                    MicrosTimestampDriver.INSTANCE,
+                    PartitionBy.DAY,
+                    new LongList()
+            );
+            context.pushIntervalModel(outer);
+            context.pushHasInterval(0);
+            Assert.assertEquals(1, context.getIntervalModelStackSize());
+            Assert.assertEquals(1, context.getHasIntervalStackSize());
+            Assert.assertSame(outer, context.peekIntervalModel());
+            Assert.assertEquals(0, context.hasInterval());
+
+            context.pushIntervalModel(null);
+            context.pushHasInterval(1);
+            Assert.assertEquals(2, context.getIntervalModelStackSize());
+            Assert.assertEquals(2, context.getHasIntervalStackSize());
+            Assert.assertNull(context.peekIntervalModel());
+            Assert.assertEquals(1, context.hasInterval());
+
+            context.popIntervalModel();
+            context.popHasInterval();
+            Assert.assertEquals(1, context.getIntervalModelStackSize());
+            Assert.assertEquals(1, context.getHasIntervalStackSize());
+            Assert.assertSame(outer, context.peekIntervalModel());
+            Assert.assertEquals(0, context.hasInterval());
+
+            context.pushIntervalModel(inner);
+            Assert.assertEquals(2, context.getIntervalModelStackSize());
+            Assert.assertSame(inner, context.peekIntervalModel());
+            context.popIntervalModel();
+            Assert.assertSame(outer, context.peekIntervalModel());
+
+            context.reset();
+            Assert.assertEquals(0, context.getIntervalModelStackSize());
+            Assert.assertEquals(0, context.getHasIntervalStackSize());
+            Assert.assertEquals(-1, context.hasInterval());
+            Assert.assertNull(context.peekIntervalModel());
+        });
+    }
 
     @Test
     public void testRejectedWithDoesNotPartiallyMutateMountedContext() throws Exception {
