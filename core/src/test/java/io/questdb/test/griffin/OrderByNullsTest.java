@@ -247,6 +247,36 @@ public class OrderByNullsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLateNullsMeetThreshold() throws Exception {
+        // Once a top K has seen a few thousand rows, it rejects a row by its key, before it keeps the row. The rows that
+        // decide come after 10,000 equal ones, so the order holds only if that check also knows where NULL goes.
+        assertMemoryLeak(() -> {
+            for (String[] row : SortKeyEncoderNullsTest.TYPE_VALUES) {
+                final String suffix = row[0].replaceAll("[^A-Za-z0-9]", "_");
+                final String table = "late_" + suffix;
+                execute("CREATE TABLE seed_" + suffix + " (v " + row[0] + ")");
+                execute("INSERT INTO seed_" + suffix + " VALUES (" + row[2] + ")");
+                execute(
+                        "CREATE TABLE " + table + " AS ("
+                                + "SELECT x::INT id, v, dateadd('s', x::INT, '2024-01-01T00:00:00.000000Z') ts"
+                                + " FROM long_sequence(10_000) CROSS JOIN seed_" + suffix
+                                + ") TIMESTAMP(ts) PARTITION BY YEAR"
+                );
+                execute(
+                        "INSERT INTO " + table + " VALUES (10_001, NULL, '2024-06-01'), (10_002, " + row[1]
+                                + ", '2024-06-02'), (10_003, " + row[3] + ", '2024-06-03'), (10_004, " + row[2]
+                                + ", '2025-01-01')"
+                );
+                assertLateNulls(table);
+                // a filter hands the top K a list of rows instead of a whole frame
+                assertLateNulls(table + " WHERE id <> 7");
+            }
+            // a cast to SYMBOL has no static symbol table, so the key holds the text, not a rank
+            assertLateNulls("(SELECT id, v::SYMBOL v FROM late_VARCHAR)");
+        });
+    }
+
+    @Test
     public void testLimitWithTwoTerms() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
@@ -395,6 +425,32 @@ public class OrderByNullsTest extends AbstractCairoTest {
             );
             execute("CREATE TABLE c AS (SELECT id FROM t ORDER BY v NULLS LAST, id)");
             assertIds("SELECT id FROM c", 3, 1, 4, 2, 5);
+        });
+    }
+
+    @Test
+    public void testSymbolRankWidthGrowsBetweenRuns() throws Exception {
+        // A SYMBOL key holds the rank of the symbol in 1, 2 or 4 bytes, whichever fits the symbol table at the time of
+        // the run. A compiled query must follow a symbol table that outgrows the width of the previous run.
+        assertMemoryLeak(() -> {
+            // The capacity holds every symbol of the test. Growing it would change the table version and make the query
+            // compile again.
+            execute("CREATE TABLE grow (id INT, v SYMBOL CAPACITY 1024)");
+            final String insert = "INSERT INTO grow SELECT (%1$d + x)::INT,"
+                    + " CASE WHEN x %% 100 = 0 THEN NULL ELSE lpad((%1$d + x)::STRING, 6, '0') END FROM long_sequence(%2$d)";
+            // 198 symbols
+            execute(String.format(insert, 0, 200));
+            try (
+                    RecordCursorFactory asc = select("SELECT id FROM grow ORDER BY v NULLS LAST LIMIT 3");
+                    RecordCursorFactory desc = select("SELECT id FROM grow ORDER BY v DESC NULLS FIRST LIMIT -3")
+            ) {
+                assertIds(asc, 1, 2, 3);
+                assertIds(desc, 3, 2, 1);
+                // 297 symbols
+                execute(String.format(insert, 200, 100));
+                assertIds(asc, 1, 2, 3);
+                assertIds(desc, 3, 2, 1);
+            }
         });
     }
 
@@ -614,6 +670,14 @@ public class OrderByNullsTest extends AbstractCairoTest {
         } catch (AssertionError e) {
             throw new AssertionError(query, e);
         }
+    }
+
+    // Row 10,001 is NULL, row 10,002 has the lowest value, row 10,003 the highest; all others share one between them.
+    private void assertLateNulls(String source) throws Exception {
+        final String query = "SELECT id FROM " + source + " ORDER BY v";
+        assertIds(query + " DESC NULLS FIRST LIMIT 2", 10_001, 10_003);
+        assertIds(query + " NULLS LAST LIMIT -2", 10_003, 10_001);
+        assertIds(query + " NULLS LAST LIMIT 1", 10_002);
     }
 
     // ORDER BY the given terms, then id: the whole order and the parts that three LIMIT forms take of it

@@ -68,9 +68,11 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
             {"SYMBOL", "''", "'a'", "'b'"},
             {"UUID", "'00000000-0000-0000-0000-000000000001'", "'7fffffff-ffff-ffff-ffff-ffffffffffff'",
                     "'ffffffff-ffff-ffff-ffff-ffffffffffff'"},
-            {"LONG256", "0x01", "0x02", "0x03"},
-            // high word = LONG NULL: below the NULL of LONG128 in a plain sort
-            {"LONG128", "to_long128(1, NULL)", "to_long128(0, 0)", "to_long128(0, 1)"},
+            // The upper words differ, so a step that carries from word to word must reach them.
+            {"LONG256", "0x01", "0x01" + "0".repeat(32), "0x01" + "0".repeat(48)},
+            // The high word is the LONG NULL: the value sorts below the NULL of LONG128 in a plain sort. With a zero
+            // low word it is the lowest value of the type, and a placement must still tell it from NULL.
+            {"LONG128", "to_long128(0, NULL)", "to_long128(0, 0)", "to_long128(0, 1)"},
             {"GEOHASH(1c)", "#0", "#h", "#z"},
             {"GEOHASH(3c)", "#000", "#h00", "#zzz"},
             {"GEOHASH(6c)", "#000000", "#h00000", "#zzzzzz"},
@@ -242,26 +244,9 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             for (int i = 0; i < TYPE_VALUES.length; i++) {
                 final String table = createTypeTable(i);
-                for (boolean isDesc : BOOLEANS) {
-                    for (boolean isNullsFirst : BOOLEANS) {
-                        final String message = describe(table, isDesc, isNullsFirst);
-                        final int[] ids = sortIds(
-                                "SELECT id, v FROM " + table,
-                                SortColumn.encode(1, isDesc, isNullsFirst)
-                        );
-                        Assert.assertEquals(message, 5, ids.length);
-                        // The NULL rows tie, so only their set is fixed.
-                        final int nullsAt = isNullsFirst ? 0 : 3;
-                        final int[] nullIds = Arrays.copyOfRange(ids, nullsAt, nullsAt + 2);
-                        Arrays.sort(nullIds);
-                        Assert.assertArrayEquals(message, new int[]{2, 5}, nullIds);
-                        final int valuesAt = isNullsFirst ? 2 : 0;
-                        Assert.assertArrayEquals(
-                                message,
-                                isDesc ? new int[]{4, 1, 3} : new int[]{3, 1, 4},
-                                Arrays.copyOfRange(ids, valuesAt, valuesAt + 3)
-                        );
-                    }
+                for (boolean isNullsFirst : BOOLEANS) {
+                    assertOneKey(table, false, isNullsFirst, new int[]{2, 5}, 3, 1, 4);
+                    assertOneKey(table, true, isNullsFirst, new int[]{2, 5}, 4, 1, 3);
                 }
             }
         });
@@ -314,6 +299,10 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
                 assertOrder(table, false, false, concat(valueIds, nullIds));
                 assertOrder(table, true, true, concat(nullIds, reversedValueIds));
                 assertOrder(table, true, false, concat(reversedValueIds, nullIds));
+                for (boolean isNullsFirst : BOOLEANS) {
+                    assertOneKey(table, false, isNullsFirst, nullIds.toArray(), valueIds.toArray());
+                    assertOneKey(table, true, isNullsFirst, nullIds.toArray(), reversedValueIds.toArray());
+                }
             }
         });
     }
@@ -424,6 +413,26 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
             }
         }
         throw new AssertionError(type);
+    }
+
+    // Sorts by v alone. The NULL rows tie, so only their set is fixed: nullIds lists it in ascending order. The other
+    // rows come in the order of valueIds.
+    private void assertOneKey(
+            String source,
+            boolean isDesc,
+            boolean isNullsFirst,
+            int[] nullIds,
+            int... valueIds
+    ) throws Exception {
+        final String message = describe(source, isDesc, isNullsFirst);
+        final int[] ids = sortIds("SELECT id, v FROM " + source, SortColumn.encode(1, isDesc, isNullsFirst));
+        Assert.assertEquals(message, nullIds.length + valueIds.length, ids.length);
+        final int nullsAt = isNullsFirst ? 0 : valueIds.length;
+        final int[] actualNullIds = Arrays.copyOfRange(ids, nullsAt, nullsAt + nullIds.length);
+        Arrays.sort(actualNullIds);
+        Assert.assertArrayEquals(message, nullIds, actualNullIds);
+        final int valuesAt = isNullsFirst ? nullIds.length : 0;
+        Assert.assertArrayEquals(message, valueIds, Arrays.copyOfRange(ids, valuesAt, valuesAt + valueIds.length));
     }
 
     // Sorts by v with the placement, then by id.

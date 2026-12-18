@@ -191,22 +191,9 @@ public class ParallelTopKFuzzTest extends AbstractCairoTest {
                         // comparison proves nothing for it. The reference spells the placement as a leading
                         // IS NULL key over the plain sort. Tied rows share the projected value, so the cut is
                         // tie-safe.
-                        for (String[] columns : new String[][]{FIXED8_COLUMNS, WIDE_COLUMNS, VAR_COLUMNS}) {
-                            for (String col : columns) {
-                                for (int form = 0; form < 4; form++) {
-                                    final String desc = (form & 1) == 1 ? " DESC" : "";
-                                    final boolean isNullsLast = form < 2;
-                                    final String limit = " LIMIT " + (1 + rnd.nextInt(200));
-                                    assertTopKMatch(
-                                            engine, ctx,
-                                            "SELECT " + col + " FROM tab ORDER BY " + col + desc
-                                                    + (isNullsLast ? " NULLS LAST" : " NULLS FIRST") + limit,
-                                            "SELECT " + col + " FROM tab ORDER BY " + col + (isNullsLast ? " IS NULL, " : " IS NOT NULL, ")
-                                                    + col + desc + limit
-                                    );
-                                }
-                            }
-                        }
+                        assertPlacementForms(engine, ctx, "tab", FIXED8_COLUMNS);
+                        assertPlacementForms(engine, ctx, "tab", WIDE_COLUMNS);
+                        assertPlacementForms(engine, ctx, "tab", VAR_COLUMNS);
 
                         // A fixed multi-column key wider than 32 bytes spills onto the key-heap
                         // (variable) path; the unique col_id makes the cut total and deterministic.
@@ -282,6 +269,8 @@ public class ParallelTopKFuzzTest extends AbstractCairoTest {
                         assertTopKMatch(engine, ctx, "SELECT col_top FROM tab_top ORDER BY col_top DESC LIMIT " + (1 + rnd.nextInt(200)));
                         assertTopKMatch(engine, ctx, "SELECT col_top_v FROM tab_top ORDER BY col_top_v LIMIT " + (1 + rnd.nextInt(200)));
                         assertTopKMatch(engine, ctx, "SELECT col_top_v FROM tab_top ORDER BY col_top_v DESC LIMIT " + (1 + rnd.nextInt(200)));
+                        // With a placement, both paths must put NULL at the same end, as they write into one buffer.
+                        assertPlacementForms(engine, ctx, "tab_top", "col_top", "col_top_v");
 
                         // A volume large enough that each of the 4 workers crosses the 4096-entry
                         // compaction trigger, so per-worker sort-and-truncate plus threshold rejection
@@ -448,6 +437,28 @@ public class ParallelTopKFuzzTest extends AbstractCairoTest {
         );
     }
 
+    // Sorts each column by every direction and placement.
+    private void assertPlacementForms(
+            CairoEngine engine,
+            SqlExecutionContextImpl ctx,
+            String table,
+            String... columns
+    ) throws Exception {
+        for (String col : columns) {
+            for (int form = 0; form < 4; form++) {
+                final String desc = (form & 1) == 1 ? " DESC" : "";
+                final boolean isNullsLast = form < 2;
+                final String select = "SELECT " + col + " FROM " + table + " ORDER BY " + col;
+                final String limit = " LIMIT " + (1 + rnd.nextInt(200));
+                assertTopKMatch(
+                        engine, ctx,
+                        select + desc + (isNullsLast ? " NULLS LAST" : " NULLS FIRST") + limit,
+                        select + (isNullsLast ? " IS NULL, " : " IS NOT NULL, ") + col + desc + limit
+                );
+            }
+        }
+    }
+
     private void assertTopKMatch(CairoEngine engine, SqlExecutionContextImpl ctx, String query) throws Exception {
         assertTopKMatch(engine, ctx, query, query);
     }
@@ -570,9 +581,10 @@ public class ParallelTopKFuzzTest extends AbstractCairoTest {
                         " FROM long_sequence(" + rowCount + ")) TIMESTAMP(ts) PARTITION BY HOUR",
                 ctx
         );
+        // This row holds the only NULL of the UUID, LONG256, LONG128, GEOHASH, CHAR and IPv4 columns. It is also in a
+        // later partition, which makes the generated partitions convertible.
+        engine.execute("INSERT INTO tab(ts) VALUES ('2000-01-01')", ctx);
         if (convertToParquet) {
-            // A row in a later partition makes the generated partitions convertible.
-            engine.execute("INSERT INTO tab(ts) VALUES ('2000-01-01')", ctx);
             engine.execute("ALTER TABLE tab CONVERT PARTITION TO PARQUET WHERE ts < '2000-01-01'", ctx);
         }
     }
