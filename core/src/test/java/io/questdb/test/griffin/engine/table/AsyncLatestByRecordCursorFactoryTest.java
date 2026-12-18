@@ -397,6 +397,43 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParquetPartitionsUnderSort() throws Exception {
+        assertMemoryLeak(() -> {
+            // 100 rows of 20 keys on the first day, and 100 rows of 10 keys on the second: the second day holds 10
+            // winning rows of 100, so its Parquet frame decodes only those. A WAL table converts every partition,
+            // the active one included; a non-WAL table keeps its active partition native, which the filter on the
+            // timestamp leaves out. Either way the cursor reads its last row from that frame, then the sort above
+            // reads the rows back.
+            execute("CREATE TABLE tw (k INT, v VARCHAR, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE tn (k INT, v VARCHAR, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            for (String table : new String[]{"tw", "tn"}) {
+                execute("INSERT INTO " + table + " SELECT x % 20, 'v' || x, x,"
+                        + " timestamp_sequence('2024-01-01', 600_000_000L) FROM long_sequence(100)");
+                execute("INSERT INTO " + table + " SELECT x % 10, 'v' || (x + 100), x + 100,"
+                        + " timestamp_sequence('2024-01-02', 600_000_000L) FROM long_sequence(100)");
+            }
+            execute("INSERT INTO tn VALUES (0, 'v201', 201, '2024-01-03')");
+            drainWalQueue();
+            execute("ALTER TABLE tw CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+            execute("ALTER TABLE tn CONVERT PARTITION TO PARQUET WHERE ts < '2024-01-03'");
+            drainWalQueue();
+            for (String from : new String[]{"tw", "tn WHERE ts < '2024-01-03'"}) {
+                final String latest = "SELECT * FROM " + from + " LATEST ON ts PARTITION BY k";
+                assertParallelMatchesSerial(sqlExecutionContext, latest + " ORDER BY ts DESC", false, false);
+                assertParallelMatchesSerial(sqlExecutionContext, latest + " ORDER BY v", false, false);
+                assertParallelMatchesSerial(sqlExecutionContext, latest + " ORDER BY ts DESC LIMIT 5", false, false);
+                // a projection with a function between the sort and the LATEST ON passes the declaration on
+                assertParallelMatchesSerial(
+                        sqlExecutionContext,
+                        "SELECT 'x' s, k + 1 k1, v, ts FROM (" + latest + ") ORDER BY ts DESC",
+                        false,
+                        false
+                );
+            }
+        });
+    }
+
+    @Test
     public void testPlanJavaFilter() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE tab (v VARCHAR, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -535,6 +572,31 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testShardsOfIdleWorkersStaySmall() throws Exception {
+        // the page size of a small map at the server's default
+        setProperty(PropertyKey.CAIRO_SQL_SMALL_MAP_PAGE_SIZE, 32 * 1024);
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_GROUPBY_SHARDING_THRESHOLD, 10_000);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab AS (SELECT ('k' || (x % 20_000))::STRING s, (x % 20_000)::INT i, x,"
+                    + " timestamp_sequence(0, 1_000_000) ts FROM long_sequence(100_000)) TIMESTAMP(ts) PARTITION BY HOUR");
+            final String query = "SELECT * FROM tab LATEST ON ts PARTITION BY s, i";
+            final StringSink expected = new StringSink();
+            try (SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, 8)) {
+                ctx.setParallelLatestByEnabled(false);
+                TestUtils.printSql(engine, ctx, query, expected);
+                ctx.setParallelLatestByEnabled(true);
+                // No worker runs, so the owner holds the 20,000 keys, about a megabyte, and passes the sharding
+                // threshold. Every map then splits into 256 shards for the merge, the eight of the idle workers too:
+                // shards that started at a whole page would take 9 x 256 pages, over 72 MB, and the 256 shards of the
+                // merge another 8 MB.
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16 * 1024 * 1024);
+                assertQuery(query).withContext(ctx).noLeakCheck().withPlanContaining("Async Latest By workers: 8")
+                        .timestamp("ts").expectSize().returns(expected);
+            }
+        });
+    }
+
+    @Test
     public void testSubQueryFilter() throws Exception {
         assertMemoryLeak(() -> {
             createMatrixTable(1_000);
@@ -634,65 +696,6 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
         Assert.assertTrue(query, isAsync(factory, query));
     }
 
-    private static void assertCancelled(Sequence tripSequence, String query) throws Exception {
-        final AtomicLong tripAfter = new AtomicLong(Long.MAX_VALUE);
-        final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine) {
-            @Override
-            public boolean checkIfTripped() {
-                maybeTrip();
-                return super.checkIfTripped();
-            }
-
-            @Override
-            public int getState() {
-                maybeTrip();
-                return super.getState();
-            }
-
-            @Override
-            public void statefulThrowExceptionIfTrippedNoThrottle() {
-                maybeTrip();
-                super.statefulThrowExceptionIfTrippedNoThrottle();
-            }
-
-            private void maybeTrip() {
-                if (tripSequence.current() > tripAfter.get()) {
-                    cancel();
-                }
-            }
-        };
-        try (
-                SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, WORKER_COUNT).with(breaker);
-                RecordCursorFactory factory = select(query, ctx)
-        ) {
-            assertAsync(factory, query);
-            for (int i = 0; i < 2; i++) {
-                breaker.reset();
-                tripAfter.set(tripSequence.current());
-                try (RecordCursor cursor = factory.getCursor(ctx)) {
-                    //noinspection StatementWithEmptyBody
-                    while (cursor.hasNext()) {
-                    }
-                    Assert.fail("expected the query to be cancelled");
-                } catch (CairoException e) {
-                    TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
-                    Assert.assertTrue(e.isInterruption());
-                }
-                final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
-                Assert.assertEquals(0, atom.getPerWorkerLocks().getAcquiredSlotCount());
-            }
-            // The factory serves the query once nothing cancels it.
-            tripAfter.set(Long.MAX_VALUE);
-            breaker.reset();
-            final StringSink actual = new StringSink();
-            TestUtils.printSql(engine, ctx, query, actual);
-            ctx.setParallelLatestByEnabled(false);
-            final StringSink expected = new StringSink();
-            TestUtils.printSql(engine, ctx, query, expected);
-            TestUtils.assertEquals(expected, actual);
-        }
-    }
-
     private static void createMatrixTable(int rowCount) throws SqlException {
         execute("CREATE TABLE tab AS (SELECT" +
                 " rnd_boolean() c_bool," +
@@ -743,33 +746,90 @@ public class AsyncLatestByRecordCursorFactoryTest extends AbstractCairoTest {
         }
     }
 
+    private void assertCancelled(Sequence tripSequence, String query) throws Exception {
+        final AtomicLong tripAfter = new AtomicLong(Long.MAX_VALUE);
+        final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine) {
+            @Override
+            public boolean checkIfTripped() {
+                maybeTrip();
+                return super.checkIfTripped();
+            }
+
+            @Override
+            public int getState() {
+                maybeTrip();
+                return super.getState();
+            }
+
+            @Override
+            public void statefulThrowExceptionIfTrippedNoThrottle() {
+                maybeTrip();
+                super.statefulThrowExceptionIfTrippedNoThrottle();
+            }
+
+            private void maybeTrip() {
+                if (tripSequence.current() > tripAfter.get()) {
+                    cancel();
+                }
+            }
+        };
+        try (
+                SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, WORKER_COUNT).with(breaker);
+                RecordCursorFactory factory = select(query, ctx)
+        ) {
+            assertAsync(factory, query);
+            for (int i = 0; i < 2; i++) {
+                breaker.reset();
+                tripAfter.set(tripSequence.current());
+                try (RecordCursor cursor = factory.getCursor(ctx)) {
+                    //noinspection StatementWithEmptyBody
+                    while (cursor.hasNext()) {
+                    }
+                    Assert.fail("expected the query to be cancelled");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                    Assert.assertTrue(e.isInterruption());
+                }
+                final AsyncLatestByAtom atom = (AsyncLatestByAtom) TestUtils.findAtom(factory, query);
+                Assert.assertEquals(0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+            }
+            // The factory serves the query once nothing cancels it.
+            tripAfter.set(Long.MAX_VALUE);
+            breaker.reset();
+            final StringSink expected = new StringSink();
+            ctx.setParallelLatestByEnabled(false);
+            try {
+                TestUtils.printSql(engine, ctx, query, expected);
+            } finally {
+                ctx.setParallelLatestByEnabled(true);
+            }
+            assertFactory(factory).withContext(ctx).timestamp("ts").expectSize().returns(expected);
+        }
+    }
+
     private void assertParallelMatchesSerial(SqlExecutionContext ctx, String query) throws Exception {
         assertParallelMatchesSerial(ctx, query, true, true);
     }
 
     private void assertParallelMatchesSerial(SqlExecutionContext ctx, String query, boolean hasTimestamp, boolean expectSize) throws Exception {
         final StringSink expected = new StringSink();
-        final StringSink plan = new StringSink();
         ctx.setParallelLatestByEnabled(false);
         try {
-            TestUtils.printSql(engine, ctx, "EXPLAIN " + query, plan);
-            TestUtils.assertContains(plan, "LatestByAllFiltered");
+            assertQuery(query).withContext(ctx).noLeakCheck().assertsPlanContaining("LatestByAllFiltered");
             TestUtils.printSql(engine, ctx, query, expected);
         } finally {
             ctx.setParallelLatestByEnabled(true);
         }
+        final QueryAssertion assertion = assertQuery(query).withContext(ctx).noLeakCheck();
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = compiler.compile(query, ctx).getRecordCursorFactory()
         ) {
             if (!isAsync(factory, query)) {
                 // A join may sit above the LATEST ON and hide its base; the plan still names the factory.
-                plan.clear();
-                TestUtils.printSql(engine, ctx, "EXPLAIN " + query, plan);
-                TestUtils.assertContains(plan, "Latest By");
+                assertion.withPlanContaining("Latest By");
             }
         }
-        final QueryAssertion assertion = assertQuery(query).withContext(ctx).noLeakCheck();
         if (expectSize) {
             assertion.expectSize();
         } else {

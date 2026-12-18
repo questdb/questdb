@@ -32,11 +32,16 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncLatestByAtom;
 import io.questdb.griffin.engine.table.AsyncLatestByRecordCursorFactory;
 import io.questdb.mp.Sequence;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -45,16 +50,19 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * The parallel LATEST ON over a high-cardinality key shards its maps and merges the shards on the query workers.
- * The merge queue here holds a task for every shard, so the owner queues them all before it waits for them, and
- * whatever stops a merge task reaches the owner through the post-aggregation circuit breaker.
+ * Four workers run here, and the owner leaves the merge tasks to them: it does not take a task while a worker has one
+ * in progress. Whatever stops a merge task then stops it on a worker, and reaches the owner through the
+ * post-aggregation circuit breaker.
  */
 public class AsyncLatestByShardMergeTest extends AbstractTest {
     private static final int KEY_COUNT = 20_000;
     private static final String QUERY = "SELECT * FROM tab WHERE x > 1 LATEST ON ts PARTITION BY v";
+    private static final int WORKER_COUNT = 4;
 
     @Test
     public void testCancellationWhileShardsMerge() throws Exception {
-        withEngine((engine, compiler, memoryLimit) -> {
+        // The merge queue holds a task for every shard, so the owner queues them all before it waits for them.
+        withEngine(1024, (engine, compiler, memoryLimit) -> {
             final Sequence mergePubSeq = engine.getMessageBus().getGroupByMergeShardPubSeq();
             final AtomicLong tripAfter = new AtomicLong(Long.MAX_VALUE);
             // Trips once the owner has queued the merge tasks.
@@ -68,7 +76,7 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                 }
             };
             try (
-                    SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 4).with(breaker);
+                    SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, WORKER_COUNT).with(breaker);
                     RecordCursorFactory factory = compiler.compile(QUERY, ctx).getRecordCursorFactory()
             ) {
                 final AsyncLatestByAtom atom = findAtom(factory);
@@ -95,9 +103,9 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
 
     @Test
     public void testMemoryLimitWhileShardsMerge() throws Exception {
-        withEngine((engine, compiler, memoryLimit) -> {
+        withEngine(1024, (engine, compiler, memoryLimit) -> {
             try (
-                    SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 4);
+                    SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, WORKER_COUNT);
                     RecordCursorFactory factory = compiler.compile(QUERY, ctx).getRecordCursorFactory()
             ) {
                 final AsyncLatestByAtom atom = findAtom(factory);
@@ -124,6 +132,57 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
         });
     }
 
+    @Test
+    public void testMemoryRunsOutOnWorkersWhileShardsMerge() throws Exception {
+        // The merge queue is shorter than the shard count, so the owner waits for the workers before it has queued
+        // every merge task, and checks the circuit breaker while it waits.
+        withEngine(16, (engine, compiler, memoryLimit) -> {
+            // A limit binds a per-query tracker. The merge frees the maps of the reduce as it fills its shards, so a
+            // lower limit fails the reduce first: to fail the merge, the test takes what the query has left.
+            memoryLimit.set(64L * 1024 * 1024);
+            final Sequence mergePubSeq = engine.getMessageBus().getGroupByMergeShardPubSeq();
+            final AtomicLong mergeStartedAfter = new AtomicLong(Long.MAX_VALUE);
+            final MemoryHog hog = new MemoryHog();
+            try (SqlExecutionContextImpl ctx = TestUtils.createSqlExecutionCtx(engine, WORKER_COUNT)) {
+                // Takes the memory the query has left once the owner waits for the merge tasks it queued, so the
+                // merge tasks that the workers run fail on the limit.
+                ctx.with(new AtomicBooleanCircuitBreaker(engine) {
+                    @Override
+                    public void statefulThrowExceptionIfTrippedTimeThrottledOrYield() {
+                        if (mergePubSeq.current() > mergeStartedAfter.get()) {
+                            hog.take(ctx.getMemoryTracker());
+                        }
+                        super.statefulThrowExceptionIfTrippedTimeThrottledOrYield();
+                    }
+                });
+                try (RecordCursorFactory factory = compiler.compile(QUERY, ctx).getRecordCursorFactory()) {
+                    final AsyncLatestByAtom atom = findAtom(factory);
+                    for (int i = 0; i < 2; i++) {
+                        mergeStartedAfter.set(mergePubSeq.current());
+                        final RecordCursor cursor = factory.getCursor(ctx);
+                        try {
+                            //noinspection StatementWithEmptyBody
+                            while (cursor.hasNext()) {
+                            }
+                            Assert.fail("expected the merge to run out of memory");
+                        } catch (CairoException e) {
+                            Assert.assertTrue("expected isOutOfMemory(), got: " + e.getFlyweightMessage(), e.isOutOfMemory());
+                            TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                        } finally {
+                            // The tracker of the query stays bound until its cursor closes.
+                            mergeStartedAfter.set(Long.MAX_VALUE);
+                            hog.release();
+                            cursor.close();
+                        }
+                        Assert.assertEquals(0, atom.getPerWorkerLocks().getAcquiredSlotCount());
+                    }
+                    Assert.assertEquals(2, hog.getTakeCount());
+                    Assert.assertEquals(KEY_COUNT, countRows(factory, ctx));
+                }
+            }
+        });
+    }
+
     private static long countRows(RecordCursorFactory factory, SqlExecutionContext ctx) throws Exception {
         long rowCount = 0;
         try (RecordCursor cursor = factory.getCursor(ctx)) {
@@ -144,13 +203,13 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
         return null;
     }
 
-    private static void withEngine(EngineCode code) throws Exception {
+    private static void withEngine(int mergeQueueCapacity, EngineCode code) throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final AtomicLong memoryLimit = new AtomicLong();
             final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root) {
                 @Override
                 public int getGroupByMergeShardQueueCapacity() {
-                    return 1024;
+                    return mergeQueueCapacity;
                 }
 
                 @Override
@@ -162,16 +221,35 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
                 public long getQueryMemoryLimitBytes() {
                     return memoryLimit.get();
                 }
+
+                @Override
+                public long getSqlParallelWorkStealingSpinTimeout() {
+                    // the owner waits up to a second for a worker to take a task before it takes one itself
+                    return 1_000_000_000L;
+                }
+
+                @Override
+                public int getSqlParallelWorkStealingThreshold() {
+                    // the owner does not take a task while a worker has one in progress
+                    return 1;
+                }
             };
             try (
                     CairoEngine engine = new CairoEngine(configuration);
                     SqlCompiler compiler = engine.getSqlCompiler();
-                    SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, 4)
+                    SqlExecutionContext ctx = TestUtils.createSqlExecutionCtx(engine, WORKER_COUNT)
             ) {
                 engine.execute("CREATE TABLE tab AS (SELECT ('k' || (x % " + KEY_COUNT + "))::VARCHAR v, x,"
                         + " timestamp_sequence(0, 100_000) ts FROM long_sequence(" + 3 * KEY_COUNT + "))"
                         + " TIMESTAMP(ts) PARTITION BY HOUR", ctx);
-                code.run(engine, compiler, memoryLimit);
+                final TestWorkerPool pool = new TestWorkerPool(WORKER_COUNT, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
+                TestUtils.setupWorkerPool(pool, engine);
+                pool.start(LOG);
+                try {
+                    code.run(engine, compiler, memoryLimit);
+                } finally {
+                    pool.halt();
+                }
             }
         });
     }
@@ -179,5 +257,46 @@ public class AsyncLatestByShardMergeTest extends AbstractTest {
     @FunctionalInterface
     private interface EngineCode {
         void run(CairoEngine engine, SqlCompiler compiler, AtomicLong memoryLimit) throws Exception;
+    }
+
+    /**
+     * Takes all the memory a query has left, charged to its tracker, and gives it back before the query ends.
+     */
+    private static class MemoryHog {
+        private long address;
+        private long size;
+        private int takeCount;
+        private MemoryTracker tracker;
+
+        synchronized int getTakeCount() {
+            return takeCount;
+        }
+
+        synchronized void release() {
+            if (address != 0) {
+                address = Unsafe.free(address, size, MemoryTag.NATIVE_DEFAULT, tracker);
+                size = 0;
+                tracker = null;
+            }
+        }
+
+        synchronized void take(MemoryTracker tracker) {
+            if (address != 0 || tracker == null) {
+                return;
+            }
+            final long available = tracker.getAvailableBytes();
+            if (available <= 0) {
+                return;
+            }
+            try {
+                address = Unsafe.malloc(available, MemoryTag.NATIVE_DEFAULT, tracker);
+            } catch (CairoException e) {
+                // a merge task took memory since the read above; the next check takes what is left then
+                return;
+            }
+            size = available;
+            this.tracker = tracker;
+            takeCount++;
+        }
     }
 }

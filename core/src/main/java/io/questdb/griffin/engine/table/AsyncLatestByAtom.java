@@ -28,6 +28,7 @@ import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
@@ -63,6 +64,8 @@ import org.jetbrains.annotations.TestOnly;
  * The atom also holds the filter and the two records that read the winning rows back.
  */
 public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reopenable, Plannable {
+    // A shard map starts at this fraction of the page and the key capacity of a whole map, see shardPageSize()
+    private static final int SHARD_SIZE_DIVISOR = 16;
     private final AsyncFilterContext filterCtx;
     // The key columns, which are all a worker reads when there is no filter.
     private final IntHashSet keyColumnIndexes;
@@ -137,7 +140,9 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
                     LatestByRowIdUpdater.INSTANCE,
                     null,
                     perWorkerLocks,
-                    workerCount
+                    workerCount,
+                    Math.max(configuration.getSqlSmallMapKeyCapacity() / SHARD_SIZE_DIVISOR, 1),
+                    shardPageSize(configuration, keyTypes)
             );
 
             final Class<RecordSink> sinkClass = RecordSinkFactory.getInstanceClass(
@@ -285,5 +290,28 @@ public class AsyncLatestByAtom implements StatefulAtom, PerWorkerLockOwner, Reop
     @Override
     public void toPlan(PlanSink sink) {
         filterCtx.toPlan(sink);
+    }
+
+    /**
+     * Returns the heap size a shard map starts at before stats from an earlier run presize it. Once the map of a
+     * worker passes the sharding threshold, every map, idle ones included, splits into
+     * {@link GroupByMapFragment#NUM_SHARDS} shards. A shard that started at a whole page would hold hundreds of
+     * pages per worker before its first key, many times what the keys of a LATEST ON just past the threshold take,
+     * so it starts at a fraction of the page and grows like any map. A key of fixed size still has to fit.
+     */
+    private static long shardPageSize(CairoConfiguration configuration, ColumnTypes keyTypes) {
+        final long pageSize = configuration.getSqlSmallMapPageSize();
+        // the key and the row id
+        long entrySize = Long.BYTES;
+        for (int i = 0, n = keyTypes.getColumnCount(); i < n; i++) {
+            final int keySize = ColumnType.sizeOf(keyTypes.getColumnType(i));
+            if (keySize <= 0) {
+                // a map grows its heap to fit a key of variable size
+                entrySize = 0;
+                break;
+            }
+            entrySize += keySize;
+        }
+        return Math.min(pageSize, Math.max(pageSize / SHARD_SIZE_DIVISOR, entrySize + 1));
     }
 }

@@ -48,7 +48,6 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -175,11 +174,6 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
     }
 
     @Override
-    public void setRecordAtRows(@Nullable RowIdSource source) {
-        frameMemoryPool.setRecordAtRows(source);
-    }
-
-    @Override
     public long size() {
         return isRowsBuilt ? rows.size() : -1;
     }
@@ -237,7 +231,10 @@ class AsyncLatestByRecordCursor implements RecordCursor, RecordCursor.RowIdSourc
 
         rows.sortAsUnsigned();
         if (rows.size() > 0) {
-            // Lets a Parquet frame decode only the rows this cursor reads back.
+            // Lets a Parquet frame decode only the rows this cursor reads back. A parent that reads rows back by id
+            // reads only rows of this cursor, which this declaration covers, so the cursor keeps the no-op
+            // setRecordAtRows() it inherits: passing the parent's declaration on to the pool would evict the
+            // row-filtered buffers that record A still reads.
             frameMemoryPool.setRecordAtRows(this);
         }
         isRowsBuilt = true;

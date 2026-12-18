@@ -115,24 +115,23 @@ public class ParallelLatestByFuzzTest extends AbstractCairoTest {
         });
     }
 
-    private static void assertParallelMatchesSerial(CairoEngine engine, SqlExecutionContext ctx, String query) throws Exception {
-        final StringSink plan = new StringSink();
-        final StringSink actual = new StringSink();
+    private void assertParallelMatchesSerial(CairoEngine engine, SqlExecutionContext ctx, String query) throws Exception {
         final StringSink expected = new StringSink();
-        ctx.setParallelLatestByEnabled(true);
-        TestUtils.printSql(engine, ctx, "EXPLAIN " + query, plan);
-        TestUtils.assertContains(plan, "Latest By");
-        TestUtils.printSql(engine, ctx, query, actual);
         ctx.setParallelLatestByEnabled(false);
         try {
-            plan.clear();
-            TestUtils.printSql(engine, ctx, "EXPLAIN " + query, plan);
-            TestUtils.assertContains(plan, "LatestByAllFiltered");
+            assertQuery(query).withEngine(engine).withContext(ctx).noLeakCheck().assertsPlanContaining("LatestByAllFiltered");
             TestUtils.printSql(engine, ctx, query, expected);
         } finally {
             ctx.setParallelLatestByEnabled(true);
         }
-        TestUtils.assertEquals(query, expected, actual);
+        assertQuery(query)
+                .withEngine(engine)
+                .withContext(ctx)
+                .noLeakCheck()
+                .withPlanContaining("Latest By")
+                .timestamp("ts")
+                .expectSize()
+                .returns(expected);
     }
 
     private void createTable(CairoEngine engine, SqlExecutionContext ctx) throws SqlException {

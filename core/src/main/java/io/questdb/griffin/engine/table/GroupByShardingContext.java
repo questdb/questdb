@@ -85,6 +85,9 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
     private final ObjList<GroupByFunctionsUpdater> perWorkerFunctionUpdaters;
     private final PerWorkerLocks perWorkerLocks;
     private final AsyncQueryProgressState progressState = new AsyncQueryProgressState();
+    // The key capacity and the heap size a shard starts at before stats from an earlier run presize it
+    private final int shardKeyCapacity;
+    private final long shardPageSize;
     private final ColumnTypes valueTypes;
     volatile boolean sharded;
     boolean shardedHint;
@@ -98,6 +101,36 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             PerWorkerLocks perWorkerLocks,
             int workerCount
     ) {
+        this(
+                configuration,
+                keyTypes,
+                valueTypes,
+                ownerFunctionUpdater,
+                perWorkerFunctionUpdaters,
+                perWorkerLocks,
+                workerCount,
+                configuration.getSqlSmallMapKeyCapacity(),
+                configuration.getSqlSmallMapPageSize()
+        );
+    }
+
+    /**
+     * @param shardKeyCapacity the key capacity that a shard, of a worker's map or of the merge, starts at until
+     *                         stats from an earlier run presize it
+     * @param shardPageSize    the heap size that a shard, of a worker's map or of the merge, starts at until stats
+     *                         from an earlier run presize it
+     */
+    GroupByShardingContext(
+            CairoConfiguration configuration,
+            ColumnTypes keyTypes,
+            ColumnTypes valueTypes,
+            GroupByFunctionsUpdater ownerFunctionUpdater,
+            @Nullable ObjList<GroupByFunctionsUpdater> perWorkerFunctionUpdaters,
+            PerWorkerLocks perWorkerLocks,
+            int workerCount,
+            int shardKeyCapacity,
+            long shardPageSize
+    ) {
         try {
             this.configuration = configuration;
             this.keyTypes = keyTypes;
@@ -105,6 +138,8 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             this.perWorkerLocks = perWorkerLocks;
             this.ownerFunctionUpdater = ownerFunctionUpdater;
             this.perWorkerFunctionUpdaters = perWorkerFunctionUpdaters;
+            this.shardKeyCapacity = shardKeyCapacity;
+            this.shardPageSize = shardPageSize;
 
             lastShardStats = new ObjList<>(NUM_SHARDS);
             for (int i = 0; i < NUM_SHARDS; i++) {
@@ -115,12 +150,34 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
             destShards = new ObjList<>(NUM_SHARDS);
             destShards.setPos(NUM_SHARDS);
 
-            ownerFragment = new GroupByMapFragment(configuration, keyTypes, valueTypes, lastOwnerStats, lastShardStats, ownerFunctionUpdater, workerCount, -1);
+            ownerFragment = new GroupByMapFragment(
+                    configuration,
+                    keyTypes,
+                    valueTypes,
+                    lastOwnerStats,
+                    lastShardStats,
+                    ownerFunctionUpdater,
+                    workerCount,
+                    -1,
+                    shardKeyCapacity,
+                    shardPageSize
+            );
             for (int i = 0; i < workerCount; i++) {
                 final GroupByFunctionsUpdater workerUpdater = perWorkerFunctionUpdaters != null
                         ? perWorkerFunctionUpdaters.getQuick(i)
                         : ownerFunctionUpdater;
-                perWorkerFragments.extendAndSet(i, new GroupByMapFragment(configuration, keyTypes, valueTypes, lastOwnerStats, lastShardStats, workerUpdater, workerCount, i));
+                perWorkerFragments.extendAndSet(i, new GroupByMapFragment(
+                        configuration,
+                        keyTypes,
+                        valueTypes,
+                        lastOwnerStats,
+                        lastShardStats,
+                        workerUpdater,
+                        workerCount,
+                        i,
+                        shardKeyCapacity,
+                        shardPageSize
+                ));
             }
         } catch (Throwable th) {
             close();
@@ -274,14 +331,22 @@ public class GroupByShardingContext implements GroupByShardMerger, QuietCloseabl
         if (destMap == null) {
             // Lazy variant: the destination shard starts closed so its backing allocates
             // under the bound tracker on the reopen() below, matching the free at clear().
-            destMap = MapFactory.createUnorderedMap(configuration, keyTypes, valueTypes, false, false);
+            destMap = MapFactory.createUnorderedMap(
+                    configuration,
+                    keyTypes,
+                    valueTypes,
+                    shardKeyCapacity,
+                    shardPageSize,
+                    false,
+                    false
+            );
             destShards.set(shardIndex, destMap);
             destMap.setMemoryTracker(memoryTracker);
             destMap.reopen();
         } else if (!destMap.isOpen()) {
             GroupByMapStats stats = lastShardStats.getQuick(shardIndex);
-            int keyCapacity = GroupByMapFragment.targetKeyCapacity(configuration, perWorkerFragments.size(), stats, true);
-            long heapSize = GroupByMapFragment.targetHeapSize(configuration, perWorkerFragments.size(), stats, true);
+            int keyCapacity = GroupByMapFragment.targetKeyCapacity(configuration, perWorkerFragments.size(), stats, true, shardKeyCapacity);
+            long heapSize = GroupByMapFragment.targetHeapSize(configuration, perWorkerFragments.size(), stats, true, shardPageSize);
             destMap.setMemoryTracker(memoryTracker);
             destMap.reopen(keyCapacity, heapSize);
         }
