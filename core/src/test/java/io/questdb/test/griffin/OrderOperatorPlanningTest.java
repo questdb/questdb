@@ -2143,6 +2143,23 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testStreamGroupByAfterFoldedFalseJoinStep() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s1 AS (SELECT x::INT k FROM long_sequence(10))");
+            execute("CREATE TABLE s2 AS (SELECT x::INT k FROM long_sequence(10))");
+            // The WHERE clause rejects the rows the LEFT JOIN of s1 extends with NULL, so the join keeps none, as its ON
+            // clause folds to false, and the join of s2 reads a master that holds no rows.
+            for (String key : new String[]{"m.i", "s1.k"}) {
+                assertQuery("SELECT ts, count() c FROM (SELECT m.ts, s1.k k1, s2.k k2 FROM m LEFT JOIN s1 ON m.i = s1.k AND false"
+                        + " JOIN s2 ON " + key + " = s2.k) WHERE k1 IS NOT NULL GROUP BY ts")
+                        .noLeakCheck()
+                        .returns("ts\tc\n");
+            }
+        });
+    }
+
+    @Test
     public void testStreamGroupByKeepsJoinBuildSide() throws Exception {
         assertMemoryLeak(() -> {
             createStreamJoinTables();

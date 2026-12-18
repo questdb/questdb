@@ -1933,6 +1933,35 @@ public class LimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNegativeLimitOverIntervalJoinKeepsMasterRowCount() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT x::INT k FROM long_sequence(100))");
+            final String query = "SELECT m.i, s.k FROM m JOIN s ON m.i = s.k WHERE m.ts IN '1970-01-02' LIMIT -2";
+            final String lastRows = """
+                    i\tk
+                    46\t46
+                    47\t47
+                    """;
+            try (RecordCursorFactory factory = select(query)) {
+                // the join hashes s while m holds at least 250 rows, half its 500: dropping the days past 1970-01-11
+                // leaves m 263 rows, and dropping 1970-01-11 too leaves it 239
+                execute("ALTER TABLE m DROP PARTITION WHERE ts >= '1970-01-12'");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor(lastRows, cursor, factory.getMetadata(), true);
+                }
+                execute("ALTER TABLE m DROP PARTITION WHERE ts >= '1970-01-11'");
+                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                    Assert.fail("expected the row count of m to outdate the plan");
+                } catch (TableReferenceOutOfDateException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "table row count has changed [table=m]");
+                }
+            }
+            assertQuery(query).noLeakCheck().noRandomAccess().expectSize().returns(lastRows);
+        });
+    }
+
+    @Test
     public void testNegativeLimitOverIntervalJoinKeepsSlaveHashedWhileSmaller() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1945,7 +1974,7 @@ public class LimitTest extends AbstractCairoTest {
                     """;
             // the scan of the interval tells the join no row count, so the join hashes s, which holds fewer rows than the
             // table of m, and the LIMIT reads the last rows of the interval first
-            assertQuery(query).noRandomAccess().expectSize().withPlan("""
+            assertQuery(query).noLeakCheck().noRandomAccess().expectSize().withPlan("""
                     Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
                         SelectedRecord
                             Hash Join Light
@@ -1975,7 +2004,7 @@ public class LimitTest extends AbstractCairoTest {
                 }
             }
             // compiled again, the join hashes the interval of m, as the table of m holds fewer rows than s
-            assertQuery(query).noRandomAccess().expectSize().withPlan("""
+            assertQuery(query).noLeakCheck().noRandomAccess().expectSize().withPlan("""
                     Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
                         SelectedRecord
                             Hash Join Light
@@ -1989,6 +2018,76 @@ public class LimitTest extends AbstractCairoTest {
                                         Interval forward scan on: m
                                           intervals: [("1970-01-02T00:00:00.000000Z","1970-01-02T23:59:59.999999Z")]
                     """).returns(lastRows);
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverIntervalJoinOfRuntimeLimitedSlave() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, ((x - 1) * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE e (i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT x::INT k FROM long_sequence(201))");
+            // The LIMIT of s, whose count only execution reads, bounds no row of m, so the join never hashes m, whatever
+            // the row counts of the tables: it hashes s, which holds more than twice the rows of m, and keeps no row
+            // count, and so it does over e, which holds none.
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 50);
+            bindVariableService.setLong(1, 3);
+            final String join = "SELECT m.i, s.k FROM m JOIN (SELECT k FROM s LIMIT $1) s ON m.i = s.k WHERE m.ts IN '1970-01-01'";
+            final String lastRows = """
+                    i\tk
+                    23\t23
+                    24\t24
+                    """;
+            assertQuery(join + " LIMIT -2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval backward scan on: m")
+                    .returns(lastRows);
+            assertQuery(join + " LIMIT $2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .returns("""
+                            i\tk
+                            1\t1
+                            2\t2
+                            3\t3
+                            """);
+            assertQuery("SELECT e.i, s.k FROM e JOIN (SELECT k FROM s LIMIT $1) s ON e.i = s.k WHERE e.ts IN '1970-01-01' LIMIT -2")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .withPlanContaining("Interval backward scan on: e")
+                    .returns("i\tk\n");
+            try (RecordCursorFactory factory = select(join + " LIMIT -2")) {
+                execute("INSERT INTO s SELECT (x + 201)::INT FROM long_sequence(800)");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor(lastRows, cursor, factory.getMetadata(), true);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinAfterFoldedFalseStep() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s1 AS (SELECT x::INT k FROM long_sequence(10))");
+            execute("CREATE TABLE s2 AS (SELECT x::INT k FROM long_sequence(10))");
+            // The WHERE clause rejects the rows the LEFT JOIN of s1 extends with NULL, so the join keeps none, as its ON
+            // clause folds to false, and the join of s2 reads a master that holds no rows, over a scan of the whole of m
+            // and over a scan of an interval of it.
+            for (String key : new String[]{"m.i", "s1.k"}) {
+                for (String filter : new String[]{"", " WHERE m.ts IN '1970-01-01'"}) {
+                    assertQuery("SELECT * FROM (SELECT m.ts, s1.k k1, s2.k k2 FROM m LEFT JOIN s1 ON m.i = s1.k AND false JOIN s2 ON "
+                            + key + " = s2.k" + filter + ") WHERE k1 IS NOT NULL LIMIT -2")
+                            .noLeakCheck()
+                            .noRandomAccess()
+                            .expectSize()
+                            .returns("ts\tk1\tk2\n");
+                }
+            }
         });
     }
 

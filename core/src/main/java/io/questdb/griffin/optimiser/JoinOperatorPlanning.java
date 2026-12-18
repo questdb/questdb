@@ -502,9 +502,9 @@ final class JoinOperatorPlanning implements Mutable {
             final JoinPlan join = undecidedJoins.getQuick(index);
             final int inputIndex = undecidedInputIndexes.getQuick(index);
             final BuildSide buildSide = unpinnedBuildSide(join, inputIndex, step, buildSideRule(join, inputIndex, step, false));
-            // a later step hashes its slave, as no join gives its master random access, see unpinnedBuildSide()
-            assert buildSide != BuildSide.SMALLER || inputIndex == 1 : "a step after the first leaves its build side to execution";
-            if (buildSide != BuildSide.SLAVE && (buildSide != BuildSide.SMALLER || !isMasterSizeless)) {
+            // isMasterSizeless tells of the first ordered input alone: a later step that leaves its choice to execution,
+            // as one over a master that an earlier step folded to no rows does, fails the test
+            if (buildSide != BuildSide.SLAVE && (buildSide != BuildSide.SMALLER || !isMasterSizeless || inputIndex != 1)) {
                 return false;
             }
         }
@@ -564,8 +564,11 @@ final class JoinOperatorPlanning implements Mutable {
      * pins it, see {@link #keepBuildSide}: a pinned step does not choose again at the next cursor open. With
      * {@code isMasterSizeless}, the step over the first ordered input hashes its slave because its master reports no row
      * count, and the rule of the step would pick the master only once the table of the master holds no more rows than
-     * the slave, whose table then gives its rows. That choice is kept over the row count of the master's table, which
-     * bounds the master, and needs no keeping when no table gives the rows of the slave.
+     * the slave, whose table then gives its rows, and only when every LIMIT whose count only execution knows that bounds
+     * the slave bounds the master too, see {@link BuildSideRule}. That choice is kept over the row count of the master's
+     * table, which bounds the master. It needs no keeping when no table gives the rows of the slave, or when such a
+     * LIMIT bounds the slave alone: the rule then never picks the master, whatever the row counts, and row counts kept
+     * for a slave that already holds more than twice the rows of the master would outdate every compile of the plan.
      */
     void keepBuildSides(OrderProof proof, boolean isMasterSizeless) {
         final ObjList<JoinInput> steps = proof.getSteps();
@@ -578,7 +581,7 @@ final class JoinOperatorPlanning implements Mutable {
                 final LogicalPlan master = join.getOrderedInputs().getQuick(0).getInput();
                 final LogicalPlan slave = step.getInput();
                 if (isMasterSizeless) {
-                    if (PhysicalProperties.rowCountScan(slave) != null) {
+                    if (PhysicalProperties.rowCountScan(slave) != null && PhysicalProperties.hasRuntimeLimitsOf(master, slave)) {
                         keepBuildSide(slave, context.rowBound(slave), master, PhysicalProperties.rowBoundScan(master), context.rowBound(master));
                     }
                 } else {
