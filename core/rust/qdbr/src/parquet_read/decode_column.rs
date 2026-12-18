@@ -1069,16 +1069,72 @@ mod tests {
         }
     }
 
-    // A chunk of uncompressed PLAIN INT64 V1 pages of `page_rows` values each; the page at
-    // `bad_page` declares an encoding that no reader of its full header accepts.
-    fn handmade_chunk(page_count: usize, page_rows: i32, bad_page: usize) -> Vec<u8> {
+    // A chunk of `page_count` uncompressed V1 INT64 data pages of `page_rows` values each,
+    // optionally preceded by a PLAIN dictionary page. Data page `bad_page` declares an encoding
+    // that no reader of its full header accepts.
+    fn build_handmade_chunk(
+        page_count: usize,
+        page_rows: i32,
+        bad_page: usize,
+        dict_data_encoding: Option<parquet_format_safe::Encoding>,
+    ) -> Vec<u8> {
+        use parquet2::encoding::hybrid_rle::encode_u32;
+        use parquet2::read::levels::get_bit_width;
         use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
-        use parquet_format_safe::{DataPageHeader, Encoding, PageHeader, PageType};
+        use parquet_format_safe::{
+            DataPageHeader, DictionaryPageHeader, Encoding, PageHeader, PageType,
+        };
+
         let mut out = Vec::new();
-        for page in 0..page_count {
-            let body: Vec<u8> = (0..page_rows as i64)
-                .flat_map(|i| (page as i64 * page_rows as i64 + i).to_le_bytes())
+        let write_page = |out: &mut Vec<u8>, header: &PageHeader, body: &[u8]| {
+            let mut protocol = TCompactOutputProtocol::new(&mut *out);
+            header.write_to_out_protocol(&mut protocol).unwrap();
+            out.extend_from_slice(body);
+        };
+
+        let total_rows = page_count * page_rows as usize;
+        // Offset dictionary values so RLE_DICTIONARY decodes verify the dictionary was applied.
+        let value_offset = if dict_data_encoding.is_some() {
+            1000
+        } else {
+            0
+        };
+
+        if dict_data_encoding.is_some() {
+            let dict_body: Vec<u8> = (0..total_rows as i64)
+                .flat_map(|i| (value_offset + i).to_le_bytes())
                 .collect();
+            let dict_header = PageHeader {
+                type_: PageType::DICTIONARY_PAGE,
+                uncompressed_page_size: dict_body.len() as i32,
+                compressed_page_size: dict_body.len() as i32,
+                crc: None,
+                data_page_header: None,
+                index_page_header: None,
+                dictionary_page_header: Some(DictionaryPageHeader {
+                    num_values: total_rows as i32,
+                    encoding: Encoding::PLAIN,
+                    is_sorted: None,
+                }),
+                data_page_header_v2: None,
+            };
+            write_page(&mut out, &dict_header, &dict_body);
+        }
+
+        let data_encoding = dict_data_encoding.unwrap_or(Encoding::PLAIN);
+        for page in 0..page_count {
+            let base = page * page_rows as usize;
+            let body: Vec<u8> = if data_encoding == Encoding::RLE_DICTIONARY {
+                let indices = base as u32..(base + page_rows as usize) as u32;
+                let bit_width = get_bit_width(total_rows.saturating_sub(1) as i16);
+                let mut buf = vec![bit_width as u8];
+                encode_u32(&mut buf, indices, page_rows as usize, bit_width).unwrap();
+                buf
+            } else {
+                (base..base + page_rows as usize)
+                    .flat_map(|i| (value_offset + i as i64).to_le_bytes())
+                    .collect()
+            };
             let header = PageHeader {
                 type_: PageType::DATA_PAGE,
                 uncompressed_page_size: body.len() as i32,
@@ -1089,7 +1145,7 @@ mod tests {
                     encoding: if page == bad_page {
                         Encoding(99)
                     } else {
-                        Encoding::PLAIN
+                        data_encoding
                     },
                     definition_level_encoding: Encoding::RLE,
                     repetition_level_encoding: Encoding::RLE,
@@ -1099,11 +1155,22 @@ mod tests {
                 dictionary_page_header: None,
                 data_page_header_v2: None,
             };
-            let mut protocol = TCompactOutputProtocol::new(&mut out);
-            header.write_to_out_protocol(&mut protocol).unwrap();
-            out.extend_from_slice(&body);
+            write_page(&mut out, &header, &body);
         }
         out
+    }
+
+    fn handmade_chunk(page_count: usize, page_rows: i32, bad_page: usize) -> Vec<u8> {
+        build_handmade_chunk(page_count, page_rows, bad_page, None)
+    }
+
+    fn handmade_dict_chunk(
+        page_count: usize,
+        page_rows: i32,
+        bad_page: usize,
+        data_encoding: parquet_format_safe::Encoding,
+    ) -> Vec<u8> {
+        build_handmade_chunk(page_count, page_rows, bad_page, Some(data_encoding))
     }
 
     fn decode_handmade_with_count(
@@ -1165,6 +1232,29 @@ mod tests {
         assert!(decode_handmade(&chunk, 50, 5, 15).is_err());
     }
 
+    #[test]
+    fn row_range_skips_pages_after_dictionary_page_without_reading_their_full_headers() {
+        use parquet_format_safe::Encoding;
+
+        // `skip_data_pages` before the loop stops at the dictionary page; only the skip right
+        // after it bypasses page 1's corrupt header.
+        for encoding in [Encoding::PLAIN, Encoding::RLE_DICTIONARY] {
+            let chunk = handmade_dict_chunk(5, 10, 1, encoding);
+            assert_eq!(
+                decode_handmade(&chunk, 50, 20, 30).unwrap(),
+                (1020..1030).collect::<Vec<i64>>(),
+                "{encoding:?}"
+            );
+            assert_eq!(
+                decode_handmade(&chunk, 50, 45, 50).unwrap(),
+                (1045..1050).collect::<Vec<i64>>(),
+                "{encoding:?}"
+            );
+            assert!(decode_handmade(&chunk, 50, 10, 20).is_err(), "{encoding:?}");
+            assert!(decode_handmade(&chunk, 50, 5, 15).is_err(), "{encoding:?}");
+        }
+    }
+
     fn decode_handmade_filtered_with_count<const FILL_NULLS: bool>(
         chunk: &[u8],
         total: i64,
@@ -1218,6 +1308,38 @@ mod tests {
         assert!(
             decode_handmade_filtered_with_count::<false>(&chunk, 50, 10, 30, &[1, 15]).is_err()
         );
+    }
+
+    #[test]
+    fn filtered_row_range_skips_pages_after_dictionary_page_without_reading_their_full_headers() {
+        use parquet_format_safe::Encoding;
+
+        for encoding in [Encoding::PLAIN, Encoding::RLE_DICTIONARY] {
+            let chunk = handmade_dict_chunk(5, 10, 1, encoding);
+            assert_eq!(
+                decode_handmade_filtered_with_count::<false>(&chunk, 50, 20, 40, &[1, 5, 12, 19])
+                    .unwrap(),
+                (4, vec![1021, 1025, 1032, 1039]),
+                "{encoding:?}"
+            );
+            assert_eq!(
+                decode_handmade_filtered_with_count::<true>(&chunk, 50, 25, 45, &[0, 5, 19])
+                    .unwrap(),
+                (
+                    20,
+                    expected_null_filled(20, &[(0, 1025), (5, 1030), (19, 1044)]),
+                ),
+                "{encoding:?}"
+            );
+            assert!(
+                decode_handmade_filtered_with_count::<false>(&chunk, 50, 10, 30, &[1, 15]).is_err(),
+                "{encoding:?}"
+            );
+            assert!(
+                decode_handmade_filtered_with_count::<true>(&chunk, 50, 10, 30, &[1, 15]).is_err(),
+                "{encoding:?}"
+            );
+        }
     }
 
     #[test]
