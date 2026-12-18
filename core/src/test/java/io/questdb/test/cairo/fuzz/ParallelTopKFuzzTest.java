@@ -226,8 +226,9 @@ public class ParallelTopKFuzzTest extends AbstractCairoTest {
                         );
 
                         // A LONG key fills the 9-byte leading-word budget of the threshold check but one byte, so the
-                        // placement byte of the STRING key is the last byte written. The LONG ties, so the STRING
-                        // decides, and it holds NULL. The reference spells the placement as an IS NULL key.
+                        // marker of the STRING key, which tells NULL from a value, is the last byte written. The LONG
+                        // ties, so the STRING decides, and it holds NULL. The reference spells the placement as an
+                        // IS NULL key.
                         engine.execute(
                                 "CREATE TABLE tab_edge AS (SELECT rnd_long(0, 10, 2) col_l, rnd_str(1, 24, 2) col_s," +
                                         " (x * 1_000_000L)::timestamp ts FROM long_sequence(20_000)) TIMESTAMP(ts) PARTITION BY DAY",

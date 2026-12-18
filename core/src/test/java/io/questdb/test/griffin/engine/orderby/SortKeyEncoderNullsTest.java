@@ -35,6 +35,7 @@ import io.questdb.griffin.engine.orderby.EncodedSortLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.EncodedSortLimitedLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortColumn;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
+import io.questdb.griffin.engine.orderby.SortKeyType;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
@@ -68,11 +69,11 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
             {"SYMBOL", "''", "'a'", "'b'"},
             {"UUID", "'00000000-0000-0000-0000-000000000001'", "'7fffffff-ffff-ffff-ffff-ffffffffffff'",
                     "'ffffffff-ffff-ffff-ffff-ffffffffffff'"},
-            // The upper words differ, so a step that carries from word to word must reach them.
-            {"LONG256", "0x01", "0x01" + "0".repeat(32), "0x01" + "0".repeat(48)},
-            // The high word is the LONG NULL: the value sorts below the NULL of LONG128 in a plain sort. With a zero
-            // low word it is the lowest value of the type, and a placement must still tell it from NULL.
-            {"LONG128", "to_long128(0, NULL)", "to_long128(0, 0)", "to_long128(0, 1)"},
+            // A step of one carries through no word, two words and three words of these values.
+            {"LONG256", "0x01", "0x01" + "f".repeat(32), "0x01" + "f".repeat(48)},
+            // The high word of the first two is the LONG NULL, as in the NULL of LONG128. Their low words are the lowest
+            // and the highest there are, so the plain sort puts NULL between them.
+            {"LONG128", "to_long128(0, NULL)", "to_long128(-1, NULL)", "to_long128(0, 1)"},
             {"GEOHASH(1c)", "#0", "#h", "#z"},
             {"GEOHASH(3c)", "#000", "#h00", "#zzz"},
             {"GEOHASH(6c)", "#000000", "#h00000", "#zzzzzz"},
@@ -253,6 +254,25 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPlacementKeepsKeyType() throws Exception {
+        // NULL moves inside the key, so a placement never makes the key wider. A wider key means larger entries to sort.
+        assertMemoryLeak(() -> {
+            for (int i = 0; i < TYPE_VALUES.length; i++) {
+                assertPlacementKeepsKeyType(createTypeTable(i));
+            }
+            for (String type : new String[]{"BOOLEAN", "BYTE", "SHORT"}) {
+                execute("CREATE TABLE t_" + type + " (id INT, v " + type + ")");
+                assertPlacementKeepsKeyType("t_" + type);
+            }
+            final int nullsLast = SortColumn.encode(1, false, false);
+            Assert.assertSame(SortKeyType.FIXED_8, keyType("t_LONG", nullsLast));
+            Assert.assertSame(SortKeyType.FIXED_16, keyType("t_UUID", nullsLast));
+            Assert.assertSame(SortKeyType.FIXED_32, keyType("t_LONG256", nullsLast));
+            Assert.assertSame(SortKeyType.FIXED_32, keyType("t_DECIMAL_76_1_", nullsLast));
+        });
+    }
+
+    @Test
     public void testPlainColumnsBesideNullOrder() throws Exception {
         assertMemoryLeak(() -> {
             // A column without a placement keeps its plain order, NULL lowest, in a key with one.
@@ -328,7 +348,7 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
             assertTopK(query, SortColumn.encode(1, false, false), 10_000, 9900, 9700);
             // '000000000099': 99 more than a multiple of 100, not a multiple of 7
             assertTopK(query, SortColumn.encode(1, true, false), 9999, 9899, 9799);
-            // without a placement NULL sorts lowest, and the key takes the loop without placement bytes
+            // without a placement NULL sorts lowest
             assertTopK(query, SortColumn.encode(1, false), 9996, 9989, 9982);
             assertTopK(query, SortColumn.encode(1, true), 9999, 9899, 9799);
         });
@@ -380,6 +400,20 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
 
     private static String describe(String source, boolean isDesc, boolean isNullsFirst) {
         return "ORDER BY v" + (isDesc ? " DESC" : "") + (isNullsFirst ? " NULLS FIRST" : " NULLS LAST") + " on " + source;
+    }
+
+    private static SortKeyType keyType(String table, int... sortColumns) throws Exception {
+        final IntList filter = new IntList();
+        for (int sortColumn : sortColumns) {
+            filter.add(sortColumn);
+        }
+        try (
+                RecordCursorFactory factory = select("SELECT id, v FROM " + table);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                SortKeyEncoder encoder = new SortKeyEncoder(factory.getMetadata(), filter)
+        ) {
+            return encoder.init(cursor);
+        }
     }
 
     private static int[] readIds(RecordCursor cursor) {
@@ -446,6 +480,20 @@ public class SortKeyEncoderNullsTest extends AbstractCairoTest {
                         SortColumn.encode(0, false)
                 )
         );
+    }
+
+    // Compares the key of each placement with the key of the plain sort: by v alone, then by v and id.
+    private void assertPlacementKeepsKeyType(String table) throws Exception {
+        final int id = SortColumn.encode(0, false);
+        for (boolean isDesc : BOOLEANS) {
+            final int plain = SortColumn.encode(1, isDesc);
+            for (boolean isNullsFirst : BOOLEANS) {
+                final String message = describe(table, isDesc, isNullsFirst);
+                final int placed = SortColumn.encode(1, isDesc, isNullsFirst);
+                Assert.assertSame(message, keyType(table, plain), keyType(table, placed));
+                Assert.assertSame(message + ", id", keyType(table, plain, id), keyType(table, placed, id));
+            }
+        }
     }
 
     // Keeps as many rows as ids holds, by the given sort column, then by s DESC.
