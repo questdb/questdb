@@ -3246,6 +3246,30 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return true;
     }
 
+    /**
+     * Converts back to native, in a commit of its own, a parquet partition that an UPDATE is about to rewrite: one a
+     * storage policy converted under a conversion licence, see {@link TxReader#PARTITION_CONVERSION_LICENCE_BIT}. On the
+     * WAL apply path, {@link #apply(AbstractOperation, long)} has already set the UPDATE's seqTxn: the conversion commits
+     * under the seqTxn committed before it instead, so that the WAL applies the UPDATE again if it fails or the process
+     * stops before the UPDATE's own commit.
+     */
+    public void convertPartitionParquetToNativeForUpdate(long partitionTimestamp) {
+        final long updateSeqTxn = walApplySeqTxn;
+        if (updateSeqTxn > 0) {
+            // Unset, so the conversion stamps the native partition with the seqTxn it commits under.
+            walApplySeqTxn = -1;
+            txWriter.setSeqTxn(txWriter.getCommittedSeqTxn());
+        }
+        try {
+            convertPartitionParquetToNative(partitionTimestamp);
+        } finally {
+            if (updateSeqTxn > 0) {
+                txWriter.setSeqTxn(updateSeqTxn);
+                walApplySeqTxn = updateSeqTxn;
+            }
+        }
+    }
+
     // Takes the seal purges of an index writer whose owner frees it before the commit lands (the O3 copy, the frame
     // columns of a composite partition write or compaction, the in-place covering append, the parquet index rebuild):
     // the writer hands them over at each commit. They join the deferred path the native reseal uses, so the
@@ -4798,6 +4822,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         deltaWriter.readBaseSource(this, partitionIndex, deltaBaseSource);
         final int kind = deltaBaseSource.getKind();
         return kind != PartitionFrameSource.NATIVE && kind != PartitionFrameSource.PARQUET;
+    }
+
+    public boolean isPartitionConversionLicensed(int partitionIndex) {
+        return txWriter.isPartitionConversionLicensed(partitionIndex);
     }
 
     public boolean isPartitionDeltaActive(int partitionIndex) {

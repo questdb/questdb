@@ -61,6 +61,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.Rnd;
 import io.questdb.std.Rows;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -84,6 +85,8 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
     private final TableWriter tableWriter;
     private final IntList updateColumnIndexes = new IntList();
     private IndexBuilder indexBuilder;
+    // The parquet partition at which the last pass of updateRows() stopped, to convert back to native.
+    private long licensedPartitionTimestamp = Numbers.LONG_NULL;
 
     public UpdateOperatorImpl(
             CairoConfiguration configuration,
@@ -118,192 +121,32 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
         try {
             sqlExecutionContext.setUseSimpleCircuitBreaker(true);
             queryId = queryRegistry.register(op.getSqlText(), sqlExecutionContext);
-            final int tableId = op.getTableId();
-            final long tableVersion = op.getTableVersion();
-            final RecordCursorFactory factory = op.getFactory();
-
-            purgingOperator.clear();
             if (tableWriter.inTransaction()) {
                 assert !tableWriter.getTableToken().isWal();
                 LOG.info().$("committing current transaction before UPDATE execution [table=").$(tableToken).$(" instance=").$(op.getCorrelationId()).I$();
                 tableWriter.commit();
             }
 
-            // Partition to update
-            int partitionIndex = -1;
-            // The timestamps of the first and the last partition the update rewrites. The cursor returns rows in
-            // ascending row id order, so the partitions come in ascending timestamp order.
-            long rewrittenPartitionTimestampLo = Numbers.LONG_NULL;
-            long rewrittenPartitionTimestampHi = Numbers.LONG_NULL;
-            boolean isFatalFlushFailure = false;
-            try {
-                final TableRecordMetadata tableMetadata = tableWriter.getMetadata();
-
-                // Check that table structure hasn't changed between planning and executing the UPDATE
-                if (tableMetadata.getTableId() != tableId || tableWriter.getMetadataVersion() != tableVersion) {
-                    throw TableReferenceOutOfDateException.of(tableToken, tableId, tableMetadata.getTableId(),
-                            tableVersion, tableWriter.getMetadataVersion());
-                }
-
-                // Select the rows to be updated
-                final RecordMetadata updateMetadata = factory.getMetadata();
-                final int affectedColumnCount = updateMetadata.getColumnCount();
-
-                // Build index column map from table to update to values returned from the update statement row cursors
-                updateColumnIndexes.clear();
-                for (int i = 0; i < affectedColumnCount; i++) {
-                    CharSequence columnName = updateMetadata.getColumnName(i);
-                    int tableColumnIndex = tableMetadata.getColumnIndex(columnName);
-                    assert tableColumnIndex >= 0;
-                    updateColumnIndexes.add(tableColumnIndex);
-                }
-
-                // Create update memory list of all columns to be updated
-                configureColumns(tableMetadata, affectedColumnCount);
-
-                // Start execution frame by frame
-                long rowsUpdated = 0;
-
-                // Update may be queued and requester already disconnected, force check someone still waits for it
-                op.forceTestTimeout();
-                // Row by row updates for now
-                // This should happen parallel per file (partition and column)
-                PageFrameSequence.enterUntrackedScope();
-                try (RecordCursor recordCursor = factory.getCursor(sqlExecutionContext)) {
-                    Record masterRecord = recordCursor.getRecord();
-
-                    long prevRow = 0;
-                    long minRow = -1;
-                    long lastRowId = Long.MIN_VALUE;
-                    while (recordCursor.hasNext()) {
-                        long rowId = masterRecord.getUpdateRowId();
-
-                        // Some joins expand results set and returns same row multiple times
-                        if (rowId == lastRowId) {
-                            continue;
-                        }
-                        if (rowId < lastRowId) {
-                            // We're assuming, but not enforcing the fact that
-                            // factory produces rows in incrementing order.
-                            throw CairoException.critical(0).put("Update statement generated invalid query plan. Rows are not returned in order.");
-                        }
-                        lastRowId = rowId;
-
-                        final int rowPartitionIndex = Rows.toPartitionIndex(rowId);
-                        final long currentRow = Rows.toLocalRowID(rowId);
-
-                        if (rowPartitionIndex != partitionIndex) {
-                            checkPartitionCanUpdate(tableToken, rowPartitionIndex);
-                            rewrittenPartitionTimestampHi = tableWriter.getPartitionTimestamp(rowPartitionIndex);
-                            if (rewrittenPartitionTimestampLo == Numbers.LONG_NULL) {
-                                rewrittenPartitionTimestampLo = rewrittenPartitionTimestampHi;
-                            }
-                            if (partitionIndex > -1) {
-                                LOG.info()
-                                        .$("updating partition [partitionIndex=").$(partitionIndex)
-                                        .$(", rowPartitionIndex=").$(rowPartitionIndex)
-                                        .$(", rowPartitionTs=").$ts(ColumnType.getTimestampDriver(tableWriter.getTimestampType()), tableWriter.getPartitionTimestamp(rowPartitionIndex))
-                                        .$(", affectedColumnCount=").$(affectedColumnCount)
-                                        .$(", prevRow=").$(prevRow)
-                                        .$(", minRow=").$(minRow)
-                                        .I$();
-
-                                finishPartitionUpdate(partitionIndex, affectedColumnCount, prevRow, minRow, tableMetadata);
-                            }
-
-                            // A composite (multi-piece) partition has no row where "live position" and "physical file
-                            // position" coincide in general, which this row-by-row streaming rewrite assumes
-                            tableWriter.compactPartitionNoCommit(rowPartitionIndex);
-
-                            openColumns(srcColumns, rowPartitionIndex, false);
-                            openColumns(dstColumns, rowPartitionIndex, true);
-
-                            partitionIndex = rowPartitionIndex;
-                            prevRow = 0;
-                            minRow = currentRow;
-                        }
-
-                        appendRowUpdate(
-                                sqlExecutionContext,
-                                rowPartitionIndex,
-                                affectedColumnCount,
-                                prevRow,
-                                currentRow,
-                                factory.getMetadata(),
-                                masterRecord,
-                                minRow
-                        );
-
-                        prevRow = currentRow + 1;
-                        rowsUpdated++;
-
-                        op.testTimeout();
-                    }
-
-                    if (partitionIndex > -1) {
-                        finishPartitionUpdate(partitionIndex, affectedColumnCount, prevRow, minRow, tableMetadata);
-                    }
-                } finally {
-                    PageFrameSequence.leaveUntrackedScope();
-                    Misc.freeObjList(srcColumns);
-                    Misc.freeObjList(dstColumns);
-                    // todo: we are opening columns incrementally, e.g. if we don't have enough objects
-                    //   but here we're always clearing columns, making incremental "open" pointless
-                    //   perhaps we should keep N column object max to kick around ?
-                    srcColumns.clear();
-                    dstColumns.clear();
-                }
-
-                if (partitionIndex > -1) {
-                    op.forceTestTimeout();
-                    final long committedTxnBefore = tableWriter.getCommittedTxn();
-                    try {
-                        tableWriter.commit();
-                    } finally {
-                        if (tableWriter.getCommittedTxn() != committedTxnBefore) {
-                            tableWriter.recordCommittedChangedPartitionTimestamps(
-                                    rewrittenPartitionTimestampLo,
-                                    rewrittenPartitionTimestampHi
-                            );
-                        }
-                    }
-                    tableWriter.openLastPartition();
-                    purgingOperator.purge(
-                            path.trimTo(rootLen),
-                            tableWriter.getTableToken(),
-                            tableWriter.getMetadata().getTimestampType(),
-                            tableWriter.getPartitionBy(),
-                            tableWriter.checkScoreboardHasReadersBeforeLastCommittedTxn()
-                                    || tableWriter.isCheckpointInProgress(),
-                            tableWriter.getTruncateVersion(),
-                            tableWriter.getTxn()
-                    );
-                }
-
-                LOG.info().$("update finished [table=").$(tableToken)
+            // A pass stops before it writes a parquet partition that a storage policy converted under a conversion
+            // licence, and rolls back. This instance converted that partition on its own, outside the WAL order, so
+            // another instance may still hold it native and update it there: convert it back and update again, from
+            // the same random seed, so that every instance updates the same rows to the same values. The WAL apply
+            // pins the clock as well, so the next pass selects the rows this one did, and so commits under the
+            // UPDATE's seqTxn. A conversion leaves one licensed partition fewer, so the passes end.
+            final Rnd rnd = sqlExecutionContext.getRandom();
+            final long rndSeed0 = rnd.getSeed0();
+            final long rndSeed1 = rnd.getSeed1();
+            final TimestampDriver timestampDriver = ColumnType.getTimestampDriver(tableWriter.getTimestampType());
+            long rowsUpdated;
+            while ((rowsUpdated = updateRows(sqlExecutionContext, op, tableToken)) < 0) {
+                LOG.info().$("converting parquet partition back to native to update it [table=").$(tableToken)
                         .$(", instance=").$(op.getCorrelationId())
-                        .$(", updated=").$(rowsUpdated)
-                        .$(", txn=").$(tableWriter.getTxn())
+                        .$(", partition=").$ts(timestampDriver, licensedPartitionTimestamp)
                         .I$();
-
-                return rowsUpdated;
-            } catch (Throwable th) {
-                isFatalFlushFailure = sqlExecutionContext.getCairoEngine().isDataSyncFailureFatal(th);
-                if (isFatalFlushFailure) {
-                    // Rollback would only replace this failure with a refusal from the poisoned engine.
-                    tableWriter.markDistressed();
-                    sqlExecutionContext.getCairoEngine().handleDataSyncFailure(th);
-                }
-                throw th;
-            } finally {
-                if (partitionIndex > -1 && !isFatalFlushFailure) {
-                    // Rollback here.
-                    // Some exceptions can be proceeded without rollback
-                    // but update has to be rolled back in case of the caller does not
-                    // return the writer to the pool after the error.
-                    tableWriter.rollback();
-                }
+                tableWriter.convertPartitionParquetToNativeForUpdate(licensedPartitionTimestamp);
+                rnd.reset(rndSeed0, rndSeed1);
             }
+            return rowsUpdated;
         } catch (TableReferenceOutOfDateException e) {
             throw e;
         } catch (SqlException e) {
@@ -357,7 +200,9 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                             tableWriter.getPartitionTimestamp(rowPartitionIndex))
                     .put(']');
         }
-        if (tableWriter.isPartitionParquet(rowPartitionIndex)) {
+        // A parquet partition that a storage policy converted under a conversion licence goes back to native first, see
+        // executeUpdate().
+        if (tableWriter.isPartitionParquet(rowPartitionIndex) && !tableWriter.isPartitionConversionLicensed(rowPartitionIndex)) {
             throw CairoException.nonCritical()
                     .put("cannot update parquet-format partition [table=").put(tableToken.getTableName())
                     .put(", partitionTimestamp=").ts(
@@ -995,6 +840,201 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
                 dstVarMem.flushFile(false);
             }
             dstColumns.get(2 * i).flushFile(false);
+        }
+    }
+
+    /**
+     * Runs one pass of the update: returns the number of rows it updated, or -1 when it stopped, before it wrote it, at a
+     * parquet partition that a storage policy converted under a conversion licence, whose timestamp it leaves in
+     * {@link #licensedPartitionTimestamp}. A pass that stops rolls back what it wrote.
+     */
+    private long updateRows(SqlExecutionContext sqlExecutionContext, UpdateOperation op, TableToken tableToken) throws SqlException {
+        final int tableId = op.getTableId();
+        final long tableVersion = op.getTableVersion();
+        final RecordCursorFactory factory = op.getFactory();
+
+        // The old column versions of a pass that rolled back stay live.
+        purgingOperator.clear();
+
+        // Partition to update
+        int partitionIndex = -1;
+        // The timestamps of the first and the last partition the update rewrites. The cursor returns rows in
+        // ascending row id order, so the partitions come in ascending timestamp order.
+        long rewrittenPartitionTimestampLo = Numbers.LONG_NULL;
+        long rewrittenPartitionTimestampHi = Numbers.LONG_NULL;
+        boolean isFatalFlushFailure = false;
+        try {
+            final TableRecordMetadata tableMetadata = tableWriter.getMetadata();
+
+            // Check that table structure hasn't changed between planning and executing the UPDATE
+            if (tableMetadata.getTableId() != tableId || tableWriter.getMetadataVersion() != tableVersion) {
+                throw TableReferenceOutOfDateException.of(tableToken, tableId, tableMetadata.getTableId(),
+                        tableVersion, tableWriter.getMetadataVersion());
+            }
+
+            // Select the rows to be updated
+            final RecordMetadata updateMetadata = factory.getMetadata();
+            final int affectedColumnCount = updateMetadata.getColumnCount();
+
+            // Build index column map from table to update to values returned from the update statement row cursors
+            updateColumnIndexes.clear();
+            for (int i = 0; i < affectedColumnCount; i++) {
+                CharSequence columnName = updateMetadata.getColumnName(i);
+                int tableColumnIndex = tableMetadata.getColumnIndex(columnName);
+                assert tableColumnIndex >= 0;
+                updateColumnIndexes.add(tableColumnIndex);
+            }
+
+            // Create update memory list of all columns to be updated
+            configureColumns(tableMetadata, affectedColumnCount);
+
+            // Start execution frame by frame
+            long rowsUpdated = 0;
+
+            // Update may be queued and requester already disconnected, force check someone still waits for it
+            op.forceTestTimeout();
+            // Row by row updates for now
+            // This should happen parallel per file (partition and column)
+            PageFrameSequence.enterUntrackedScope();
+            try (RecordCursor recordCursor = factory.getCursor(sqlExecutionContext)) {
+                Record masterRecord = recordCursor.getRecord();
+
+                long prevRow = 0;
+                long minRow = -1;
+                long lastRowId = Long.MIN_VALUE;
+                while (recordCursor.hasNext()) {
+                    long rowId = masterRecord.getUpdateRowId();
+
+                    // Some joins expand results set and returns same row multiple times
+                    if (rowId == lastRowId) {
+                        continue;
+                    }
+                    if (rowId < lastRowId) {
+                        // We're assuming, but not enforcing the fact that
+                        // factory produces rows in incrementing order.
+                        throw CairoException.critical(0).put("Update statement generated invalid query plan. Rows are not returned in order.");
+                    }
+                    lastRowId = rowId;
+
+                    final int rowPartitionIndex = Rows.toPartitionIndex(rowId);
+                    final long currentRow = Rows.toLocalRowID(rowId);
+
+                    if (rowPartitionIndex != partitionIndex) {
+                        checkPartitionCanUpdate(tableToken, rowPartitionIndex);
+                        if (tableWriter.isPartitionParquet(rowPartitionIndex)) {
+                            // checkPartitionCanUpdate() lets through only a parquet partition a licence converted.
+                            licensedPartitionTimestamp = tableWriter.getPartitionTimestamp(rowPartitionIndex);
+                            return -1;
+                        }
+                        rewrittenPartitionTimestampHi = tableWriter.getPartitionTimestamp(rowPartitionIndex);
+                        if (rewrittenPartitionTimestampLo == Numbers.LONG_NULL) {
+                            rewrittenPartitionTimestampLo = rewrittenPartitionTimestampHi;
+                        }
+                        if (partitionIndex > -1) {
+                            LOG.info()
+                                    .$("updating partition [partitionIndex=").$(partitionIndex)
+                                    .$(", rowPartitionIndex=").$(rowPartitionIndex)
+                                    .$(", rowPartitionTs=").$ts(ColumnType.getTimestampDriver(tableWriter.getTimestampType()), tableWriter.getPartitionTimestamp(rowPartitionIndex))
+                                    .$(", affectedColumnCount=").$(affectedColumnCount)
+                                    .$(", prevRow=").$(prevRow)
+                                    .$(", minRow=").$(minRow)
+                                    .I$();
+
+                            finishPartitionUpdate(partitionIndex, affectedColumnCount, prevRow, minRow, tableMetadata);
+                        }
+
+                        // A composite (multi-piece) partition has no row where "live position" and "physical file
+                        // position" coincide in general, which this row-by-row streaming rewrite assumes
+                        tableWriter.compactPartitionNoCommit(rowPartitionIndex);
+
+                        openColumns(srcColumns, rowPartitionIndex, false);
+                        openColumns(dstColumns, rowPartitionIndex, true);
+
+                        partitionIndex = rowPartitionIndex;
+                        prevRow = 0;
+                        minRow = currentRow;
+                    }
+
+                    appendRowUpdate(
+                            sqlExecutionContext,
+                            rowPartitionIndex,
+                            affectedColumnCount,
+                            prevRow,
+                            currentRow,
+                            factory.getMetadata(),
+                            masterRecord,
+                            minRow
+                    );
+
+                    prevRow = currentRow + 1;
+                    rowsUpdated++;
+
+                    op.testTimeout();
+                }
+
+                if (partitionIndex > -1) {
+                    finishPartitionUpdate(partitionIndex, affectedColumnCount, prevRow, minRow, tableMetadata);
+                }
+            } finally {
+                PageFrameSequence.leaveUntrackedScope();
+                Misc.freeObjList(srcColumns);
+                Misc.freeObjList(dstColumns);
+                // todo: we are opening columns incrementally, e.g. if we don't have enough objects
+                //   but here we're always clearing columns, making incremental "open" pointless
+                //   perhaps we should keep N column object max to kick around ?
+                srcColumns.clear();
+                dstColumns.clear();
+            }
+
+            if (partitionIndex > -1) {
+                op.forceTestTimeout();
+                final long committedTxnBefore = tableWriter.getCommittedTxn();
+                try {
+                    tableWriter.commit();
+                } finally {
+                    if (tableWriter.getCommittedTxn() != committedTxnBefore) {
+                        tableWriter.recordCommittedChangedPartitionTimestamps(
+                                rewrittenPartitionTimestampLo,
+                                rewrittenPartitionTimestampHi
+                        );
+                    }
+                }
+                tableWriter.openLastPartition();
+                purgingOperator.purge(
+                        path.trimTo(rootLen),
+                        tableWriter.getTableToken(),
+                        tableWriter.getMetadata().getTimestampType(),
+                        tableWriter.getPartitionBy(),
+                        tableWriter.checkScoreboardHasReadersBeforeLastCommittedTxn()
+                                || tableWriter.isCheckpointInProgress(),
+                        tableWriter.getTruncateVersion(),
+                        tableWriter.getTxn()
+                );
+            }
+
+            LOG.info().$("update finished [table=").$(tableToken)
+                    .$(", instance=").$(op.getCorrelationId())
+                    .$(", updated=").$(rowsUpdated)
+                    .$(", txn=").$(tableWriter.getTxn())
+                    .I$();
+
+            return rowsUpdated;
+        } catch (Throwable th) {
+            isFatalFlushFailure = sqlExecutionContext.getCairoEngine().isDataSyncFailureFatal(th);
+            if (isFatalFlushFailure) {
+                // Rollback would only replace this failure with a refusal from the poisoned engine.
+                tableWriter.markDistressed();
+                sqlExecutionContext.getCairoEngine().handleDataSyncFailure(th);
+            }
+            throw th;
+        } finally {
+            if (partitionIndex > -1 && !isFatalFlushFailure) {
+                // Rollback here.
+                // Some exceptions can be proceeded without rollback
+                // but update has to be rolled back in case of the caller does not
+                // return the writer to the pool after the error.
+                tableWriter.rollback();
+            }
         }
     }
 }

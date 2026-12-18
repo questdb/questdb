@@ -59,6 +59,12 @@ public class CompactionJobDurabilityCrashTest extends AbstractAdaptiveCrashTest 
             2024-01-02T00:00:00.000000Z\tb\t2.0
             2024-01-03T00:00:00.000000Z\ta\t3.0
             """;
+    private static final String UPDATED_ROWS = """
+            ts\ts\tv
+            2024-01-01T00:00:00.000000Z\ta\t1.0
+            2024-01-02T00:00:00.000000Z\tb\t2.0
+            2024-01-03T00:00:00.000000Z\ta\t30.0
+            """;
 
     @Test
     public void testAdaptiveJobConversionOfLicensedNewestDaySurvivesCrashBeforeSavePoint() throws Exception {
@@ -208,6 +214,52 @@ public class CompactionJobDurabilityCrashTest extends AbstractAdaptiveCrashTest 
     public void testSyncJobParquetGenerationFailedDirFsyncIsFailStop() throws Exception {
         Assume.assumeFalse("a directory takes no fsync on Windows", Os.isWindows());
         assertFailStop(true, true, new SyncFailureFacade("installGeneratedParquet", false));
+    }
+
+    @Test
+    public void testSyncUpdateConvertingLicensedNewestDayBackSurvivesCrashAtEveryDurabilityOp() throws Exception {
+        // An UPDATE sequenced while the licensed newest day was native applies after the job converted the day: it
+        // converts the day back to native, in a commit of its own under the seqTxn before the UPDATE's, then updates
+        // it. Power fails at each durability operation of the apply in turn. Recovery must apply the UPDATE whenever its
+        // own commit did not survive, the conversion's included: the day ends native and updated, the index intact.
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "sync");
+        runWithCrashFacade(() -> {
+            int crashCount = 0;
+            for (int op = 1; ; op++) {
+                final String table = "u_" + op;
+                createTable(table, true);
+                final TableToken token = engine.verifyTableName(table);
+                licenseNewestDay(token);
+                execute("UPDATE " + table + " SET v = 30.0 WHERE ts >= '2024-01-03'");
+                convertNewestDayInJob(token);
+                assertNewestDayParquet(table, true);
+                markDurableBaseline();
+
+                crashFf.armCrashAt(crashFf.durabilityOpCount() + op);
+                try {
+                    drainWalQueue();
+                } catch (Throwable th) {
+                    if (crashFf.isCrashArmed()) {
+                        throw th;
+                    }
+                }
+                final boolean isCrashed = !crashFf.isCrashArmed();
+                crashFf.armCrashAt(-1);
+                if (isCrashed) {
+                    crashCount++;
+                    recoverAfterCrash(new TableToken[]{token});
+                }
+                Assert.assertFalse("crash at durability op " + op + ": the table must not be suspended", anyTableSuspended(token));
+                assertNewestDayParquet(table, false);
+                assertQuery("SELECT ts, s, v FROM " + table).timestamp("ts").expectSize().returns(UPDATED_ROWS);
+                assertQuery("SELECT count() c FROM " + table + " WHERE s = 'a'").expectSize().noRandomAccess().returns("c\n2\n");
+                releaseEngineHandles();
+                if (!isCrashed) {
+                    break;
+                }
+            }
+            Assert.assertTrue("the sweep must crash the apply at least once", crashCount > 0);
+        });
     }
 
     @Test

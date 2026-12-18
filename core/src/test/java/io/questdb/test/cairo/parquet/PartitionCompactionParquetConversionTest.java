@@ -39,6 +39,7 @@ import io.questdb.cairo.TxReader;
 import io.questdb.cairo.TxWriter;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.RowCursor;
 import io.questdb.cairo.vm.api.MemoryCR;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
@@ -46,6 +47,8 @@ import io.questdb.cairo.wal.TableWriterPressureControl;
 import io.questdb.cairo.wal.WalTxnDetails;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
+import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.Misc;
@@ -82,6 +85,9 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
             "INDEX TYPE POSTING INCLUDE (i, v)"
     };
     private static final int LATE_ROWS = 200;
+    private static final long NEWEST_DAY = parse("2020-01-03T00:00:00.000000Z");
+    // Rewrites both a plain and an indexed column of the second half of 2020-01-01.
+    private static final String UPDATE_DAY_TAIL = " SET late = -late, s = 'k2' WHERE ts >= '2020-01-01T12:00:00.000000Z'";
 
     @Override
     @Before
@@ -512,15 +518,7 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
     @Test
     public void testConvertsALicensedActiveDay() throws Exception {
         assertMemoryLeak(() -> {
-            createTable("la", true);
-            final TableToken token = engine.verifyTableName("la");
-            try (TableWriter writer = engine.getWriter(token, "licence")) {
-                Assert.assertTrue(writer.removePartition(parse("2020-01-03T00:00:00.000000Z")));
-                licenseDay(writer);
-            }
-            execute("CREATE TABLE la_oracle AS (SELECT * FROM la) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
-            engine.releaseAllReaders();
-            engine.releaseAllWriters();
+            final TableToken token = createLicensedActiveDay("la", true);
             try (TableReader reader = engine.getReader(token)) {
                 final TxReader tx = reader.getTxFile();
                 Assert.assertEquals("the day must be the active partition", 1, tx.getPartitionCount());
@@ -1243,6 +1241,126 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
         });
     }
 
+    /**
+     * An UPDATE compiled and sequenced while the licensed active day was native applies after the job converted the day.
+     * This instance converted it on its own, outside the WAL order, so another instance may still hold the day native
+     * and apply the UPDATE there: the UPDATE converts the day back to native and updates it, and the table does not
+     * suspend.
+     */
+    @Test
+    public void testUpdateAppliedAfterTheConversionOfALicensedActiveDayConvertsItBack() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableToken token = createLicensedActiveDay("ua", true);
+            execute("UPDATE ua" + UPDATE_DAY_TAIL);
+            convertLicensedDay(token, DAY);
+            drainWalQueue();
+            execute("UPDATE ua_oracle" + UPDATE_DAY_TAIL);
+            assertUpdatedAfterConvertingBack(token);
+        });
+    }
+
+    /**
+     * A compiled UPDATE, such as a prepared statement, does not check the table's partitions again when it runs. One
+     * compiled while the licensed active day was native and run after the job converted the day converts it back to
+     * native and updates it.
+     */
+    @Test
+    public void testUpdateCompiledBeforeTheConversionOfALicensedActiveDayConvertsItBack() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableToken token = createLicensedActiveDay("uc", true);
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                final CompiledQuery update = compiler.compile("UPDATE uc" + UPDATE_DAY_TAIL, sqlExecutionContext);
+                convertLicensedDay(token, DAY);
+                try (OperationFuture future = update.execute(null)) {
+                    future.await();
+                }
+            }
+            drainWalQueue();
+            execute("UPDATE uc_oracle" + UPDATE_DAY_TAIL);
+            assertUpdatedAfterConvertingBack(token);
+        });
+    }
+
+    /**
+     * The UPDATE meets the converted licensed day after it has updated the older day: it rolls that back, converts the
+     * day back to native and updates both days again, from the random seed it started from. Its twin, whose newest day
+     * this instance never converted, updates both days in one pass from the same seed, and must reach the same values.
+     */
+    @Test
+    public void testUpdateConvertingALicensedDayBackReplaysItsRandomSequence() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable("ur", true);
+            execute("CREATE TABLE ur_twin AS (SELECT * FROM ur) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+            final TableToken token = engine.verifyTableName("ur");
+            licenseNewestDay(token);
+            // The seed the WAL records for each UPDATE.
+            sqlExecutionContext.getRandom().reset(42, 1042);
+            execute("UPDATE ur SET late = rnd_long(), d = rnd_double()");
+            sqlExecutionContext.getRandom().reset(42, 1042);
+            execute("UPDATE ur_twin SET late = rnd_long(), d = rnd_double()");
+            convertLicensedDay(token, NEWEST_DAY);
+            drainWalQueue();
+
+            assertWalApplied(token);
+            assertWalApplied(engine.verifyTableName("ur_twin"));
+            assertDayNative(token, NEWEST_DAY);
+            assertQuery("SELECT count() FROM ur WHERE late IS NULL")
+                    .noLeakCheck()
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("""
+                            count
+                            0
+                            """);
+            TestUtils.assertSqlCursors(engine, sqlExecutionContext, "SELECT * FROM ur_twin", "SELECT * FROM ur", LOG);
+        });
+    }
+
+    /**
+     * A table that left the WAL keeps the licences of its days. An UPDATE of such a table checks no partition when it
+     * compiles, and converts the licensed active day back to native when it reaches it, instead of failing.
+     */
+    @Test
+    public void testUpdateOfANonWalTableConvertsALicensedActiveDayBack() throws Exception {
+        assertMemoryLeak(() -> {
+            final TableToken token = createLicensedActiveDay("un", false);
+            convertLicensedDay(token, DAY);
+            execute("UPDATE un" + UPDATE_DAY_TAIL);
+            execute("UPDATE un_oracle" + UPDATE_DAY_TAIL);
+            assertDayNative(token, DAY);
+            assertMatchesOracle("un");
+        });
+    }
+
+    /**
+     * An UPDATE that writes no row of the converted licensed day leaves the day as it is: parquet, and licensed.
+     */
+    @Test
+    public void testUpdateOfAnOlderDayLeavesTheConvertedLicensedDayAlone() throws Exception {
+        assertMemoryLeak(() -> {
+            createTable("uo", true);
+            execute("CREATE TABLE uo_oracle AS (SELECT * FROM uo) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            final TableToken token = engine.verifyTableName("uo");
+            licenseNewestDay(token);
+            final String update = " SET late = -late, s = 'k2' WHERE ts < '2020-01-02'";
+            execute("UPDATE uo" + update);
+            convertLicensedDay(token, NEWEST_DAY);
+            drainWalQueue();
+            execute("UPDATE uo_oracle" + update);
+
+            assertWalApplied(token);
+            try (TableReader reader = engine.getReader(token)) {
+                final TxReader tx = reader.getTxFile();
+                final int index = tx.getPartitionIndex(NEWEST_DAY);
+                Assert.assertTrue("the newest day must stay parquet", tx.isPartitionParquet(index));
+                Assert.assertTrue("the newest day must keep its licence", tx.isPartitionConversionLicensed(index));
+                Assert.assertFalse("the older day must stay native", tx.isPartitionParquet(tx.getPartitionIndex(DAY)));
+            }
+            assertMatchesOracle("uo");
+        });
+    }
+
     private static void assertConverted(String tableName) {
         assertConverted(tableName, 0);
     }
@@ -1258,6 +1376,15 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
             for (int c = 0, n = reader.getMetadata().getColumnCount(); c < n; c++) {
                 Assert.assertEquals("every column top must be zero", 0, reader.getColumnVersionReader().getColumnTop(DAY, reader.getMetadata().getWriterIndex(c)));
             }
+        }
+    }
+
+    private static void assertDayNative(TableToken token, long day) {
+        try (TableReader reader = engine.getReader(token)) {
+            final TxReader tx = reader.getTxFile();
+            final int index = tx.getPartitionIndex(day);
+            Assert.assertFalse("the update must convert the day back to native", tx.isPartitionParquet(index));
+            Assert.assertFalse("the update must lapse the licence", tx.isPartitionConversionLicensed(index));
         }
     }
 
@@ -1325,6 +1452,30 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
         }
     }
 
+    // The WAL applied every transaction of the table, without suspending it.
+    private static void assertWalApplied(TableToken token) {
+        Assert.assertFalse("the table must not be suspended", engine.getTableSequencerAPI().isSuspended(token));
+        try (TableReader reader = engine.getReader(token)) {
+            Assert.assertEquals("seqTxn", engine.getTableSequencerAPI().lastTxn(token), reader.getSeqTxn());
+        }
+    }
+
+    // Requests a parquet conversion of the licensed day and runs the job, which converts it at once.
+    private static void convertLicensedDay(TableToken token, long day) {
+        engine.releaseAllReaders();
+        try (PartitionCompactionScanJob job = new PartitionCompactionScanJob(engine)) {
+            Assert.assertTrue(engine.getPartitionCompactionRequestQueue().tryRequestParquetConversion(token, day));
+            Assert.assertTrue("the request must dispatch the conversion", job.run());
+        }
+        engine.releaseAllReaders();
+        try (TableReader reader = engine.getReader(token)) {
+            final TxReader tx = reader.getTxFile();
+            final int index = tx.getPartitionIndex(day);
+            Assert.assertTrue("the day must be parquet", tx.isPartitionParquet(index));
+            Assert.assertTrue("the copy must keep the licence", tx.isPartitionConversionLicensed(index));
+        }
+    }
+
     private static int countDayDirectories(TableToken token) {
         final int[] count = new int[1];
         try (Path path = new Path()) {
@@ -1383,6 +1534,19 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
             }
         }
         writer.bumpPartitionTableVersion();
+    }
+
+    // What a storage policy's PARTITION_CONVERSION_LICENCE leaves on the newest day of createTable().
+    private static void licenseNewestDay(TableToken token) {
+        try (TableWriter writer = engine.getWriter(token, "licence")) {
+            final TxWriter tx = writer.getTxWriter();
+            final int index = tx.getPartitionIndex(NEWEST_DAY);
+            Assert.assertEquals("fixture: 2020-01-03 must be the newest day", tx.getPartitionCount() - 1, index);
+            tx.setPartitionConversionLicensed(index, true);
+            writer.bumpPartitionTableVersion();
+        }
+        engine.releaseAllReaders();
+        engine.releaseAllWriters();
     }
 
     private static long parse(String timestamp) {
@@ -1537,6 +1701,10 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
 
     private void assertConvertedMatchesOracle(String tableName) throws Exception {
         assertConverted(tableName);
+        assertMatchesOracle(tableName);
+    }
+
+    private void assertMatchesOracle(String tableName) throws Exception {
         TestUtils.assertSqlCursors(
                 engine, sqlExecutionContext, "SELECT * FROM " + tableName + "_oracle", "SELECT * FROM " + tableName, LOG
         );
@@ -1590,6 +1758,13 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
         }
         engine.releaseAllReaders();
         engine.releaseAllWriters();
+    }
+
+    // The UPDATE converted the licensed active day back to native and updated it, as the oracle was updated.
+    private void assertUpdatedAfterConvertingBack(TableToken token) throws Exception {
+        assertWalApplied(token);
+        assertDayNative(token, DAY);
+        assertMatchesOracle(token.getTableName());
     }
 
     /**
@@ -1664,6 +1839,22 @@ public class PartitionCompactionParquetConversionTest extends AbstractCairoTest 
             ownerWriter.commitWalInsertTransactions(walPath, seqTxn, TableWriterPressureControl.EMPTY, 0);
         }
         Assert.assertEquals("the late rows must be applied before the swap runs", seqTxn, ownerWriter.getAppliedSeqTxn());
+    }
+
+    /**
+     * {@link #createTable} without its 2020-01-03, so that 2020-01-01 is the active day, licensed, and an oracle of it.
+     */
+    private TableToken createLicensedActiveDay(String tableName, boolean isWal) throws Exception {
+        createTable(tableName, isWal);
+        final TableToken token = engine.verifyTableName(tableName);
+        try (TableWriter writer = engine.getWriter(token, "licence")) {
+            Assert.assertTrue(writer.removePartition(NEWEST_DAY));
+            licenseDay(writer);
+        }
+        execute("CREATE TABLE " + tableName + "_oracle AS (SELECT * FROM " + tableName + ") TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+        engine.releaseAllReaders();
+        engine.releaseAllWriters();
+        return token;
     }
 
     /**
