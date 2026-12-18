@@ -331,6 +331,83 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDayIntervalWithTimezoneStabilityInScalarSubQuery() throws Exception {
+        assertMemoryLeak(() -> {
+            setCurrentMicros(MicrosTimestampDriver.floor("2026-01-05T15:00:00.000000Z"));
+            execute("CREATE TABLE t (ts " + timestampType.getTypeName()
+                    + ", k VARCHAR, v INT, tz STRING) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('2026-01-04T10:00:00.000000Z', 'k1', 1, 'UTC'),
+                    ('2026-01-04T14:00:00.000000Z', 'k2', 2, 'UTC'),
+                    ('2026-01-05T10:00:00.000000Z', 'k3', 3, 'UTC'),
+                    ('2026-01-05T14:00:00.000000Z', 'k4', 4, 'UTC'),
+                    ('2026-01-06T10:00:00.000000Z', 'k5', 5, 'UTC'),
+                    ('2026-01-06T14:00:00.000000Z', 'k6', 6, 'UTC')
+                    """);
+
+            final String expectedToday = """
+                    k\tv
+                    k4\t4
+                    k5\t5
+                    k6\t6
+                    """;
+            final String expectedYesterday = """
+                    k\tv
+                    k2\t2
+                    k3\t3
+                    k4\t4
+                    k5\t5
+                    k6\t6
+                    """;
+            final String expectedTomorrow = """
+                    k\tv
+                    k6\t6
+                    """;
+
+            // Unstable timezone arguments must prevent hoisting into scalar_subquery_bound / Interval scan
+            final String[][] dayFunctions = {
+                    {"today", expectedToday},
+                    {"yesterday", expectedYesterday},
+                    {"tomorrow", expectedTomorrow}
+            };
+            for (String[] entry : dayFunctions) {
+                final String fn = entry[0];
+                final String expected = entry[1];
+
+                assertQuery("SELECT k, v FROM t WHERE dateadd('h', 1, ts) >= ("
+                        + "SELECT max(ts) FROM t WHERE ts IN " + fn
+                        + "(CASE WHEN systimestamp() > 0 THEN 'UTC' ELSE 'EST' END))")
+                        .withPlanContaining("Frame forward scan on: t")
+                        .withPlanNotContaining("scalar_subquery_bound", "Interval forward scan on: t")
+                        .returns(expected);
+
+                // Stable constant timezone still hoists into scalar_subquery_bound + Interval scan
+                assertQuery("SELECT k, v FROM t WHERE dateadd('h', 1, ts) >= ("
+                        + "SELECT max(ts) FROM t WHERE ts IN " + fn + "('UTC'))")
+                        .withPlanContaining("scalar_subquery_bound", "Interval forward scan on: t")
+                        .returns(expected);
+            }
+
+            // Stable bind variable (RuntimeConstFunc) and stable column (Func) also hoist cleanly
+            bindVariableService.setStr("tz", "UTC");
+            assertQuery("""
+                    SELECT k, v FROM t
+                    WHERE dateadd('h', 1, ts) >= (SELECT max(ts) FROM t WHERE ts IN today(:tz))
+                    """)
+                    .withPlanContaining("scalar_subquery_bound", "Interval forward scan on: t")
+                    .returns(expectedToday);
+
+            assertQuery("""
+                    SELECT k, v FROM t
+                    WHERE dateadd('h', 1, ts) >= (SELECT max(ts) FROM t WHERE ts IN today(tz))
+                    """)
+                    .withPlanContaining("scalar_subquery_bound", "Interval forward scan on: t")
+                    .returns(expectedToday);
+        });
+    }
+
+    @Test
     public void testDisjointOrWithGapUpdate() throws Exception {
         assertMemoryLeak(() -> {
             createOrdersAndKeepLatestView("BTCSOrderID", false);
@@ -1382,6 +1459,59 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     """)
                     .withPlanContaining("Frame backward scan on: t")
                     .returns("k\tv\n");
+
+            // SqlOptimiser.pushLimitFromChooseToNone pushes limitLo directly onto the nested SELECT_MODEL_NONE
+            // for an inner multi-column ORDER BY + LIMIT; canPushLatestByLowerBound's nested.getLimitLo() == null
+            // guard must still block lower-bound pushdown. Compiling with :lim = 1 pushes :lim onto nested,
+            // and re-executing the same factory with :lim = -1 picks the oldest latest row (k1), so the outer
+            // WHERE filters it out instead of returning k2 from a pre-pruned scan.
+            execute("CREATE TABLE t_lim (ts " + timestampType.getTypeName()
+                    + ", k VARCHAR, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_lim VALUES
+                    ('2026-01-01T10:00:00.000000Z', 'k1', 1),
+                    ('2026-01-05T14:30:00.000000Z', 'k2', 2)
+                    """);
+
+            assertQuery("""
+                    SELECT k, v FROM (
+                        t_lim LATEST ON ts PARTITION BY k ORDER BY ts DESC, k LIMIT 1
+                    ) WHERE ts >= dateadd('h', -1, now())
+                    """)
+                    .withPlanContaining("Frame backward scan on: t_lim")
+                    .withPlanNotContaining("Interval backward scan on: t_lim")
+                    .returns("k\tv\nk2\t2\n");
+
+            final String dynamicLimitSql = """
+                    SELECT k, v FROM (
+                        t_lim LATEST ON ts PARTITION BY k ORDER BY ts DESC, k LIMIT :lim
+                    ) WHERE ts >= dateadd('h', -1, now())
+                    """;
+            bindVariableService.setLong("lim", 1L);
+            assertQuery(dynamicLimitSql)
+                    .withPlanContaining("Frame backward scan on: t_lim")
+                    .withPlanNotContaining("Interval backward scan on: t_lim")
+                    .returns("k\tv\nk2\t2\n");
+            try (RecordCursorFactory factory = select(dynamicLimitSql)) {
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\tv\nk2\t2\n");
+
+                bindVariableService.setLong("lim", -1L);
+                assertFactory(factory)
+                        .withContext(sqlExecutionContext)
+                        .returns("k\tv\n");
+            }
+
+            // Negative LIMIT on ORDER BY ts ASC, k pushes limitLo onto nested via rewriteMultipleTermLimitedOrderByPart1
+            assertQuery("""
+                    SELECT k, v FROM (
+                        t_lim LATEST ON ts PARTITION BY k ORDER BY ts ASC, k LIMIT -1
+                    ) WHERE ts >= dateadd('h', -1, now())
+                    """)
+                    .withPlanContaining("Frame backward scan on: t_lim")
+                    .withPlanNotContaining("Interval backward scan on: t_lim")
+                    .returns("k\tv\nk2\t2\n");
 
             // Quoted timestamp without inner LIMIT pushes cleanly
             assertQuery("""
