@@ -697,7 +697,7 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                             s2\t4
                             """);
 
-            // Inner WHERE (even timestamp-only with filter == null) disables preserveAllIndexed
+            // Inner WHERE (even timestamp-only with filter == null) disables isAllIndexedPreserved
             final String tsSuffix = timestampType == TestTimestampType.NANO ? ".000000000Z" : ".000000Z";
             final String tsHiSuffix = timestampType == TestTimestampType.NANO ? ".999999999Z" : ".999999Z";
             assertQuery("""
@@ -965,7 +965,7 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     .withPlanContaining("Interval backward scan on: t")
                     .returns("k\tv\nk2\t2\n");
 
-            // Upper-bound-only dynamic predicate: canConstrainLowerBound() is false, so outerIntrinsic must free trim(:v)
+            // Upper-bound-only dynamic predicate: hasLowerBoundConstraint() is false, so outerIntrinsic must free trim(:v)
             assertQuery("""
                     SELECT k, v FROM (
                         SELECT * FROM t LATEST ON ts PARTITION BY k
@@ -1461,7 +1461,7 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                     .returns("k\tv\n");
 
             // SqlOptimiser.pushLimitFromChooseToNone pushes limitLo directly onto the nested SELECT_MODEL_NONE
-            // for an inner multi-column ORDER BY + LIMIT; canPushLatestByLowerBound's nested.getLimitLo() == null
+            // for an inner multi-column ORDER BY + LIMIT; isLatestByLowerBoundPushable's nested.getLimitLo() == null
             // guard must still block lower-bound pushdown. Compiling with :lim = 1 pushes :lim onto nested,
             // and re-executing the same factory with :lim = -1 picks the oldest latest row (k1), so the outer
             // WHERE filters it out instead of returning k2 from a pre-pruned scan.
@@ -3256,14 +3256,14 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
         };
     }
 
-    private void createOrdersAndKeepLatestView(String partitionBy, boolean indexClientId) throws Exception {
+    private void createOrdersAndKeepLatestView(String partitionBy, boolean isClientIdIndexed) throws Exception {
         execute("CREATE TABLE orders ("
                 + "TransactTime " + timestampType.getTypeName() + ", "
                 + "BTCSOrderID VARCHAR, "
                 + "BTCSInstrumentID SYMBOL, "
                 + "ExDestination SYMBOL, "
                 + "OrdStatus SYMBOL, "
-                + "ClientID SYMBOL" + (indexClientId ? " INDEX" : "") + ", "
+                + "ClientID SYMBOL" + (isClientIdIndexed ? " INDEX" : "") + ", "
                 + "AccountId SYMBOL"
                 + ") TIMESTAMP(TransactTime) PARTITION BY DAY WAL");
         execute("CREATE MATERIALIZED VIEW mv AS (SELECT * FROM orders) EXPIRE ROWS KEEP LATEST PARTITION BY " + partitionBy);

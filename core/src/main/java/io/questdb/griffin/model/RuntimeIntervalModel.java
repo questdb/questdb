@@ -134,68 +134,6 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         return outIntervals;
     }
 
-    /**
-     * Returns true when this interval model can constrain the lower bound above
-     * {@link Numbers#LONG_NULL} (or yield an empty interval set). Upper-bound-only and
-     * pure-subtraction models return false so callers can skip pointless lower-bound pushdown.
-     */
-    public boolean canConstrainLowerBound() {
-        final int size = intervals.size();
-        if (size == 0) {
-            return true;
-        }
-        final int dynamicCount = dynamicRangeList != null ? dynamicRangeList.size() : 0;
-        final int dynamicStart = size - dynamicCount * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
-        // Static prefix intervals are sorted ascending and non-overlapping, so index 0 holds the minimum lo.
-        boolean hasAccumulated = dynamicStart > 0;
-        boolean isLowerBounded = hasAccumulated && intervals.getQuick(0) > Numbers.LONG_NULL;
-
-        int dynamicIndex = 0;
-        for (int i = dynamicStart; i < size; i += STATIC_LONGS_PER_DYNAMIC_INTERVAL) {
-            final Function dynamicFunction = dynamicRangeList.getQuick(dynamicIndex);
-            dynamicIndex++;
-            final short operation = IntervalUtils.getEncodedOperation(intervals, i);
-            final boolean entryConstrainsLowerBound;
-            switch (dynamicFunction) {
-                case null -> {
-                    entryConstrainsLowerBound = IntervalUtils.decodeIntervalLo(intervals, i) > Numbers.LONG_NULL;
-                    if (operation == IntervalOperation.INTERSECT_INTERVALS) {
-                        // Encoded static interval sets are sorted ascending; index i holds the minimum lo.
-                        final int intervalCount = IntervalUtils.decodePeriod(intervals, i);
-                        assert intervalCount > 0;
-                        i += (intervalCount - 1) * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
-                        dynamicIndex += intervalCount - 1;
-                    }
-                }
-                case CompiledTickExpression ignored -> entryConstrainsLowerBound = true;
-                case TimestampMonotonicInverter inverter -> entryConstrainsLowerBound = inverter.hasLowerBound();
-                default -> {
-                    final short dynamicHiLo = IntervalUtils.getEncodedDynamicIndicator(intervals, i);
-                    if (dynamicHiLo == IntervalDynamicIndicator.IS_LO_SEPARATE_DYNAMIC) {
-                        i += STATIC_LONGS_PER_DYNAMIC_INTERVAL;
-                        dynamicIndex++;
-                        entryConstrainsLowerBound = true;
-                    } else {
-                        entryConstrainsLowerBound = dynamicHiLo != IntervalDynamicIndicator.IS_HI_DYNAMIC
-                                || IntervalUtils.decodeIntervalLo(intervals, i) > Numbers.LONG_NULL;
-                    }
-                }
-            }
-            switch (operation) {
-                case IntervalOperation.UNION ->
-                        isLowerBounded = hasAccumulated ? (isLowerBounded && entryConstrainsLowerBound) : entryConstrainsLowerBound;
-                case IntervalOperation.INTERSECT, IntervalOperation.INTERSECT_BETWEEN,
-                     IntervalOperation.INTERSECT_INTERVALS -> isLowerBounded |= entryConstrainsLowerBound;
-                default -> {
-                    // SUBTRACT, SUBTRACT_BETWEEN, SUBTRACT_INTERVALS cannot constrain the lower bound
-                    // above LONG_NULL on their own and preserve any lower bound already established.
-                }
-            }
-            hasAccumulated = true;
-        }
-        return isLowerBounded;
-    }
-
     @Override
     public void close() {
         CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, dynamicRangeList));
@@ -212,6 +150,68 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
     @Override
     public TimestampDriver getTimestampDriver() {
         return timestampDriver;
+    }
+
+    /**
+     * Returns true when this interval model can constrain the lower bound above
+     * {@link Numbers#LONG_NULL} (or yield an empty interval set). Upper-bound-only and
+     * pure-subtraction models return false so callers can skip pointless lower-bound pushdown.
+     */
+    public boolean hasLowerBoundConstraint() {
+        final int size = intervals.size();
+        if (size == 0) {
+            return true;
+        }
+        final int dynamicCount = dynamicRangeList != null ? dynamicRangeList.size() : 0;
+        final int dynamicStart = size - dynamicCount * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+        // Static prefix intervals are sorted ascending and non-overlapping, so index 0 holds the minimum lo.
+        boolean hasAccumulated = dynamicStart > 0;
+        boolean isLowerBounded = hasAccumulated && intervals.getQuick(0) > Numbers.LONG_NULL;
+
+        int dynamicIndex = 0;
+        for (int i = dynamicStart; i < size; i += STATIC_LONGS_PER_DYNAMIC_INTERVAL) {
+            final Function dynamicFunction = dynamicRangeList.getQuick(dynamicIndex);
+            dynamicIndex++;
+            final short operation = IntervalUtils.getEncodedOperation(intervals, i);
+            final boolean isEntryLowerBounded;
+            switch (dynamicFunction) {
+                case null -> {
+                    isEntryLowerBounded = IntervalUtils.decodeIntervalLo(intervals, i) > Numbers.LONG_NULL;
+                    if (operation == IntervalOperation.INTERSECT_INTERVALS) {
+                        // Encoded static interval sets are sorted ascending; index i holds the minimum lo.
+                        final int intervalCount = IntervalUtils.decodePeriod(intervals, i);
+                        assert intervalCount > 0;
+                        i += (intervalCount - 1) * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+                        dynamicIndex += intervalCount - 1;
+                    }
+                }
+                case CompiledTickExpression ignored -> isEntryLowerBounded = true;
+                case TimestampMonotonicInverter inverter -> isEntryLowerBounded = inverter.hasLowerBound();
+                default -> {
+                    final short dynamicHiLo = IntervalUtils.getEncodedDynamicIndicator(intervals, i);
+                    if (dynamicHiLo == IntervalDynamicIndicator.IS_LO_SEPARATE_DYNAMIC) {
+                        i += STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+                        dynamicIndex++;
+                        isEntryLowerBounded = true;
+                    } else {
+                        isEntryLowerBounded = dynamicHiLo != IntervalDynamicIndicator.IS_HI_DYNAMIC
+                                || IntervalUtils.decodeIntervalLo(intervals, i) > Numbers.LONG_NULL;
+                    }
+                }
+            }
+            switch (operation) {
+                case IntervalOperation.UNION ->
+                        isLowerBounded = hasAccumulated ? (isLowerBounded && isEntryLowerBounded) : isEntryLowerBounded;
+                case IntervalOperation.INTERSECT, IntervalOperation.INTERSECT_BETWEEN,
+                     IntervalOperation.INTERSECT_INTERVALS -> isLowerBounded |= isEntryLowerBounded;
+                default -> {
+                    // SUBTRACT, SUBTRACT_BETWEEN, SUBTRACT_INTERVALS cannot constrain the lower bound
+                    // above LONG_NULL on their own and preserve any lower bound already established.
+                }
+            }
+            hasAccumulated = true;
+        }
+        return isLowerBounded;
     }
 
     // Static placeholders align encoded intervals with dynamic functions and contribute no
