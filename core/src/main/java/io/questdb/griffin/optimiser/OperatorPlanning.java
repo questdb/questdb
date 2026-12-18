@@ -1322,6 +1322,9 @@ final class OperatorPlanning implements Mutable {
      * master without a filter it does so only where the join tells its row count by reading its rows alone, see
      * {@link #isSizeUnknown}, and where no step would hash the master otherwise, see
      * {@link JoinOperatorPlanning#isBuildSideKept}: hashing the larger input costs more than the scan of the master saves.
+     * The scan of an interval reports no row count, so where the row counts of the tables leave the choice to execution,
+     * the join hashes its slave there too, and reading the suffix first skips the hash when the interval holds no row,
+     * as a filter that keeps none does.
      */
     private boolean planMasterSuffix(LimitPlan limit) {
         final JoinPlan join = PlanToFactoryRules.masterSuffixJoin(limit);
@@ -1346,9 +1349,9 @@ final class OperatorPlanning implements Mutable {
             isSuffixRead = isOrdered && isPageFrames && LogicalPlans.isStableWithinExecution(scan.getResidual());
         } else {
             isSuffixRead = isOrdered && isPageFrames && filter != FilterPlan.Algorithm.FOLDED_FALSE && isSizeUnknown(join)
-                    && joinPlanning.isBuildSideKept(proof);
+                    && joinPlanning.isBuildSideKept(proof, scan.isIntervalScan());
             if (isSuffixRead) {
-                joinPlanning.keepBuildSides(proof);
+                joinPlanning.keepBuildSides(proof, scan.isIntervalScan());
             }
         }
         if (proof.pinIf(isSuffixRead)) {
@@ -1377,7 +1380,7 @@ final class OperatorPlanning implements Mutable {
         final LimitPlan topK = aggregate.getRequestedTopK();
         if (keyIndex < 0 || topK != null && isTopKCount(topK.getLo(), topK.getHi()) && isLongTopKColumn(aggregate.getOutput(), topKColumnId)
                 && (topKColumnId != keyColumnId || aggregate.getOutput().getColumnType(keyIndex) == ColumnType.LONG)
-                || !joinPlanning.isBuildSideKept(proof)) {
+                || !joinPlanning.isBuildSideKept(proof, false)) {
             proof.drop();
             aggregate.setStreaming(-1, false);
             return;
@@ -1386,7 +1389,7 @@ final class OperatorPlanning implements Mutable {
         final boolean isBackward = requestedColumnId == keyColumnId && aggregate.getRequestedDirection() == SortDirection.DESCENDING
                 && algorithm.isParallel();
         aggregate.setStreaming(keyIndex, isBackward);
-        joinPlanning.keepBuildSides(proof);
+        joinPlanning.keepBuildSides(proof, false);
         proof.pin();
     }
 

@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -484,6 +485,46 @@ public class LimitTest extends AbstractCairoTest {
                 6\tmsft\t0.297\t2018-01-01T00:12:00.000000Z\tfalse\tY\t0.2672120489216767\t0.13264287\t215\t\t\t-8534688874718947140\t1970-01-01T01:23:20.000000Z\t34\t00000000 1c 0b 20 a2 86 89 37 11 2c 14\tUSZMZVQE
                 """;
         testLimit(expected, expected, "select * from y limit 6,5");
+    }
+
+    @Test
+    public void testKnownEmptyJoinLeavesGroupingSetsUnread() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE a AS (SELECT x::INT k FROM long_sequence(10))");
+            execute("CREATE TABLE s AS (SELECT x::INT k, x v FROM long_sequence(100))");
+            execute("CREATE TABLE s2 AS (SELECT x::INT k, x v FROM long_sequence(10))");
+            execute("CREATE TABLE z (x INT)");
+            execute("CREATE TABLE e (x INT)");
+            // a GROUP BY of grouping sets over a UNION ALL runs serially and computes its rows to tell their count; a
+            // join that knows it has no rows, from a master filter that keeps none or from an empty table, reads none of
+            // them, and the filter counts the rows of s the GROUP BY reads
+            for (String groupingSets : new String[]{"ROLLUP(k)", "CUBE(k)", "GROUPING SETS ((k), ())"}) {
+                final String d = "(SELECT k, sum(v) sv FROM (SELECT k, v FROM s WHERE test_latched_counter() UNION ALL SELECT k, v FROM s2) GROUP BY "
+                        + groupingSets + ") d";
+                final String j = "(SELECT a.k FROM a JOIN " + d + " ON a.k = d.k) j";
+                final String[] queries = {
+                        "SELECT m.i, d.k FROM m JOIN " + d + " ON m.i = d.k WHERE m.i > 500 LIMIT -3",
+                        "SELECT j.k, z.x FROM " + j + " JOIN z ON j.k = z.x",
+                        "SELECT * FROM e CROSS JOIN " + j,
+                };
+                final String[] noRows = {"i\tk\n", "k\tx\n", "x\tk\n"};
+                for (boolean isFullFat : new boolean[]{false, true}) {
+                    for (int i = 0; i < queries.length; i++) {
+                        assertQuery(queries[i]).noLeakCheck().noRandomAccess().fullFatJoins(isFullFat).returns(noRows[i]);
+                        assertReadsNoCountedRows(queries[i], isFullFat);
+                    }
+                }
+                // a row of z that joins makes the GROUP BY read s once
+                execute("INSERT INTO z VALUES (5)");
+                assertSlaveRowReads(queries[1], 100);
+                assertQuery(queries[1]).noLeakCheck().noRandomAccess().returns("""
+                        k\tx
+                        5\t5
+                        """);
+                execute("TRUNCATE TABLE z");
+            }
+        });
     }
 
     @Test
@@ -1892,6 +1933,66 @@ public class LimitTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNegativeLimitOverIntervalJoinKeepsSlaveHashedWhileSmaller() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT x::INT k FROM long_sequence(100))");
+            final String query = "SELECT m.i, s.k FROM m JOIN s ON m.i = s.k WHERE m.ts IN '1970-01-02' LIMIT -2";
+            final String lastRows = """
+                    i\tk
+                    46\t46
+                    47\t47
+                    """;
+            // the scan of the interval tells the join no row count, so the join hashes s, which holds fewer rows than the
+            // table of m, and the LIMIT reads the last rows of the interval first
+            assertQuery(query).noRandomAccess().expectSize().withPlan("""
+                    Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
+                        SelectedRecord
+                            Hash Join Light
+                              condition: s.k=m.i
+                                Last Rows
+                                  limit: 2
+                                    PageFrame
+                                        Row backward scan
+                                        Interval backward scan on: m
+                                          intervals: [("1970-01-02T00:00:00.000000Z","1970-01-02T23:59:59.999999Z")]
+                                Hash
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: s
+                    """).returns(lastRows);
+            try (RecordCursorFactory factory = select(query)) {
+                // the choice holds while s holds at most 500 rows, twice the 250 rows m keeps at least
+                execute("INSERT INTO s SELECT (x + 100)::INT FROM long_sequence(400)");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    assertCursor(lastRows, cursor, factory.getMetadata(), true);
+                }
+                execute("INSERT INTO s VALUES (1_000)");
+                try (RecordCursor ignore = factory.getCursor(sqlExecutionContext)) {
+                    Assert.fail("expected the row count of s to outdate the plan");
+                } catch (TableReferenceOutOfDateException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "table row count has changed [table=s]");
+                }
+            }
+            // compiled again, the join hashes the interval of m, as the table of m holds fewer rows than s
+            assertQuery(query).noRandomAccess().expectSize().withPlan("""
+                    Limit value: -2 skip-rows: baseRows-2 take-rows-max: 2
+                        SelectedRecord
+                            Hash Join Light
+                              condition: s.k=m.i
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: s
+                                Hash
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: m
+                                          intervals: [("1970-01-02T00:00:00.000000Z","1970-01-02T23:59:59.999999Z")]
+                    """).returns(lastRows);
+        });
+    }
+
+    @Test
     public void testNegativeLimitOverJoinBuildsSlaveOnce() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE m AS (SELECT x::INT i, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY");
@@ -1984,6 +2085,53 @@ public class LimitTest extends AbstractCairoTest {
                 assertFactory(factory).withContext(sqlExecutionContext).noRandomAccess().expectSize().returns("i\tk\n");
             } finally {
                 TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
+    public void testNegativeLimitOverJoinOfEmptyIntervalReadsNoSlaveRows() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 16);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m AS (SELECT x::INT i, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(500)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE s AS (SELECT x::INT k FROM long_sequence(100))");
+            // the slave filters count the slave rows the joins read: an interval that holds no master row, after the
+            // last one, before the first one or between two of them, leaves the slaves unread, as a master filter that
+            // keeps no row does
+            final String s = "(SELECT k FROM s WHERE test_latched_counter()) s";
+            final String[] joins = {
+                    "SELECT m.i, s.k FROM m JOIN " + s + " ON m.i = s.k",
+                    "SELECT m.i, s2.k FROM m JOIN " + s + " ON m.i = s.k JOIN (SELECT k FROM s WHERE test_latched_counter()) s2 ON m.i = s2.k",
+            };
+            final String[] intervals = {
+                    "m.ts IN '2100'",
+                    "m.ts > '2100-01-01'",
+                    "m.ts < '1969-01-01'",
+                    "m.ts BETWEEN '1970-01-02T00:10' AND '1970-01-02T00:50'",
+            };
+            for (boolean isFullFat : new boolean[]{false, true}) {
+                for (String join : joins) {
+                    for (String interval : intervals) {
+                        for (String limit : new String[]{" LIMIT -3", " LIMIT -5, -2"}) {
+                            final String query = join + " WHERE " + interval + limit;
+                            assertQuery(query).noLeakCheck().noRandomAccess().expectSize().fullFatJoins(isFullFat).returns("i\tk\n");
+                            assertReadsNoCountedRows(query, isFullFat);
+                        }
+                    }
+                }
+                // an interval that holds master rows hashes each slave once and returns the last rows it joins
+                for (String join : joins) {
+                    final String query = join + " WHERE m.ts BETWEEN '1970-01-01' AND '1970-01-04T23:00' LIMIT -3";
+                    assertQuery(query).noLeakCheck().noRandomAccess().expectSize().fullFatJoins(isFullFat).returns("""
+                            i\tk
+                            93\t93
+                            94\t94
+                            95\t95
+                            """);
+                }
+            }
+            for (int i = 0; i < joins.length; i++) {
+                assertSlaveRowReads(joins[i] + " WHERE m.ts BETWEEN '1970-01-01' AND '1970-01-04T23:00' LIMIT -3", 100 * (i + 1));
             }
         });
     }

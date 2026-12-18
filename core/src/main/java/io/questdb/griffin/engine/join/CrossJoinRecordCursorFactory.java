@@ -245,10 +245,10 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
 
         @Override
         public long size() {
-            // The slave's size may cost a pass over its rows, so a master without a size leaves it unasked.
+            // The slave's size may cost a pass over its rows, so a master without a size or without rows leaves it unasked.
             final long sizeA = masterCursor.size();
-            if (sizeA < 0) {
-                return -1;
+            if (sizeA <= 0) {
+                return sizeA;
             }
             final long sizeB = slaveCursor.size();
             if (sizeB < 0) {

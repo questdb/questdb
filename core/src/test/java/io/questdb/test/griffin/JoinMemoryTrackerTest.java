@@ -1447,7 +1447,7 @@ public class JoinMemoryTrackerTest extends AbstractCairoTest {
         }
     }
 
-    // Reads the rows of three rows of a over 100_000 rows of b, and returns the bytes in use after the first row of a.
+    // Reads the rows of three rows of a over 100_000 rows of b, and returns the bytes in use after those of the second.
     private long assertNestedOuterJoinRows(String sql, long limit) throws Exception {
         long usedBytes = 0;
         try (RecordCursorFactory factory = select(sql);

@@ -418,6 +418,37 @@ public class HashJoinLightTrialBuildTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLimitedParallelFilteredSlaveOfSwitchedJoin() throws Exception {
+        // b spans 10 frames of 10_000 rows. The join hashes m once b holds more than its 24 rows, 8 times the 3 rows of
+        // m, and then streams b, whose async filter starts with a frame of 1_000 rows when the join passes on the LIMIT
+        // over it, and would dispatch every regular frame otherwise.
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MIN_ROWS, 10_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 10_000);
+        setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_RAMP_START_ROWS, 1_000);
+        assertWithCounted(() -> {
+            execute("CREATE TABLE b AS (SELECT x::INT id, (x % 9 + 1)::INT k, x::INT v FROM long_sequence(100_000))");
+            sqlExecutionContext.setParallelFilterEnabled(true);
+            final String sql = "SELECT m.id, b.id FROM m JOIN b ON b.k = m.k WHERE counted(b.v) > 0 LIMIT 4";
+            assertQuery(sql).noLeakCheck().assertsPlanContaining("Async Filter workers: 1");
+            try (RecordCursorFactory factory = select(sql)) {
+                final HashJoinLightRecordCursorFactory join = lightJoin(factory);
+                evaluationCount.set(0);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor("""
+                            id\tid1
+                            2\t1
+                            3\t2
+                            1\t9
+                            2\t10
+                            """, cursor, factory.getMetadata(), true, sink);
+                }
+                Assert.assertTrue(join.isMasterHashed());
+                Assert.assertTrue("evaluations: " + evaluationCount.get(), evaluationCount.get() < 10_000);
+            }
+        });
+    }
+
+    @Test
     public void testMasterOrderConsumerFixesMaster() throws Exception {
         assertWithCounted(() -> {
             execute("""

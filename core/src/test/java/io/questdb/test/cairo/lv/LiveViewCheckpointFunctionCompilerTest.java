@@ -743,9 +743,9 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
                 );
             }
 
-            // A ROWS end of Long.MAX_VALUE PRECEDING folds onto the Long.MIN_VALUE encoding of an
-            // unbounded look-behind, which count(*) takes, as it keeps no row of the frame. The
-            // classifier reads no finite lag in it.
+            // count(*) keeps no row of its frame, so it takes a ROWS end of Long.MAX_VALUE
+            // PRECEDING, which the planner negates to Long.MIN_VALUE + 1. Under an UNBOUNDED
+            // PRECEDING start the classifier reads no finite look-behind in the frame.
             final Metadata farEnd = compileMetadata(
                     "select ts, sym, count(*) over (partition by sym order by ts "
                             + "rows between unbounded preceding and 9223372036854775807 preceding) c from base",

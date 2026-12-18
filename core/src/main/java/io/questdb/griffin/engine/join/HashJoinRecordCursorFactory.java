@@ -262,8 +262,7 @@ public class HashJoinRecordCursorFactory extends AbstractJoinRecordCursorFactory
 
         @Override
         public boolean isKnownEmpty() {
-            // a scan of an empty table knows its size, so a negative LIMIT reads no master row over it
-            return masterCursor.isKnownEmpty() || slaveCursor.isKnownEmpty() || slaveCursor.size() == 0;
+            return masterCursor.isKnownEmpty() || slaveCursor.isKnownEmpty();
         }
 
         // size() builds the map and reads the master to count the matches, unless it knows the answer already.

@@ -488,9 +488,12 @@ final class JoinOperatorPlanning implements Mutable {
     /**
      * True when every step {@code proof} relies on hashes its slave, in the order of its master, even when no consumer
      * pins it, see {@link #unpinnedBuildSide}, so reading that order costs no join the smaller hash. A step that would
-     * hash its master or leave the choice to execution fails the test.
+     * hash its master fails the test, and so does one that leaves the choice to execution, unless its master is the
+     * first ordered input and {@code isMasterSizeless}: a scan whose cursor reports no row count, as one of an interval
+     * does, so the cursors of the join hash the slave too, see {@link BuildSide#smaller}, until the row counts of the
+     * tables prove the master the smaller input, which {@link #keepBuildSides} keeps from happening unseen.
      */
-    boolean isBuildSideKept(OrderProof proof) {
+    boolean isBuildSideKept(OrderProof proof, boolean isMasterSizeless) {
         final ObjList<JoinInput> steps = proof.getSteps();
         for (int i = 0, n = steps.size(); i < n; i++) {
             final JoinInput step = steps.getQuick(i);
@@ -498,7 +501,10 @@ final class JoinOperatorPlanning implements Mutable {
             assert index > -1 : "order proof holds a step operator planning does not settle";
             final JoinPlan join = undecidedJoins.getQuick(index);
             final int inputIndex = undecidedInputIndexes.getQuick(index);
-            if (unpinnedBuildSide(join, inputIndex, step, buildSideRule(join, inputIndex, step, false)) != BuildSide.SLAVE) {
+            final BuildSide buildSide = unpinnedBuildSide(join, inputIndex, step, buildSideRule(join, inputIndex, step, false));
+            // a later step hashes its slave, as no join gives its master random access, see unpinnedBuildSide()
+            assert buildSide != BuildSide.SMALLER || inputIndex == 1 : "a step after the first leaves its build side to execution";
+            if (buildSide != BuildSide.SLAVE && (buildSide != BuildSide.SMALLER || !isMasterSizeless)) {
                 return false;
             }
         }
@@ -555,18 +561,30 @@ final class JoinOperatorPlanning implements Mutable {
 
     /**
      * Keeps the choice of each step of {@code proof} to hash its slave, see {@link #isBuildSideKept}, for a consumer that
-     * pins it, see {@link #keepBuildSide}: a pinned step does not choose again at the next cursor open.
+     * pins it, see {@link #keepBuildSide}: a pinned step does not choose again at the next cursor open. With
+     * {@code isMasterSizeless}, the step over the first ordered input hashes its slave because its master reports no row
+     * count, and the rule of the step would pick the master only once the table of the master holds no more rows than
+     * the slave, whose table then gives its rows. That choice is kept over the row count of the master's table, which
+     * bounds the master, and needs no keeping when no table gives the rows of the slave.
      */
-    void keepBuildSides(OrderProof proof) {
+    void keepBuildSides(OrderProof proof, boolean isMasterSizeless) {
         final ObjList<JoinInput> steps = proof.getSteps();
         for (int i = 0, n = steps.size(); i < n; i++) {
             final JoinInput step = steps.getQuick(i);
             final int index = undecidedSteps.indexOf(step);
             final JoinPlan join = undecidedJoins.getQuick(index);
+            // only the step over the first ordered input has a rule, see buildSideRule()
             if (buildSideRule(join, undecidedInputIndexes.getQuick(index), step, false) != null) {
                 final LogicalPlan master = join.getOrderedInputs().getQuick(0).getInput();
-                final ScanPlan masterScan = PhysicalProperties.rowCountScan(master);
-                keepBuildSide(step.getInput(), context.rowBound(step.getInput()), master, masterScan, context.rowFloor(master, masterScan));
+                final LogicalPlan slave = step.getInput();
+                if (isMasterSizeless) {
+                    if (PhysicalProperties.rowCountScan(slave) != null) {
+                        keepBuildSide(slave, context.rowBound(slave), master, PhysicalProperties.rowBoundScan(master), context.rowBound(master));
+                    }
+                } else {
+                    final ScanPlan masterScan = PhysicalProperties.rowCountScan(master);
+                    keepBuildSide(slave, context.rowBound(slave), master, masterScan, context.rowFloor(master, masterScan));
+                }
             }
         }
     }

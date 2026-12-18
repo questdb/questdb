@@ -259,6 +259,13 @@ public class PageFrameRecordCursorImpl extends AbstractPageFrameRecordCursor {
         return false;
     }
 
+    // A scan of every row of its frames tells its row count from the table it opened, see size(), so an empty table
+    // answers without a read, unless its size would read a catalog, see isSizeCheap().
+    @Override
+    public boolean isKnownEmpty() {
+        return isSizeCheap() && size() == 0;
+    }
+
     @Override
     public boolean isSizeCheap() {
         return frameCursor == null || !frameCursor.hasCustomFrames();

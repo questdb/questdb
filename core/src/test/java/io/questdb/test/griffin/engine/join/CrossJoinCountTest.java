@@ -89,6 +89,52 @@ public class CrossJoinCountTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCachedSlaveCopyStartsAfterARead() throws Exception {
+        // A LIMIT rewinds the join before it reads a row, and a count or a skip of the slave reads its rows without
+        // copying them, so the copy starts only at a rewind after a read that tells the rows fit: the 100 slave rows of
+        // 12 bytes each overflow a page of 1_024 bytes and fit one of 2_048.
+        setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_LIGHT_VALUE_PAGE_SIZE, 256);
+        assertWithCounted(() -> {
+            final String join = "SELECT * FROM (SELECT * FROM t1 WHERE k < 3) CROSS JOIN (SELECT * FROM t0 WHERE counted(c) = 1)";
+            for (long pageSize : new long[]{1_024, 2_048}) {
+                setProperty(PropertyKey.CAIRO_SQL_HASH_JOIN_VALUE_PAGE_SIZE, pageSize);
+                final boolean isFit = pageSize == 2_048;
+                // the first master row streams the slave, and the second copies it if it fits
+                assertCopyAfterRows(join + " LIMIT 250", 50, false, 250);
+                assertCopyAfterRows(join + " LIMIT 250", 120, isFit, 250);
+                // the skip counts the slave rows, and then skips 30 of them from the second master row on
+                assertCopyAfterRows(join + " LIMIT 130, 250", 1, isFit, 120);
+                // a skip within the first master row passes 30 of its rows, which the 10 rows before and the 60 after
+                // make the 100 the copy decides on
+                try (
+                        RecordCursorFactory factory = select(join);
+                        RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                ) {
+                    final long copyBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+                    for (int i = 0; i < 10; i++) {
+                        Assert.assertTrue(cursor.hasNext());
+                    }
+                    final RecordCursor.Counter counter = new RecordCursor.Counter();
+                    counter.set(30);
+                    cursor.skipRows(counter, RecordCursor.UNBOUNDED_ROW_COUNT);
+                    Assert.assertEquals(0, counter.get());
+                    for (int i = 0; i < 80; i++) {
+                        Assert.assertTrue(cursor.hasNext());
+                    }
+                    Assert.assertEquals(1, cursor.getRecord().getInt(0));
+                    Assert.assertEquals("page: " + pageSize, isFit, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > copyBytes);
+                }
+                for (String limit : new String[]{" LIMIT 250", " LIMIT 130, 250"}) {
+                    assertSqlCursors(
+                            join.replace("counted(c) = 1", "c = 1 AND rnd_double() >= 0") + limit,
+                            join.replace("counted(c)", "c") + limit
+                    );
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCachedSlaveWithinValuePage() throws Exception {
         // A copy holds at most a value page, however many pages the join budget allows. Each of the 100 slave rows takes
         // 12 bytes, or at least 28 with its text, so the rows of the first pass can tell that the copy cannot fit.
@@ -396,9 +442,11 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                                 """
                 );
                 assertEvaluations(query + " LIMIT 3", 3, 201);
-                // the first master row filters the whole of t0, and the second reads 5 rows of the copy
-                assertEvaluations(query + " LIMIT 105", 105, T0_ROWS);
-                // sizing the join fills the copy, and the last 3 rows come from it
+                // the LIMIT rewinds the join before it reads a row, so the first master row filters the whole of t0
+                // without a copy, and the second filters t0 again up to x = 401 as it copies the rows, as master does
+                assertEvaluations(query + " LIMIT 105", 105, T0_ROWS + 401);
+                // sizing the join filters t0 without a copy, and sizing it again for the skip fills the copy, from which
+                // the last 3 rows come
                 assertQuery(query + " LIMIT -3").noLeakCheck().noRandomAccess().expectSize().returns(
                         """
                                 k\tc\tts
@@ -407,7 +455,7 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                                 9\t1\t2024-01-07T21:00:00.000000Z
                                 """
                 );
-                assertEvaluations(query + " LIMIT -3", 3, T0_ROWS);
+                assertEvaluations(query + " LIMIT -3", 3, 2 * T0_ROWS);
             } finally {
                 sqlExecutionContext.setParallelFilterEnabled(true);
             }
@@ -724,7 +772,9 @@ public class CrossJoinCountTest extends AbstractCairoTest {
 
     private void assertCountWithLimitSerialFilter(boolean isCached) throws Exception {
         // a serial filter evaluates the rows a cursor reads and no other, so the evaluations pin the rows each step of
-        // a LIMIT reads; a cached slave fills its copy the first time the join sizes it and replays it from then on
+        // a LIMIT reads; a LIMIT rewinds the join before it reads a row, so a cached slave streams the first time the
+        // join sizes it, as an uncached one does, copies its rows as the join reads it again, and replays them from then
+        // on
         sqlExecutionContext.setParallelFilterEnabled(false);
         try {
             final String slaveFilter = isCached ? "counted(c) = 1" : "counted(c) = 1 AND rnd_double() >= 0";
@@ -736,17 +786,17 @@ public class CrossJoinCountTest extends AbstractCairoTest {
             }
             final String filteredMaster = "SELECT count(*) FROM (SELECT * FROM (SELECT * FROM t0 WHERE counted(c) = 1) CROSS JOIN t1 ";
             // the skip sizes the slave in one pass, then skips 7 slave rows, up to x = 601
-            assertCount(filteredSlave + "LIMIT 7)", 7, isCached ? T0_ROWS : T0_ROWS + 601);
+            assertCount(filteredSlave + "LIMIT 7)", 7, T0_ROWS + 601);
             // the first master row, x = 1, joins the 10 rows of t1
             assertCount(filteredMaster + "LIMIT 7)", 7, 1);
             // the skip of 250 sizes the slave, skips 2 master rows and 50 slave rows, up to x = 4_901, and the 10
             // rows the LIMIT takes reach x = 5_901
-            assertCount(filteredSlave + "LIMIT 250, 260)", 10, isCached ? T0_ROWS : T0_ROWS + 5_901);
+            assertCount(filteredSlave + "LIMIT 250, 260)", 10, T0_ROWS + 5_901);
             // the skip of 250 skips 25 master rows and reads the 26th, x = 2_501
             assertCount(filteredMaster + "LIMIT 250, 260)", 10, 2_501);
             // sizing the join counts the slave in one pass; after the rewind, the skip of 693 rows sizes the slave
-            // again, skips 6 master rows and 93 slave rows, up to x = 9_201
-            assertCount(filteredSlave + "LIMIT -7)", 7, isCached ? T0_ROWS : 2 * T0_ROWS + 9_201);
+            // again, which fills the copy of a cached slave, skips 6 master rows and 93 slave rows, up to x = 9_201
+            assertCount(filteredSlave + "LIMIT -7)", 7, isCached ? 2 * T0_ROWS : 2 * T0_ROWS + 9_201);
             assertQuery(filteredMaster + "LIMIT -7)").noLeakCheck().noRandomAccess().expectSize().returns("count\n7\n");
             assertQuery(filteredSlave + "LIMIT -5_000)").noLeakCheck().noRandomAccess().expectSize().returns("count\n1000\n");
         } finally {
@@ -793,6 +843,24 @@ public class CrossJoinCountTest extends AbstractCairoTest {
                 Assert.assertEquals(query, expectedRows, rows);
                 Assert.assertEquals(query, expectedEvaluations, evaluationCount.get());
             }
+        }
+    }
+
+    private static void assertCopyAfterRows(String query, int rowsRead, boolean isCopyHeld, int rowCount) throws Exception {
+        try (
+                RecordCursorFactory factory = select(query);
+                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+        ) {
+            final long copyBytes = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN);
+            for (int i = 0; i < rowsRead; i++) {
+                Assert.assertTrue(cursor.hasNext());
+            }
+            Assert.assertEquals(query + ", rows read: " + rowsRead, isCopyHeld, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_RECORD_CHAIN) > copyBytes);
+            int rows = rowsRead;
+            while (cursor.hasNext()) {
+                rows++;
+            }
+            Assert.assertEquals(query, rowCount, rows);
         }
     }
 

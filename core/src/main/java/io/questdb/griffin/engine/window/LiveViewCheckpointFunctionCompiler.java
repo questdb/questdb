@@ -735,10 +735,10 @@ public final class LiveViewCheckpointFunctionCompiler {
                 && rowsHi == Long.MAX_VALUE) {
             return DependencyKind.UNANCHORED_RANK;
         }
-        // Long.MIN_VALUE is the unbounded encoding, which names no finite lag. A ROWS end of
-        // Long.MAX_VALUE PRECEDING folds onto it, and only count(*) and an empty frame take that
-        // end, as the functions that keep a frame's rows reject it; a RANGE end of Long.MAX_VALUE
-        // PRECEDING negates to Long.MIN_VALUE + 1.
+        // Long.MIN_VALUE is the unbounded encoding, which names no finite lag. The legacy planner
+        // folds a ROWS end of Long.MAX_VALUE PRECEDING onto it, and only count(*) and an empty frame
+        // take that end, as the functions that keep a frame's rows reject it; the new planner
+        // negates that end, as it does a RANGE one, to Long.MIN_VALUE + 1.
         if (hasFiniteStateLookBehind(isFrameEndValue, window, rowsHi)
                 && rowsHi != Long.MIN_VALUE && rowsHi <= 0
                 && hasSupportedExclusion(window)) {
