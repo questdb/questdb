@@ -710,14 +710,18 @@ public class JavaTlsClientSocketTest {
                 Assert.assertTrue(rawTls.isMorePlaintextBuffered());
                 isTestConnectionSuppressed.set(false);
 
-                final byte[] actual = drainExact(rawTls, bufferCapacity + tail.length, 16 * 1024);
+                final byte[] actualFill = drainExact(rawTls, bufferCapacity, 16 * 1024, true);
+                // BUFFER_OVERFLOW sets hasUnprocessedRecordPending to true, so isMorePlaintextBuffered()
+                // stays true after draining unwrapOutputBuffer.
+                Assert.assertTrue(rawTls.isMorePlaintextBuffered());
+                final byte[] actualTail = drainExact(rawTls, tail.length, 16 * 1024);
                 for (int i = 0; i < bufferCapacity; i++) {
-                    if (actual[i] != expectedFill[i]) {
+                    if (actualFill[i] != expectedFill[i]) {
                         Assert.fail("payload mismatch at offset " + i);
                     }
                 }
                 for (int i = 0; i < tail.length; i++) {
-                    Assert.assertEquals("tail mismatch at offset " + i, tail[i], actual[bufferCapacity + i]);
+                    Assert.assertEquals("tail mismatch at offset " + i, tail[i], actualTail[i]);
                 }
                 Assert.assertFalse(rawTls.isMorePlaintextBuffered());
 
@@ -912,15 +916,21 @@ public class JavaTlsClientSocketTest {
                 awaitPeekBytes(fd, splitSecondLen.get());
                 Assert.assertEquals("split-ok", new String(drainExact(rawTls, 8, 64), StandardCharsets.US_ASCII));
 
-                // Truncated record + TCP EOF inside probeTlsPeerClosed() sets isTlsSessionBroken.
+                // Peer TCP FIN short-circuits via delegate.isPeerClosed() before probeTlsPeerClosed().
                 sendTruncatedAndClose.countDown();
                 Assert.assertTrue(truncatedSentAndClosed.await(10, TimeUnit.SECONDS));
                 TestUtils.assertEventually(() -> Assert.assertTrue(Net.isPeerDisconnected(fd)), 10);
                 awaitPeekBytes(fd, truncLen.get());
 
+                final int callsBeforeDelegateEof = recvCalls.get();
+                Assert.assertTrue(rawTls.isPeerClosed());
+                Assert.assertEquals(callsBeforeDelegateEof, recvCalls.get());
+
+                // Suppressing testConnection forces probeTlsPeerClosed() to read the truncated record + EOF and set isTlsSessionBroken.
                 isTestConnectionSuppressed.set(true);
                 Assert.assertTrue(rawTls.isPeerClosed());
                 final int callsAfterBroken = recvCalls.get();
+                Assert.assertTrue(callsAfterBroken > callsBeforeDelegateEof);
                 // Subsequent isPeerClosed() returns true immediately via isTlsSessionBroken.
                 Assert.assertTrue(rawTls.isPeerClosed());
                 Assert.assertEquals(callsAfterBroken, recvCalls.get());
@@ -951,12 +961,16 @@ public class JavaTlsClientSocketTest {
             SSLContext serverSsl,
             ClientTlsConfiguration trustConfig
     ) throws Exception {
-        // 1. Cap exit with unwrapOutputBuffer.position() > 0: 65 tiny 1-byte records -> false,
-        // isMorePlaintextBuffered() == true, and all 65 bytes preserved across recv().
+        // 1. Cap exit with unwrapOutputBuffer.position() > 0: 65 tiny 1-byte records leave
+        // hasUnprocessedRecordPending == true, while an exact 64-record batch clears it.
         final byte[] expected65 = new byte[65];
+        final byte[] expected64 = new byte[64];
         final AtomicInteger totalCipherLen = new AtomicInteger();
+        final AtomicInteger batch64CipherLen = new AtomicInteger();
         final CountDownLatch syncConsumed65 = new CountDownLatch(1);
         final CountDownLatch recordsSent = new CountDownLatch(1);
+        final CountDownLatch sendBatch64 = new CountDownLatch(1);
+        final CountDownLatch batch64Sent = new CountDownLatch(1);
         final CountDownLatch done65 = new CountDownLatch(1);
         final AtomicReference<Throwable> err65 = new AtomicReference<>();
         try (ServerSocket server = new ServerSocket()) {
@@ -989,10 +1003,27 @@ public class JavaTlsClientSocketTest {
                     raw.getOutputStream().write(allRecords.array(), 0, allRecords.limit());
                     raw.getOutputStream().flush();
                     recordsSent.countDown();
+
+                    Assert.assertTrue(sendBatch64.await(10, TimeUnit.SECONDS));
+                    allRecords.clear();
+                    for (int i = 0; i < expected64.length; i++) {
+                        expected64[i] = (byte) ('A' + (i % 26));
+                        singleByte.clear();
+                        singleByte.put(expected64[i]);
+                        singleByte.flip();
+                        Assert.assertEquals(SSLEngineResult.Status.OK, engine.wrap(singleByte, allRecords).getStatus());
+                    }
+                    allRecords.flip();
+                    batch64CipherLen.set(allRecords.limit());
+                    raw.getOutputStream().write(allRecords.array(), 0, allRecords.limit());
+                    raw.getOutputStream().flush();
+                    batch64Sent.countDown();
                     done65.await(10, TimeUnit.SECONDS);
                 } catch (Throwable th) {
                     err65.compareAndSet(null, th);
+                } finally {
                     recordsSent.countDown();
+                    batch64Sent.countDown();
                 }
             }, "tls-max-probe-plaintext-server");
             serverThread.setDaemon(true);
@@ -1006,10 +1037,28 @@ public class JavaTlsClientSocketTest {
 
                 Assert.assertFalse(rawTls.isPeerClosed());
                 Assert.assertTrue(rawTls.isMorePlaintextBuffered());
-                Assert.assertArrayEquals(expected65, drainExact(rawTls, expected65.length, 128));
+                final byte[] first64 = drainExact(rawTls, 64, 64, true);
+                // The 65th record keeps hasUnprocessedRecordPending true after draining unwrapOutputBuffer.
+                Assert.assertTrue(rawTls.isMorePlaintextBuffered());
+                final byte[] last1 = drainExact(rawTls, 1, 64);
+                for (int i = 0; i < 64; i++) {
+                    Assert.assertEquals("65-record payload mismatch at offset " + i, expected65[i], first64[i]);
+                }
+                Assert.assertEquals(expected65[64], last1[0]);
+                Assert.assertFalse(rawTls.isMorePlaintextBuffered());
+
+                // An exact 64-record batch drains unwrapInputBuffer completely so the cap exit clears hasUnprocessedRecordPending.
+                sendBatch64.countDown();
+                Assert.assertTrue(batch64Sent.await(10, TimeUnit.SECONDS));
+                awaitPeekBytes(rawTls.getFd(), batch64CipherLen.get());
+
+                Assert.assertFalse(rawTls.isPeerClosed());
+                Assert.assertTrue(rawTls.isMorePlaintextBuffered());
+                Assert.assertArrayEquals(expected64, drainExact(rawTls, expected64.length, 64, true));
                 Assert.assertFalse(rawTls.isMorePlaintextBuffered());
             } finally {
                 syncConsumed65.countDown();
+                sendBatch64.countDown();
                 done65.countDown();
                 server.close();
                 serverThread.join(5_000);
@@ -2264,13 +2313,18 @@ public class JavaTlsClientSocketTest {
     }
 
     private static byte[] drainExact(Socket rawTls, int expectedLen, int recvBufLen) {
+        return drainExact(rawTls, expectedLen, recvBufLen, false);
+    }
+
+    private static byte[] drainExact(Socket rawTls, int expectedLen, int recvBufLen, boolean isClampRead) {
         final byte[] out = new byte[expectedLen];
         final long buf = Unsafe.malloc(recvBufLen, MemoryTag.NATIVE_DEFAULT);
         final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
         try {
             int received = 0;
             while (received < expectedLen) {
-                final int n = rawTls.recv(buf, recvBufLen);
+                final int readLen = isClampRead ? Math.min(recvBufLen, expectedLen - received) : recvBufLen;
+                final int n = rawTls.recv(buf, readLen);
                 if (n == 0) {
                     if (System.nanoTime() >= deadline) {
                         Assert.fail("timed out draining TLS socket [received=" + received + ", expected=" + expectedLen + ']');

@@ -106,9 +106,17 @@ public class HttpClientReconnectTest {
                     false
             );
 
-            // Undrained non-empty response body forces a fresh connection on the next request.
+            // Undrained non-empty response body forces a fresh connection on the next request
+            // (both via !isResponseComplete and via isConnectionCloseRequired in canReuseConnection()).
             assertResponseForcesNewConnection(
                     "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+                    "",
+                    false,
+                    false,
+                    false
+            );
+            assertResponseForcesNewConnection(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello",
                     "",
                     false,
                     false,

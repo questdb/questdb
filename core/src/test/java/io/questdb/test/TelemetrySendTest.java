@@ -1772,6 +1772,52 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
             Assert.assertEquals(connsBeforeUnbounded + 2, collector.connectionsAccepted.get());
         }
 
+        // Write-side RST on a reused connection fails request.send() while headers == null and retries once.
+        final int connsBeforeWriteReset = collector.connectionsAccepted.get();
+        final CountDownLatch triggerReset = new CountDownLatch(1);
+        final CountDownLatch resetPeerClosed = new CountDownLatch(1);
+        final AtomicBoolean isResetArmed = new AtomicBoolean();
+        final AtomicInteger resetStopChecks = new AtomicInteger();
+        final AtomicInteger writeResetCalls = new AtomicInteger();
+        final BooleanSupplier resetBeforeSendCheck = () -> {
+            if (isResetArmed.get() && resetStopChecks.incrementAndGet() == 3) {
+                triggerReset.countDown();
+                awaitLatchOrFail(resetPeerClosed, "timed out waiting for peer RST before send");
+            }
+            return false;
+        };
+        try (TelemetryUploader writeResetUploader = new TelemetryUploader(ep, cfg, "10.3.1", resetBeforeSendCheck)) {
+            handlerRef.set(req -> {
+                if (writeResetCalls.getAndIncrement() == 0) {
+                    return new WireReply(
+                            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}",
+                            true,
+                            false,
+                            resetPeerClosed,
+                            null,
+                            () -> {
+                                awaitLatchQuietly(triggerReset);
+                                collector.resetActiveSocketOnClose();
+                            }
+                    );
+                }
+                return WireReply.ok("{\"lastUpdated\":\"2026-04-04T00:00:00Z\"}");
+            });
+            try {
+                Assert.assertEquals(TelemetryUploader.SendResult.OK, writeResetUploader.sendConfig(addrInfo, body));
+                Assert.assertEquals(connsBeforeWriteReset + 1, collector.connectionsAccepted.get());
+                isResetArmed.set(true);
+                Assert.assertEquals(TelemetryUploader.SendResult.OK, writeResetUploader.sendConfig(addrInfo, body));
+            } finally {
+                triggerReset.countDown();
+            }
+            Assert.assertTrue(resetPeerClosed.await(5, TimeUnit.SECONDS));
+            Assert.assertTrue(resetStopChecks.get() >= 3);
+            Assert.assertEquals("{\"lastUpdated\":\"2026-04-04T00:00:00Z\"}", Utf8s.toString(writeResetUploader.getReplyBody()));
+            Assert.assertEquals(2, writeResetCalls.get());
+            Assert.assertEquals(connsBeforeWriteReset + 2, collector.connectionsAccepted.get());
+        }
+
         // Guard 1: a fresh connection drop before headers does not retry.
         final int connsBeforeFreshDrop = collector.connectionsAccepted.get();
         final AtomicInteger freshDropCalls = new AtomicInteger();
@@ -1829,7 +1875,7 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
         final AtomicInteger timeoutCalls = new AtomicInteger();
         try (TelemetryUploader timeoutUploader = new TelemetryUploader(
                 ep,
-                new TestTelemetryConfig(cfg).withTimeouts(2_000, 2_000, 50, 10),
+                new TestTelemetryConfig(cfg).withTimeouts(2_000, 2_000, 250, 20),
                 "10.3.1",
                 () -> false
         )) {
@@ -1931,9 +1977,9 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
             final int connsAfterExpiryWarm = collector.connectionsAccepted.get();
             handlerRef.set(req -> expiryDropCalls.getAndIncrement() == 0
                     ? new WireReply(null, true, false, expiryPeerClosed, () -> {
-                        req2ReceivedNanos.set(System.nanoTime());
-                        awaitLatchQuietly(clientReadyForExpiryDrop);
-                    })
+                req2ReceivedNanos.set(System.nanoTime());
+                awaitLatchQuietly(clientReadyForExpiryDrop);
+            })
                     : WireReply.ok("{}"));
             try {
                 Assert.assertEquals(TelemetryUploader.SendResult.FAILED, expiredRetryUploader.sendConfig(addrInfo, body));
@@ -1944,6 +1990,24 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
             Assert.assertTrue(isExpiryWaitDone.get());
             Assert.assertEquals(1, expiryDropCalls.get());
             Assert.assertEquals(connsAfterExpiryWarm, collector.connectionsAccepted.get());
+        }
+
+        // Connect failure on a closed port reaches catch (HttpClientException) with !isStopped and headers == null.
+        final int closedPort;
+        try (ServerSocket closedServer = new ServerSocket()) {
+            closedServer.setReuseAddress(true);
+            closedServer.bind(new InetSocketAddress("127.0.0.1", 0));
+            closedPort = closedServer.getLocalPort();
+        }
+        final TelemetryEndpoint closedEp = TelemetryEndpoint.parse("http://127.0.0.1:" + closedPort + "/v1");
+        final long closedAddr = Net.getAddrInfo(closedEp.getHost(), closedEp.getPort());
+        Assert.assertNotEquals(-1L, closedAddr);
+        try (TelemetryUploader closedUploader = new TelemetryUploader(closedEp, cfg, "10.3.1", () -> false)) {
+            Assert.assertEquals(TelemetryUploader.SendResult.FAILED, closedUploader.sendConfig(closedAddr, body));
+            Assert.assertEquals(-1L, closedUploader.getLastRetryAfterMillis());
+            Assert.assertEquals(0, closedUploader.getReplyBody().size());
+        } finally {
+            Net.freeAddrInfo(closedAddr);
         }
     }
 
@@ -2291,6 +2355,16 @@ public class TelemetrySendTest extends AbstractBootstrapTest {
 
         int port() {
             return server.getLocalPort();
+        }
+
+        void resetActiveSocketOnClose() {
+            final Socket s = activeSocket;
+            Assert.assertNotNull("expected active socket for RST", s);
+            try {
+                s.setSoLinger(true, 0);
+            } catch (IOException e) {
+                error.compareAndSet(null, e);
+            }
         }
 
         private static WireRequest readRequest(InputStream in) throws IOException {
