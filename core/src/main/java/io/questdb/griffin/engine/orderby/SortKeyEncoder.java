@@ -1256,9 +1256,12 @@ public class SortKeyEncoder implements QuietCloseable {
             return;
         }
         switch (columnTypes[i]) {
-            case ColumnType.VARCHAR -> appendVarchar(record.getVarcharA(columnIndices[i]), isDesc[i], nullMarkers[i], maxBytes);
-            case ColumnType.STRING -> appendUtf16(record.getStrA(columnIndices[i]), isDesc[i], nullMarkers[i], maxBytes);
-            case ColumnType.SYMBOL -> appendUtf16(record.getSymA(columnIndices[i]), isDesc[i], nullMarkers[i], maxBytes);
+            case ColumnType.VARCHAR ->
+                    appendVarchar(record.getVarcharA(columnIndices[i]), isDesc[i], nullMarkers[i], maxBytes);
+            case ColumnType.STRING ->
+                    appendUtf16(record.getStrA(columnIndices[i]), isDesc[i], nullMarkers[i], maxBytes);
+            case ColumnType.SYMBOL ->
+                    appendUtf16(record.getSymA(columnIndices[i]), isDesc[i], nullMarkers[i], maxBytes);
             default -> throw unexpectedVariableType(columnTypes[i]);
         }
     }
@@ -1473,7 +1476,8 @@ public class SortKeyEncoder implements QuietCloseable {
             switch (columnTypes[0]) {
                 case ColumnType.SYMBOL -> batchSymbolNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc);
                 case ColumnType.FLOAT -> batchFloatNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc, nullShift);
-                case ColumnType.DOUBLE -> batchDoubleNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc, nullShift);
+                case ColumnType.DOUBLE ->
+                        batchDoubleNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc, nullShift);
                 case ColumnType.GEOBYTE, ColumnType.DECIMAL8 ->
                         batchIntegral1NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0x7FL : 0x80L, nullShift);
                 case ColumnType.GEOSHORT, ColumnType.DECIMAL16 ->
@@ -1605,8 +1609,7 @@ public class SortKeyEncoder implements QuietCloseable {
         final boolean desc = isDesc[0];
         if (isNullMoved[0]) {
             switch (columnTypes[0]) {
-                case ColumnType.UUID ->
-                        batchUuidNullMoved(topK, colAddr, rowIdBase, rowIdOffset, rows, rowCount, desc);
+                case ColumnType.UUID -> batchUuidNullMoved(topK, colAddr, rowIdBase, rowIdOffset, rows, rowCount, desc);
                 case ColumnType.LONG256 ->
                         batchLong256NullMoved(topK, colAddr, rowIdBase, rowIdOffset, rows, rowCount, desc);
                 default ->
@@ -1771,7 +1774,8 @@ public class SortKeyEncoder implements QuietCloseable {
         final int step = isDesc[i] ? 1 : -1;
         switch (columnByteWidths[i]) {
             case 1 -> Unsafe.putByte(addr, (byte) (Unsafe.getByte(addr) + step));
-            case 2 -> Unsafe.putShort(addr, Short.reverseBytes((short) (Short.reverseBytes(Unsafe.getShort(addr)) + step)));
+            case 2 ->
+                    Unsafe.putShort(addr, Short.reverseBytes((short) (Short.reverseBytes(Unsafe.getShort(addr)) + step)));
             case 4 -> Unsafe.putInt(addr, Integer.reverseBytes(Integer.reverseBytes(Unsafe.getInt(addr)) + step));
             default -> {
                 // from the lowest word up; a word that wraps around carries into the next one
