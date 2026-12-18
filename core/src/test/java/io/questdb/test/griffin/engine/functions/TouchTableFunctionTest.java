@@ -455,7 +455,6 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                             Assert.assertEquals(0, tff.targetMmap.get());
                             Assert.assertEquals(0L, AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum() - bhBeforeCursor);
 
-                            final long bhBeforeIter = AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum();
                             Assert.assertTrue(cursor.hasNext());
                             final String touchJson = cursor.getRecord().getStrA(0).toString();
                             Assert.assertFalse(cursor.hasNext());
@@ -469,7 +468,18 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                             TestUtils.assertContains(touchJson, "\"data_pages\": " + (5L * expectedDataPagesPerPartition));
                             Assert.assertTrue(tff.targetOpenRO.get() > 0);
                             Assert.assertTrue(tff.targetMmap.get() > 0);
-                            Assert.assertTrue(AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum() - bhBeforeIter > 0);
+                        }
+                    }
+
+                    // getCursor() reads no page of ones; reading row 1 reads each page once.
+                    try (RecordCursorFactory factory = compiler.compile("SELECT touch(SELECT * FROM ones)", ctx).getRecordCursorFactory()) {
+                        final long bhBeforeCursor = AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum();
+                        try (RecordCursor cursor = factory.getCursor(ctx)) {
+                            Assert.assertEquals(0L, AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum() - bhBeforeCursor);
+                            Assert.assertTrue(cursor.hasNext());
+                            final long dataPages = parseOnesDataPages(cursor.getRecord().getStrA(0).toString());
+                            Assert.assertFalse(cursor.hasNext());
+                            Assert.assertEquals(dataPages, AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum() - bhBeforeCursor);
                         }
                     }
 
@@ -556,7 +566,6 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                     }
                     Assert.assertTrue(singleOpenRO > 0);
                     Assert.assertTrue(singleMmap > 0);
-                    Assert.assertTrue(singleBhDelta > 0);
 
                     // 5,000-row projection touches target once (not 5,000x), and toTop() re-reads cached state.
                     try (RecordCursorFactory multi = compiler.compile("SELECT touch(SELECT * FROM target) FROM long_sequence(5_000)", ctx).getRecordCursorFactory()) {
@@ -606,6 +615,34 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                             final String updatedTouch = c.getRecord().getStrA(0).toString();
                             Assert.assertNotEquals(expectedTouch, updatedTouch);
                             Assert.assertEquals(addTouchCounts(expectedTouch, 5, 1, 1), updatedTouch);
+                        }
+                    }
+
+                    // 5,000 rows read each page of ones once, and toTop() reads none.
+                    try (RecordCursorFactory multi = compiler.compile("SELECT touch(SELECT * FROM ones) FROM long_sequence(5_000)", ctx).getRecordCursorFactory()) {
+                        final long bh0 = AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum();
+                        try (RecordCursor c = multi.getCursor(ctx)) {
+                            final Record rec = c.getRecord();
+                            Assert.assertTrue(c.hasNext());
+                            final String onesTouch = rec.getStrA(0).toString();
+                            final long dataPages = parseOnesDataPages(onesTouch);
+                            long rows = 1;
+                            while (c.hasNext()) {
+                                Assert.assertEquals(onesTouch, rec.getStrA(0).toString());
+                                rows++;
+                            }
+                            Assert.assertEquals(5_000L, rows);
+                            Assert.assertEquals(dataPages, AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum() - bh0);
+
+                            final long bhPass2 = AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum();
+                            c.toTop();
+                            long pass2Rows = 0;
+                            while (c.hasNext()) {
+                                Assert.assertEquals(onesTouch, rec.getStrA(0).toString());
+                                pass2Rows++;
+                            }
+                            Assert.assertEquals(5_000L, pass2Rows);
+                            Assert.assertEquals(0L, AsyncFilterAtom.PRE_TOUCH_BLACK_HOLE.sum() - bhPass2);
                         }
                     }
                 },
@@ -1303,6 +1340,15 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
         return Long.parseLong(json.substring(pos, end));
     }
 
+    // Every byte of ones is 0x01, so touch() adds exactly 1 to PRE_TOUCH_BLACK_HOLE per page it
+    // reads. For other tables the sum of signed first bytes depends on the data and the page size.
+    private static long parseOnesDataPages(String touchJson) {
+        final long dataPages = parseJsonLong(touchJson, "\"data_pages\": ");
+        Assert.assertTrue(touchJson, dataPages > 0);
+        Assert.assertEquals("{\"data_pages\": " + dataPages + ", \"index_key_pages\":0, \"index_values_pages\": 0}", touchJson);
+        return dataPages;
+    }
+
     private static String readExplainWithZeroTargetIo(
             SqlCompiler compiler,
             SqlExecutionContext ctx,
@@ -1353,6 +1399,8 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                         """,
                 ctx
         );
+        // 200,000 bytes of 0x01 span several pages at any OS page size, 64 KB on Windows included.
+        eng.execute("CREATE TABLE ones AS (SELECT 1::BYTE AS b FROM long_sequence(200_000))", ctx);
         eng.execute(
                 """
                         CREATE TABLE t AS (
