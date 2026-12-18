@@ -148,7 +148,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             ilpTudCache.commitAll();
         } catch (Throwable th) {
             ilpTudCache.setDistressed();
-            currentStatus = handleCommitError(th);
+            currentStatus = handleCommitError(th, ilpTudCache.hasCommittedAny());
         }
     }
 
@@ -324,7 +324,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
                 return Status.OK;
             } else {
                 ilpTudCache.setDistressed();
-                return handleCommitError(ex.getReason());
+                return handleCommitError(ex.getReason(), false);
             }
         } catch (CairoException e) {
             if (e.isTableDropped()) {
@@ -343,7 +343,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
         return Math.min(parser.getBufferAddress() + 1, recvBuffer.getBufPos());
     }
 
-    private Status handleCommitError(Throwable ex) {
+    private Status handleCommitError(Throwable ex, boolean hasCommittedAny) {
         errorId = ERROR_COUNT.incrementAndGet();
         errorLine = -1;
 
@@ -360,10 +360,15 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
                 errorRec = LOG.error();
                 status = Status.APPEND_ERROR;
             } else if (exception.isManagedZoneRefusal()) {
-                // refreshes, base rows and the clock move the view's frozen-zone boundary on, past the rows: the
-                // client retries
+                // Refreshes, base rows and the clock move the view's frozen-zone boundary on, past the rows: the
+                // client retries (intentionally ahead of hasCommittedAny per LineHttpSenderTest contract).
                 errorRec = LOG.error();
                 status = Status.MANAGED_ZONE_REFUSAL;
+            } else if (hasCommittedAny) {
+                // Earlier tables in this request have already committed: returning 503 would cause
+                // clients to retry the entire batch and duplicate those rows.
+                errorRec = LOG.critical();
+                status = Status.INTERNAL_ERROR;
             } else if (exception.isTableModeTransition()) {
                 errorRec = LOG.info();
                 status = Status.TABLE_SCHEMA_CHANGED;
@@ -375,6 +380,12 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
                 status = Status.INTERNAL_ERROR;
             }
         } else if (ex instanceof TableReferenceOutOfDateException) {
+            if (hasCommittedAny) {
+                error.put(", error: table renamed after partial commit");
+                LOG.critical().$('[').$(fd).$("] table renamed after partial commit, refusing retryable status [errorId=")
+                        .$(ERROR_ID).$('-').$(errorId).I$();
+                return Status.INTERNAL_ERROR;
+            }
             errorId = ERROR_COUNT.incrementAndGet();
             errorLine = -1;
             error.put("table renamed during request, retry the operation");

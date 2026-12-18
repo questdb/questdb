@@ -3585,7 +3585,10 @@ public class CairoEngine implements Closeable, WriterSource {
     }
 
     public boolean isDeltaTableSwitchComplete(TableToken tableToken, long switchTxn) {
-        TableToken current = verifyTableToken(tableToken);
+        final TableToken current = getUpdatedTableToken(tableToken);
+        if (current == null || isTableDropped(current)) {
+            return false;
+        }
         return current.isDelta() && tableSequencerAPI.getPendingDeltaTableSwitch(current) < 0
                 && (switchTxn < 0 || tableSequencerAPI.getTxnTracker(current).getWriterTxn() >= switchTxn);
     }
@@ -4821,18 +4824,13 @@ public class CairoEngine implements Closeable, WriterSource {
             TxReader tx = reader.getTxFile();
             for (int i = 0, n = tx.getPartitionCount(); i < n; i++) {
                 final long timestamp = tx.getPartitionTimestampByIndex(i);
-                final long logicalTimestamp = tx.getLogicalPartitionTimestamp(timestamp);
-                final boolean split = timestamp != logicalTimestamp
-                        || i + 1 < n && tx.getLogicalPartitionTimestamp(tx.getPartitionTimestampByIndex(i + 1)) == logicalTimestamp;
                 path.of(configuration.getDbRoot()).concat(current);
                 TableUtils.setPathForNativePartition(path, metadata.getTimestampType(), metadata.getPartitionBy(),
                         timestamp, tx.getPartitionNameTxn(i));
                 if (tx.isPartitionRemotelyServed(i) || configuration.getFilesFacade().isSoftLink(path.$())) {
                     throw CairoException.nonCritical().put("Delta conversion requires local partition sources");
                 }
-                if (split && (tx.isPartitionParquet(i) || tx.isPartitionDeltaActive(i))
-                        || tx.isPartitionComposite(i) && (tx.isPartitionDeltaActive(i) || tx.isPartitionReadOnly(i))
-                        || tx.getPartitionHasDelta(i) && !tx.isPartitionDeltaActive(i)) {
+                if (!tx.canNormalizePartitionForDelta(i)) {
                     throw CairoException.nonCritical().put("Delta conversion cannot normalize this partition layout");
                 }
             }
@@ -5492,7 +5490,6 @@ public class CairoEngine implements Closeable, WriterSource {
             }
             validateDeltaTableStructure(struct);
         }
-        assert !struct.isWalEnabled() || PartitionBy.isPartitioned(struct.getPartitionBy()) : "WAL is only supported for partitioned tables";
 
         final int tableId = (int) tableIdGenerator.getNextId();
 
@@ -5828,23 +5825,15 @@ public class CairoEngine implements Closeable, WriterSource {
             logMatViewLoadFailure(tableToken, th);
             return;
         }
+        // Always scan unapplied WAL (even when mat views are disabled / state == null) so queued
+        // ALTER MATERIALIZED VIEW ... WITH BASE events restore DependentViewGraph pending-base claims.
+        loadMatViewUnappliedWal(target, state, tableToken, path, pathLen, walEventReader, !forceCreateState);
         // Can be null if the state store implementation is no-op.
         // The no-op state store does nothing on view creation and other operations
         // and is used when mat views are disabled.
         if (state == null) {
             return;
         }
-        // Only the boot load records a pending definition: the WAL apply job starts once the engine is READY
-        // (ServerMain), so it applies or skips the event on the state this load created. A promote hydrates a store
-        // while the WAL apply runs, which resolves an event it applies before the install on no state of that store,
-        // and would leave the recorded event pending, see MatViewState.isDefinitionPending(). A caller of this method
-        // with running jobs breaks that order.
-        // The walk runs before the state file read below: a promote hydrates while the WAL apply runs, and the apply
-        // writes a backfill's record to the state file before it commits the backfill. So a backfill that the walk
-        // finds applied, or whose purged event it cannot read, is in the file that the read below takes, and one
-        // that applies after the walk is in the walk's records. The other order loses a backfill that applies
-        // between the read and the walk.
-        loadMatViewUnappliedWal(target, state, tableToken, path, pathLen, walEventReader, !forceCreateState);
         try {
             // Read persisted state before checking base-table existence or WAL mode so a missing/non-WAL base
             // preserves _mv.s fields (lastRefreshBaseTxn, baseTableId, lastPeriodHi, lastRefreshFrozenBoundaryFloor,
@@ -6010,7 +5999,7 @@ public class CairoEngine implements Closeable, WriterSource {
     // unknown applied seqTxn or log records nothing.
     private void loadMatViewUnappliedWal(
             MatViewStateStore target,
-            MatViewState state,
+            @Nullable MatViewState state,
             TableToken viewToken,
             Path path,
             int pathLen,
@@ -6026,10 +6015,11 @@ public class CairoEngine implements Closeable, WriterSource {
         boolean isBackfillUnseeded = false;
         // the newest SQL transaction or definition event is claimed as a pending REFRESH LIMIT, the older ones are below it
         boolean isRefreshLimitClaimed = false;
+        boolean scanPendingBaseOnly = (state == null);
         try {
-            MatViewDefinition bootDefinition = state.getViewDefinition();
+            MatViewDefinition bootDefinition = state != null ? state.getViewDefinition() : null;
             long appliedSeqTxn = -1;
-            if (!isRecordingPendingDefinition) {
+            if (!isRecordingPendingDefinition && state != null) {
                 // On promote, ApplyWal2TableJob runs concurrently and updates dependentViewGraph before committing _txn.
                 // Sandwich readMatViewAppliedSeqTxn between dependentViewGraph reads so bootDefinition matches appliedSeqTxn.
                 boolean isDefinitionConsistent = false;
@@ -6057,7 +6047,7 @@ public class CairoEngine implements Closeable, WriterSource {
                         state.recordPendingRefreshWalSeqTxn(lastTxn);
                         state.recordPendingPromoteDefinitionSeqTxn(lastTxn);
                     }
-                    return;
+                    scanPendingBaseOnly = true;
                 }
             } else {
                 appliedSeqTxn = readMatViewAppliedSeqTxn(viewToken, path, pathLen);
@@ -6065,8 +6055,8 @@ public class CairoEngine implements Closeable, WriterSource {
                     return;
                 }
             }
-            final int refreshLimitHoursOrMonths = bootDefinition.getRefreshLimitHoursOrMonths();
-            final boolean isSeedingAcceptedBackfill = refreshLimitHoursOrMonths != 0 && !isWallClockEnabled;
+            final int refreshLimitHoursOrMonths = bootDefinition != null ? bootDefinition.getRefreshLimitHoursOrMonths() : 0;
+            final boolean isSeedingAcceptedBackfill = !scanPendingBaseOnly && refreshLimitHoursOrMonths != 0 && !isWallClockEnabled;
             // The header counts at least every committed record, so a view with nothing above its applied seqTxn opens
             // no sequencer. A short read gives -1.
             final FilesFacade ff = configuration.getFilesFacade();
@@ -6136,6 +6126,18 @@ public class CairoEngine implements Closeable, WriterSource {
                             type = WalTxnType.NONE;
                         }
                     }
+                    if (type == WalTxnType.MAT_VIEW_DEFINITION) {
+                        recordUnappliedPendingBaseTable(
+                                viewToken,
+                                seqTxn,
+                                appliedSeqTxn,
+                                eventCursor.getMatViewDefinitionInfo(),
+                                isRecordingPendingDefinition
+                        );
+                    }
+                    if (scanPendingBaseOnly) {
+                        continue;
+                    }
                     if (type == WalTxnType.NONE) {
                         final boolean hasPriorUnread = unreadSeqTxn > -1;
                         unreadSeqTxn = Math.max(unreadSeqTxn, seqTxn);
@@ -6145,7 +6147,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             pendingRefreshWalSeqTxn = Math.max(pendingRefreshWalSeqTxn, Math.max(unreadSeqTxn, newestBackfillSeqTxn));
                         }
                         if (hasPendingDefinition) {
-                            break;
+                            scanPendingBaseOnly = true;
                         }
                         continue;
                     }
@@ -6163,7 +6165,7 @@ public class CairoEngine implements Closeable, WriterSource {
                             );
                         }
                         if (hasPendingDefinition) {
-                            break;
+                            scanPendingBaseOnly = true;
                         }
                         continue;
                     }
@@ -6204,7 +6206,7 @@ public class CairoEngine implements Closeable, WriterSource {
                                         .I$();
                                 if (newestBackfillSeqTxn < 0 && unreadSeqTxn < 0) {
                                     // every refresh waits for this definition, and no backfill or unreadable record sits above it
-                                    break;
+                                    scanPendingBaseOnly = true;
                                 }
                             }
                         } else {
@@ -6218,12 +6220,12 @@ public class CairoEngine implements Closeable, WriterSource {
                                     : Math.max(seqTxn, Math.max(newestBackfillSeqTxn, unreadSeqTxn));
                             pendingRefreshWalSeqTxn = Math.max(pendingRefreshWalSeqTxn, barrier);
                             if (isWallClockEnabled) {
-                                break;
+                                scanPendingBaseOnly = true;
                             }
                         }
                     }
                 }
-                if (!isCursorMisstepped) {
+                if (!isCursorMisstepped && state != null) {
                     if (candidateMaxBucketEnd != Long.MIN_VALUE) {
                         state.advanceAcceptedBackfillFrontier(MatViewBackfillValidator.safeBackfillAnchor(
                                 bootDefinition.getBaseTableTimestampDriver(),
@@ -6241,7 +6243,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
             } finally {
                 if (unreadSeqTxn > -1) {
-                    if (isRecordingPendingDefinition) {
+                    if (isRecordingPendingDefinition && state != null) {
                         state.recordPendingRefreshLimitSeqTxn(unreadSeqTxn);
                     }
                     LOG.info().$("could not read materialized view WAL transaction, it counts as no pending definition, and at boot as a pending REFRESH LIMIT [view=")
@@ -6261,6 +6263,31 @@ public class CairoEngine implements Closeable, WriterSource {
         }
         assert !isCursorMisstepped : viewToken;
         assert !isBackfillUnseeded : viewToken;
+    }
+
+    private void recordUnappliedPendingBaseTable(
+            TableToken viewToken,
+            long seqTxn,
+            long appliedSeqTxn,
+            WalEventCursor.MatViewDefinitionInfo defInfo,
+            boolean isBootLoad
+    ) {
+        if (!defInfo.isBaseTableChange()) {
+            return;
+        }
+        final String pendingBase = Chars.toString(defInfo.getBaseTableName());
+        synchronized (dependentViewGraph) {
+            final long currentApplied = isBootLoad
+                    ? appliedSeqTxn
+                    : Math.max(appliedSeqTxn, tableSequencerAPI.getTxnTracker(viewToken).getWriterTxn());
+            if (seqTxn > currentApplied) {
+                final TableToken targetBase = getTableTokenIfExists(pendingBase);
+                if (targetBase == null
+                        || (!targetBase.isDelta() && tableSequencerAPI.getPendingDeltaTableSwitch(targetBase) <= 0)) {
+                    dependentViewGraph.recordPendingBaseTable(viewToken, seqTxn, pendingBase);
+                }
+            }
+        }
     }
 
     /**

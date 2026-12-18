@@ -340,7 +340,7 @@ public final class MatViewAlter {
                             viewState.markBacklogLost(MatViewBacklog.LOST_BASE_TABLE_CHANGED);
                         }
                         seqTxn = walWriter.appendMatViewDefinition(baseTableName, matViewSql, true, baseTableId, baseStructureVersion);
-                        engine.getDependentViewGraph().recordPendingBaseTable(viewToken, baseTableName);
+                        engine.getDependentViewGraph().recordPendingBaseTable(viewToken, seqTxn, baseTableName);
                     }
                 } finally {
                     roleLock.unlock();

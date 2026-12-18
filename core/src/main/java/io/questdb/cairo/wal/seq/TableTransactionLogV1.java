@@ -51,7 +51,6 @@ import org.jetbrains.annotations.Nullable;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
-import static io.questdb.cairo.TableUtils.openSmallFile;
 import static io.questdb.cairo.wal.WalUtils.DELTA_TABLE_SWITCH_VERSION;
 import static io.questdb.cairo.wal.WalUtils.DELTA_TABLE_SWITCH_WAL_ID;
 import static io.questdb.cairo.wal.WalUtils.TXNLOG_FILE_NAME;

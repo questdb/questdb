@@ -43,6 +43,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.file.BlockFileReader;
 import io.questdb.cairo.file.BlockFileWriter;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
+import io.questdb.cairo.mv.DependentViewGraph;
 import io.questdb.cairo.mv.MatViewRefreshTask;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.mv.MatViewBareNameGuard;
@@ -1381,23 +1382,37 @@ public class ApplyWal2TableJob extends AbstractQueueConsumerJob<WalTxnNotificati
                 boolean appliedDefinition = true;
                 if (info.isBaseTableChange()) {
                     // Synchronize against TableSequencerAPI.beginDeltaTableSwitch so a base-table
-                    // change cannot attach a materialized view to a Delta (or converting) table.
-                    synchronized (engine.getDependentViewGraph()) {
-                        final TableToken targetBaseToken = engine.getTableTokenIfExists(info.getBaseTableName());
+                    // change cannot attach a materialized view to a Delta (or converting) table,
+                    // without holding the graph monitor across _mv file writes or updateViewDefinition hooks.
+                    final String targetBaseName = Chars.toString(info.getBaseTableName());
+                    final DependentViewGraph graph = engine.getDependentViewGraph();
+                    synchronized (graph) {
+                        if (graph.getViewDefinition(viewToken) == null || engine.isTableDropped(viewToken)) {
+                            throw CairoException.tableDropped(viewToken);
+                        }
+                        final TableToken targetBaseToken = engine.getTableTokenIfExists(targetBaseName);
                         if (targetBaseToken != null
                                 && (targetBaseToken.isDelta() || engine.getTableSequencerAPI().getPendingDeltaTableSwitch(targetBaseToken) > 0)) {
                             appliedDefinition = false;
-                            if (state != null) {
-                                state.recordSkippedColumnMappingDefinition(seqTxn);
-                                state.markAsInvalid("base table is a Delta table");
-                            }
-                            LOG.error().$("skipping materialized view base table change to Delta table [view=").$(viewToken)
-                                    .$(", seqTxn=").$(seqTxn)
-                                    .$(", baseTable=").$safe(info.getBaseTableName())
-                                    .I$();
+                            graph.clearPendingBaseTable(viewToken, seqTxn);
                         } else {
-                            writer.setMatViewSql(currentDefinition, Chars.toString(info.getBaseTableName()), Chars.toString(info.getMatViewSql()), seqTxn);
+                            graph.recordPendingBaseTable(viewToken, seqTxn, targetBaseName);
                         }
+                    }
+                    if (!appliedDefinition) {
+                        if (state != null) {
+                            state.recordSkippedColumnMappingDefinition(seqTxn);
+                            state.markAsInvalid("base table is a Delta table");
+                        }
+                        LOG.error().$("skipping materialized view base table change to Delta table [view=").$(viewToken)
+                                .$(", seqTxn=").$(seqTxn)
+                                .$(", baseTable=").$safe(targetBaseName)
+                                .I$();
+                    } else {
+                        // updateViewDefinition inside setMatViewSql atomically installs the real base edge
+                        // and clears pendingBases up to seqTxn; if setMatViewSql throws, pendingBases keeps
+                        // the claim until RESUME WAL retries, RESUME WAL FROM TXN skips it, or the view drops.
+                        writer.setMatViewSql(currentDefinition, targetBaseName, Chars.toString(info.getMatViewSql()), seqTxn);
                     }
                 } else {
                     writer.setMatViewSql(currentDefinition, Chars.toString(info.getBaseTableName()), Chars.toString(info.getMatViewSql()), seqTxn);

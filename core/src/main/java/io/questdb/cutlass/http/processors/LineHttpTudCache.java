@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.StagedTableWriter;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
@@ -67,6 +68,7 @@ public class LineHttpTudCache implements QuietCloseable {
     private final TableStructureAdapter tableStructureAdapter;
     private final LowerCaseUtf8SequenceObjHashMap<WalTableUpdateDetails> tableUpdateDetails = new LowerCaseUtf8SequenceObjHashMap<>();
     private final Telemetry<TelemetryTask> telemetry;
+    private boolean committedAnyInLastBatch = false;
     private boolean distressed = false;
 
     public LineHttpTudCache(
@@ -116,38 +118,15 @@ public class LineHttpTudCache implements QuietCloseable {
     }
 
     public void commitAll() throws Throwable {
+        committedAnyInLastBatch = false;
         validateViewRows();
-        boolean droppedTableFound;
-        do {
-            droppedTableFound = false;
-            ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-            for (int i = 0, n = keys.size(); i < n; i++) {
-                Utf8Sequence tableName = tableUpdateDetails.keys().get(i);
-                WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
-                try {
-                    if (!tud.isDropped()) {
-                        tud.commit(false);
-                    }
-                } catch (CommitFailedException e) {
-                    // We can ignore dropped tables and simply roll back the transaction
-                    if (!e.isTableDropped()) {
-                        // This real commit error, abort the batch commit
-                        throw e.getReason();
-                    } else {
-                        // Remove dropped table TUD from cache
-                        // and repeat the commit procedure
-                        tud.setIsDropped();
-                    }
-                }
+        // Commit Delta tables before WAL tables so a busy Delta refusal happens before WAL tables commit.
+        commitLoop(true);
+        commitLoop(false);
+    }
 
-                if (tud.isDropped()) {
-                    tableUpdateDetails.remove(tableName);
-                    Misc.free(tud);
-                    droppedTableFound = true;
-                    break;
-                }
-            }
-        } while (droppedTableFound);
+    public boolean hasCommittedAny() {
+        return committedAnyInLastBatch;
     }
 
     public WalTableUpdateDetails getTableUpdateDetails(
@@ -218,6 +197,47 @@ public class LineHttpTudCache implements QuietCloseable {
 
     public void setDistressed() {
         this.distressed = true;
+    }
+
+    private void commitLoop(boolean deltaOnly) throws Throwable {
+        boolean droppedTableFound;
+        do {
+            droppedTableFound = false;
+            ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                Utf8Sequence tableName = keys.getQuick(i);
+                WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
+                if (!tud.isDropped() && (tud.getWriter() instanceof StagedTableWriter) != deltaOnly) {
+                    continue;
+                }
+                try {
+                    if (!tud.isDropped()) {
+                        final boolean hadRows = tud.getWriter() != null && tud.getWriter().getUncommittedRowCount() > 0;
+                        tud.commit(false);
+                        if (hadRows) {
+                            committedAnyInLastBatch = true;
+                        }
+                    }
+                } catch (CommitFailedException e) {
+                    // We can ignore dropped tables and simply roll back the transaction
+                    if (!e.isTableDropped()) {
+                        // This real commit error, abort the batch commit
+                        throw e.getReason();
+                    } else {
+                        // Remove dropped table TUD from cache
+                        // and repeat the commit procedure
+                        tud.setIsDropped();
+                    }
+                }
+
+                if (tud.isDropped()) {
+                    tableUpdateDetails.remove(tableName);
+                    Misc.free(tud);
+                    droppedTableFound = true;
+                    break;
+                }
+            }
+        } while (droppedTableFound);
     }
 
     private TableToken getOrCreateTable(SecurityContext securityContext, @NotNull LineTcpParser parser, StringSink tableNameUtf16) throws TableCreateException {

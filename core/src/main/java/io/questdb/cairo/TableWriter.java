@@ -6212,6 +6212,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
         commitSeqTxn(seqTxn);
         if (tableToken.isMatView()) {
+            engine.getDependentViewGraph().clearPendingBaseTablesUpTo(tableToken, seqTxn);
             // RESUME WAL FROM TXN skipped the view's WAL past seqTxn, definition events included: the refreshes that
             // deferred on one run with the definition the view keeps, and RESUME WAL wakes them once it lifted the
             // suspension, see MatViewState.recordAppliedDefinitionSeqTxn().

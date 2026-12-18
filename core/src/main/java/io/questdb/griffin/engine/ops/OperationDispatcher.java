@@ -32,7 +32,6 @@ import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
-import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TableSequencerAPI;
@@ -113,7 +112,13 @@ public abstract class OperationDispatcher<T extends AbstractOperation> {
         if (operation instanceof AlterOperation alter && alter.getCommand() == AlterOperation.SET_TABLE_TYPE_DELTA) {
             try {
                 alter.authorize();
-                final TableToken tableToken = alter.getTableToken();
+                final TableToken tableToken = engine.verifyTableToken(alter.getTableToken());
+                if (engine.isReadOnlyMode()) {
+                    throw CairoException.readOnlyAccess();
+                }
+                if (engine.isDeltaTableSwitchComplete(tableToken, -1)) {
+                    return doneFuture.of(0);
+                }
                 final long deadline = engine.getConfiguration().getMillisecondClock().getTicks()
                         + engine.getConfiguration().getWriterAsyncCommandMaxTimeout();
                 long switchTxn;

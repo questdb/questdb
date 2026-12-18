@@ -46,7 +46,6 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
-import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
@@ -178,7 +177,7 @@ public class TableSequencerAPI implements QuietCloseable {
     public void completeDeltaTableSwitch(TableToken tableToken) {
         try (TableSequencerImpl sequencer = openSequencerLocked(tableToken, SequencerLockType.WRITE)) {
             try {
-                sequencer.completeDeltaTableSwitch(tableToken);
+                sequencer.completeDeltaTableSwitch();
             } finally {
                 sequencer.unlockWrite();
             }

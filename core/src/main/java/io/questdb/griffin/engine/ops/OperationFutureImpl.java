@@ -212,7 +212,7 @@ class OperationFutureImpl extends AbstractSelfReturningObject<OperationFutureImp
         final long start = clock.getTicks();
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(tableToken);
         while (!engine.isDeltaTableSwitchComplete(tableToken, deltaSwitchTxn)) {
-            if (tracker.isDropped()) {
+            if (tracker.isDropped() || engine.isTableDropped(tableToken) || engine.getUpdatedTableToken(tableToken) == null) {
                 throw CairoException.tableDoesNotExist(tableToken.getTableName());
             }
             if (tracker.isSuspended()) {

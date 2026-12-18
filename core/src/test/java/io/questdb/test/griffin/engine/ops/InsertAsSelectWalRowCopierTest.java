@@ -24,6 +24,8 @@
 
 package io.questdb.test.griffin.engine.ops;
 
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.pool.WriterSource;
@@ -33,12 +35,14 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.std.Misc;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class InsertAsSelectWalRowCopierTest extends AbstractCairoTest {
 
@@ -75,6 +79,90 @@ public class InsertAsSelectWalRowCopierTest extends AbstractCairoTest {
             drainWalQueue();
             assertQuery("SELECT count(), sum(x) FROM dst").expectSize().noRandomAccess().returns("count\tsum\n5\t15\n");
         });
+    }
+
+    @Test
+    public void testBusyAfterPartialInsertCommitIsNonRetryable() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE src AS (SELECT x, timestamp_sequence(0, 1000000) ts FROM long_sequence(10)) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE dst_mid (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE dst_final (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            drainWalQueue();
+
+            // 1. Busy during an intermediate batch (copyOrderedBatched) must throw non-retryable CairoException.
+            assertBusyAfterPartialCommit("INSERT BATCH 4 INTO dst_mid SELECT x, ts FROM src", 1, true);
+            // 2. Busy during final commit() after one intermediate batch must throw non-retryable CairoException.
+            assertBusyAfterPartialCommit("INSERT BATCH 8 INTO dst_final SELECT x, ts FROM src", 1, false);
+        });
+    }
+
+    private void assertBusyAfterPartialCommit(String sql, int busyAfterCommits, boolean busyDuringExecute) throws Exception {
+        final AtomicInteger commits = new AtomicInteger();
+        final AtomicLong fakeSeqTxn = new AtomicLong(0);
+        final WriterSource source = new WriterSource() {
+            @Override
+            public TableWriterAPI getTableWriterAPI(TableToken tableToken, String lockReason) {
+                return busyAfterPartial(engine.getTableWriterAPI(tableToken, lockReason), commits, fakeSeqTxn, busyAfterCommits);
+            }
+
+            @Override
+            public TableWriterAPI getTableWriterAPI(CharSequence tableName, String lockReason) {
+                return getTableWriterAPI(engine.verifyTableName(tableName), lockReason);
+            }
+        };
+        try (SqlCompiler compiler = engine.getSqlCompiler()) {
+            final CompiledQuery cq = compiler.compile(sql, sqlExecutionContext);
+            Assert.assertEquals(CompiledQuery.INSERT_AS_SELECT, cq.getType());
+            try (InsertOperation insert = cq.popInsertOperation();
+                 InsertMethod method = insert.createMethod(sqlExecutionContext, source)) {
+                final CairoException ex;
+                if (busyDuringExecute) {
+                    ex = Assert.assertThrows(CairoException.class, () -> method.execute(sqlExecutionContext));
+                } else {
+                    method.execute(sqlExecutionContext);
+                    ex = Assert.assertThrows(CairoException.class, method::commit);
+                }
+                Assert.assertFalse("partial commit busy must not escape as retryable EntryUnavailableException",
+                        ex instanceof EntryUnavailableException);
+                TestUtils.assertContains(ex.getFlyweightMessage(), "table busy after partial insert commit");
+            }
+        }
+    }
+
+    private static TableWriterAPI busyAfterPartial(
+            TableWriterAPI delegate,
+            AtomicInteger commits,
+            AtomicLong fakeSeqTxn,
+            int busyAfterCommits
+    ) {
+        return (TableWriterAPI) Proxy.newProxyInstance(
+                TableWriterAPI.class.getClassLoader(),
+                new Class[]{TableWriterAPI.class},
+                (proxy, method, args) -> {
+                    final String name = method.getName();
+                    if ("getLastSeqTxn".equals(name)) {
+                        return fakeSeqTxn.get();
+                    }
+                    if ("commit".equals(name) || "ic".equals(name) || "commitWithRoleFence".equals(name)) {
+                        if (commits.get() >= busyAfterCommits) {
+                            throw EntryUnavailableException.instance("injected busy");
+                        }
+                        try {
+                            final Object res = method.invoke(delegate, args);
+                            commits.incrementAndGet();
+                            fakeSeqTxn.incrementAndGet();
+                            return res;
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    }
+                    try {
+                        return method.invoke(delegate, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                }
+        );
     }
 
     private static TableWriterAPI counting(TableWriterAPI delegate, AtomicInteger newRowCalls) {

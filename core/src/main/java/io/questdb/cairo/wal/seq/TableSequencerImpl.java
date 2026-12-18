@@ -1138,7 +1138,7 @@ public class TableSequencerImpl implements TableSequencer {
         }
     }
 
-    void completeDeltaTableSwitch(TableToken token) {
+    void completeDeltaTableSwitch() {
         final TableToken updated = this.tableToken.isDelta() ? this.tableToken : this.tableToken.withDelta();
         notifyRename(updated);
         setDeltaTableSwitchState(SeqTxnTracker.DELTA_SWITCH_COMPLETED);
