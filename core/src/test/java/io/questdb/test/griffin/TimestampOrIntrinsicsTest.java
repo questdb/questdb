@@ -1208,6 +1208,209 @@ public class TimestampOrIntrinsicsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMonotonicInListSupersetRetainsResidualFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            // Calendar dateadd ('M'/'y') returns SUPERSET; decoys inside the widened window
+            // must be rejected by the retained residual filter while far-outside partitions prune.
+            execute("CREATE TABLE t_cal (v INT, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY MONTH");
+            execute("""
+                    INSERT INTO t_cal VALUES
+                        (1,  '2023-06-01T00:00:00.000000Z', '2023-06-01T00:00:00.000000Z'),
+                        (2,  '2024-01-15T00:00:00.000000Z', '2024-01-15T00:00:00.000000Z'),
+                        (3,  '2024-01-28T00:00:00.000000Z', '2024-01-28T00:00:00.000000Z'),
+                        (4,  '2024-01-29T00:00:00.000000Z', '2024-01-29T00:00:00.000000Z'),
+                        (5,  '2024-01-30T00:00:00.000000Z', '2024-01-30T00:00:00.000000Z'),
+                        (6,  '2024-01-31T00:00:00.000000Z', '2024-01-31T00:00:00.000000Z'),
+                        (7,  '2024-02-01T00:00:00.000000Z', '2024-02-01T00:00:00.000000Z'),
+                        (8,  '2024-02-27T00:00:00.000000Z', '2024-02-27T00:00:00.000000Z'),
+                        (9,  '2024-02-28T00:00:00.000000Z', '2024-02-28T00:00:00.000000Z'),
+                        (10, '2024-02-29T00:00:00.000000Z', '2024-02-29T00:00:00.000000Z'),
+                        (11, '2024-03-01T00:00:00.000000Z', '2024-03-01T00:00:00.000000Z'),
+                        (12, '2024-03-29T00:00:00.000000Z', '2024-03-29T00:00:00.000000Z'),
+                        (13, '2024-03-30T00:00:00.000000Z', '2024-03-30T00:00:00.000000Z'),
+                        (14, '2024-03-31T00:00:00.000000Z', '2024-03-31T00:00:00.000000Z'),
+                        (15, '2024-04-01T00:00:00.000000Z', '2024-04-01T00:00:00.000000Z'),
+                        (16, '2024-06-01T00:00:00.000000Z', '2024-06-01T00:00:00.000000Z'),
+                        (17, '2024-12-01T00:00:00.000000Z', '2024-12-01T00:00:00.000000Z')
+                    """);
+
+            assertQuery("SELECT v, ts FROM t_cal WHERE dateadd('M', 1, ts) IN ('2024-02-29T00:00:00.000000Z', '2024-04-30T00:00:00.000000Z')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_cal", "filter:")
+                    .returns("""
+                            v\tts
+                            4\t2024-01-29T00:00:00.000000Z
+                            5\t2024-01-30T00:00:00.000000Z
+                            6\t2024-01-31T00:00:00.000000Z
+                            13\t2024-03-30T00:00:00.000000Z
+                            14\t2024-03-31T00:00:00.000000Z
+                            """);
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t_cal WHERE dateadd('M', 1, ts) IN ('2024-02-29T00:00:00.000000Z', '2024-04-30T00:00:00.000000Z')",
+                    "SELECT v, ts FROM t_cal WHERE dateadd('M', 1, nts) IN ('2024-02-29T00:00:00.000000Z', '2024-04-30T00:00:00.000000Z')"
+            );
+
+            assertQuery("SELECT v, ts FROM t_cal WHERE dateadd('y', 1, ts) IN ('2025-02-28T00:00:00.000000Z', '2025-06-01T00:00:00.000000Z')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_cal", "filter:")
+                    .returns("""
+                            v\tts
+                            9\t2024-02-28T00:00:00.000000Z
+                            10\t2024-02-29T00:00:00.000000Z
+                            16\t2024-06-01T00:00:00.000000Z
+                            """);
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t_cal WHERE dateadd('y', 1, ts) IN ('2025-02-28T00:00:00.000000Z', '2025-06-01T00:00:00.000000Z')",
+                    "SELECT v, ts FROM t_cal WHERE dateadd('y', 1, nts) IN ('2025-02-28T00:00:00.000000Z', '2025-06-01T00:00:00.000000Z')"
+            );
+
+            // NULL literal and constant function element inside a SUPERSET monotonic IN list
+            assertQuery("SELECT v, ts FROM t_cal WHERE dateadd('M', 1, ts) IN (NULL, dateadd('M', 0, '2024-02-29T00:00:00.000000Z'::timestamp), '2024-04-30T00:00:00.000000Z')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_cal", "filter:")
+                    .returns("""
+                            v\tts
+                            4\t2024-01-29T00:00:00.000000Z
+                            5\t2024-01-30T00:00:00.000000Z
+                            6\t2024-01-31T00:00:00.000000Z
+                            13\t2024-03-30T00:00:00.000000Z
+                            14\t2024-03-31T00:00:00.000000Z
+                            """);
+
+            // SUPERSET monotonic IN inside OR and combined with outer AND
+            assertQuery("SELECT v, ts FROM t_cal WHERE dateadd('M', 1, ts) IN ('2024-02-29T00:00:00.000000Z', '2024-04-30T00:00:00.000000Z') OR ts = '2024-12-01T00:00:00.000000Z'")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_cal", "filter:")
+                    .returns("""
+                            v\tts
+                            4\t2024-01-29T00:00:00.000000Z
+                            5\t2024-01-30T00:00:00.000000Z
+                            6\t2024-01-31T00:00:00.000000Z
+                            13\t2024-03-30T00:00:00.000000Z
+                            14\t2024-03-31T00:00:00.000000Z
+                            17\t2024-12-01T00:00:00.000000Z
+                            """);
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t_cal WHERE dateadd('M', 1, ts) IN ('2024-02-29T00:00:00.000000Z', '2024-04-30T00:00:00.000000Z') OR ts = '2024-12-01T00:00:00.000000Z'",
+                    "SELECT v, ts FROM t_cal WHERE dateadd('M', 1, nts) IN ('2024-02-29T00:00:00.000000Z', '2024-04-30T00:00:00.000000Z') OR nts = '2024-12-01T00:00:00.000000Z'"
+            );
+            assertQuery("SELECT v, ts FROM t_cal WHERE ts >= '2024-01-30T00:00:00.000000Z' AND dateadd('M', 1, ts) IN ('2024-02-29T00:00:00.000000Z', '2024-04-30T00:00:00.000000Z')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_cal", "filter:")
+                    .returns("""
+                            v\tts
+                            5\t2024-01-30T00:00:00.000000Z
+                            6\t2024-01-31T00:00:00.000000Z
+                            13\t2024-03-30T00:00:00.000000Z
+                            14\t2024-03-31T00:00:00.000000Z
+                            """);
+
+            // Named timezone IN mixing an EXACT item (away from DST) and a SUPERSET item (on DST
+            // fall-back) in both list orders, plus timestamp_floor_utc (always SUPERSET).
+            execute("CREATE TABLE t_tz (v INT, ts TIMESTAMP, nts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_tz VALUES
+                        (1,  '2024-01-15T16:00:00.000000Z', '2024-01-15T16:00:00.000000Z'),
+                        (2,  '2024-01-15T17:00:00.000000Z', '2024-01-15T17:00:00.000000Z'),
+                        (3,  '2024-01-15T17:30:00.000000Z', '2024-01-15T17:30:00.000000Z'),
+                        (4,  '2024-01-15T18:00:00.000000Z', '2024-01-15T18:00:00.000000Z'),
+                        (5,  '2024-01-16T17:00:00.000000Z', '2024-01-16T17:00:00.000000Z'),
+                        (6,  '2024-06-01T12:00:00.000000Z', '2024-06-01T12:00:00.000000Z'),
+                        (7,  '2024-11-03T04:30:00.000000Z', '2024-11-03T04:30:00.000000Z'),
+                        (8,  '2024-11-03T05:30:00.000000Z', '2024-11-03T05:30:00.000000Z'),
+                        (9,  '2024-11-03T06:30:00.000000Z', '2024-11-03T06:30:00.000000Z'),
+                        (10, '2024-11-03T07:30:00.000000Z', '2024-11-03T07:30:00.000000Z')
+                    """);
+
+            final String expectedDstRows = """
+                    v\tts
+                    2\t2024-01-15T17:00:00.000000Z
+                    8\t2024-11-03T05:30:00.000000Z
+                    9\t2024-11-03T06:30:00.000000Z
+                    """;
+            // EXACT item first, SUPERSET (DST boundary) item second
+            assertQuery("SELECT v, ts FROM t_tz WHERE to_timezone(ts, 'America/New_York') IN ('2024-01-15T12:00:00.000000Z', '2024-11-03T01:30:00.000000Z')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_tz", "filter:")
+                    .returns(expectedDstRows);
+            // SUPERSET item first, EXACT item second (later EXACT item must not clear allExact=false)
+            assertQuery("SELECT v, ts FROM t_tz WHERE to_timezone(ts, 'America/New_York') IN ('2024-11-03T01:30:00.000000Z', '2024-01-15T12:00:00.000000Z')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_tz", "filter:")
+                    .returns(expectedDstRows);
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t_tz WHERE to_timezone(ts, 'America/New_York') IN ('2024-11-03T01:30:00.000000Z', '2024-01-15T12:00:00.000000Z')",
+                    "SELECT v, ts FROM t_tz WHERE to_timezone(nts, 'America/New_York') IN ('2024-11-03T01:30:00.000000Z', '2024-01-15T12:00:00.000000Z')"
+            );
+            // Contrast: when every item is away from DST, inversion is EXACT and the filter collapses
+            assertQuery("SELECT v, ts FROM t_tz WHERE to_timezone(ts, 'America/New_York') IN ('2024-01-15T12:00:00.000000Z', '2024-01-16T12:00:00.000000Z')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_tz")
+                    .withPlanNotContaining("filter:")
+                    .returns("""
+                            v\tts
+                            2\t2024-01-15T17:00:00.000000Z
+                            5\t2024-01-16T17:00:00.000000Z
+                            """);
+
+            assertQuery("SELECT v, ts FROM t_tz WHERE timestamp_floor_utc('1h', ts, null, '00:00', 'America/New_York') IN ('2024-01-15T17:00:00.000000Z', '2024-11-03T05:00:00.000000Z')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_tz", "filter:")
+                    .returns("""
+                            v\tts
+                            2\t2024-01-15T17:00:00.000000Z
+                            3\t2024-01-15T17:30:00.000000Z
+                            8\t2024-11-03T05:30:00.000000Z
+                            """);
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t_tz WHERE timestamp_floor_utc('1h', ts, null, '00:00', 'America/New_York') IN ('2024-01-15T17:00:00.000000Z', '2024-11-03T05:00:00.000000Z')",
+                    "SELECT v, ts FROM t_tz WHERE timestamp_floor_utc('1h', nts, null, '00:00', 'America/New_York') IN ('2024-01-15T17:00:00.000000Z', '2024-11-03T05:00:00.000000Z')"
+            );
+
+            // Narrowing TIMESTAMP_NS -> TIMESTAMP cast returns SUPERSET (+/-1us widening);
+            // adjacent +/-1us decoys must be rejected by the retained residual filter.
+            execute("CREATE TABLE t_ns (v INT, ts TIMESTAMP_NS, nts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t_ns VALUES
+                        (1, '2023-12-31T23:59:59.999999000Z', '2023-12-31T23:59:59.999999000Z'),
+                        (2, '2024-01-01T00:00:00.000000000Z', '2024-01-01T00:00:00.000000000Z'),
+                        (3, '2024-01-01T00:00:00.000000500Z', '2024-01-01T00:00:00.000000500Z'),
+                        (4, '2024-01-01T00:00:00.000001000Z', '2024-01-01T00:00:00.000001000Z'),
+                        (5, '2024-01-01T00:00:00.999999000Z', '2024-01-01T00:00:00.999999000Z'),
+                        (6, '2024-01-01T00:00:01.000000000Z', '2024-01-01T00:00:01.000000000Z'),
+                        (7, '2024-01-01T00:00:01.000000999Z', '2024-01-01T00:00:01.000000999Z'),
+                        (8, '2024-01-01T00:00:01.000001000Z', '2024-01-01T00:00:01.000001000Z'),
+                        (9, '2024-01-05T00:00:00.000000000Z', '2024-01-05T00:00:00.000000000Z')
+                    """);
+
+            assertQuery("SELECT v, ts FROM t_ns WHERE ts::timestamp IN ('2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:01.000000Z')")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .withPlanContaining("Interval forward scan on: t_ns", "filter:")
+                    .returns("""
+                            v\tts
+                            2\t2024-01-01T00:00:00.000000000Z
+                            3\t2024-01-01T00:00:00.000000500Z
+                            6\t2024-01-01T00:00:01.000000000Z
+                            7\t2024-01-01T00:00:01.000000999Z
+                            """);
+            assertMatchesOracle(
+                    "SELECT v, ts FROM t_ns WHERE ts::timestamp IN ('2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:01.000000Z')",
+                    "SELECT v, ts FROM t_ns WHERE nts::timestamp IN ('2024-01-01T00:00:00.000000Z', '2024-01-01T00:00:01.000000Z')"
+            );
+        });
+    }
+
+    @Test
     public void testMonotonicWrappersInsideOrAndMonotonicMultiIn() throws Exception {
         assertMemoryLeak(() -> {
             createStandardTable("t", "DAY", "TIMESTAMP");
