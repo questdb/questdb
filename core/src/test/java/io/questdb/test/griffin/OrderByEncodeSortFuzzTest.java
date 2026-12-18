@@ -478,6 +478,17 @@ public class OrderByEncodeSortFuzzTest extends AbstractCairoTest {
                         " FROM long_sequence(" + rowCount + ")) TIMESTAMP(ts)" +
                         (isParquet ? " PARTITION BY HOUR" : "")
         );
+        // Infinities sort as NULL: with NaN they are one value, below every finite one.
+        // The encoder and the comparator must agree on them.
+        StringBuilder infinities = new StringBuilder();
+        for (int i = 0; i < 16; i++) {
+            if (i > 0) {
+                infinities.append(", ");
+            }
+            infinities.append(i % 2 == 0 ? "('Infinity', '-Infinity', " : "('-Infinity', 'Infinity', ")
+                    .append("((").append(rowCount).append(" + ").append(i).append(") * 1_000_000L)::TIMESTAMP)");
+        }
+        execute("INSERT INTO " + tableName + "(col_double, col_float, ts) VALUES " + infinities);
         if (isParquet) {
             // A row in a later partition makes the generated partitions convertible.
             execute("INSERT INTO " + tableName + "(ts) VALUES ('2000-01-01')");
