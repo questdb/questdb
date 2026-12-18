@@ -24,21 +24,29 @@
 
 package io.questdb.test.griffin.engine.functions;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
+import io.questdb.cairo.sql.PageFrameTouch;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncFilterAtom;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongHashSet;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
@@ -54,6 +62,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public class TouchTableFunctionTest extends AbstractCairoTest {
 
+    private static final DefaultSqlExecutionCircuitBreakerConfiguration BREAKER_CONFIGURATION = new DefaultSqlExecutionCircuitBreakerConfiguration() {
+        @Override
+        public int getCircuitBreakerThrottle() {
+            // The server default: a count-throttled check skips the 2M calls after its first.
+            return 2_000_000;
+        }
+    };
     private static final String DDL = "create table x as " +
             "(" +
             "  select" +
@@ -453,11 +468,12 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                             Assert.assertTrue(cursor.hasNext());
                             final String touchJson = cursor.getRecord().getStrA(0).toString();
                             Assert.assertFalse(cursor.hasNext());
-                            // target holds 5 daily partitions of 1,000 rows: id (4B), l (8B), str (4B len + 20 UTF-16 chars = 44B), sym (4B), ts (8B).
+                            // target holds 5 daily partitions of 1,000 rows: id (4B), l (8B), str (4B len + 20 UTF-16 chars = 44B data + 8B aux), sym (4B), ts (8B).
                             final long pageSize = Files.PAGE_SIZE;
                             final long expectedDataPagesPerPartition = (1_000L * Integer.BYTES + pageSize - 1) / pageSize
                                     + (1_000L * Long.BYTES + pageSize - 1) / pageSize
                                     + (1_000L * (Integer.BYTES + 20L * Character.BYTES) + pageSize - 1) / pageSize
+                                    + (1_000L * Long.BYTES + pageSize - 1) / pageSize
                                     + (1_000L * Integer.BYTES + pageSize - 1) / pageSize
                                     + (1_000L * Long.BYTES + pageSize - 1) / pageSize;
                             TestUtils.assertContains(touchJson, "\"data_pages\": " + (5L * expectedDataPagesPerPartition));
@@ -599,8 +615,8 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                         }
 
                         // Re-execution after inserting a new partition refreshes the touch summary.
-                        // One row in a new partition adds 1 data page per column (id, l, str, sym, ts)
-                        // and 1 index key + 1 index value page regardless of OS page size.
+                        // One row in a new partition adds 1 data page per column (id, l, str, sym, ts),
+                        // 1 auxiliary page for str, and 1 index key + 1 index value page regardless of OS page size.
                         eng.execute(
                                 "INSERT INTO target VALUES (9999, 9999L, 'bbbbbbbbbbbbbbbbbbbb', 'k1', '2024-01-09T00:00:00.000000Z')",
                                 ctx
@@ -609,7 +625,7 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                             Assert.assertTrue(c.hasNext());
                             final String updatedTouch = c.getRecord().getStrA(0).toString();
                             Assert.assertNotEquals(expectedTouch, updatedTouch);
-                            Assert.assertEquals(addTouchCounts(expectedTouch, 5, 1, 1), updatedTouch);
+                            Assert.assertEquals(addTouchCounts(expectedTouch, 6, 1, 1), updatedTouch);
                         }
                     }
 
@@ -1123,6 +1139,136 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testTouchConsecutiveParquetPartitions() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1000);
+            execute("CREATE TABLE t (x LONG, d DOUBLE, s STRING, v VARCHAR, sym SYMBOL INDEX, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // 5 row groups in 1970-01-01, 1 row group in 1970-01-02 (fewer than the earlier partition),
+            // 3 row groups in 1970-01-03, and a trailing native partition in 1970-01-04.
+            execute("INSERT INTO t SELECT rnd_long(), rnd_double(), rnd_str(5, 30, 2), rnd_str(1, 60, 2)::varchar, rnd_symbol('a','b','c'), timestamp_sequence('1970-01-01', 10_000_000L) FROM long_sequence(5000)");
+            execute("INSERT INTO t SELECT rnd_long(), rnd_double(), rnd_str(5, 30, 2), rnd_str(1, 60, 2)::varchar, rnd_symbol('a','b','c'), timestamp_sequence('1970-01-02', 10_000_000L) FROM long_sequence(300)");
+            execute("INSERT INTO t SELECT rnd_long(), rnd_double(), rnd_str(5, 30, 2), rnd_str(1, 60, 2)::varchar, rnd_symbol('a','b','c'), timestamp_sequence('1970-01-03', 10_000_000L) FROM long_sequence(2500)");
+            execute("INSERT INTO t SELECT rnd_long(), rnd_double(), rnd_str(5, 30, 2), rnd_str(1, 60, 2)::varchar, rnd_symbol('a','b','c'), timestamp_sequence('1970-01-04', 3_600_000_000L) FROM long_sequence(10)");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-04'");
+
+            for (String proj : new String[]{"*", "x, v, ts", "s"}) {
+                final long[] a = touchCounts("SELECT " + proj + " FROM t WHERE ts IN '1970-01-01'");
+                final long[] b = touchCounts("SELECT " + proj + " FROM t WHERE ts IN '1970-01-02'");
+                final long[] c = touchCounts("SELECT " + proj + " FROM t WHERE ts IN '1970-01-03'");
+                final long[] n = touchCounts("SELECT " + proj + " FROM t WHERE ts IN '1970-01-04'");
+                final long[] ab = touchCounts("SELECT " + proj + " FROM t WHERE ts < '1970-01-03'");
+                final long[] bc = touchCounts("SELECT " + proj + " FROM t WHERE ts >= '1970-01-02' AND ts < '1970-01-04'");
+                final long[] abc = touchCounts("SELECT " + proj + " FROM t WHERE ts < '1970-01-04'");
+                final long[] all = touchCounts("SELECT " + proj + " FROM t");
+                Assert.assertTrue(a[0] > 0 && b[0] > 0 && c[0] > 0);
+                Assert.assertNotEquals(a[0], b[0]);
+                for (int i = 0; i < 3; i++) {
+                    Assert.assertEquals(a[i] + b[i], ab[i]);
+                    Assert.assertEquals(b[i] + c[i], bc[i]);
+                    Assert.assertEquals(a[i] + b[i] + c[i], abc[i]);
+                    Assert.assertEquals(a[i] + b[i] + c[i] + n[i], all[i]);
+                }
+            }
+
+            // Two disjoint intervals inside the same row group must touch that row group once.
+            final long[] one = touchCounts("SELECT * FROM t WHERE ts IN '1970-01-01T05:40;5m'");
+            final long[] two = touchCounts("SELECT * FROM t WHERE ts IN '1970-01-01T05:40;5m;30m;2'");
+            Assert.assertEquals(one[0], two[0]);
+        });
+    }
+
+    @Test
+    public void testTouchConsecutiveParquetPartitionsWithDifferentSchemas() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE, 1000);
+            execute("CREATE TABLE t (x LONG, s STRING, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t SELECT rnd_long(), rnd_str(5, 30, 2), timestamp_sequence('1970-01-01', 10_000_000L) FROM long_sequence(2500)");
+            execute("INSERT INTO t SELECT rnd_long(), rnd_str(5, 30, 2), timestamp_sequence('1970-01-02', 10_000_000L) FROM long_sequence(500)");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+            execute("ALTER TABLE t ADD COLUMN added LONG");
+            execute("UPDATE t SET added = x WHERE ts >= '1970-01-02' AND ts < '1970-01-03'");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-02'");
+
+            for (String proj : new String[]{"*", "added, ts", "x, added"}) {
+                final long[] a = touchCounts("SELECT " + proj + " FROM t WHERE ts IN '1970-01-01'");
+                final long[] b = touchCounts("SELECT " + proj + " FROM t WHERE ts IN '1970-01-02'");
+                final long[] ab = touchCounts("SELECT " + proj + " FROM t WHERE ts < '1970-01-03'");
+                Assert.assertEquals(a[0] + b[0], ab[0]);
+            }
+        });
+    }
+
+    @Test
+    public void testTouchLocalParquetAndNativePartitions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, 'value'::varchar s, 'a'::symbol sym, timestamp_sequence(0, 3_600_000_000) ts FROM long_sequence(30)), INDEX(sym) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+            execute("ALTER TABLE t ADD COLUMN added LONG");
+            sink.clear();
+            TestUtils.printSql(engine, sqlExecutionContext,
+                    "SELECT touch(SELECT x, s, sym, added, ts FROM t WHERE ts IN '1970-01-01')", sink);
+            TestUtils.assertContains(sink, "data_pages");
+            Assert.assertFalse("parquet chunks must be touched", sink.toString().contains("data_pages\": 0"));
+            Assert.assertFalse("parquet partition indexes must be touched", sink.toString().contains("index_key_pages\":0,"));
+            sink.clear();
+            TestUtils.printSql(engine, sqlExecutionContext, "SELECT touch(SELECT * FROM t)", sink);
+            TestUtils.assertContains(sink, "data_pages");
+        });
+    }
+
+    @Test
+    public void testTouchMemoryIncludesUnalignedTailAndChecksCancellation() throws Exception {
+        assertMemoryLeak(() -> {
+            // Room for two breaker checks, one per 64 pages.
+            final long size = 130 * Files.PAGE_SIZE;
+            final long address = Unsafe.malloc(size, MemoryTag.NATIVE_DEFAULT);
+            try {
+                final long boundary = address + Files.PAGE_SIZE - address % Files.PAGE_SIZE;
+                Assert.assertEquals(2, PageFrameTouch.touchMemory(boundary - 1, 2, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
+                Assert.assertEquals(1, PageFrameTouch.touchMemory(boundary, Files.PAGE_SIZE, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
+                Assert.assertEquals(0, PageFrameTouch.touchMemory(0, size, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
+                Assert.assertEquals(0, PageFrameTouch.touchMemory(address, 0, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER));
+                try (CancellingBreaker breaker = new CancellingBreaker(engine, 1)) {
+                    try {
+                        PageFrameTouch.touchMemory(address, size, breaker);
+                        Assert.fail("TOUCH must check cancellation within large chunks");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isCancellation());
+                        Assert.assertEquals(2, breaker.getChecks());
+                    }
+                }
+            } finally {
+                Unsafe.free(address, size, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testTouchStopsAtTheNextCheckAfterCancel() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, 'value'::varchar s, timestamp_sequence(0, 3_600_000_000) ts FROM long_sequence(30)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+            // The parquet frame, one check per parquet column chunk, then the native frame.
+            final int checks = 5;
+            try (CancellingBreaker breaker = new CancellingBreaker(engine, 0)) {
+                touchAll(breaker);
+                Assert.assertEquals("time-throttled checks", checks, breaker.getChecks());
+            }
+            for (int cancelAfter = 1; cancelAfter < checks; cancelAfter++) {
+                try (CancellingBreaker breaker = new CancellingBreaker(engine, cancelAfter)) {
+                    try {
+                        touchAll(breaker);
+                        Assert.fail("TOUCH ignored a cancel after check " + cancelAfter);
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isCancellation());
+                        Assert.assertEquals(cancelAfter + 1, breaker.getChecks());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testTouchTableNoTimestampColumnSelected() throws Exception {
         assertMemoryLeak(() -> {
             final String query = "select touch(select g,a,b from x where k in '1970-01-22')";
@@ -1332,6 +1478,55 @@ public class TouchTableFunctionTest extends AbstractCairoTest {
                         """,
                 ctx
         );
+    }
+
+    private static void touchAll(SqlExecutionCircuitBreaker breaker) throws SqlException {
+        final SqlExecutionCircuitBreaker originalBreaker = sqlExecutionContext.getCircuitBreaker();
+        ((SqlExecutionContextImpl) sqlExecutionContext).with(breaker);
+        try {
+            printSql("SELECT touch(SELECT * FROM t)");
+        } finally {
+            ((SqlExecutionContextImpl) sqlExecutionContext).with(originalBreaker);
+        }
+    }
+
+    private static long[] touchCounts(String innerQuery) throws SqlException {
+        sink.clear();
+        TestUtils.printSql(engine, sqlExecutionContext, "SELECT touch(" + innerQuery + ")", sink);
+        final String out = sink.toString();
+        return new long[]{
+                parseJsonLong(out, "\"data_pages\": "),
+                parseJsonLong(out, "\"index_key_pages\":"),
+                parseJsonLong(out, "\"index_values_pages\": "),
+        };
+    }
+
+    /**
+     * Cancels just after its n-th time-throttled check passes. Count-throttled checks are not
+     * counted: at the server default they test once per 2M calls.
+     */
+    public static class CancellingBreaker extends NetworkSqlExecutionCircuitBreaker {
+        private final int cancelAfter;
+        private int checks;
+
+        public CancellingBreaker(CairoEngine engine, int cancelAfter) {
+            super(engine, BREAKER_CONFIGURATION);
+            this.cancelAfter = cancelAfter;
+        }
+
+        public int getChecks() {
+            return checks;
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedTimeThrottled() {
+            checks++;
+            super.statefulThrowExceptionIfTrippedTimeThrottled();
+            if (checks == cancelAfter) {
+                // A real CANCEL QUERY can land just after a check passes; the next check must see it.
+                cancel();
+            }
+        }
     }
 
     private static final class TargetTrackingFilesFacade extends TestFilesFacadeImpl {

@@ -114,6 +114,7 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
     public static final int HEADER_PARQUET_META_FILE_SIZE_OFF = 0;
     // Row group block offsets are stored right-shifted by this amount
     private static final int BLOCK_ALIGNMENT_SHIFT = 3;
+    private static final int COLUMN_CHUNK_BYTE_RANGE_START_OFF = 16;
     private static final int COLUMN_CHUNK_MAX_STAT_OFF = 56;
     private static final int COLUMN_CHUNK_MIN_STAT_OFF = 48;
     private static final int COLUMN_CHUNK_NULL_COUNT_OFF = 32;
@@ -422,6 +423,12 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         return addr;
     }
 
+    public long getChunkByteRangeStart(int rowGroupIndex, int columnIndex) {
+        assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
+        assert columnIndex >= 0 && columnIndex < columnCount;
+        return Unsafe.getLong(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_BYTE_RANGE_START_OFF);
+    }
+
     public long getChunkMaxStat(int rowGroupIndex, int columnIndex) {
         assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
         assert columnIndex >= 0 && columnIndex < columnCount;
@@ -455,6 +462,12 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
         assert columnIndex >= 0 && columnIndex < columnCount;
         return Unsafe.getByte(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_STAT_FLAGS_OFF) & 0xFF;
+    }
+
+    public long getChunkTotalCompressed(int rowGroupIndex, int columnIndex) {
+        assert rowGroupIndex >= 0 && rowGroupIndex < rowGroupCount;
+        assert columnIndex >= 0 && columnIndex < columnCount;
+        return Unsafe.getLong(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_TOTAL_COMPRESSED_OFF);
     }
 
     public int getColumnCount() {

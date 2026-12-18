@@ -24,10 +24,13 @@
 
 package io.questdb.griffin.engine.table.parquet;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.DecodeResourceReleaser;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.IntList;
 
 /**
  * Common decoding interface for parquet row group data.
@@ -210,5 +213,34 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
      */
     default long takeDecodeResource() {
         return 0;
+    }
+
+    /**
+     * Warms selected compressed chunks without materializing decoded column buffers.
+     */
+    default long touchRowGroup(
+            DirectIntList columns,
+            int rowGroup,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            long memoryTrackerAddr
+    ) {
+        throw CairoException.nonCritical().put("TOUCH is not supported by this parquet decoder");
+    }
+
+    /**
+     * Warms selected compressed chunks across a partition's row groups without materializing
+     * decoded column buffers. Remote decoders override this to keep multiple row groups in flight.
+     */
+    default long touchRowGroups(
+            DirectIntList columns,
+            IntList rowGroups,
+            SqlExecutionCircuitBreaker circuitBreaker,
+            long memoryTrackerAddr
+    ) {
+        long pages = 0;
+        for (int i = 0, n = rowGroups.size(); i < n; i++) {
+            pages += touchRowGroup(columns, rowGroups.getQuick(i), circuitBreaker, memoryTrackerAddr);
+        }
+        return pages;
     }
 }
