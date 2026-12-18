@@ -24,14 +24,21 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.test.QueryAssertion;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import static io.questdb.test.griffin.ParallelHashJoinTestUtils.assertParallelHashJoin;
+import static io.questdb.test.griffin.ParallelHashJoinTestUtils.find;
 
 /**
  * Plans a GROUP BY over a hash join that reads a live view. The view serves the rows of its
@@ -138,6 +145,69 @@ public class LiveViewHashJoinGroupByTest extends AbstractLiveViewTest {
                             .withPlanContaining("Hash Right Outer Join", "LiveView", "inMemory: true")
                             .withPlanNotContaining("Hash Join Group By")
                             .returns(expected);
+                }
+            }
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testLiveViewProbeRespectsFrameMaxRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (k INT, val LONG, ts TIMESTAMP, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s IN MEMORY 30m START FROM NOW AS " +
+                    "SELECT k, val, ts, count(*) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn FROM base");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                // First batch flushes to disk (32 rows).
+                execute("INSERT INTO base SELECT (x % 8)::INT k, x val, timestamp_sequence('2026-01-01', 1_000_000) ts, 'g' g FROM long_sequence(32)");
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                // Second batch stays in the in-memory tier (20 lead rows).
+                execute("INSERT INTO base SELECT (x % 8)::INT k, x + 100 val, timestamp_sequence('2026-01-01T00:01:00', 1_000_000) ts, 'g' g FROM long_sequence(20)");
+                drainWalQueue();
+                drainJob(job);
+            }
+            execute("CREATE TABLE dim AS (SELECT (x % 8)::INT k, x * 10 w FROM long_sequence(24))");
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_PAGE_FRAME_MAX_ROWS, 8);
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 2)
+                    .with(AllowAllSecurityContext.INSTANCE, null, null, -1, null)) {
+                context.setParallelHashJoinEnabled(true);
+                context.changePageFrameSizes(1, 50);
+                final String leftSql = "SELECT l.val, l.rn, d.w FROM lv l LEFT JOIN dim d ON l.k = d.k";
+                assertParallelHashJoin(leftSql, context);
+                try (RecordCursorFactory factory = select(leftSql, context)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(join);
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.assertTrue("expected multiple capped frames", join.getProbeFrameCount() >= 7);
+                        for (int i = 0, n = join.getProbeFrameCount(); i < n; i++) {
+                            Assert.assertTrue("frame " + i + " exceeded cap: " + join.getProbeFrameRowCount(i),
+                                    join.getProbeFrameRowCount(i) <= 8);
+                        }
+                    }
+                }
+                // Fan-out cap (3 rows/key in dim, task cap 12 -> 4-row frames) caps both disk and slot frames.
+                setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_TASK_OUTPUT_MAX_ROWS, 12);
+                final String fanOutSql = "SELECT l.val, l.rn, d.w FROM lv l LEFT JOIN dim d ON l.k = d.k AND d.w > l.val";
+                assertParallelHashJoin(fanOutSql, context);
+                try (RecordCursorFactory factory = select(fanOutSql, context)) {
+                    final AsyncHashJoinRecordCursorFactory join = find(factory);
+                    Assert.assertNotNull(join);
+                    try (RecordCursor cursor = factory.getCursor(context)) {
+                        //noinspection StatementWithEmptyBody
+                        while (cursor.hasNext()) {
+                        }
+                        Assert.assertTrue("expected fan-out capped frames", join.getProbeFrameCount() >= 13);
+                        for (int i = 0, n = join.getProbeFrameCount(); i < n; i++) {
+                            Assert.assertTrue("frame " + i + " exceeded fan-out cap: " + join.getProbeFrameRowCount(i),
+                                    join.getProbeFrameRowCount(i) <= 4);
+                        }
+                        Assert.assertEquals(0, join.getAtom().getContinuationCount());
+                    }
                 }
             }
             execute("DROP LIVE VIEW lv");

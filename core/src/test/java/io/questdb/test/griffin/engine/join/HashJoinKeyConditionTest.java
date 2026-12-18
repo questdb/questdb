@@ -39,6 +39,7 @@ import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.ArrayList;
@@ -63,6 +64,15 @@ public class HashJoinKeyConditionTest extends AbstractCairoTest {
             2\t13
             3\t14
             """;
+
+    @Override
+    @Before
+    public void setUp() {
+        // The tests cover the serial HashJoinLight key-condition pushdown, which the parallel
+        // hash join would replace.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     // BETWEEN, a SET_OPERATION of three arguments, and CASE move into the join when each of their arguments
     // reads slave or master key columns, and stay after it when one reads a master column that is no key. Per m

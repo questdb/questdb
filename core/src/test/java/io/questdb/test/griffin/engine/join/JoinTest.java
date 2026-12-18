@@ -2272,12 +2272,17 @@ public class JoinTest extends AbstractCairoTest {
                                     Nested Loop Right Join
                                       filter: a.x>=d.k
                                         Cross Join
-                                            Hash Join Light
-                                              condition: b.k=a.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: a
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                Build
+                                                  joinType: inner
+                                                  condition: b.k=a.k
+                                                  inputSwap: when the left input is smaller
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: b
@@ -2335,12 +2340,17 @@ public class JoinTest extends AbstractCairoTest {
                                   filter: a.x>=d.k
                                     Cross Join
                                         Cross Join
-                                            Hash Join Light
-                                              condition: b.k=a.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: a
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                Build
+                                                  joinType: inner
+                                                  condition: b.k=a.k
+                                                  inputSwap: when the left input is smaller
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: b
@@ -2392,12 +2402,17 @@ public class JoinTest extends AbstractCairoTest {
                                 Hash Right Outer Join Light
                                   condition: f.k=c.y
                                     Cross Join
-                                        Hash Join Light
-                                          condition: b.k=a.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=a.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -2425,12 +2440,17 @@ public class JoinTest extends AbstractCairoTest {
                                 Nested Loop Right Join
                                   filter: d.k=c.y+4
                                     Cross Join
-                                        Hash Join Light
-                                          condition: b.k=a.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=a.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -2465,12 +2485,17 @@ public class JoinTest extends AbstractCairoTest {
                                   filter: a.x>=d.k
                                     Filter filter: c.y<b.k
                                         Cross Join
-                                            Hash Join Light
-                                              condition: b.k=a.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: a
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                Build
+                                                  joinType: inner
+                                                  condition: b.k=a.k
+                                                  inputSwap: when the left input is smaller
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: b
@@ -2510,12 +2535,17 @@ public class JoinTest extends AbstractCairoTest {
                                 Nested Loop Right Join
                                   filter: a.x>=d.k
                                     Cross Join
-                                        Hash Join Light
-                                          condition: b.k=a.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=a.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -2544,12 +2574,17 @@ public class JoinTest extends AbstractCairoTest {
                                 Nested Loop Full Join
                                   filter: a.x>=d.k
                                     Cross Join
-                                        Hash Join Light
-                                          condition: b.k=a.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=a.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -2581,12 +2616,17 @@ public class JoinTest extends AbstractCairoTest {
                                 Hash Right Outer Join Light
                                   condition: d.k=a.k
                                     Cross Join
-                                        Hash Join Light
-                                          condition: b.k=a.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=a.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -2623,12 +2663,17 @@ public class JoinTest extends AbstractCairoTest {
                                     Nested Loop Right Join
                                       filter: a.x>=d.k
                                         Cross Join
-                                            Hash Join Light
-                                              condition: b.k=a.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: a
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                Build
+                                                  joinType: inner
+                                                  condition: b.k=a.k
+                                                  inputSwap: when the left input is smaller
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: b
@@ -2665,12 +2710,17 @@ public class JoinTest extends AbstractCairoTest {
                                         Nested Loop Full Join
                                           filter: a.x>=d.k
                                             Cross Join
-                                                Hash Join Light
-                                                  condition: b.k=a.k
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: a
-                                                    Hash
+                                                Async Hash Join workers: 1
+                                                  stages: 1
+                                                    Probe
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: a
+                                                    Build
+                                                      joinType: inner
+                                                      condition: b.k=a.k
+                                                      inputSwap: when the left input is smaller
+                                                      buildPayload: copied when the probe is large enough
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: b
@@ -2715,18 +2765,23 @@ public class JoinTest extends AbstractCairoTest {
                                 Nested Loop Right Join
                                   filter: a.x>=d.k
                                     Cross Join
-                                        Hash Join Light
-                                          condition: b.k=a.k
-                                            Hash Left Outer Join Light
-                                              condition: e.k=a.k
+                                        Async Hash Join workers: 1
+                                          stages: 2
+                                            Probe
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: a
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: e
-                                            Hash
+                                            Build
+                                              joinType: left outer
+                                              condition: e.k=a.k
+                                              buildPayload: copied when the probe is large enough
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: e
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=a.k
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -2765,12 +2820,16 @@ public class JoinTest extends AbstractCairoTest {
                                   filter: a.x>=d.k
                                     Cross Join
                                         AsOf Join Fast
-                                            Hash Join Light
-                                              condition: b.k=a.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: a
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                Build
+                                                  joinType: inner
+                                                  condition: b.k=a.k
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: b
@@ -2803,12 +2862,16 @@ public class JoinTest extends AbstractCairoTest {
                                   filter: a.x>=d.k
                                     Cross Join
                                         Lt Join Fast
-                                            Hash Join Light
-                                              condition: b.k=a.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: a
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                Build
+                                                  joinType: inner
+                                                  condition: b.k=a.k
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: b
@@ -2893,12 +2956,17 @@ public class JoinTest extends AbstractCairoTest {
                                     Nested Loop Right Join
                                       filter: a.x>=d.k
                                         Cross Join
-                                            Hash Join Light
-                                              condition: b.k=a.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: a
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                Build
+                                                  joinType: inner
+                                                  condition: b.k=a.k
+                                                  inputSwap: when the left input is smaller
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: b
@@ -3039,12 +3107,17 @@ public class JoinTest extends AbstractCairoTest {
                                           condition: e.k=a.k
                                           filter: c.y<e.z
                                             Cross Join
-                                                Hash Join Light
-                                                  condition: b.k=a.k
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: a
-                                                    Hash
+                                                Async Hash Join workers: 1
+                                                  stages: 1
+                                                    Probe
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: a
+                                                    Build
+                                                      joinType: inner
+                                                      condition: b.k=a.k
+                                                      inputSwap: when the left input is smaller
+                                                      buildPayload: copied when the probe is large enough
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: b
@@ -3084,12 +3157,17 @@ public class JoinTest extends AbstractCairoTest {
                                       condition: e.k=a.k
                                       filter: c.y<e.z
                                         Cross Join
-                                            Hash Join Light
-                                              condition: b.k=a.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: a
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: a
+                                                Build
+                                                  joinType: inner
+                                                  condition: b.k=a.k
+                                                  inputSwap: when the left input is smaller
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: b
@@ -3263,12 +3341,17 @@ public class JoinTest extends AbstractCairoTest {
                                 Nested Loop Right Join
                                   filter: a.x>=d.k
                                     Cross Join
-                                        Hash Join Light
-                                          condition: b.k=c.y
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: c
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: c
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=c.y
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -3295,12 +3378,17 @@ public class JoinTest extends AbstractCairoTest {
                                 Hash Full Outer Join Light
                                   condition: d.k=a.x
                                     Cross Join
-                                        Hash Join Light
-                                          condition: b.k=c.y
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: c
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: c
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=c.y
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -3455,12 +3543,17 @@ public class JoinTest extends AbstractCairoTest {
                                           condition: f.id=e.id
                                             Hash Join Light
                                               condition: b.z=e.z
-                                                Hash Join Light
-                                                  condition: e.y=a.x
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: a
-                                                    Hash
+                                                Async Hash Join workers: 1
+                                                  stages: 1
+                                                    Probe
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: a
+                                                    Build
+                                                      joinType: inner
+                                                      condition: e.y=a.x
+                                                      inputSwap: when the left input is smaller
+                                                      buildPayload: copied when the probe is large enough
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: e
@@ -4956,19 +5049,25 @@ public class JoinTest extends AbstractCairoTest {
                                     Hash Join Light
                                       condition: t5.k=t4.k
                                         Cross Join
-                                            Hash Left Outer Join Light
-                                              condition: t2.a=t0.a
-                                              filter: t1.a=t0.a
-                                                Hash Join Light
-                                                  condition: t1.k=t0.k
+                                            Async Hash Join workers: 1
+                                              stages: 2
+                                                Probe
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: t0
-                                                    Hash
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: t1
-                                                Hash
+                                                Build
+                                                  joinType: inner
+                                                  condition: t1.k=t0.k
+                                                  inputSwap: when the left input is smaller
+                                                  buildPayload: copied when the probe is large enough
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t1
+                                                Build
+                                                  joinType: left outer
+                                                  condition: t2.a=t0.a
+                                                  buildPayload: copied when the probe is large enough
+                                                  onFilter: t1.a=t0.a
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: t2
@@ -5009,12 +5108,17 @@ public class JoinTest extends AbstractCairoTest {
                             SelectedRecord
                                 Nested Loop Full Join
                                   filter: t2.k<t1.k
-                                    Hash Join Light
-                                      condition: t2.k=t0.k
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t0
-                                        Hash
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: t0
+                                        Build
+                                          joinType: inner
+                                          condition: t2.k=t0.k
+                                          inputSwap: when the left input is smaller
+                                          buildPayload: copied when the probe is large enough
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: t2
@@ -5244,7 +5348,7 @@ public class JoinTest extends AbstractCairoTest {
                 if ("RIGHT OUTER".equals(joinType)) {
                     assertQuery(literal).noLeakCheck().withPlanContaining("Nested Loop Right Join", "Filter filter: c.v=1").returns(expected);
                 } else {
-                    assertQuery(literal).noLeakCheck().withPlanContaining("Nested Loop Left Join", "filter: v=1").withPlanNotContaining("Filter filter: c.v=1").returns(expected);
+                    assertQuery(literal).noLeakCheck().withPlanContaining("Nested Loop Left Join", "buildJitFilter: v=1").withPlanNotContaining("Filter filter: c.v=1").returns(expected);
                 }
 
                 final String bind = "SELECT a.av, b.k bk, b.bv, c.v cv FROM a " + joinType + " JOIN b ON b.k = c.k JOIN c ON c.k2 = a.k2 WHERE c.v = :v::INT ORDER BY bk";
@@ -5464,12 +5568,17 @@ public class JoinTest extends AbstractCairoTest {
                                                           filter: 0<t3.x
                                                             Nested Loop Left Join
                                                               filter: 0<t2.x
-                                                                Hash Join Light
-                                                                  condition: t1.k=t0.k
-                                                                    PageFrame
-                                                                        Row forward scan
-                                                                        Frame forward scan on: t0
-                                                                    Hash
+                                                                Async Hash Join workers: 1
+                                                                  stages: 1
+                                                                    Probe
+                                                                        PageFrame
+                                                                            Row forward scan
+                                                                            Frame forward scan on: t0
+                                                                    Build
+                                                                      joinType: inner
+                                                                      condition: t1.k=t0.k
+                                                                      inputSwap: when the left input is smaller
+                                                                      buildPayload: copied when the probe is large enough
                                                                         PageFrame
                                                                             Row forward scan
                                                                             Frame forward scan on: t1
@@ -8242,12 +8351,13 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery(directRegexSql)
                     .noLeakCheck()
                     .sizeMayVary()
+                    // The parallel hash join runs the join, with a.x ~ '^foo$' as the filter of its
+                    // build scan of b.
                     .withPlanContaining(
-                            "                Async Filter workers: 1\n"
-                                    + "                  filter: x ~ ^foo$\n"
-                                    + "                    PageFrame\n"
-                                    + "                        Row forward scan\n"
-                                    + "                        Frame forward scan on: b"
+                            "              buildFilter: x ~ ^foo$\n"
+                                    + "                PageFrame\n"
+                                    + "                    Row forward scan\n"
+                                    + "                    Frame forward scan on: b"
                     )
                     .returns("id\n1\n");
             assertQuery(directRegexSql)
@@ -8352,15 +8462,15 @@ public class JoinTest extends AbstractCairoTest {
                         ORDER BY c.k
                         """.formatted(predicate))
                         .noLeakCheck()
-                        // the join to b evaluates a.x = 4 on its key b.x, so no filter after it nests the joins
+                        // The join to b evaluates a.x = 4 on its key b.x, and the parallel hash
+                        // join runs the join to d with the pushed-down x = 4 as the filter of its
+                        // build scan.
                         .withPlanContaining(
                                 "condition: b.x=a.x\n          filter: ",
-                                "                    Hash\n"
-                                        + "                        Async JIT Filter workers: 1\n"
-                                        + "                          filter: x=4\n"
-                                        + "                            PageFrame\n"
-                                        + "                                Row forward scan\n"
-                                        + "                                Frame forward scan on: d"
+                                "                      buildJitFilter: x=4\n"
+                                        + "                        PageFrame\n"
+                                        + "                            Row forward scan\n"
+                                        + "                            Frame forward scan on: d"
                         )
                         .returns(expectedValue);
             }
@@ -8463,7 +8573,7 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY c.k
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("filter: x='1.1.1.1'", "Frame forward scan on: di")
+                    .withPlanContaining("buildJitFilter: x='1.1.1.1'", "Frame forward scan on: di")
                     .returns("k\tax\tdx\tbx\n1\t1.1.1.1\t1.1.1.1\t1.1.1.1\n");
 
             assertQuery("""
@@ -9342,17 +9452,20 @@ public class JoinTest extends AbstractCairoTest {
                                 SelectedRecord
                                     Hash Right Outer Join Light
                                       condition: c.k=a.k
-                                        Hash Join Light
-                                          condition: b2.v=a.v
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
-                                                Async JIT Filter workers: 1
-                                                  filter: 0<w
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: b
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Build
+                                              joinType: inner
+                                              condition: b2.v=a.v
+                                              buildPayload: copied when the probe is large enough
+                                              buildJitFilter: 0<w
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: b
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -10161,13 +10274,18 @@ public class JoinTest extends AbstractCairoTest {
                                         Hash Join Light
                                           condition: i.venue=v.id
                                           symbolKeyJoin: true
-                                            Hash Join Light
-                                              condition: v.id=p.venue
-                                              symbolKeyJoin: true
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: params
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: params
+                                                Build
+                                                  joinType: inner
+                                                  condition: v.id=p.venue
+                                                  inputSwap: when the left input is smaller
+                                                  symbolKeyJoin: true
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: venues
@@ -11052,7 +11170,7 @@ public class JoinTest extends AbstractCairoTest {
                     assertQuery("SELECT p.id, t.id FROM pn AS p LEFT JOIN tn AS t ON (" + on + ") ORDER BY p.id, t.id")
                             .noLeakCheck()
                             .fullFatJoins(fullFat)
-                            .withPlanContaining("filter: __timestamp_key_eq(")
+                            .withPlanContaining(fullFat ? "filter: __timestamp_key_eq(" : "onFilter: __timestamp_key_eq(")
                             .returns(expectedLeftMaster);
                     assertQuery("SELECT t.id, p.id FROM tn AS t RIGHT JOIN pn AS p ON (" + on + ") ORDER BY t.id, p.id")
                             .noLeakCheck()
@@ -11432,17 +11550,17 @@ public class JoinTest extends AbstractCairoTest {
                 // the optimiser turns the equality into the key of a hash join
                 assertQuery("SELECT ta.id, tb.v FROM ta CROSS JOIN tb WHERE ta.x = tb.k ORDER BY 1, 2")
                         .noLeakCheck()
-                        .withPlanContaining("Hash Join Light", "condition: tb.k=ta.x")
+                        .withPlanContaining("Async Hash Join", "joinType: inner", "condition: tb.k=ta.x")
                         .returns(inner);
                 // an ON conjunct that reads both sides filters the matches of the key
                 final String[][] filteredJoins = {
-                        {"LEFT JOIN", withTa},
-                        {"RIGHT JOIN", withTb},
-                        {"FULL JOIN", full}
+                        {"LEFT JOIN", withTa, "onFilter: ta.id<tb.v"},
+                        {"RIGHT JOIN", withTb, "filter: ta.id<tb.v"},
+                        {"FULL JOIN", full, "filter: ta.id<tb.v"}
                 };
                 for (String[] join : filteredJoins) {
                     final String query = "SELECT ta.id, tb.v FROM ta " + join[0] + " tb ON ta.x = tb.k AND tb.v > ta.id ORDER BY 1, 2";
-                    assertQuery(query).noLeakCheck().withPlanContaining("filter: ta.id<tb.v").returns(join[1]);
+                    assertQuery(query).noLeakCheck().withPlanContaining(join[2]).returns(join[1]);
                     assertQuery(query).noLeakCheck().fullFatJoins().returns(join[1]);
                 }
             }
@@ -12457,12 +12575,17 @@ public class JoinTest extends AbstractCairoTest {
                                   outerJoinCheck: true
                                     Hash Right Outer Join Light
                                       condition: l.k=b.k
-                                        Hash Join Light
-                                          condition: b.k=a.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=a.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -12933,6 +13056,35 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             for (boolean isFullFat : new boolean[]{false, true}) {
                 final String light = isFullFat ? "" : " Light";
+                // the parallel hash join runs the INNER join, except under full-fat joins
+                final String innerJoin = isFullFat
+                        ? """
+                        Hash Join
+                          condition: b.k=a.k
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: a
+                            Hash
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: b
+                        """
+                        : """
+                        Async Hash Join workers: 1
+                          stages: 1
+                            Probe
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: a
+                            Build
+                              joinType: inner
+                              condition: b.k=a.k
+                              inputSwap: when the left input is smaller
+                              buildPayload: copied when the probe is large enough
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: b
+                        """;
                 for (String joinType : new String[]{"Right", "Full"}) {
                     final String sqlJoinType = joinType.toUpperCase();
                     final String expectedTrue = joinType.equals("Right") ? rightJoinRows : fullJoinRows;
@@ -12949,23 +13101,14 @@ public class JoinTest extends AbstractCairoTest {
                                                 Hash %s Outer Join%s
                                                   condition: l.k=b.k
                                                   filter: 2<l.k
-                                                    Hash Join%s
-                                                      condition: b.k=a.k
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: a
-                                                        Hash
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: b
-                                                    Hash
+                                    %s                Hash
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: l
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: cn
-                                    """.formatted(joinType, light, light))
+                                    """.formatted(joinType, light, innerJoin.indent(16)))
                             .returns(noRows);
                     assertQuery(query.formatted(sqlJoinType, "now() > '2000-01-01'") + " ORDER BY lk, k, id")
                             .noLeakCheck()
@@ -13090,12 +13233,17 @@ public class JoinTest extends AbstractCairoTest {
                                   outerJoinCheck: true
                                     Hash Right Outer Join Light
                                       condition: l.k=b.k
-                                        Hash Join Light
-                                          condition: b.k=a.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=a.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -13118,12 +13266,17 @@ public class JoinTest extends AbstractCairoTest {
                                   outerJoinCheck: true
                                     Hash Full Outer Join Light
                                       condition: l.k=b.k
-                                        Hash Join Light
-                                          condition: b.k=a.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=a.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -13156,12 +13309,17 @@ public class JoinTest extends AbstractCairoTest {
                                   outerJoinCheck: true
                                     Hash Right Outer Join Light
                                       condition: l.k=b.k
-                                        Hash Join Light
-                                          condition: b.k=a.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=a.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -13184,12 +13342,17 @@ public class JoinTest extends AbstractCairoTest {
                                   outerJoinCheck: true
                                     Hash Right Outer Join Light
                                       condition: l.k=b.k
-                                        Hash Join Light
-                                          condition: b.k=a.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=a.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -13220,12 +13383,17 @@ public class JoinTest extends AbstractCairoTest {
                                   outerJoinCheck: true
                                     Hash Right Outer Join Light
                                       condition: l.k=b.k
-                                        Hash Join Light
-                                          condition: b.k=ab.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: ab
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: ab
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=ab.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -14251,6 +14419,9 @@ public class JoinTest extends AbstractCairoTest {
         // made a master row that fails it walk its whole chain. pa rows 1, 2, 3 and 5 find chains of 3,
         // 3, 1 and 2 pb rows, and pa row 4 finds none: 4 evaluations instead of 9. A random filter and
         // a filter that reads a slave column still run once per chain entry.
+        // The test targets the serial join, which the parallel hash join would replace. setUp() copies the
+        // configuration's flag into the context, and the next setUp() restores it.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE pa (id INT, x INT, y INT)");
             execute("INSERT INTO pa VALUES (1, 1, 1), (2, 2, 1), (3, null, null), (4, 3, 3), (5, 2, 2)");
@@ -15012,12 +15183,17 @@ public class JoinTest extends AbstractCairoTest {
                                       condition: t3.k=t2.k
                                         Nested Loop Left Join
                                           filter: t1.k=t2.k
-                                            Hash Join Light
-                                              condition: t2.k=t0.k
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t0
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t0
+                                                Build
+                                                  joinType: inner
+                                                  condition: t2.k=t0.k
+                                                  inputSwap: when the left input is smaller
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: t2
@@ -15065,18 +15241,24 @@ public class JoinTest extends AbstractCairoTest {
                                   condition: t3.k=t2.k
                                     Nested Loop Left Join
                                       filter: t1.k=t2.k
-                                        Hash Join Light
-                                          condition: t2.k=t0.k
-                                            Hash Join Light
-                                              condition: t5.k=t0.k
+                                        Async Hash Join workers: 1
+                                          stages: 2
+                                            Probe
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: t0
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t5
-                                            Hash
+                                            Build
+                                              joinType: inner
+                                              condition: t5.k=t0.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t5
+                                            Build
+                                              joinType: inner
+                                              condition: t2.k=t0.k
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: t2
@@ -15260,12 +15442,15 @@ public class JoinTest extends AbstractCairoTest {
                                 VirtualRecord
                                   functions: [dim_ap_temperature__category,timestamp_floor('day',to_timezone(date_time))]
                                     SelectedRecord
-                                        Hash Left Outer Join Light
-                                          condition: dim_ap_temperature.id=fact_table.id_aparent_temperature
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: fact_table
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: fact_table
+                                            Build
+                                              joinType: left outer
+                                              condition: dim_ap_temperature.id=fact_table.id_aparent_temperature
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: dim_apTemperature
@@ -15358,12 +15543,17 @@ public class JoinTest extends AbstractCairoTest {
                                   filter: a.x>=d.k
                                     Nested Loop Left Join
                                       filter: a.k<e.k
-                                        Hash Join Light
-                                          condition: b.k=a.k
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: a
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: a
+                                            Build
+                                              joinType: inner
+                                              condition: b.k=a.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: b
@@ -17234,7 +17424,7 @@ public class JoinTest extends AbstractCairoTest {
                     """;
             assertQuery(query.formatted("b.u > c.x"))
                     .noLeakCheck()
-                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w")
+                    .withPlanContaining("Async Hash Join", "joinType: left outer", "condition: b.k=a.w")
                     .withPlanNotContaining("impliedKey")
                     .returns(expected);
             assertQuery(query.formatted("b.sh > c.x"))
@@ -17378,7 +17568,7 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY 1, 2, 3, 4, 5
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w")
+                    .withPlanContaining("Async Hash Join", "joinType: left outer", "condition: b.k=a.w")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbk\tbu\tck
@@ -17407,7 +17597,7 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY ax, aw, bx, bk, bu, dy, ck
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", "Hash Right Outer Join Light")
+                    .withPlanContaining("Async Hash Join", "joinType: left outer", "condition: b.k=a.w", "Hash Right Outer Join Light")
                     .withPlanNotContaining("Nested Loop")
                     .returns("""
                             ax\taw\tbx\tbk\tbu\tdy\tck
@@ -17436,7 +17626,7 @@ public class JoinTest extends AbstractCairoTest {
                     ORDER BY 1, 2, 3, 4, 5, 6
                     """)
                     .noLeakCheck()
-                    .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w")
+                    .withPlanContaining("Async Hash Join", "joinType: left outer", "condition: b.k=a.w")
                     .returns("""
                             ax\taw\tbk\tbu\tck\tdv
                             5\t1\t1\t3\t1\t20
@@ -17497,7 +17687,7 @@ public class JoinTest extends AbstractCairoTest {
                 final String expected = testCase[2];
                 assertQuery(query)
                         .noLeakCheck()
-                        .withPlanContaining("Hash Left Outer Join Light", "condition: b.k=a.w", timeSeriesJoin)
+                        .withPlanContaining("Async Hash Join", "joinType: left outer", "condition: b.k=a.w", timeSeriesJoin)
                         .withPlanNotContaining("Nested Loop")
                         .returns(expected);
                 assertQuery(query)
@@ -17624,7 +17814,7 @@ public class JoinTest extends AbstractCairoTest {
                             WHERE a1.x IN (1, 2)
                             ORDER BY i0, i1, i2
                             """,
-                            "Hash Left Outer Join Light", "condition: a1.k=a0.k",
+                            "joinType: left outer", "condition: a1.k=a0.k",
                             """
                             i0\ti1\ti2
                             1\t10\t20
@@ -18469,7 +18659,7 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t3.x FROM t1 JOIN t2 ON t1.id = t2.id LEFT JOIN t3 ON t3.x = t2.b AND t3.x = t1.a ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
-                    .withPlanContaining("Hash Left Outer Join Light", "condition: t3.x=t1.a", "filter: t2.b=t1.a")
+                    .withPlanContaining("Async Hash Join", "joinType: left outer", "condition: t3.x=t1.a", "onFilter: t2.b=t1.a")
                     .returns("""
                             id\ta\tid1\tb\tx
                             null\tnull\tnull\tnull\tnull
@@ -18493,7 +18683,7 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t3.x FROM t1 JOIN t2 ON t1.id = t2.id RIGHT JOIN t3 ON t3.x = t2.b AND t3.x = t1.a ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
-                    .withPlanContaining("Hash Right Outer Join Light", "condition: t3.x=t1.a", "Hash Join Light", "condition: t2.b=t1.a and t2.id=t1.id")
+                    .withPlanContaining("Hash Right Outer Join Light", "condition: t3.x=t1.a", "Async Hash Join", "joinType: inner", "condition: t2.b=t1.a and t2.id=t1.id")
                     .withPlanNotContaining("filter:")
                     .returns("""
                             id\ta\tid1\tb\tx
@@ -18506,7 +18696,7 @@ public class JoinTest extends AbstractCairoTest {
 
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t3.x FROM t1 JOIN t2 ON t1.id = t2.id RIGHT JOIN t3 ON t3.x = t1.a AND t3.x = t2.b ORDER BY 1, 2, 3, 4, 5")
                     .noLeakCheck()
-                    .withPlanContaining("Hash Right Outer Join Light", "condition: t3.x=t2.b", "Hash Join Light", "condition: t2.b=t1.a and t2.id=t1.id")
+                    .withPlanContaining("Hash Right Outer Join Light", "condition: t3.x=t2.b", "Async Hash Join", "joinType: inner", "condition: t2.b=t1.a and t2.id=t1.id")
                     .withPlanNotContaining("filter:")
                     .returns("""
                             id\ta\tid1\tb\tx
@@ -18536,7 +18726,7 @@ public class JoinTest extends AbstractCairoTest {
             execute("INSERT INTO t4 VALUES (2, '2024-01-01T00:00:03')");
             assertQuery("SELECT t1.id, t1.a, t2.id, t2.b, t4.id, t3.x FROM t1 JOIN t2 ON t1.id = t2.id RIGHT JOIN t4 ON t4.id = t2.id RIGHT JOIN t3 ON t3.x = t1.a AND t3.x = t2.b ORDER BY 1, 2, 3, 4, 5, 6")
                     .noLeakCheck()
-                    .withPlanContaining("Hash Right Outer Join Light", "condition: t3.x=t2.b and t3.x=t1.a", "Hash Join Light", "condition: t2.id=t1.id")
+                    .withPlanContaining("Hash Right Outer Join Light", "condition: t3.x=t2.b and t3.x=t1.a", "Async Hash Join", "joinType: inner", "condition: t2.id=t1.id")
                     .returns("""
                             id\ta\tid1\tb\tid2\tx
                             null\tnull\tnull\tnull\tnull\t20
@@ -18572,14 +18762,17 @@ public class JoinTest extends AbstractCairoTest {
                             SelectedRecord
                                 Hash Right Outer Join Light
                                   condition: p3.x=p1.id
-                                    Hash Join Light
-                                      condition: p2.id=p1.id
-                                        Async JIT Filter workers: 1
-                                          filter: a=id
+                                    Async JIT Hash Join workers: 1
+                                      stages: 1
+                                      filter: a=id
+                                        Probe
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: p1
-                                        Hash
+                                        Build
+                                          joinType: inner
+                                          condition: p2.id=p1.id
+                                          buildPayload: copied when the probe is large enough
                                             PageFrame
                                                 Row forward scan
                                                 Frame forward scan on: p2
@@ -18638,7 +18831,7 @@ public class JoinTest extends AbstractCairoTest {
             // The implied equality references only the LEFT JOIN slave, so it still filters b's scan.
             assertQuery("SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k AND a.k = b.m ORDER BY a.id")
                     .noLeakCheck()
-                    .withPlanContaining("filter: k=m")
+                    .withPlanContaining("buildJitFilter: k=m")
                     .returns("""
                             id\tid1
                             1\t10
@@ -19702,19 +19895,25 @@ public class JoinTest extends AbstractCairoTest {
                                   condition: t4.k=t0.k
                                     Nested Loop Full Join
                                       filter: t0.k<t3.k
-                                        Hash Left Outer Join Light
-                                          condition: t2.a=t0.a
-                                          filter: t1.a=t0.a
-                                            Hash Join Light
-                                              condition: t1.k=t0.k
+                                        Async Hash Join workers: 1
+                                          stages: 2
+                                            Probe
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: t0
-                                                Hash
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t1
-                                            Hash
+                                            Build
+                                              joinType: inner
+                                              condition: t1.k=t0.k
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: t1
+                                            Build
+                                              joinType: left outer
+                                              condition: t2.a=t0.a
+                                              buildPayload: copied when the probe is large enough
+                                              onFilter: t1.a=t0.a
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: t2
@@ -22262,17 +22461,20 @@ public class JoinTest extends AbstractCairoTest {
                                 SelectedRecord
                                     Hash Right Outer Join Light
                                       condition: pb.k=pa.y
-                                        Hash Join Light
-                                          condition: pa.id=z.id
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: z
-                                            Hash
-                                                Async JIT Filter workers: 1
-                                                  filter: x=y
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: pa
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: z
+                                            Build
+                                              joinType: inner
+                                              condition: pa.id=z.id
+                                              buildPayload: copied when the probe is large enough
+                                              buildJitFilter: x=y
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: pa
                                         Hash
                                             PageFrame
                                                 Row forward scan
@@ -22333,12 +22535,16 @@ public class JoinTest extends AbstractCairoTest {
                                 SelectedRecord
                                     Hash Right Outer Join Light
                                       condition: pb.k=pa.y and pb.k=pa.x
-                                        Hash Left Outer Join Light
-                                          condition: pa.id=z.id
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: z
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: z
+                                            Build
+                                              joinType: left outer
+                                              condition: pa.id=z.id
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: pa
@@ -22368,12 +22574,17 @@ public class JoinTest extends AbstractCairoTest {
                                       condition: pb.k=pa.y and pb.k=pa.x
                                         Hash Right Outer Join Light
                                           condition: q.id=pa.id
-                                            Hash Join Light
-                                              condition: pa.id=z.id
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: z
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: z
+                                                Build
+                                                  joinType: inner
+                                                  condition: pa.id=z.id
+                                                  inputSwap: when the left input is smaller
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: pa
@@ -25421,13 +25632,17 @@ public class JoinTest extends AbstractCairoTest {
                                                   condition: tr.id=a.trader
                                                     Hash Join Light
                                                       condition: a.id=pos.account
-                                                        Hash Join Light
-                                                          condition: pos.sym=t.sym
-                                                          symbolKeyJoin: true
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: trades
-                                                            Hash
+                                                        Async Hash Join workers: 1
+                                                          stages: 1
+                                                            Probe
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: trades
+                                                            Build
+                                                              joinType: inner
+                                                              condition: pos.sym=t.sym
+                                                              symbolKeyJoin: true
+                                                              buildPayload: copied when the probe is large enough
                                                                 PageFrame
                                                                     Row forward scan
                                                                     Frame forward scan on: positions
@@ -25922,12 +26137,16 @@ public class JoinTest extends AbstractCairoTest {
                                                 Hash Join Light
                                                   condition: a3.s=a4.s
                                                   symbolKeyJoin: true
-                                                    Hash Join Light
-                                                      condition: a4.k=a0.k
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: trades
-                                                        Hash
+                                                    Async Hash Join workers: 1
+                                                      stages: 1
+                                                        Probe
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: trades
+                                                        Build
+                                                          joinType: inner
+                                                          condition: a4.k=a0.k
+                                                          buildPayload: copied when the probe is large enough
                                                             PageFrame
                                                                 Row forward scan
                                                                 Frame forward scan on: accts
@@ -26010,13 +26229,17 @@ public class JoinTest extends AbstractCairoTest {
                                                   condition: c0.id=c1.p
                                                     Hash Join Light
                                                       condition: c1.id=c2.p
-                                                        Hash Join Light
-                                                          condition: c2.sym=t.sym
-                                                          symbolKeyJoin: true
-                                                            PageFrame
-                                                                Row forward scan
-                                                                Frame forward scan on: trades
-                                                            Hash
+                                                        Async Hash Join workers: 1
+                                                          stages: 1
+                                                            Probe
+                                                                PageFrame
+                                                                    Row forward scan
+                                                                    Frame forward scan on: trades
+                                                            Build
+                                                              joinType: inner
+                                                              condition: c2.sym=t.sym
+                                                              symbolKeyJoin: true
+                                                              buildPayload: copied when the probe is large enough
                                                                 PageFrame
                                                                     Row forward scan
                                                                     Frame forward scan on: c2
@@ -26089,13 +26312,17 @@ public class JoinTest extends AbstractCairoTest {
                                         Hash Join Light
                                           condition: v.id=i.venue
                                           symbolKeyJoin: true
-                                            Hash Join Light
-                                              condition: i.sym=t.sym
-                                              symbolKeyJoin: true
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: trades
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
+                                                Build
+                                                  joinType: inner
+                                                  condition: i.sym=t.sym
+                                                  symbolKeyJoin: true
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: instruments
@@ -26145,13 +26372,17 @@ public class JoinTest extends AbstractCairoTest {
                                         Hash Join Light
                                           condition: v.id=i.venue
                                           symbolKeyJoin: true
-                                            Hash Join Light
-                                              condition: i.sym=t.sym
-                                              symbolKeyJoin: true
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: trades
-                                                Hash
+                                            Async Hash Join workers: 1
+                                              stages: 1
+                                                Probe
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: trades
+                                                Build
+                                                  joinType: inner
+                                                  condition: i.sym=t.sym
+                                                  symbolKeyJoin: true
+                                                  buildPayload: copied when the probe is large enough
                                                     PageFrame
                                                         Row forward scan
                                                         Frame forward scan on: instruments

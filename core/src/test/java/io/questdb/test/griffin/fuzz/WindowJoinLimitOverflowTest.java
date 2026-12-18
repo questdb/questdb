@@ -239,12 +239,12 @@ public class WindowJoinLimitOverflowTest extends AbstractCairoTest {
             final FuzzTable shadow = new FuzzTable(name + "_s", new ObjList<>(), "ts");
             tables.add(new FuzzTable(name + "_p", new ObjList<>(), "ts", FuzzTableFactory.ParquetMode.NONE, null, null, shadow));
         }
-        return new QueryRunner(engine, sqlExecutionContext, false, true, false, false, null, true, tables, null);
+        return new QueryRunner(engine, sqlExecutionContext, false, true, false, false, false, null, true, tables, null);
     }
 
     // Runs sql with its cursor raising REDUCE_OVERFLOW once QueryRunner has rewound it failingRewind times
     private static QueryRunner.Result runWithRePassOverflow(String sql, int failingRewind) {
-        final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, null, true, new ObjList<>(), null) {
+        final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, false, null, true, new ObjList<>(), null) {
             @Override
             RecordCursor openCursor(RecordCursorFactory factory) throws SqlException {
                 return new RePassOverflowCursor(super.openCursor(factory), failingRewind);

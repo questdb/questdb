@@ -544,6 +544,11 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         }
 
         @Override
+        public boolean isKnownEmpty() {
+            return baseCursor.isKnownEmpty();
+        }
+
+        @Override
         public SymbolTable newSymbolTable(int columnIndex) {
             return columnIndex < columnSplit ? baseCursor.newSymbolTable(columnIndex) : EmptySymbolMapReader.INSTANCE;
         }
@@ -572,6 +577,11 @@ public final class ExtraNullColumnCursorFactory extends AbstractRecordCursorFact
         @Override
         public void releaseOpenPartitions() {
             baseCursor.releaseOpenPartitions();
+        }
+
+        @Override
+        public void setPageFrameMaxRows(long maxRows) {
+            baseCursor.setPageFrameMaxRows(maxRows);
         }
 
         @Override

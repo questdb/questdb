@@ -33,6 +33,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
@@ -61,6 +62,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.mp.MCSequence;
 import io.questdb.mp.MPSequence;
@@ -86,6 +88,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.jetbrains.annotations.NotNull;
@@ -1318,22 +1321,26 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                 "SELECT t.k FROM t JOIN s ON s.k = t.k WHERE t.vt IS NULL AND s.ct = 'u'",
                 """
                         SelectedRecord
-                            Hash Join Light
-                              condition: s.k=t.k
-                                Async Filter workers: 1
-                                  filter: null=vt
+                            Async Hash Join workers: 1
+                              stages: 1
+                              filter: null=vt
+                                Probe
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: t
-                                Hash
-                                    Async Filter workers: 1
-                                      filter: ct=u
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: s
+                                Build
+                                  joinType: inner
+                                  condition: s.k=t.k
+                                  buildPayload: copied when the probe is large enough
+                                  buildFilter: ct=u
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: s
                         """,
                 "[2,5]",
-                7
+                // One probe task for each of t's six partitions. The parallel hash join filters and
+                // builds s's two rows on the query's own thread, so the build publishes no frame.
+                6
         );
     }
 
@@ -3429,6 +3436,394 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testQuiesceDuringContinuationDispatchAheadDoesNotCancel() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tab AS (
+                        SELECT
+                            x,
+                            x::varchar AS k,
+                            timestamp_sequence(0, 1_000_000) AS ts
+                        FROM long_sequence(2_000)
+                    ) TIMESTAMP(ts)
+                    """);
+            execute("CREATE TABLE d AS (SELECT x k, x * 2 w FROM long_sequence(500))");
+            drainWalQueue();
+            // Ten frames of 200 probe rows, first task capped at 50 rows so row 51 continues frame 0.
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 4);
+            sqlExecutionContext.changePageFrameSizes(200, 200);
+            sqlExecutionContext.setParallelHashJoinEnabled(true);
+            AsyncHashJoinRecordCursorFactory.setFirstTaskRowsForTesting(50);
+
+            final FiberRuntime runtime = new FiberRuntime(1);
+            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
+                    engine,
+                    engine.getMessageBus(),
+                    runtime
+            );
+            final PageFrameReduceDispatcher previousDispatcher = engine.getMessageBus().getPageFrameReduceDispatcher();
+            try {
+                engine.getMessageBus().setPageFrameReduceDispatcher(dispatcher);
+                final int shardCount = engine.getMessageBus().getPageFrameReduceShardCount();
+                // 1) Direct completion-tracked PageFrameSequence: public dispatchAhead() during quiesce
+                // publishes nothing and does NOT cancel; the next() call then cancels.
+                final PageFrameSequence<StatefulAtom> sequence = new PageFrameSequence<>(
+                        engine,
+                        configuration,
+                        engine.getMessageBus(),
+                        new StatefulAtom() {
+                        },
+                        (_, _, task, _, _) -> {
+                            task.populateFrameMemory();
+                            task.setFilteredRowCount(task.getFrameRowCount());
+                        },
+                        () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                        1,
+                        PageFrameReduceTask.TYPE_HASH_JOIN,
+                        true
+                );
+                try (RecordCursorFactory tableFactory = select("tab")) {
+                    sequence.of(tableFactory, sqlExecutionContext, null, PartitionFrameCursorFactory.ORDER_ASC);
+                    long heldCursor = -1;
+                    try {
+                        sequence.prepareForDispatch();
+                        heldCursor = sequence.next(1, false);
+                        Assert.assertEquals(0, heldCursor);
+                        Assert.assertEquals(1, sequence.getDispatchedFrameCount());
+
+                        runtime.beginQuiesce();
+                        final LongList pubCursors = new LongList(shardCount);
+                        for (int shard = 0; shard < shardCount; shard++) {
+                            pubCursors.add(engine.getMessageBus().getPageFrameReducePubSeq(shard).current());
+                        }
+                        sequence.dispatchAhead(4);
+                        Assert.assertTrue("public dispatchAhead must not cancel on quiesce", sequence.isActive());
+                        Assert.assertEquals(1, sequence.getDispatchedFrameCount());
+                        for (int shard = 0; shard < shardCount; shard++) {
+                            Assert.assertEquals(
+                                    pubCursors.getQuick(shard),
+                                    engine.getMessageBus().getPageFrameReducePubSeq(shard).current()
+                            );
+                        }
+                        sequence.collect(heldCursor, false);
+                        heldCursor = -1;
+                        try {
+                            sequence.next(4, false);
+                            Assert.fail("next() must cancel on quiesce");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                            Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                        }
+                        Assert.assertFalse(sequence.isActive());
+                        for (int shard = 0; shard < shardCount; shard++) {
+                            Assert.assertEquals(
+                                    pubCursors.getQuick(shard),
+                                    engine.getMessageBus().getPageFrameReducePubSeq(shard).current()
+                            );
+                        }
+                    } finally {
+                        if (heldCursor > -1) {
+                            sequence.collect(heldCursor, true);
+                        }
+                        sequence.await();
+                        sequence.reset();
+                    }
+                } finally {
+                    Misc.free(sequence);
+                }
+
+                // 2) End-to-end AsyncHashJoin continuation during quiesce: continueFrame() calls
+                // public dispatchAhead(getWindow()), publishes nothing, does not cancel, and finishes
+                // reading all 200 rows of frame 0 before frame 1's next() cancels.
+                final FiberRuntime joinRuntime = new FiberRuntime(1);
+                final PageFrameReduceDispatcher joinDispatcher = new PageFrameReduceDispatcher(
+                        engine,
+                        engine.getMessageBus(),
+                        joinRuntime
+                );
+                try {
+                    engine.getMessageBus().setPageFrameReduceDispatcher(null);
+                    engine.getMessageBus().setPageFrameReduceDispatcher(joinDispatcher);
+                    try (RecordCursorFactory factory = select("SELECT tab.x, d.w FROM tab LEFT JOIN d ON tab.x = d.k AND d.w > tab.x")) {
+                        final AsyncHashJoinRecordCursorFactory join = findHashJoin(factory);
+                        Assert.assertNotNull(join);
+                        final LongList publicationCursors = new LongList(shardCount);
+                        int rows = 0;
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            // Read the first 50 rows (the capped first task of frame 0).
+                            for (int i = 0; i < 50; i++) {
+                                Assert.assertTrue(cursor.hasNext());
+                                rows++;
+                            }
+                            Assert.assertEquals(1, join.getDispatchedFrameCount());
+                            joinRuntime.beginQuiesce();
+                            for (int shard = 0; shard < shardCount; shard++) {
+                                publicationCursors.add(engine.getMessageBus().getPageFrameReducePubSeq(shard).current());
+                            }
+                            // Row 51 triggers continueFrame() -> dispatchAhead(getWindow()), which
+                            // must not cancel, so rows 51..200 of frame 0 all read cleanly.
+                            for (int i = 50; i < 200; i++) {
+                                Assert.assertTrue("expected row " + (i + 1) + " from frame 0 continuation", cursor.hasNext());
+                                rows++;
+                            }
+                            Assert.assertTrue(join.isExecutionActive());
+                            Assert.assertEquals(1, join.getDispatchedFrameCount());
+                            for (int shard = 0; shard < shardCount; shard++) {
+                                Assert.assertEquals(
+                                        publicationCursors.getQuick(shard),
+                                        engine.getMessageBus().getPageFrameReducePubSeq(shard).current()
+                                );
+                            }
+                            // Fetching frame 1 calls next(), which cancels on quiesce.
+                            try {
+                                cursor.hasNext();
+                                Assert.fail("next() for frame 1 must cancel on quiesce");
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                                Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                            }
+                            Assert.assertEquals(200, rows);
+                            for (int shard = 0; shard < shardCount; shard++) {
+                                Assert.assertEquals(
+                                        publicationCursors.getQuick(shard),
+                                        engine.getMessageBus().getPageFrameReducePubSeq(shard).current()
+                                );
+                            }
+                        }
+                        Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                        Assert.assertEquals(0, engine.getBusyReaderCount());
+                    }
+                } finally {
+                    close(joinRuntime);
+                    Misc.free(joinDispatcher);
+                }
+            } finally {
+                engine.getMessageBus().setPageFrameReduceDispatcher(previousDispatcher);
+                AsyncHashJoinRecordCursorFactory.setFirstTaskRowsForTesting(AsyncHashJoinRecordCursorFactory.FIRST_TASK_ROWS);
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+                close(runtime);
+                Misc.free(dispatcher);
+            }
+        });
+    }
+
+    @Test
+    public void testQuiesceFastPathSkipsPublicationWhenAllDispatchedOrWindowFull() throws Exception {
+        // Under a quiescing dispatcher on a non-fiber owner with laneCount == 0, completion-tracked
+        // next() must skip tryAcquirePublication() and avoid cancelling when either:
+        // (a) the sequence already dispatched every task (dispatchStartTaskIndex >= taskCount), or
+        // (b) the dispatch window is full (dispatchStartTaskIndex - collectedTaskCount >= limit).
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tab2 AS (
+                        SELECT x, timestamp_sequence(0, 1_000_000) AS ts
+                        FROM long_sequence(400)
+                    ) TIMESTAMP(ts)
+                    """);
+            execute("""
+                    CREATE TABLE tab10 AS (
+                        SELECT x, timestamp_sequence(0, 1_000_000) AS ts
+                        FROM long_sequence(2_000)
+                    ) TIMESTAMP(ts)
+                    """);
+            drainWalQueue();
+            sqlExecutionContext.changePageFrameSizes(200, 200);
+            final PageFrameReduceDispatcher previousDispatcher = engine.getMessageBus().getPageFrameReduceDispatcher();
+            try {
+                for (boolean isAllDispatched : new boolean[]{true, false}) {
+                    final String tableName = isAllDispatched ? "tab2" : "tab10";
+                    final int expectedTaskCount = isAllDispatched ? 2 : 10;
+                    final int postQuiesceLimit = isAllDispatched ? 2 : 1;
+                    final FiberRuntime runtime = new FiberRuntime(1);
+                    final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
+                            engine,
+                            engine.getMessageBus(),
+                            runtime
+                    );
+                    final PageFrameSequence<StatefulAtom> sequence = new PageFrameSequence<>(
+                            engine,
+                            configuration,
+                            engine.getMessageBus(),
+                            new StatefulAtom() {
+                            },
+                            (_, _, task, _, _) -> {
+                                task.populateFrameMemory();
+                                task.setFilteredRowCount(task.getFrameRowCount());
+                            },
+                            () -> new PageFrameReduceTask(configuration, MemoryTag.NATIVE_OFFLOAD),
+                            1,
+                            PageFrameReduceTask.TYPE_HASH_JOIN,
+                            true
+                    );
+                    try (RecordCursorFactory tableFactory = select(tableName)) {
+                        engine.getMessageBus().setPageFrameReduceDispatcher(null);
+                        engine.getMessageBus().setPageFrameReduceDispatcher(dispatcher);
+                        sequence.of(tableFactory, sqlExecutionContext, null, PartitionFrameCursorFactory.ORDER_ASC);
+                        long heldCursor = -1;
+                        try {
+                            sequence.prepareForDispatch();
+                            Assert.assertEquals(expectedTaskCount, sequence.getTaskCount());
+                            // Dispatch frames 0 and 1, reduce frame 0 via owner steal, then reduce frame 1 via dispatcher.
+                            heldCursor = sequence.next(2, false);
+                            Assert.assertEquals(0, heldCursor);
+                            Assert.assertEquals(2, sequence.getDispatchedFrameCount());
+
+                            final int shard = sequence.getShard();
+                            final long deadline = System.nanoTime() + 5_000_000_000L;
+                            while (sequence.getReduceFinishedCounter().get() < 2) {
+                                Assert.assertTrue("frame 1 was not reduced", System.nanoTime() < deadline);
+                                dispatcher.consumeOrdered(
+                                        -1,
+                                        engine.getMessageBus().getPageFrameReduceQueue(shard),
+                                        engine.getMessageBus().getPageFrameReduceSubSeq(shard),
+                                        null
+                                );
+                                runtime.drain(8);
+                                Os.pause();
+                            }
+
+                            sequence.collect(heldCursor, false);
+                            heldCursor = -1;
+
+                            runtime.beginQuiesce();
+                            final long pubBefore = engine.getMessageBus().getPageFrameReducePubSeq(shard).current();
+
+                            // The dispatcher already reduced frame 1; the fast-path skips tryAcquirePublication() without cancelling.
+                            heldCursor = sequence.next(postQuiesceLimit, false);
+                            Assert.assertEquals(1, heldCursor);
+                            Assert.assertTrue(sequence.isActive());
+                            Assert.assertEquals(1, sequence.getTask(heldCursor).getFrameIndex());
+                            Assert.assertEquals(200, sequence.getTask(heldCursor).getFrameRowCount());
+                            Assert.assertEquals(pubBefore, engine.getMessageBus().getPageFrameReducePubSeq(shard).current());
+
+                            sequence.collect(heldCursor, false);
+                            heldCursor = -1;
+
+                            if (!isAllDispatched) {
+                                // Frame 2 still needs dispatch: next() calls tryAcquirePublication() and cancels on quiesce.
+                                try {
+                                    sequence.next(postQuiesceLimit, false);
+                                    Assert.fail("next() for frame 2 must cancel on quiesce");
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                                    Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                                }
+                                Assert.assertFalse(sequence.isActive());
+                            }
+                            Assert.assertEquals(0, sequence.getLocalReduceCount());
+                            Assert.assertEquals(pubBefore, engine.getMessageBus().getPageFrameReducePubSeq(shard).current());
+                        } finally {
+                            if (heldCursor > -1) {
+                                sequence.collect(heldCursor, true);
+                            }
+                            sequence.await();
+                            sequence.reset();
+                        }
+                    } finally {
+                        Misc.free(sequence);
+                        close(runtime);
+                        Misc.free(dispatcher);
+                    }
+                }
+            } finally {
+                engine.getMessageBus().setPageFrameReduceDispatcher(null);
+                engine.getMessageBus().setPageFrameReduceDispatcher(previousDispatcher);
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
+    public void testQuiesceMidReadStopsDispatchAhead() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE tab AS (
+                        SELECT
+                            x,
+                            x::varchar AS k,
+                            timestamp_sequence(0, 1_000_000) AS ts
+                        FROM long_sequence(1_000)
+                    ) TIMESTAMP(ts)
+                    """);
+            execute("CREATE TABLE d AS (SELECT x k, x * 2 w FROM long_sequence(500))");
+            drainWalQueue();
+            // Ten frames of a hundred probe rows, each of which yields one row, with a window of two.
+            setProperty(PropertyKey.CAIRO_SQL_PARALLEL_FILTER_DISPATCH_LIMIT, 2);
+            sqlExecutionContext.changePageFrameSizes(100, 100);
+            sqlExecutionContext.setParallelHashJoinEnabled(true);
+
+            final FiberRuntime runtime = new FiberRuntime(1);
+            final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
+                    engine,
+                    engine.getMessageBus(),
+                    runtime
+            );
+            try {
+                engine.getMessageBus().setPageFrameReduceDispatcher(dispatcher);
+                try (RecordCursorFactory factory = select("SELECT tab.x, d.w FROM tab LEFT JOIN d ON tab.x = d.k AND d.w > tab.x")) {
+                    final AsyncHashJoinRecordCursorFactory join = findHashJoin(factory);
+                    Assert.assertNotNull(join);
+                    final int shardCount = engine.getMessageBus().getPageFrameReduceShardCount();
+                    final LongList publicationCursors = new LongList(shardCount);
+                    int rows = 0;
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        // The test thread owns the query, outside the dispatcher's runtime: the first row
+                        // publishes the first window, frames 0 and 1.
+                        Assert.assertTrue(cursor.hasNext());
+                        rows++;
+                        Assert.assertEquals(2, join.getDispatchedFrameCount());
+                        // The dispatcher's fibers join frame 1, so that the consumer finds it ready.
+                        final long deadline = System.nanoTime() + 5_000_000_000L;
+                        while (join.getReducedFrameCount() < join.getDispatchedFrameCount()) {
+                            Assert.assertTrue("frame 1 was not joined", System.nanoTime() < deadline);
+                            for (int shard = 0; shard < shardCount; shard++) {
+                                dispatcher.consumeOrdered(
+                                        -1,
+                                        engine.getMessageBus().getPageFrameReduceQueue(shard),
+                                        engine.getMessageBus().getPageFrameReduceSubSeq(shard),
+                                        null
+                                );
+                            }
+                            runtime.drain(8);
+                            Os.pause();
+                        }
+                        runtime.beginQuiesce();
+                        for (int shard = 0; shard < shardCount; shard++) {
+                            publicationCursors.add(engine.getMessageBus().getPageFrameReducePubSeq(shard).current());
+                        }
+                        // The consumer finishes frame 0 (100 rows), then calls next() to fetch
+                        // frame 1: completion-tracked nextReduced() attempts to publish frame 2
+                        // ahead and cancels immediately upon quiesce, with 0 publications after
+                        // beginQuiesce().
+                        try {
+                            while (cursor.hasNext()) {
+                                rows++;
+                            }
+                            Assert.fail("a query over a quiescing dispatcher must cancel");
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "cancelled by user");
+                            Assert.assertEquals(SqlExecutionCircuitBreaker.STATE_CANCELLED, e.getInterruptionReason());
+                        }
+                        Assert.assertEquals(100, rows);
+                        for (int shard = 0; shard < shardCount; shard++) {
+                            Assert.assertEquals(
+                                    publicationCursors.getQuick(shard),
+                                    engine.getMessageBus().getPageFrameReducePubSeq(shard).current()
+                            );
+                        }
+                    }
+                    Assert.assertEquals(0, join.getAtom().getPerWorkerLocks().getAcquiredSlotCount());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+                close(runtime);
+                Misc.free(dispatcher);
+            }
+        });
+    }
+
+    @Test
     public void testQuiescePreservesSuccessfulOrderedSequence() throws Exception {
         assertMemoryLeak(() -> {
             final FiberRuntime runtime = new FiberRuntime(1);
@@ -3837,6 +4232,23 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     """);
             drainWalQueue();
             sqlExecutionContext.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+            // A walking hash join, whose probe rows each yield one row, and its rows on the ordinary
+            // plan, read before the dispatcher takes the reduce queues.
+            execute("CREATE TABLE d AS (SELECT x k, x * 2 w FROM long_sequence(500))");
+            final String joinSql = "SELECT tab.x, d.w FROM tab LEFT JOIN d ON tab.x = d.k AND d.w > tab.x";
+            final String expectedJoinRows;
+            sqlExecutionContext.setParallelHashJoinEnabled(false);
+            try (
+                    RecordCursorFactory factory = select(joinSql);
+                    RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+            ) {
+                Assert.assertNull(findHashJoin(factory));
+                final StringSink sink = new StringSink();
+                while (cursor.hasNext()) {
+                    CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), sink);
+                }
+                expectedJoinRows = sink.toString();
+            }
 
             final FiberRuntime runtime = new FiberRuntime(1);
             final PageFrameReduceDispatcher dispatcher = new PageFrameReduceDispatcher(
@@ -3869,6 +4281,18 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                         "SELECT k, count() FROM tab GROUP BY k",
                         AsyncGroupByRecordCursorFactory.class
                 );
+                // The hash join over ten frames: each frame that the owner reduced locally would have
+                // the frames after it go out ahead of the consumer, which the dispatcher refuses too.
+                sqlExecutionContext.changePageFrameSizes(100, 100);
+                sqlExecutionContext.setParallelHashJoinEnabled(true);
+                try {
+                    TestUtils.assertEquals(
+                            expectedJoinRows,
+                            assertSameRuntimeQueryReducesLocally(runtime, dispatcher, joinSql, AsyncHashJoinRecordCursorFactory.class)
+                    );
+                } finally {
+                    sqlExecutionContext.restoreToDefaultPageFrameSizes();
+                }
                 for (int shard = 0; shard < shardCount; shard++) {
                     Assert.assertEquals(
                             orderedPublicationCursors.getQuick(shard),
@@ -6537,7 +6961,9 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
         }
     }
 
-    private void assertSameRuntimeQueryReducesLocally(
+    // Runs the query on a fiber of the dispatcher's runtime, which reduces every frame locally, and
+    // returns its rows.
+    private String assertSameRuntimeQueryReducesLocally(
             FiberRuntime runtime,
             PageFrameReduceDispatcher dispatcher,
             String sql,
@@ -6545,6 +6971,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
     ) throws Exception {
         final AtomicReference<Throwable> failure = new AtomicReference<>();
         final AtomicInteger rowCount = new AtomicInteger();
+        final StringSink rows = new StringSink();
         try (
                 SqlCompiler compiler = engine.getSqlCompiler();
                 RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
@@ -6561,6 +6988,7 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
                     try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                         while (cursor.hasNext()) {
                             rowCount.incrementAndGet();
+                            CursorPrinter.println(cursor.getRecord(), factory.getMetadata(), rows);
                         }
                     } catch (SqlException e) {
                         throw new AssertionError(e);
@@ -6582,6 +7010,17 @@ public class PageFrameReduceDispatcherTest extends AbstractCairoTest {
             Assert.assertEquals(0, runtime.getParkedFiberCount());
             Assert.assertEquals(0, dispatcher.getCreatedTaskCount());
         }
+        return rows.toString();
+    }
+
+    // The parallel hash join inside a compiled query, or null when the query does not run it.
+    private static AsyncHashJoinRecordCursorFactory findHashJoin(RecordCursorFactory factory) {
+        for (RecordCursorFactory current = factory; current != null; current = current.getBaseFactory()) {
+            if (current instanceof AsyncHashJoinRecordCursorFactory join) {
+                return join;
+            }
+        }
+        return null;
     }
 
     private void assertUnorderedOwnerReleasesCarrier(boolean hasDispatcher) throws Exception {

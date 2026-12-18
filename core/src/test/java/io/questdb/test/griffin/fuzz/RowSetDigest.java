@@ -68,6 +68,7 @@ final class RowSetDigest implements Sinkable {
     private int textRowCount;
     private int[] textRowEnds = new int[INITIAL_CAPACITY];
     private long toleranceCheckCount;
+    private long totalChars;
 
     RowSetDigest() {
         this(Boolean.getBoolean(FULL_TEXT_PROP) ? Integer.MAX_VALUE : DEFAULT_MAX_TEXT_CHARS);
@@ -103,6 +104,18 @@ final class RowSetDigest implements Sinkable {
     private static int compare(long[] hi, long[] lo, double[] window, int i, int j) {
         final int c = compare(hi, lo, i, hi, lo, j);
         return c != 0 || window == null ? c : Double.compare(window[i], window[j]);
+    }
+
+    private static int escapedLength(CharSequence cell) {
+        int len = cell.length();
+        for (int i = 0, n = len; i < n; i++) {
+            switch (cell.charAt(i)) {
+                case '\t', '\n', '\r', '\\' -> len++;
+                default -> {
+                }
+            }
+        }
+        return len;
     }
 
     private static int findUnmatched(int[] next, int p) {
@@ -459,8 +472,12 @@ final class RowSetDigest implements Sinkable {
         rowLo += mixLo(column, hashLo(cell));
         // past the budget, the row's remaining cells would only be trimmed away
         if (textRowCount == rowCount && text.length() <= maxTextChars) {
+            final int before = text.length();
             appendCell(text, cell);
             text.put('\t');
+            totalChars += text.length() - before;
+        } else {
+            totalChars += escapedLength(cell) + 1;
         }
     }
 
@@ -533,6 +550,13 @@ final class RowSetDigest implements Sinkable {
         // is the relative ulp at the magnitude; unlike Math.ulp((float) scale) it does not quantize
         // to the bottom of the binade, where the bare ulp runs up to 2x tight.
         return diff <= Math.max(1e-15, scale * (Math.ulp(1f) * 64.0));
+    }
+
+    /**
+     * Ordered comparison: the two row sets are equal iff they hold the same rows in the same order.
+     */
+    static boolean rowsetEqualsInOrder(RowSetDigest a, RowSetDigest b) {
+        return a.rowCount == b.rowCount && isEqualInRowOrder(a, b);
     }
 
     /**
@@ -614,6 +638,7 @@ final class RowSetDigest implements Sinkable {
         rowHi = 0;
         rowLo = 0;
         textRowCount = 0;
+        totalChars = 0;
         sortedOrder = null;
         if (hashesHi.length > MAX_RETAINED_ROWS) {
             hashesHi = new long[INITIAL_CAPACITY];
@@ -646,6 +671,7 @@ final class RowSetDigest implements Sinkable {
             }
         }
         rowCount++;
+        totalChars++;
         cellIndex = 0;
         rowHi = 0;
         rowLo = 0;
@@ -682,6 +708,10 @@ final class RowSetDigest implements Sinkable {
      */
     long getToleranceCheckCount() {
         return toleranceCheckCount;
+    }
+
+    long getTotalChars() {
+        return totalChars;
     }
 
     boolean isFpColumn(int column) {

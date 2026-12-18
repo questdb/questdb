@@ -320,17 +320,22 @@ public class LateralJoinSharedColumnNameTest extends AbstractCairoTest {
             execute("CREATE TABLE pt (sym SYMBOL, px DOUBLE, qty LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             final String plan = """
                     SelectedRecord
-                        Filter filter: o.ts<l.ts
-                            Hash Join Light
-                              condition: l.sym=o.sym
-                              symbolKeyJoin: true
+                        Async Hash Join workers: 1
+                          stages: 1
+                            Probe
                                 PageFrame
                                     Row forward scan
                                     Frame forward scan on: po
-                                Hash
-                                    PageFrame
-                                        Row forward scan
-                                        Frame forward scan on: pt
+                            Build
+                              joinType: inner
+                              condition: l.sym=o.sym
+                              inputSwap: when the left input is smaller
+                              symbolKeyJoin: true
+                              buildPayload: copied when the probe is large enough
+                              postJoinFilter: o.ts<l.ts
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: pt
                     """;
             assertQuery("SELECT o.id, l.* FROM po o JOIN LATERAL (SELECT * FROM pt t WHERE t.sym = o.sym AND t.ts > o.ts) l")
                     .noLeakCheck()

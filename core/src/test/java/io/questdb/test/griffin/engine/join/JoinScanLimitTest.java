@@ -373,6 +373,9 @@ public class JoinScanLimitTest extends AbstractCairoTest {
 
     @Test
     public void testSymbolPatternIndex() throws Exception {
+        // The test targets AdaptiveSymbolPattern under a serial join, which the parallel hash join
+        // would steal.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         // A LIKE on an indexed symbol runs through the adaptive symbol pattern factory, which a negative
         // LIMIT on the filter used to route around, to a backward scan of the table.
         assertMemoryLeak(() -> {
@@ -487,6 +490,9 @@ public class JoinScanLimitTest extends AbstractCairoTest {
 
     // The filter of t runs as an async JIT filter, an async Java filter and a serial filter.
     private void assertExecutionModes() throws Exception {
+        // The test targets standalone Async Filter / Async JIT Filter under a serial join, which
+        // the parallel hash join would steal.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             createTables();
             final int callerJitMode = sqlExecutionContext.getJitMode();

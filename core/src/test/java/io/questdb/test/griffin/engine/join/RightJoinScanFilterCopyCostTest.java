@@ -3170,9 +3170,10 @@ public class RightJoinScanFilterCopyCostTest extends AbstractCairoTest {
                     WHERE a.k > 0 AND a.k < 15
                     ORDER BY a.id
                     """;
+            // The parallel hash join runs the INNER join, with a's conjuncts as the filter of its probe scan.
             assertQuery(innerJoinRightSql)
                     .noLeakCheck()
-                    .withPlanContaining(EXPECTED_ASYNC_FILTER)
+                    .withPlanContaining(JitUtil.isJitSupported() ? "Async JIT Hash Join" : "Async Hash Join", "filter: (0<k and k<15)")
                     .returns(expectedSingle);
             Assert.assertTrue(planFrom(innerJoinRightSql, "Hash Join Light").contains("0<k"));
             assertQuery("""

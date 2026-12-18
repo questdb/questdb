@@ -328,10 +328,10 @@ public class LateralJoinSubQueryOnClauseTest extends AbstractCairoTest {
                         1\t31\t4
                         4\t34\t2
                         """,
-                "Filter filter: l.cy<o.k2",
-                "Hash Join Light",
+                "Async Hash Join",
                 "condition: l.x=o.k",
-                "filter: 30<id"
+                "postJoinFilter: l.cy<o.k2",
+                "buildJitFilter: 30<id"
         );
     }
 

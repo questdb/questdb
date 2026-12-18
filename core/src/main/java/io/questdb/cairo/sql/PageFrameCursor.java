@@ -147,6 +147,16 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
     boolean isExternal();
 
     /**
+     * Returns whether the cursor knows, without opening a frame, that it has no rows in this
+     * execution, such as the cursor of a gate whose runtime constant is false. A parent can then skip
+     * work for the rows, such as building a hash table; see {@link RecordCursor#isKnownEmpty()}. The
+     * answer stays the same for the execution. False does not mean that the cursor has rows.
+     */
+    default boolean isKnownEmpty() {
+        return false;
+    }
+
+    /**
      * Fetches the next page frame without skipping any rows.
      * <p>
      * This is a convenience method equivalent to calling {@link #next(long)} with a skip target of 0.
@@ -245,6 +255,28 @@ public interface PageFrameCursor extends QuietCloseable, SymbolTableSource {
      * native memory it owns frees the memory of those frames too.
      */
     default void releaseOpenPartitions() {
+        // no-op by default
+    }
+
+    /**
+     * Lowers the maximum number of rows in the native page frames that the cursor produces from
+     * partitions it enters after this call. The cap applies only below the
+     * {@code cairo.sql.page.frame.max.rows} limit that the cursor took from the execution context
+     * when it opened; a cap at or above that limit has no effect. The cap does not split Parquet
+     * row groups, nor custom frames, which only {@link PageFrameMemoryPool} materializes and whose
+     * size the partition's sub-frame size determines.
+     * <p>
+     * Call this before the cursor returns its first frame, or right after {@link #toTop()}, so
+     * that it applies to every frame. The cap stays in effect until the cursor opens again.
+     * <p>
+     * A consumer that can predict how much output each row produces, such as a hash join that
+     * knows how many build rows each key matches, uses this to keep one frame's output within what
+     * a single task may write. The default implementation ignores the cap, for cursors whose frames
+     * have no row limit.
+     *
+     * @param maxRows the maximum number of rows in a native frame, at least 1
+     */
+    default void setPageFrameMaxRows(long maxRows) {
         // no-op by default
     }
 

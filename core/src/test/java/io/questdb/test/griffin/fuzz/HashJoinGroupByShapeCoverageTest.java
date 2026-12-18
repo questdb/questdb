@@ -35,6 +35,15 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.fuzz.clauses.HashJoinGroupByClause;
+import io.questdb.test.griffin.fuzz.types.DoubleType;
+import io.questdb.test.griffin.fuzz.types.IntKeyType;
+import io.questdb.test.griffin.fuzz.types.IntType;
+import io.questdb.test.griffin.fuzz.types.LongKeyType;
+import io.questdb.test.griffin.fuzz.types.StringType;
+import io.questdb.test.griffin.fuzz.types.SymbolType;
+import io.questdb.test.griffin.fuzz.types.TimestampType;
+import io.questdb.test.griffin.fuzz.types.VarcharKeyType;
+import io.questdb.test.griffin.fuzz.types.VarcharType;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -42,17 +51,14 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Pins the shape that {@link HashJoinGroupByClause} has to keep producing for the fused hash join
- * GROUP BY's build without scan filter copies: a RIGHT JOIN whose WHERE clause holds an equality or
- * an IN list over an indexed SYMBOL column of l, the table before the join. SqlOptimiser copies such
- * a conjunct into the scan of l, where it makes an index scan, which the fused plan's build cannot
- * walk, so the fused plan compiles its build without the copy. QueryFuzzTest compares the fused plan
- * with the ordinary one on every query of the shape, so the corpus has to hold enough of them, and
- * enough of them have to take the fused plan. The generator is random, so the assertion runs over a
- * corpus drawn from a fixed seed.
+ * Pins the query shapes {@link HashJoinGroupByClause} has to keep producing for QueryFuzzTest, whose
+ * fused axis compares each of them with the fused hash join GROUP BY on and off.
+ * <p>
+ * The generator is random, so each assertion runs over a corpus; the seed is fixed so a failure is
+ * reproducible.
  */
 public class HashJoinGroupByShapeCoverageTest extends AbstractCairoTest {
-    private static final int CORPUS_SIZE = 50_000;
+    private static final int INDEXED_SYMBOL_CORPUS_SIZE = 50_000;
     private static final Pattern LEFT_TABLE = Pattern.compile(" FROM (fuzz_t\\d+) l RIGHT JOIN ");
     // Over the seed's tables, each with an indexed SYMBOL column, the 50_000-query corpus holds 202
     // such queries, 11 of which take the fused plan; the rest carry a feature that keeps the ordinary
@@ -60,7 +66,51 @@ public class HashJoinGroupByShapeCoverageTest extends AbstractCairoTest {
     private static final int MIN_FUSED = 5;
     private static final int MIN_QUERIES = 100;
     private static final Pattern SYMBOL_FILTER = Pattern.compile("\\(l\\.(\\w+) (?:= '|IN \\(')");
+    private static final int VAR_SIZE_CORPUS_SIZE = 4_000;
     private static final int WORKER_COUNT = 4;
+
+    @Test
+    public void testCorpusCoversBuildFiltersOverVarSizeColumns() {
+        final Rnd rnd = new Rnd(0x5eed, 0x4a6b);
+        final FuzzTable left = table("t0");
+        final FuzzTable right = table("t1");
+        // The FILL shapes read the config's table sizes; its own Rnd leaves the generator's draws
+        // as they are.
+        final FuzzConfig config = new FuzzConfig(new Rnd());
+        // The VARCHAR and STRING columns that are no join key, under their own names or a
+        // projection's alias.
+        final Pattern varSize = Pattern.compile("\\b(?:c2|c3)(?:_v)?\\b");
+        int whereConjuncts = 0;
+        int projections = 0;
+        for (int i = 0; i < VAR_SIZE_CORPUS_SIZE; i++) {
+            final String sql = HashJoinGroupByClause.generate(rnd, left, right, null, false, config).sql();
+            // An INNER join's WHERE conjunct over its right input alone, which the optimiser hands
+            // to the input's scan filter, or a filtered projection that a LEFT join builds.
+            if (sql.contains(" r JOIN ") || sql.contains(" l JOIN ")) {
+                final int where = sql.lastIndexOf(" WHERE (");
+                if (where > 0) {
+                    for (String conjunct : sql.substring(where + 7).split(" AND ")) {
+                        if (conjunct.contains("r.") && !conjunct.contains("l.") && varSize.matcher(conjunct).find()) {
+                            whereConjuncts++;
+                            break;
+                        }
+                    }
+                }
+            }
+            final int join = sql.indexOf(" l LEFT JOIN (SELECT ");
+            if (join > 0) {
+                final int open = join + " l LEFT JOIN ".length();
+                final String input = sql.substring(open, sql.indexOf(") r ON ", open));
+                final int where = input.indexOf(" WHERE ");
+                if (where > 0 && varSize.matcher(input.substring(where)).find()) {
+                    projections++;
+                }
+            }
+        }
+        final String counts = "INNER WHERE conjuncts " + whereConjuncts + ", LEFT build projections " + projections;
+        Assert.assertTrue(counts, whereConjuncts > 0);
+        Assert.assertTrue(counts, projections > 0);
+    }
 
     @Test
     public void testCorpusCoversIndexedSymbolFilterBeforeRightJoin() throws Exception {
@@ -93,7 +143,7 @@ public class HashJoinGroupByShapeCoverageTest extends AbstractCairoTest {
                 }
             }
             Assert.assertTrue(
-                    "the generator produced " + queries + " RIGHT JOINs with an indexed SYMBOL filter on l in " + CORPUS_SIZE + " queries",
+                    "the generator produced " + queries + " RIGHT JOINs with an indexed SYMBOL filter on l in " + INDEXED_SYMBOL_CORPUS_SIZE + " queries",
                     queries >= MIN_QUERIES
             );
             Assert.assertTrue("only " + fused + " of " + queries + " took the fused plan", fused >= MIN_FUSED);
@@ -131,6 +181,20 @@ public class HashJoinGroupByShapeCoverageTest extends AbstractCairoTest {
         return false;
     }
 
+    private static FuzzTable table(String name) {
+        final ObjList<FuzzColumn> columns = new ObjList<>();
+        columns.add(new FuzzColumn("sym", SymbolType.INSTANCE));
+        columns.add(new FuzzColumn("k", IntKeyType.INSTANCE));
+        columns.add(new FuzzColumn("lk", LongKeyType.INSTANCE));
+        columns.add(new FuzzColumn("vk", VarcharKeyType.INSTANCE));
+        columns.add(new FuzzColumn("c0", IntType.INSTANCE));
+        columns.add(new FuzzColumn("c1", DoubleType.INSTANCE));
+        columns.add(new FuzzColumn("c2", VarcharType.INSTANCE));
+        columns.add(new FuzzColumn("c3", StringType.INSTANCE));
+        columns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+        return new FuzzTable(name, columns, "ts");
+    }
+
     // The corpus over the tables of a fixed-seed fuzz run. The seed gives every table an indexed SYMBOL
     // column: fuzz_t0 indexes sym and c6, and fuzz_t1 indexes sym.
     private ObjList<String> generateCorpus(ObjList<FuzzTable> tables) throws SqlException {
@@ -141,8 +205,8 @@ public class HashJoinGroupByShapeCoverageTest extends AbstractCairoTest {
             tables.add(factory.create(rnd, "fuzz_t" + i, sql -> execute(sql), AbstractCairoTest::drainWalQueue));
         }
         final ObjList<String> corpus = new ObjList<>();
-        for (int i = 0; i < CORPUS_SIZE; i++) {
-            corpus.add(QueryGenerator.generate(rnd, tables, null, false, true, true, true, true, true, true, config).sql());
+        for (int i = 0; i < INDEXED_SYMBOL_CORPUS_SIZE; i++) {
+            corpus.add(QueryGenerator.generate(rnd, tables, null, false, true, true, true, true, true, true, true, config).sql());
         }
         return corpus;
     }

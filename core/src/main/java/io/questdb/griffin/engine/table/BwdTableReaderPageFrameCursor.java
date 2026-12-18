@@ -85,6 +85,9 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     private boolean isParquetPrefixCapped;
     private int pageFrameMaxRows;
     private int pageFrameMinRows;
+    // Row cap that a consumer set on native frames since the cursor opened; see
+    // setPageFrameMaxRows().
+    private long pageFrameRowCap = Long.MAX_VALUE;
     private PartitionFrameCursor partitionFrameCursor;
     private int preparedNativeBaseWindow = -1;
     // The rows of the first frame of a ramp-up, 0 when every frame takes its regular size.
@@ -269,6 +272,7 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         dedupKeyPages.clear();
         this.pageFrameMinRows = executionContext.getPageFrameMinRows();
         this.pageFrameMaxRows = executionContext.getPageFrameMaxRows();
+        this.pageFrameRowCap = Long.MAX_VALUE;
         this.rampFirstFrameRowCount = 0;
         this.isParquetPrefixCapped = false;
         if (pushdownFilterConditions != null) {
@@ -305,6 +309,12 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
             reader.closePartitionByIndex(i);
         }
         highestOpenPartitionIndex = reenterPartitionIndex;
+    }
+
+    @Override
+    public void setPageFrameMaxRows(long maxRows) {
+        assert maxRows > 0;
+        pageFrameRowCap = maxRows;
     }
 
     @Override
@@ -844,7 +854,7 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         reenterParquetDecoder = null;
         setReenterPartitionFrameState(partitionFrame);
         reenterPartitionFormat = PartitionFormat.NATIVE;
-        reenterPageFrameRowLimit = NativeFrameBoundaries.calculatePageFrameRowLimit(lo, hi, pageFrameMinRows, pageFrameMaxRows, sharedQueryWorkerCount);
+        reenterPageFrameRowLimit = NativeFrameBoundaries.calculatePageFrameRowLimit(lo, hi, pageFrameMinRows, pageFrameMaxRows, sharedQueryWorkerCount, pageFrameRowCap);
         if (reenterPartitionFrameState != 0) {
             clearAddresses();
             return computeNativeDeltaFrame(lo, hi);

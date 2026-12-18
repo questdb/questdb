@@ -70,6 +70,7 @@ import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Assume;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.ArrayList;
@@ -87,6 +88,15 @@ import java.util.function.Supplier;
  */
 public class JoinTailWindowLimitTest extends AbstractCairoTest {
     private static final int FUZZ_QUERIES = Integer.getInteger(FuzzConfig.QUERIES_PROP, 200);
+
+    @Override
+    @Before
+    public void setUp() {
+        // Two-phase tail-windowing targets the serial join factories, which the parallel hash
+        // join would replace.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testAsOfAndLtJoinTailWindowAllForms() throws Exception {

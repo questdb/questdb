@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.join;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -41,6 +42,7 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -78,6 +80,15 @@ public class HashJoinKeyConditionFuzzTest extends AbstractCairoTest {
     private static final Pattern MOVED_CONDITION = Pattern.compile("Hash Join Light\n\\s+condition: [^\n]*\n(\\s+symbolKeyJoin: true\n)?\\s+filter: ");
     private static final int QUERIES_PER_TABLE_SET = 20;
     private static final int TABLE_COUNT = 3;
+
+    @Override
+    @Before
+    public void setUp() {
+        // The fuzzer targets the serial HashJoinLight key-condition pushdown, which the parallel
+        // hash join would replace.
+        setProperty(PropertyKey.CAIRO_SQL_PARALLEL_HASH_JOIN_ENABLED, "false");
+        super.setUp();
+    }
 
     @Test
     public void testLightJoinsReturnRowsOfFullFatJoins() throws Exception {

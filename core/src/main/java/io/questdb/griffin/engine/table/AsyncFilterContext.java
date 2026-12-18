@@ -340,12 +340,21 @@ public class AsyncFilterContext implements Closeable, Mutable {
     }
 
     public void initMemoryPools(PageFrameAddressCache pageFrameAddressCache, MemoryTracker memoryTracker, ParquetDecodeHint ownerHint) {
+        initMemoryPools(pageFrameAddressCache, memoryTracker, ownerHint, null);
+    }
+
+    public void initMemoryPools(
+            PageFrameAddressCache pageFrameAddressCache,
+            MemoryTracker memoryTracker,
+            ParquetDecodeHint ownerHint,
+            @Nullable IntHashSet projection
+    ) {
         ownerMemoryPool.setMemoryTracker(memoryTracker);
-        ownerMemoryPool.of(pageFrameAddressCache, ownerHint);
+        ownerMemoryPool.of(pageFrameAddressCache, ownerHint, projection);
         for (int i = 0, n = perWorkerMemoryPools.size(); i < n; i++) {
             final PageFrameMemoryPool pool = perWorkerMemoryPools.getQuick(i);
             pool.setMemoryTracker(memoryTracker);
-            pool.of(pageFrameAddressCache, ParquetDecodeHint.MONOTONIC);
+            pool.of(pageFrameAddressCache, ParquetDecodeHint.MONOTONIC, projection);
         }
     }
 

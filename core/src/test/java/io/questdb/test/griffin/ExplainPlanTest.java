@@ -2870,7 +2870,26 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=b2 and abs(a2+1) = abs(b2) " + "where a1+10 < b1 - 10")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    Filter filter: taba.a1+10<tabb.b1-10\n" + "        " + factoryType + "\n" + "          condition: b2=a2 and b1=a1\n" + "          filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: taba
+                                        Build
+                                          joinType: left outer
+                                          condition: b2=a2 and b1=a1
+                                          buildPayload: copied when the probe is large enough
+                                          onFilter: abs(taba.a2+1)=abs(tabb.b2)
+                                          postJoinFilter: taba.a1+10<tabb.b1-10
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                """
+                                : "SelectedRecord\n" + "    Filter filter: taba.a1+10<tabb.b1-10\n" + "        " + factoryType + "\n" + "          condition: b2=a2 and b1=a1\n" + "          filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n");
             }
         });
     }
@@ -2888,7 +2907,26 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1 and abs(a2+1) = abs(b2) where a2=b2")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    Filter filter: taba.a2=tabb.b2\n" + "        " + factoryType + "\n" + "          condition: b1=a1\n" + "          filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: taba
+                                        Build
+                                          joinType: left outer
+                                          condition: b1=a1
+                                          buildPayload: copied when the probe is large enough
+                                          onFilter: abs(taba.a2+1)=abs(tabb.b2)
+                                          postJoinFilter: taba.a2=tabb.b2
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                """
+                                : "SelectedRecord\n" + "    Filter filter: taba.a2=tabb.b2\n" + "        " + factoryType + "\n" + "          condition: b1=a1\n" + "          filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n");
             }
         });
     }
@@ -4324,23 +4362,25 @@ public class ExplainPlanTest extends AbstractCairoTest {
             execute("create table a ( i int, s1 string)");
             execute("create table b ( i int, s2 string)");
 
-            // b.i < a.i reads the master key a.i, which the join equates with b.i, so the join evaluates it on
-            // b.i; a.s1 = b.s2 reads a master column that is no key and stays after the join
             assertQuery("select s1, s2 from (select a.s1, b.s2, b.i, a.i  from a join b on i) where i < i1 and s1 = s2")
                     .noLeakCheck()
                     .assertsPlan("""
                             SelectedRecord
-                                Filter filter: a.s1=b.s2
-                                    Hash Join Light
-                                      condition: b.i=a.i
-                                      filter: b.i<b.i
+                                Async Hash Join workers: 1
+                                  stages: 1
+                                    Probe
                                         PageFrame
                                             Row forward scan
                                             Frame forward scan on: a
-                                        Hash
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: b
+                                    Build
+                                      joinType: inner
+                                      condition: b.i=a.i
+                                      inputSwap: when the left input is smaller
+                                      rightRowFilter: b.i<b.i
+                                      postJoinFilter: a.s1=b.s2
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: b
                             """);
         });
     }
@@ -4391,7 +4431,24 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from a " + joinType + " join b on i")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b.i=a.i\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: a\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: b\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                        Build
+                                          joinType: left outer
+                                          condition: b.i=a.i
+                                          buildPayload: copied when the probe is large enough
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                """
+                                : "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b.i=a.i\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: a\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: b\n");
             }
         });
     }
@@ -4408,12 +4465,31 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String joinType = joinTypes[i];
                 String factoryType = joinFactoryTypes[i];
                 // A RIGHT join preserves b, so the predicate filters b before the join. LEFT and FULL
-                // NULL-extend b, so it stays a filter above the join.
+                // NULL-extend b, so it stays a filter above the join: the parallel hash join runs it
+                // as the LEFT join's post-join filter.
                 assertQuery("select * from a " + joinType + " join b on i where b.i is not null")
                         .noLeakCheck()
-                        .assertsPlan("RIGHT".equals(joinType)
-                                ? "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b.i=a.i\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: a\n" + "        Hash\n" + "            Async JIT Filter workers: 1\n" + "              filter: i!=null\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: b\n"
-                                : "SelectedRecord\n" + "    Filter filter: b.i!=null\n" + "        " + factoryType + "\n" + "          condition: b.i=a.i\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: a\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: b\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: a
+                                        Build
+                                          joinType: left outer
+                                          condition: b.i=a.i
+                                          buildPayload: copied when the probe is large enough
+                                          postJoinFilter: b.i!=null
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: b
+                                """
+                                : "RIGHT".equals(joinType)
+                                  ? "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b.i=a.i\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: a\n" + "        Hash\n" + "            Async JIT Filter workers: 1\n" + "              filter: i!=null\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: b\n"
+                                  : "SelectedRecord\n" + "    Filter filter: b.i!=null\n" + "        " + factoryType + "\n" + "          condition: b.i=a.i\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: a\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: b\n");
             }
         });
     }
@@ -4836,7 +4912,7 @@ public class ExplainPlanTest extends AbstractCairoTest {
             assertQuery(query)
                     .noLeakCheck()
                     .noRandomAccess()
-                    .withPlanContaining("Hash\n            Async Filter workers: 1\n              filter: id=:id::int+1")
+                    .withPlanContaining("buildFilter: id=:id::int+1\n            PageFrame\n                Row forward scan\n                Frame forward scan on: int_b")
                     .returns("k\tav\tbv\n");
 
             execute("INSERT INTO int_a VALUES (1, 10), (2, 20)");
@@ -5972,17 +6048,20 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 .ddl("CREATE TABLE ta (akey SYMBOL INDEX, av STRING)", "CREATE TABLE tb (bkey SYMBOL INDEX, bv STRING)")
                 .assertsPlan("""
                         SelectedRecord
-                            Filter filter: b.bkey='x'
-                                Hash Left Outer Join Light
-                                  condition: b.bkey=a.akey
-                                  symbolKeyJoin: true
+                            Async Hash Join workers: 1
+                              stages: 1
+                                Probe
                                     PageFrame
                                         Row forward scan
                                         Frame forward scan on: ta
-                                    Hash
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tb
+                                Build
+                                  joinType: left outer
+                                  condition: b.bkey=a.akey
+                                  symbolKeyJoin: true
+                                  postJoinFilter: b.bkey='x'
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: tb
                         """);
     }
 
@@ -6450,27 +6529,101 @@ public class ExplainPlanTest extends AbstractCairoTest {
                         : "FULL".equals(joinType)
                           ? "Hash Left Outer Join Light"
                           : factoryType;
-                // The three-input queries below keep the ordinary plan; the two parent-model
-                // ones are two-input joins that the fused hash join GROUP BY takes, except for the
-                // RIGHT join's predicate on T2, its preserved side.
+                // The three-input queries below keep the ordinary join to T3, whose key reads T2, over
+                // the first join, which the parallel hash join runs for a LEFT join; the two
+                // parent-model ones are two-input joins that the fused hash join GROUP BY takes,
+                // except for the RIGHT join's predicate on T2, its preserved side.
                 boolean isFused = i < 2;
                 boolean isSwapped = "RIGHT".equals(joinType);
                 boolean isT2Fused = isFused && !isSwapped;
 
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T1.value=1")
                         .noLeakCheck()
-                        .assertsPlan("Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + downgradedFactoryType + "\n" + "          condition: T2.created=T1.created\n" + "            Async JIT Filter workers: 1\n" + "              filter: value=1\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                Count
+                                    Hash Join Light
+                                      condition: T3.created=T2.created
+                                        Async JIT Hash Join workers: 1
+                                          stages: 1
+                                          filter: value=1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                            Build
+                                              joinType: left outer
+                                              condition: T2.created=T1.created
+                                              buildPayload: copied when the probe is large enough
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tab
+                                """
+                                : "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + downgradedFactoryType + "\n" + "          condition: T2.created=T1.created\n" + "            Async JIT Filter workers: 1\n" + "              filter: value=1\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n");
 
                 // A RIGHT join preserves T2, so the predicate narrows T2's scan to an interval.
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T2.created=1")
                         .noLeakCheck()
-                        .assertsPlan(isSwapped
-                                ? "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Interval forward scan on: tab\n" + "                      intervals: [(\"1970-01-01T00:00:00.000001Z\",\"1970-01-01T00:00:00.000001Z\")]\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n"
-                                : "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        Filter filter: 1=T2.created\n" + "            " + factoryType + "\n" + "              condition: T2.created=T1.created\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "                Hash\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                Count
+                                    Hash Join Light
+                                      condition: T3.created=T2.created
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                            Build
+                                              joinType: left outer
+                                              condition: T2.created=T1.created
+                                              buildPayload: copied when the probe is large enough
+                                              postJoinFilter: 1=T2.created
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                        Hash
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tab
+                                """
+                                : isSwapped
+                                  ? "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Interval forward scan on: tab\n" + "                      intervals: [(\"1970-01-01T00:00:00.000001Z\",\"1970-01-01T00:00:00.000001Z\")]\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n"
+                                  : "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        Filter filter: 1=T2.created\n" + "            " + factoryType + "\n" + "              condition: T2.created=T1.created\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "                Hash\n" + "                    PageFrame\n" + "                        Row forward scan\n" + "                        Frame forward scan on: tab\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n");
 
                 assertQuery("SELECT count(1) " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created " + "JOIN tab as T3 ON T2.created=T3.created " + "WHERE T3.value=1")
                         .noLeakCheck()
-                        .assertsPlan("Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "        Hash\n" + "            Async JIT Filter workers: 1\n" + "              filter: value=1\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                Count
+                                    Hash Join Light
+                                      condition: T3.created=T2.created
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                            Build
+                                              joinType: left outer
+                                              condition: T2.created=T1.created
+                                              buildPayload: copied when the probe is large enough
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                        Hash
+                                            Async JIT Filter workers: 1
+                                              filter: value=1
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: tab
+                                """
+                                : "Count\n" + "    Hash Join Light\n" + "      condition: T3.created=T2.created\n" + "        " + factoryType + "\n" + "          condition: T2.created=T1.created\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tab\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n" + "        Hash\n" + "            Async JIT Filter workers: 1\n" + "              filter: value=1\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tab\n");
 
                 // where clause in parent model
                 assertQuery("SELECT count(1) " + "FROM ( " + "SELECT * " + "FROM tab as T1 " + joinType + " JOIN tab as T2 ON T1.created=T2.created ) e " + "WHERE not value1<>value1")
@@ -6568,23 +6721,29 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                 """);
 
                 // Unknown-row-count INNER JOIN above Async JIT Filter with LIMIT
-                assertQuery("select a.x, b.y from t a join s b on a.x = b.x where a.v = 0 limit 10")
-                        .noLeakCheck()
-                        .assertsPlan("""
-                                Limit value: 10 skip-rows-max: 0 take-rows-max: 10
-                                    SelectedRecord
-                                        Hash Join Light
-                                          condition: b.x=a.x
-                                            Async JIT Filter workers: 1
-                                              filter: v=0
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: s
-                                """);
+                final boolean savedParallelHashJoin = sqlExecutionContext.isParallelHashJoinEnabled();
+                sqlExecutionContext.setParallelHashJoinEnabled(false);
+                try {
+                    assertQuery("select a.x, b.y from t a join s b on a.x = b.x where a.v = 0 limit 10")
+                            .noLeakCheck()
+                            .assertsPlan("""
+                                    Limit value: 10 skip-rows-max: 0 take-rows-max: 10
+                                        SelectedRecord
+                                            Hash Join Light
+                                              condition: b.x=a.x
+                                                Async JIT Filter workers: 1
+                                                  filter: v=0
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: s
+                                    """);
+                } finally {
+                    sqlExecutionContext.setParallelHashJoinEnabled(savedParallelHashJoin);
+                }
 
                 // HORIZON JOIN projection with LIMIT
                 assertQuery("select a.x, h.offset, b.y from t a horizon join q b list (0s) as h where a.v = 0 limit 10")
@@ -6638,23 +6797,28 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                             Frame forward scan on: t
                                 """);
 
-                assertQuery("select a.x, b.y from t a join s b on a.x = b.x where a.vc = 'hit' limit 10")
-                        .noLeakCheck()
-                        .assertsPlan("""
-                                Limit value: 10 skip-rows-max: 0 take-rows-max: 10
-                                    SelectedRecord
-                                        Hash Join Light
-                                          condition: b.x=a.x
-                                            Async Filter workers: 1
-                                              filter: vc='hit'
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: t
-                                            Hash
-                                                PageFrame
-                                                    Row forward scan
-                                                    Frame forward scan on: s
-                                """);
+                sqlExecutionContext.setParallelHashJoinEnabled(false);
+                try {
+                    assertQuery("select a.x, b.y from t a join s b on a.x = b.x where a.vc = 'hit' limit 10")
+                            .noLeakCheck()
+                            .assertsPlan("""
+                                    Limit value: 10 skip-rows-max: 0 take-rows-max: 10
+                                        SelectedRecord
+                                            Hash Join Light
+                                              condition: b.x=a.x
+                                                Async Filter workers: 1
+                                                  filter: vc='hit'
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: t
+                                                Hash
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: s
+                                    """);
+                } finally {
+                    sqlExecutionContext.setParallelHashJoinEnabled(savedParallelHashJoin);
+                }
             } finally {
                 sqlExecutionContext.setJitMode(callerJitMode);
             }
@@ -7829,7 +7993,24 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a=b")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b=a\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: taba
+                                        Build
+                                          joinType: left outer
+                                          condition: b=a
+                                          buildPayload: copied when the probe is large enough
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                """
+                                : "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b=a\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
             }
         });
     }
@@ -7847,7 +8028,24 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=b2")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b2=a2 and b1=a1\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: taba
+                                        Build
+                                          joinType: left outer
+                                          condition: b2=a2 and b1=a1
+                                          buildPayload: copied when the probe is large enough
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                """
+                                : "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b2=a2 and b1=a1\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
             }
         });
     }
@@ -7865,7 +8063,25 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1 and (a2=b2+10 or a2=2*b2)")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b1=a1\n" + "      filter: (taba.a2=tabb.b2+10 or taba.a2=2*tabb.b2)\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: taba
+                                        Build
+                                          joinType: left outer
+                                          condition: b1=a1
+                                          buildPayload: copied when the probe is large enough
+                                          onFilter: (taba.a2=tabb.b2+10 or taba.a2=2*tabb.b2)
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                """
+                                : "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b1=a1\n" + "      filter: (taba.a2=tabb.b2+10 or taba.a2=2*tabb.b2)\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
             }
         });
     }
@@ -7887,7 +8103,32 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1 and a1=5 " + "join tabc on a1=c1")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    Hash Join Light\n" + "      condition: c1=a1\n" + "        " + factoryType + "\n" + "          condition: b1=a1\n" + "          filter: taba.a1=5\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabc\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 2
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: taba
+                                        Build
+                                          joinType: left outer
+                                          condition: b1=a1
+                                          buildPayload: copied when the probe is large enough
+                                          onFilter: taba.a1=5
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                        Build
+                                          joinType: inner
+                                          condition: c1=a1
+                                          buildPayload: copied when the probe is large enough
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabc
+                                """
+                                : "SelectedRecord\n" + "    Hash Join Light\n" + "      condition: c1=a1\n" + "        " + factoryType + "\n" + "          condition: b1=a1\n" + "          filter: taba.a1=5\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabc\n");
             }
         });
     }
@@ -7905,7 +8146,25 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=b2 and abs(a2+1) = abs(b2)")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b2=a2 and b1=a1\n" + "      filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: taba
+                                        Build
+                                          joinType: left outer
+                                          condition: b2=a2 and b1=a1
+                                          buildPayload: copied when the probe is large enough
+                                          onFilter: abs(taba.a2+1)=abs(tabb.b2)
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                """
+                                : "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b2=a2 and b1=a1\n" + "      filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
             }
         });
     }
@@ -7923,7 +8182,25 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=b2 and a2+5 = b2+10")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b2=a2 and b1=a1\n" + "      filter: taba.a2+5=tabb.b2+10\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: taba
+                                        Build
+                                          joinType: left outer
+                                          condition: b2=a2 and b1=a1
+                                          buildPayload: copied when the probe is large enough
+                                          onFilter: taba.a2+5=tabb.b2+10
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                """
+                                : "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b2=a2 and b1=a1\n" + "      filter: taba.a2+5=tabb.b2+10\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
             }
         });
     }
@@ -7992,7 +8269,25 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2!=a2")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b1=a1\n" + "      filter: taba.a2!=taba.a2\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: taba
+                                        Build
+                                          joinType: left outer
+                                          condition: b1=a1
+                                          buildPayload: copied when the probe is large enough
+                                          onFilter: taba.a2!=taba.a2
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                """
+                                : "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b1=a1\n" + "      filter: taba.a2!=taba.a2\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
             }
         });
     }
@@ -8010,7 +8305,25 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=a2")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b1=a1\n" + "      filter: taba.a2=taba.a2\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: taba
+                                        Build
+                                          joinType: left outer
+                                          condition: b1=a1
+                                          buildPayload: copied when the probe is large enough
+                                          onFilter: taba.a2=taba.a2
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                """
+                                : "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b1=a1\n" + "      filter: taba.a2=taba.a2\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
             }
         });
     }
@@ -8028,7 +8341,24 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2 ~ 'a.*' and b2 ~ '.*z'")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b1=a1\n" + "      filter: (taba.a2 ~ a.* and tabb.b2 ~ .*z)\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: taba
+                                        Build
+                                          joinType: left outer
+                                          condition: b1=a1
+                                          onFilter: (taba.a2 ~ a.* and tabb.b2 ~ .*z)
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                """
+                                : "SelectedRecord\n" + "    " + factoryType + "\n" + "      condition: b1=a1\n" + "      filter: (taba.a2 ~ a.* and tabb.b2 ~ .*z)\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: taba\n" + "        Hash\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: tabb\n");
             }
         });
     }
@@ -8046,7 +8376,26 @@ public class ExplainPlanTest extends AbstractCairoTest {
                 String factoryType = joinFactoryTypes[i];
                 assertQuery("select * from taba " + joinType + " join tabb on a1=b1  and a2=b2 and abs(a2+1) = abs(b2) where a1=b1")
                         .noLeakCheck()
-                        .assertsPlan("SelectedRecord\n" + "    Filter filter: taba.a1=tabb.b1\n" + "        " + factoryType + "\n" + "          condition: b2=a2 and b1=a1\n" + "          filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n");
+                        .assertsPlan("LEFT".equals(joinType)
+                                ? """
+                                SelectedRecord
+                                    Async Hash Join workers: 1
+                                      stages: 1
+                                        Probe
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: taba
+                                        Build
+                                          joinType: left outer
+                                          condition: b2=a2 and b1=a1
+                                          buildPayload: copied when the probe is large enough
+                                          onFilter: abs(taba.a2+1)=abs(tabb.b2)
+                                          postJoinFilter: taba.a1=tabb.b1
+                                            PageFrame
+                                                Row forward scan
+                                                Frame forward scan on: tabb
+                                """
+                                : "SelectedRecord\n" + "    Filter filter: taba.a1=tabb.b1\n" + "        " + factoryType + "\n" + "          condition: b2=a2 and b1=a1\n" + "          filter: abs(taba.a2+1)=abs(tabb.b2)\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n");
             }
         });
     }
@@ -8069,12 +8418,17 @@ public class ExplainPlanTest extends AbstractCairoTest {
                             Count
                                 Filter filter: T1.event<T2.event
                                     Cross Join
-                                        Hash Join Light
-                                          condition: T3.created=T2.created
-                                            PageFrame
-                                                Row forward scan
-                                                Frame forward scan on: test
-                                            Hash
+                                        Async Hash Join workers: 1
+                                          stages: 1
+                                            Probe
+                                                PageFrame
+                                                    Row forward scan
+                                                    Frame forward scan on: test
+                                            Build
+                                              joinType: inner
+                                              condition: T3.created=T2.created
+                                              inputSwap: when the left input is smaller
+                                              buildPayload: copied when the probe is large enough
                                                 PageFrame
                                                     Row forward scan
                                                     Frame forward scan on: test
@@ -13672,12 +14026,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                 Hash Join Light
                                                   condition: a3.s=a4.s
                                                   symbolKeyJoin: true
-                                                    Hash Join Light
-                                                      condition: a4.k=a0.k
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: trades
-                                                        Hash
+                                                    Async Hash Join workers: 1
+                                                      stages: 1
+                                                        Probe
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: trades
+                                                        Build
+                                                          joinType: inner
+                                                          condition: a4.k=a0.k
+                                                          buildPayload: copied when the probe is large enough
                                                             PageFrame
                                                                 Row forward scan
                                                                 Frame forward scan on: accts
@@ -13758,12 +14116,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                         Filter filter: __timestamp_key_eq(a1.t,a3.tn)
                                             Hash Join Light
                                               condition: a1.t=a3.t
-                                                Hash Join Light
-                                                  condition: a3.k=a0.k
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: trades
-                                                    Hash
+                                                Async Hash Join workers: 1
+                                                  stages: 1
+                                                    Probe
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
+                                                    Build
+                                                      joinType: inner
+                                                      condition: a3.k=a0.k
+                                                      buildPayload: copied when the probe is large enough
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: routes
@@ -13802,12 +14164,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                 Hash Join Light
                                                   condition: a3.s=a4.s
                                                   symbolKeyJoin: true
-                                                    Hash Join Light
-                                                      condition: a4.k=a0.k
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: trades
-                                                        Hash
+                                                    Async Hash Join workers: 1
+                                                      stages: 1
+                                                        Probe
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: trades
+                                                        Build
+                                                          joinType: inner
+                                                          condition: a4.k=a0.k
+                                                          buildPayload: copied when the probe is large enough
                                                             PageFrame
                                                                 Row forward scan
                                                                 Frame forward scan on: accts
@@ -13852,12 +14218,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                             Hash Join Light
                                               condition: a3.s=a4.s
                                               symbolKeyJoin: true
-                                                Hash Join Light
-                                                  condition: a4.k=a0.k
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: trades
-                                                    Hash
+                                                Async Hash Join workers: 1
+                                                  stages: 1
+                                                    Probe
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: trades
+                                                    Build
+                                                      joinType: inner
+                                                      condition: a4.k=a0.k
+                                                      buildPayload: copied when the probe is large enough
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: accts
@@ -13901,12 +14271,16 @@ public class ExplainPlanTest extends AbstractCairoTest {
                                                 Hash Join Light
                                                   condition: a3.s=a4.s
                                                   symbolKeyJoin: true
-                                                    Hash Join Light
-                                                      condition: a4.k=a0.k
-                                                        PageFrame
-                                                            Row forward scan
-                                                            Frame forward scan on: trades
-                                                        Hash
+                                                    Async Hash Join workers: 1
+                                                      stages: 1
+                                                        Probe
+                                                            PageFrame
+                                                                Row forward scan
+                                                                Frame forward scan on: trades
+                                                        Build
+                                                          joinType: inner
+                                                          condition: a4.k=a0.k
+                                                          buildPayload: copied when the probe is large enough
                                                             PageFrame
                                                                 Row forward scan
                                                                 Frame forward scan on: accts
@@ -13931,6 +14305,9 @@ public class ExplainPlanTest extends AbstractCairoTest {
 
     @Test
     public void testTailWindowNegativeLimitJoinPlans() throws Exception {
+        // Two-phase tail-windowing targets the serial join factories, which the parallel hash
+        // join would replace.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (id INT, k INT, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE w (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -15283,7 +15660,29 @@ public class ExplainPlanTest extends AbstractCairoTest {
         assertQuery("select * " + "from taba " + "left join tabb on a1=b1 " + "asof join tabc on b1=c1")
                 .withCompiler(compiler)
                 .noLeakCheck()
-                .assertsPlan("SelectedRecord\n" + "    AsOf Join" + asofJoinType + "\n" + "      condition: c1=b1\n" + "        Hash Left Outer Join" + (isLight ? " Light" : "") + "\n" + "          condition: b1=a1\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: tabc\n");
+                .assertsPlan(isLight
+                        ? """
+                        SelectedRecord
+                            AsOf Join%s
+                              condition: c1=b1
+                                Async Hash Join workers: 1
+                                  stages: 1
+                                    Probe
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: taba
+                                    Build
+                                      joinType: left outer
+                                      condition: b1=a1
+                                      buildPayload: copied when the probe is large enough
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: tabb
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: tabc
+                        """.formatted(asofJoinType)
+                        : "SelectedRecord\n" + "    AsOf Join" + asofJoinType + "\n" + "      condition: c1=b1\n" + "        Hash Left Outer Join" + (isLight ? " Light" : "") + "\n" + "          condition: b1=a1\n" + "            PageFrame\n" + "                Row forward scan\n" + "                Frame forward scan on: taba\n" + "            Hash\n" + "                PageFrame\n" + "                    Row forward scan\n" + "                    Frame forward scan on: tabb\n" + "        PageFrame\n" + "            Row forward scan\n" + "            Frame forward scan on: tabc\n");
         assertQuery("select * " + "from taba " + "asof join tabb on a1=b1 " + "right join tabc on b1=c1")
                 .withCompiler(compiler)
                 .noLeakCheck()

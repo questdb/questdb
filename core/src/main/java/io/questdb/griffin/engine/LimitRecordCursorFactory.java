@@ -48,6 +48,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.AbstractPageFrameRecordCursor;
+import io.questdb.griffin.engine.table.AsyncHashJoinRecordCursorFactory;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
@@ -60,6 +61,7 @@ import org.jetbrains.annotations.Nullable;
 public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
     private final RecordCursorFactory base;
     private final LimitRecordCursor cursor;
+    private final @Nullable ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins;
     private final @Nullable TailWindowDriver tailWindowDriver;
     private ReverseLimitPageFrameRecordCursor reverseCursor;
 
@@ -69,7 +71,7 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             @Nullable Function hiFunction,
             int argPos
     ) {
-        this(base, loFunction, hiFunction, argPos, null, 0);
+        this(base, loFunction, hiFunction, argPos, null, null, 0);
     }
 
     public LimitRecordCursorFactory(
@@ -77,15 +79,36 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
             Function loFunction,
             @Nullable Function hiFunction,
             int argPos,
+            @Nullable ObjList<AsyncHashJoinRecordCursorFactory> limitBoundJoins,
             @Nullable TailWindowSource tailWindowSource,
             int maxNegativeLimit
     ) {
         super(base.getMetadata());
+        // SqlCodeGenerator.generateLimit() looks for both in the base. collectRowBoundedJoins() reaches a
+        // parallel hash join through projections, runtime-constant filters, ASOF and LT masters and UNION ALL
+        // branches, and findTailWindowSource() follows such a path no further than its first UNION ALL or
+        // parallel hash join. So getCursor() hands the LIMIT to the joins only on its branch that reads no tail.
+        assert tailWindowSource == null || limitBoundJoins == null;
         this.base = base;
         this.cursor = new LimitRecordCursor(loFunction, hiFunction, argPos);
+        this.limitBoundJoins = limitBoundJoins;
         this.tailWindowDriver = tailWindowSource != null && maxNegativeLimit > 0
                 ? new TailWindowDriver(tailWindowSource, maxNegativeLimit)
                 : null;
+    }
+
+    /**
+     * True for a LIMIT whose rows {@link TailWindowDriver} finds by reading the tail of the base alone.
+     *
+     * @param hi               the upper bound, 0 for a LIMIT without one
+     * @param maxNegativeLimit the most rows that the driver collects
+     */
+    public static boolean isTailWindowLimit(long lo, long hi, long maxNegativeLimit) {
+        return lo < 0
+                && lo != Numbers.LONG_NULL
+                && hi <= 0
+                && lo < hi
+                && -lo <= maxNegativeLimit;
     }
 
     public static long resolveLo(long lo, long hi, int position) throws SqlException {
@@ -106,10 +129,24 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         final boolean supportsReverseScan = base.supportsReversePageFrameScan() && executionContext.getCairoEngine() != null;
+        final boolean hasLimitBoundJoins = limitBoundJoins != null;
         if (tailWindowDriver == null) {
+            if (hasLimitBoundJoins) {
+                // Evaluate the LIMIT expressions once before opening base so every reachable
+                // parallel hash join receives the bound without re-parsing or re-evaluating the AST.
+                cursor.initLimitFunctions(null, executionContext);
+                final long boundRows = cursor.getBoundRows();
+                for (int i = 0, n = limitBoundJoins.size(); i < n; i++) {
+                    limitBoundJoins.getQuick(i).setLimitRows(boundRows);
+                }
+            }
             final RecordCursor baseCursor = base.getCursor(executionContext);
             try {
-                cursor.of(baseCursor, executionContext, supportsReverseScan);
+                if (hasLimitBoundJoins) {
+                    cursor.ofResolved(baseCursor, executionContext, null, supportsReverseScan);
+                } else {
+                    cursor.of(baseCursor, executionContext, supportsReverseScan);
+                }
                 return maybeUseReverseScan(executionContext, supportsReverseScan);
             } catch (Throwable th) {
                 cursor.close();
@@ -634,6 +671,13 @@ public class LimitRecordCursorFactory extends AbstractRecordCursorFactory {
                     lo = l;
                 }
             }
+        }
+
+        long getBoundRows() {
+            final long limitRows = rightFunction != null
+                    ? (leftArg < 0 || rightArg < 0 ? -1 : Math.max(leftArg, rightArg))
+                    : leftArg;
+            return limitRows > 0 ? limitRows : Long.MAX_VALUE;
         }
 
         boolean isTailWindowActive() {

@@ -778,12 +778,17 @@ public class LateralSetOpWildcardTest extends AbstractCairoTest {
                                                             Row forward scan
                                                             Frame forward scan on: o
                                             SelectedRecord
-                                                Hash Join Light
-                                                  condition: u2.uid=t2.tval
-                                                    PageFrame
-                                                        Row forward scan
-                                                        Frame forward scan on: t2
-                                                    Hash
+                                                Async Hash Join workers: 1
+                                                  stages: 1
+                                                    Probe
+                                                        PageFrame
+                                                            Row forward scan
+                                                            Frame forward scan on: t2
+                                                    Build
+                                                      joinType: inner
+                                                      condition: u2.uid=t2.tval
+                                                      inputSwap: when the left input is smaller
+                                                      buildPayload: copied when the probe is large enough
                                                         PageFrame
                                                             Row forward scan
                                                             Frame forward scan on: u2

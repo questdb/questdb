@@ -97,6 +97,9 @@ public class JoinKeyFilterTest extends AbstractCairoTest {
 
     @Test
     public void testHashJoinMatchesEveryKeyAfterItSwapsSides() throws Exception {
+        // The test targets the serial join, which the parallel hash join would replace. setUp()
+        // copies the configuration's flag into the context, and the next setUp() restores it.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         // The light hash join hashes the smaller side, so a master with fewer rows than the slave swaps the
         // sides, and the table holds the keys of the master. It then cannot rule a key out, and reads no
         // column of the record. SqlCodeGenerator hands the table only to a CROSS or nested loop LEFT join,
@@ -120,6 +123,9 @@ public class JoinKeyFilterTest extends AbstractCairoTest {
 
     @Test
     public void testHashJoinMatchesEveryKeyBeforeItReadsItsSlave() throws Exception {
+        // The test targets the serial join, which the parallel hash join would replace. setUp()
+        // copies the configuration's flag into the context, and the next setUp() restores it.
+        sqlExecutionContext.setParallelHashJoinEnabled(false);
         // The hash table is empty until the join reads its slave, so it cannot rule a key out yet. It reads
         // no column of the record then.
         assertMemoryLeak(() -> {

@@ -5224,26 +5224,32 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
 
                 // 4) Unrelated SCATTERED Parquet queries (ORDER BY, HashJoinLight, AsyncTopK) must NOT
                 //    opt into known-decoded-bytes recording (zero IntLongHashMap allocation, zero sumChunkBytes).
-                for (String unrelatedSql : new String[]{
-                        "SELECT * FROM p3h_vch WHERE u > 0 ORDER BY u",
-                        "SELECT m.v, b.u FROM p3h_m m JOIN (SELECT * FROM p3h_vch WHERE u > 0) b ON m.k = b.k",
-                        "SELECT * FROM p3h_vch WHERE u > 0 ORDER BY u LIMIT 5",
-                }) {
-                    try (RecordCursorFactory factory = compile(unrelatedSql, false);
-                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
-                        cursor.collectFrameMemoryPools(pools);
-                        Assert.assertTrue("expected at least 1 pool for " + unrelatedSql, pools.size() >= 1);
-                        while (cursor.hasNext()) {
-                            // drain
-                        }
-                        for (int i = 0, n = pools.size(); i < n; i++) {
-                            final PageFrameMemoryPool pool = pools.getQuick(i);
-                            Assert.assertFalse("unrelated SCATTERED query must not record known decoded bytes: " + unrelatedSql,
-                                    pool.isRecordingKnownDecodedBytes());
-                            Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                final boolean savedParallelHashJoin = sqlExecutionContext.isParallelHashJoinEnabled();
+                sqlExecutionContext.setParallelHashJoinEnabled(false);
+                try {
+                    for (String unrelatedSql : new String[]{
+                            "SELECT * FROM p3h_vch WHERE u > 0 ORDER BY u",
+                            "SELECT m.v, b.u FROM p3h_m m JOIN (SELECT * FROM p3h_vch WHERE u > 0) b ON m.k = b.k",
+                            "SELECT * FROM p3h_vch WHERE u > 0 ORDER BY u LIMIT 5",
+                    }) {
+                        try (RecordCursorFactory factory = compile(unrelatedSql, false);
+                             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
+                            cursor.collectFrameMemoryPools(pools);
+                            Assert.assertTrue("expected at least 1 pool for " + unrelatedSql, pools.size() >= 1);
+                            while (cursor.hasNext()) {
+                                // drain
+                            }
+                            for (int i = 0, n = pools.size(); i < n; i++) {
+                                final PageFrameMemoryPool pool = pools.getQuick(i);
+                                Assert.assertFalse("unrelated SCATTERED query must not record known decoded bytes: " + unrelatedSql,
+                                        pool.isRecordingKnownDecodedBytes());
+                                Assert.assertEquals(-1L, pool.getKnownFrameDecodedBytes(0));
+                            }
                         }
                     }
+                } finally {
+                    sqlExecutionContext.setParallelHashJoinEnabled(savedParallelHashJoin);
                 }
             } finally {
                 setProperty(PropertyKey.CAIRO_SQL_PARQUET_CACHE_MEMORY_SIZE, savedParquetCache);
@@ -5528,11 +5534,15 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
             // AsyncTailWindowRecordCursor: LIMIT -2 over an async-filtered LEFT JOIN master.
             execute("CREATE TABLE p3s_tw_m (x LONG, k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO p3s_tw_m SELECT x, 1::INT, 50::INT, ('2025-01-01T00:00:00.000000Z'::TIMESTAMP + x * 1_000L) FROM long_sequence(100)");
+            final boolean savedParallelHashJoin = sqlExecutionContext.isParallelHashJoinEnabled();
+            sqlExecutionContext.setParallelHashJoinEnabled(false);
             try (RecordCursorFactory factory = compile("SELECT m.v, b.u FROM (SELECT * FROM p3s_tw_m WHERE x > 0) m LEFT JOIN p3s_idx b ON m.k = b.k LIMIT -2", false);
                  RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
                 final ObjList<PageFrameMemoryPool> pools = new ObjList<>();
                 cursor.collectFrameMemoryPools(pools);
                 Assert.assertEquals("expected AsyncTailWindowRecordCursor master pool + slave pool", 2, pools.size());
+            } finally {
+                sqlExecutionContext.setParallelHashJoinEnabled(savedParallelHashJoin);
             }
         });
     }
@@ -9204,16 +9214,14 @@ public class ImpliedKeyOuterJoinTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining(
-                            "Hash\n            Async JIT Filter",
-                            "filter: w=1704067200000000L\n                PageFrame\n                    Row forward scan\n                    Frame forward scan on: a2"
+                            "buildJitFilter: w=1704067200000000L\n            PageFrame\n                Row forward scan\n                Frame forward scan on: a2"
                     )
                     .returns("x\ty\n1\t10\n");
             assertQuery("SELECT c.y, c2.z FROM c JOIN c2 ON c.k = c2.k WHERE c.k = 1704067200000000000")
                     .noLeakCheck()
                     .noRandomAccess()
                     .withPlanContaining(
-                            "Hash\n            Async JIT Filter",
-                            "filter: k=1704067200000000000L\n                PageFrame\n                    Row forward scan\n                    Frame forward scan on: c2"
+                            "buildJitFilter: k=1704067200000000000L\n            PageFrame\n                Row forward scan\n                Frame forward scan on: c2"
                     )
                     .returns("y\tz\n10\t100\n");
             assertQuery("SELECT s.x, a2.y FROM (SELECT x, dateadd('s', 0, w) AS w FROM a) s JOIN a2 ON s.w = a2.w WHERE s.w = 1704067200000000")

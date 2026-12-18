@@ -44,6 +44,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.engine.join.FrozenHashJoinBuild;
 import io.questdb.griffin.engine.join.IntHashJoinBuild;
 import io.questdb.griffin.engine.join.MapHashJoinBuild;
+import io.questdb.griffin.engine.join.SymbolKeyTranslator;
 import io.questdb.griffin.engine.table.HashJoinBuildFrames;
 import io.questdb.std.BitSet;
 import io.questdb.std.BytecodeAssembler;
@@ -53,6 +54,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.LimitedMemoryTracker;
@@ -62,13 +64,20 @@ import org.junit.Test;
 
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongPredicate;
+
+import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
+import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
 
 public class MapHashJoinBuildTest extends AbstractCairoTest {
     private static final SqlExecutionCircuitBreaker NOOP = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
@@ -408,6 +417,142 @@ public class MapHashJoinBuildTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFrameAppendChecksCancellationFromEitherEndAndReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            // One frame of 150_000 rows, which a frame append checks the breaker in after its 65_536th
+            // and its 131_072nd row, from whichever end of the frame, or of its row list, it starts.
+            execute("CREATE TABLE t (l LONG, v LONG, ts TIMESTAMP) TIMESTAMP(ts)");
+            execute("INSERT INTO t SELECT x % 1_000, x, x::TIMESTAMP FROM long_sequence(150_000)");
+            final java.util.function.Function<Record, String> keyOf = record -> String.valueOf(record.getLong(0));
+            final ListColumnFilter keyFilter = new ListColumnFilter();
+            keyFilter.add(1);
+            for (String sql : new String[]{"t", "t ORDER BY ts DESC"}) {
+                try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(Long.MAX_VALUE);
+                     RecordCursorFactory factory = select(sql);
+                     RecordCursorFactory serialFactory = select(sql);
+                     HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, indexes(1), factory.getMetadata());
+                     MapHashJoinBuild build = new MapHashJoinBuild(configuration, new SingleColumnType(ColumnType.LONG), true, 4, 1024, 16)) {
+                    final int order = FrameBuilds.scanOrder(factory);
+                    Assert.assertEquals(sql.endsWith("DESC") ? ORDER_DESC : ORDER_ASC, order);
+                    frames.open(factory, order, sqlExecutionContext);
+                    frames.loadFrames();
+                    Assert.assertEquals(1, frames.getFrameCount());
+                    final BytecodeAssembler asm = new BytecodeAssembler();
+                    final RecordSink buildSink = RecordSinkFactory.getInstance(configuration, asm, factory.getMetadata(), keyFilter, null);
+                    final RecordSink probeSink = RecordSinkFactory.getInstance(configuration, asm, factory.getMetadata(), keyFilter, null);
+                    final Map<String, List<Long>> expected = FrameBuilds.longChains(serialFactory, keyOf, 1, null, sqlExecutionContext);
+                    // Every row, and a row list of every row.
+                    for (LongPredicate keep : new LongPredicate[]{null, rowId -> true}) {
+                        final String label = sql + ", filtered: " + (keep != null);
+                        final AppendCheckBreaker counting = new AppendCheckBreaker(-1);
+                        FrameBuilds.buildMapSerial(configuration, build, frames, buildSink, keep, order, tracker, counting);
+                        Assert.assertEquals(label, 2, counting.appendChecks);
+                        build.close();
+                        Assert.assertEquals(label, 0, tracker.getUsed());
+                        for (int trip = 1; trip <= 2; trip++) {
+                            final AppendCheckBreaker cancelling = new AppendCheckBreaker(trip);
+                            final CairoException error = Assert.assertThrows(CairoException.class, () -> FrameBuilds.buildMapSerial(
+                                    configuration, build, frames, buildSink, keep, order, tracker, cancelling));
+                            Assert.assertTrue(label, error.isCancellation());
+                            Assert.assertEquals(label, trip, cancelling.appendChecks);
+                            Assert.assertEquals(label + ": cancellation releases every allocation", 0, tracker.getUsed());
+                            Assert.assertEquals(label, 0, build.getSizeInBytes());
+                        }
+                        // The build is still usable.
+                        final FrozenHashJoinBuild.RecordKeyed frozen = FrameBuilds.buildMapSerial(configuration, build, frames,
+                                buildSink, keep, order, tracker, NOOP);
+                        FrameBuilds.assertRecordChains(configuration, frozen, probeSink, frames, keyOf, expected);
+                        build.close();
+                        Assert.assertEquals(label, 0, tracker.getUsed());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFrameBuildsChainKeysAsLongChainInScanOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            // Six daily partitions of 100 rows, the first two of them Parquet, in frames of 20 rows.
+            // Every key of either layout repeats within frames, across frames, and across partitions
+            // and formats; l holds zero and NULL, s NULL and the empty string.
+            execute("CREATE TABLE t (l LONG, i INT, s VARCHAR, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t
+                    SELECT CASE WHEN x % 13 = 0 THEN NULL ELSE x % 5 - 2 END,
+                           CASE WHEN x % 11 = 0 THEN NULL ELSE (x % 3)::INT END,
+                           CASE WHEN x % 17 = 0 THEN NULL WHEN x % 19 = 0 THEN '' ELSE 'k' || (x % 4) END,
+                           x, timestamp_sequence('2020-01-01', 864_000_000L)
+                    FROM long_sequence(600)
+                    """);
+            execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts < '2020-01-03'");
+            sqlExecutionContext.changePageFrameSizes(20, 20);
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(Long.MAX_VALUE)) {
+                // l alone stages into an Unordered8Map; i and s into an OrderedMap of var-size keys.
+                final int[][] keyColumns = {{0}, {1, 2}};
+                final ColumnTypes[] keyTypes = {
+                        new ArrayColumnTypes().add(ColumnType.LONG),
+                        new ArrayColumnTypes().add(ColumnType.INT).add(ColumnType.VARCHAR)
+                };
+                for (int layout = 0; layout < keyColumns.length; layout++) {
+                    final int[] columns = keyColumns[layout];
+                    final java.util.function.Function<Record, String> keyOf = record -> {
+                        final StringBuilder key = new StringBuilder();
+                        for (int column : columns) {
+                            switch (column) {
+                                case 0 -> key.append(record.getLong(0));
+                                case 1 -> key.append(record.getInt(1));
+                                default -> {
+                                    final Utf8Sequence value = record.getVarcharA(2);
+                                    key.append(value == null ? "<null>" : "'" + value + "'");
+                                }
+                            }
+                            key.append('|');
+                        }
+                        return key.toString();
+                    };
+                    // A forward scan, and a backward one, which hands its frames over from the last and
+                    // meets each frame's rows from the last: the owner appends each frame's rows, or the
+                    // rows the filter keeps, in the scan's order. The serial hash join's cursor reads
+                    // the scan through a factory of its own: a factory serves one open scan at a time.
+                    for (String sql : new String[]{"t", "t ORDER BY ts DESC"}) {
+                        try (RecordCursorFactory factory = select(sql);
+                             RecordCursorFactory serialFactory = select(sql);
+                             HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, indexes(3), factory.getMetadata());
+                             MapHashJoinBuild build = new MapHashJoinBuild(configuration, keyTypes[layout], true, 4, 1024, 16)) {
+                            final int order = FrameBuilds.scanOrder(factory);
+                            Assert.assertEquals(sql.endsWith("DESC") ? ORDER_DESC : ORDER_ASC, order);
+                            frames.open(factory, order, sqlExecutionContext);
+                            frames.loadFrames();
+                            Assert.assertTrue(frames.getFrameCount() > 20);
+                            Assert.assertTrue(frames.hasDecodedFrames());
+                            final ListColumnFilter keyFilter = new ListColumnFilter();
+                            for (int column : columns) {
+                                keyFilter.add(column + 1);
+                            }
+                            final BytecodeAssembler asm = new BytecodeAssembler();
+                            final RecordSink buildSink = RecordSinkFactory.getInstance(configuration, asm, factory.getMetadata(), keyFilter, null);
+                            final RecordSink probeSink = RecordSinkFactory.getInstance(configuration, asm, factory.getMetadata(), keyFilter, null);
+                            for (LongPredicate keepValue : new LongPredicate[]{null, v -> v % 3 != 1}) {
+                                final Map<String, List<Long>> expected = FrameBuilds.longChains(serialFactory, keyOf, 3, keepValue,
+                                        sqlExecutionContext);
+                                final LongPredicate keep = keepValue != null ? FrameBuilds.keepByValue(configuration, frames, 3, keepValue) : null;
+                                final FrozenHashJoinBuild.RecordKeyed frozen = FrameBuilds.buildMapSerial(configuration, build, frames,
+                                        buildSink, keep, order, tracker, NOOP);
+                                FrameBuilds.assertRecordChains(configuration, frozen, probeSink, frames, keyOf, expected);
+                                build.close();
+                                Assert.assertEquals(sql, 0, tracker.getUsed());
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
     public void testHandlesRoundTripAndStayUniqueAcrossExecutions() throws Exception {
         assertMemoryLeak(() -> {
             try (MapHashJoinBuild build = new MapHashJoinBuild(configuration, new SingleColumnType(ColumnType.LONG), true, 4, 1024, 64, true)) {
@@ -500,6 +645,83 @@ public class MapHashJoinBuildTest extends AbstractCairoTest {
                         Assert.assertEquals(0, tracker.getUsed());
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testKeyColumnCursorYieldsTheColumnOfEachKey() throws Exception {
+        assertMemoryLeak(() -> {
+            // Six daily partitions of 100 rows in frames of 20 rows, whose SYMBOL s repeats with INT i and with
+            // VARCHAR vc, NULL in each column included. The cursor over s yields s's key once per distinct
+            // staged key of the frozen build, a fixed-size and a var-size one, with s first or last, from
+            // the serial build's map and from a parallel build's maps, one per partition, and from a build
+            // that drops some rows. The model is the distinct staged keys of the rows the build keeps.
+            execute("CREATE TABLE t (s SYMBOL, i INT, vc VARCHAR, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t
+                    SELECT CASE WHEN x % 13 = 0 THEN NULL ELSE 's' || (x % 7) END,
+                           CASE WHEN x % 11 = 0 THEN NULL ELSE (x % 3)::INT END,
+                           CASE WHEN x % 17 = 0 THEN NULL ELSE 'k' || (x % 4) END,
+                           x, timestamp_sequence('2020-01-01', 864_000_000L)
+                    FROM long_sequence(600)
+                    """);
+            sqlExecutionContext.changePageFrameSizes(20, 20);
+            // The key columns of each layout, by the table's column index, and the position of s among them.
+            final int[][] keyColumns = {{0, 1}, {1, 0}, {0, 2}, {2, 0}};
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(Long.MAX_VALUE)) {
+                for (int[] columns : keyColumns) {
+                    final ArrayColumnTypes keyTypes = new ArrayColumnTypes();
+                    final ListColumnFilter keyFilter = new ListColumnFilter();
+                    int symbolPosition = -1;
+                    for (int p = 0; p < columns.length; p++) {
+                        keyTypes.add(columns[p] == 0 ? ColumnType.SYMBOL : columns[p] == 1 ? ColumnType.INT : ColumnType.VARCHAR);
+                        keyFilter.add(columns[p] + 1);
+                        if (columns[p] == 0) {
+                            symbolPosition = p;
+                        }
+                    }
+                    try (RecordCursorFactory factory = select("t");
+                         HashJoinBuildFrames frames = new HashJoinBuildFrames(configuration, indexes(3), factory.getMetadata());
+                         MapHashJoinBuild build = new MapHashJoinBuild(configuration, keyTypes, true, 4, 1024, 16)) {
+                        final SymbolKeyTranslator.BuildKeyCursor cursor = build.newKeyColumnCursor(symbolPosition);
+                        final RecordSink buildSink = RecordSinkFactory.getInstance(configuration, new BytecodeAssembler(), factory.getMetadata(), keyFilter, null);
+                        frames.open(factory, ORDER_ASC, sqlExecutionContext);
+                        frames.loadFrames();
+                        for (LongPredicate keepValue : new LongPredicate[]{null, v -> v % 3 != 1}) {
+                            final List<Integer> expected = distinctKeySymbols(columns, keepValue);
+                            final LongPredicate keep = keepValue != null ? FrameBuilds.keepByValue(configuration, frames, 3, keepValue) : null;
+                            for (boolean isPartitioned : new boolean[]{false, true}) {
+                                final String label = "columns " + columns[0] + "," + columns[1] + ", filtered " + (keepValue != null)
+                                        + ", partitioned " + isPartitioned;
+                                final FrozenHashJoinBuild.RecordKeyed frozen = isPartitioned
+                                        ? FrameBuilds.buildMapPartitioned(configuration, build, frames, buildSink, 64, -1, keep, tracker, NOOP)
+                                        : FrameBuilds.buildMapSerial(configuration, build, frames, buildSink, keep, ORDER_ASC, tracker, NOOP);
+                                Assert.assertEquals(label, isPartitioned, build.getPartitionCount() > 1);
+                                Assert.assertEquals(label, expected.size(), frozen.getKeyCount());
+                                Assert.assertEquals(label, expected.size(), cursor.getKeyCount());
+                                // Two walks yield the same keys.
+                                for (int walk = 0; walk < 2; walk++) {
+                                    final CountingSqlExecutionCircuitBreaker counting = new CountingSqlExecutionCircuitBreaker(NOOP);
+                                    final List<Integer> yielded = new ArrayList<>();
+                                    cursor.toTop(counting);
+                                    while (cursor.hasNext()) {
+                                        yielded.add(cursor.next());
+                                    }
+                                    Assert.assertFalse(label, cursor.hasNext());
+                                    yielded.sort(null);
+                                    Assert.assertEquals(label, expected, yielded);
+                                    // A check before the first key, as fewer keys than a build check's rows follow.
+                                    Assert.assertEquals(label, 1, counting.getCheckCount());
+                                }
+                                build.close();
+                                Assert.assertEquals(label, 0, tracker.getUsed());
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
             }
         });
     }
@@ -786,6 +1008,39 @@ public class MapHashJoinBuildTest extends AbstractCairoTest {
         return sink.toString();
     }
 
+    // The key of s, the table's SYMBOL column 0, in each distinct staged key of the given key columns over
+    // t's rows whose v the predicate keeps, every row for null; in ascending order.
+    private static List<Integer> distinctKeySymbols(int[] columns, LongPredicate keepValue) throws Exception {
+        final Set<String> stagedKeys = new HashSet<>();
+        final List<Integer> symbols = new ArrayList<>();
+        try (RecordCursorFactory factory = select("t");
+             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                if (keepValue != null && !keepValue.test(record.getLong(3))) {
+                    continue;
+                }
+                final StringBuilder stagedKey = new StringBuilder();
+                for (int column : columns) {
+                    switch (column) {
+                        case 0 -> stagedKey.append(record.getInt(0));
+                        case 1 -> stagedKey.append(record.getInt(1));
+                        default -> {
+                            final Utf8Sequence value = record.getVarcharA(2);
+                            stagedKey.append(value == null ? "<null>" : "'" + value + "'");
+                        }
+                    }
+                    stagedKey.append('|');
+                }
+                if (stagedKeys.add(stagedKey.toString())) {
+                    symbols.add(record.getInt(0));
+                }
+            }
+        }
+        symbols.sort(null);
+        return symbols;
+    }
+
     private static IntList indexes(int... columns) {
         final IntList list = new IntList();
         for (int column : columns) {
@@ -821,6 +1076,34 @@ public class MapHashJoinBuildTest extends AbstractCairoTest {
     /**
      * Stages a single LONG key column, as a generated sink over one LONG column would.
      */
+    /**
+     * Counts the checks that a frame append makes per run of rows, and cancels on the given one,
+     * counting from one; -1 never cancels. The row heap's own checks as it grows do not count.
+     */
+    private static class AppendCheckBreaker extends CountingSqlExecutionCircuitBreaker {
+        private final int tripAt;
+        private final StackWalker walker = StackWalker.getInstance();
+        private int appendChecks;
+
+        private AppendCheckBreaker(int tripAt) {
+            super(NOOP);
+            this.tripAt = tripAt;
+        }
+
+        @Override
+        public void statefulThrowExceptionIfTrippedTimeThrottled() {
+            super.statefulThrowExceptionIfTrippedTimeThrottled();
+            final String site = walker.walk(frames -> frames
+                    .filter(frame -> frame.getClassName().startsWith("io.questdb.griffin.engine.join."))
+                    .findFirst()
+                    .map(StackWalker.StackFrame::getMethodName)
+                    .orElse(""));
+            if (site.equals("appendFrame") && ++appendChecks == tripAt) {
+                throw CairoException.queryCancelled(1);
+            }
+        }
+    }
+
     private static class LongKeySink implements RecordSink {
         @Override
         public void copy(Record r, RecordSinkSPI w) {
