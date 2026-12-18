@@ -521,6 +521,12 @@ pub fn decode_row_group_range(
 
     source.validate(col_pairs.len())?;
 
+    // Release the varchar-slice reuse pool and scratch vecs on every exit
+    // path, including the error returns below: buffers stranded in the
+    // context after a failed decode are invisible to the Java cache budget.
+    let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
+    let ctx = ctx_guard.ctx();
+
     let rg_count = parquet_meta_reader.row_group_count() as usize;
     if row_group_hi_idx >= rg_count {
         return Err(fmt_err!(
@@ -1348,6 +1354,50 @@ mod tests {
         assert!(
             ctx.varchar_slice_dict_bufs_scratch.is_empty(),
             "a failed filtered decode must release the dict-buffer scratch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_row_group_range_error_releases_varchar_slice_bufs() -> ParquetResult<()> {
+        let (parquet_data, parquet_meta_bytes, parquet_meta_file_size) =
+            build_matched_parquet_meta(10)?;
+        let reader =
+            ParquetMetaReader::from_file_size(&parquet_meta_bytes, parquet_meta_file_size)?;
+
+        let tas = crate::allocator::TestAllocatorState::new();
+        let allocator = tas.allocator();
+        let mut ctx = DecodeContext::new(parquet_data.as_ptr(), parquet_data.len() as u64);
+        let mut bufs = RowGroupBuffers::new(allocator);
+
+        // Simulate buffers parked or staged by an in-flight decode.
+        ctx.varchar_slice_buf_pool.park(vec![0u8; 4096]);
+        ctx.varchar_slice_page_bufs_scratch.push(vec![0u8; 1024]);
+        ctx.varchar_slice_dict_bufs_scratch.push(vec![0u8; 1024]);
+
+        // Column 99 doesn't exist, so the range decode fails inside the column loop.
+        let col_pairs = [(99i32, ColumnType::new(ColumnTypeTag::Timestamp, 0))];
+        let res = decode_row_group_range(
+            &mut ctx,
+            &mut bufs,
+            ColumnChunkSource::File(&parquet_data),
+            &reader,
+            &col_pairs,
+            0,
+            0,
+        );
+        assert!(res.is_err());
+        assert!(
+            ctx.varchar_slice_buf_pool.is_empty(),
+            "a failed range decode must release the varchar-slice reuse pool"
+        );
+        assert!(
+            ctx.varchar_slice_page_bufs_scratch.is_empty(),
+            "a failed range decode must release the page-buffer scratch"
+        );
+        assert!(
+            ctx.varchar_slice_dict_bufs_scratch.is_empty(),
+            "a failed range decode must release the dict-buffer scratch"
         );
         Ok(())
     }

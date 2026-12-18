@@ -6151,10 +6151,12 @@ public class CompiledFilterRegressionTest extends AbstractCairoTest {
             assertJitToleranceQuery("SELECT s FROM ft WHERE f > g LATEST ON ts PARTITION BY s", "s\na\n", "s\n");
             assertJitToleranceQuery("SELECT s FROM ft WHERE f = g", "s\nb\n", "s\na\nb\n");
             assertJitToleranceQuery("SELECT s FROM ft WHERE f = g LATEST ON ts PARTITION BY s", "s\nb\n", "s\na\nb\n");
-            // A column top runs the Java filter for plain WHERE; LATEST ON falls back only when a filter column has one.
+            // Both plain WHERE and LATEST ON fall back to the Java filter only when a filter column has a column top.
             execute("ALTER TABLE ft ADD COLUMN pad INT");
-            assertJitToleranceQuery("SELECT s, pad FROM ft WHERE f > g", "s\tpad\na\tnull\n", true);
+            assertJitToleranceQuery("SELECT s, pad FROM ft WHERE f > g", "s\tpad\na\tnull\n", "s\tpad\n");
             assertJitToleranceQuery("SELECT s, pad FROM ft WHERE f > g LATEST ON ts PARTITION BY s", "s\tpad\na\tnull\n", "s\tpad\n");
+            assertJitToleranceQuery("SELECT s, pad FROM ft WHERE f > g AND pad IS NULL", "s\tpad\na\tnull\n", true);
+            assertJitToleranceQuery("SELECT s, pad FROM ft WHERE f > g AND pad IS NULL LATEST ON ts PARTITION BY s", "s\tpad\na\tnull\n", true);
         });
     }
 

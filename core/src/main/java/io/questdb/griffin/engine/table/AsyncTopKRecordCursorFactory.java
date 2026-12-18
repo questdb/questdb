@@ -257,8 +257,7 @@ public class AsyncTopKRecordCursorFactory extends AbstractRecordCursorFactory {
             }
             record.init(frameMemory);
 
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
-                // Use Java-based filter when there is no compiled filter or in case of a page frame with column tops.
+            if (compiledFilter == null || frameMemory.hasColumnTops(filterCtx.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 AsyncFilterUtils.applyFilter(filter, rows, record, frameRowCount);
             } else {
                 AsyncFilterUtils.applyCompiledFilter(

@@ -222,7 +222,7 @@ public class AsyncFilterContext implements Closeable, Mutable {
         record.init(memory);
         // A frame whose row count is inexact reports its decoded count once decoded.
         final long rowCount = memory.getRowCount();
-        if (compiledFilter == null || memory.hasColumnTops() || memory.hasColumnTypeCasts()) {
+        if (compiledFilter == null || memory.hasColumnTops(filterUsedColumnIndexes) || memory.hasColumnTypeCasts()) {
             AsyncFilterUtils.applyFilter(getFilter(slotId), rows, record, rowCount);
         } else {
             AsyncFilterUtils.applyCompiledFilter(compiledFilter, bindVarMemory, bindVarFunctions, memory,

@@ -186,8 +186,26 @@ pub fn decode_column_chunk_with_params(
     // before it, at its own rows of the buffer.
     records_top_rows: bool,
 ) -> ParquetResult<usize> {
+    let DecodeContext {
+        decompress_buffer,
+        dict_decompress_buffer,
+        varchar_slice_buf_pool,
+        varchar_slice_page_bufs_scratch: varchar_slice_page_bufs,
+        varchar_slice_dict_bufs_scratch: varchar_slice_dict_bufs,
+        zstd_dctx,
+        ..
+    } = ctx;
+
+    if reset_bufs {
+        bufs.reset_for_decode(varchar_slice_buf_pool);
+    }
+    if row_lo >= row_hi {
+        bufs.refresh_ptrs()?;
+        return Ok(0);
+    }
+
     let col_len = col_data.len();
-    let page_reader = SlicePageReader::from_parts(
+    let mut page_reader = SlicePageReader::from_parts(
         col_data,
         0,
         col_len,
@@ -201,23 +219,16 @@ pub fn decode_column_chunk_with_params(
     let mut row_count = 0usize;
     let is_varchar_slice = col_info.column_type.tag() == ColumnTypeTag::VarcharSlice;
 
-    let DecodeContext {
-        decompress_buffer,
-        dict_decompress_buffer,
-        varchar_slice_buf_pool,
-        varchar_slice_dict_bufs_scratch: varchar_slice_dict_bufs,
-        ..
-    } = ctx;
-
-    if reset_bufs {
-        bufs.reset_for_decode(varchar_slice_buf_pool);
-    }
     let mut top_rows = records_top_rows.then(|| bufs.take_top_rows());
 
-    let mut varchar_slice_page_bufs: Vec<Vec<u8>> = Vec::new();
+    varchar_slice_page_bufs.clear();
     varchar_slice_dict_bufs.clear();
 
-    for maybe_page in page_reader {
+    // A sub-frame of the row group starts at a page past the first: reach it without parsing
+    // the full header of every page before it, which made decoding the sub-frames of a row
+    // group quadratic in its page count.
+    row_count += page_reader.skip_data_pages(row_lo)?;
+    while let Some(maybe_page) = page_reader.next() {
         let sliced_page = maybe_page?;
 
         match sliced_page {
@@ -228,11 +239,13 @@ pub fn decode_column_chunk_with_params(
                         varchar_slice_dict_bufs,
                         varchar_slice_buf_pool,
                         bufs,
+                        zstd_dctx,
                     )?
                 } else {
                     decompress_sliced_dict(dict_page, dict_decompress_buffer)?
                 };
                 dict = Some(page);
+                row_count += page_reader.skip_data_pages(row_lo.saturating_sub(row_count))?;
             }
             SlicedPage::Data(page) => {
                 let page_row_count_opt = sliced_page_row_count(&page, col_info.column_type);
@@ -247,17 +260,15 @@ pub fn decode_column_chunk_with_params(
                         )
                     })?;
                     if row_lo < row_count_end && row_hi > row_count {
-                        let page = if is_varchar_slice {
-                            decompress_varchar_slice_data(
-                                &page,
-                                decompress_buffer,
-                                &mut varchar_slice_page_bufs,
-                                varchar_slice_buf_pool,
-                                bufs,
-                            )?
-                        } else {
-                            decompress_sliced_data(&page, decompress_buffer)?
-                        };
+                        let page = decompress_data_page(
+                            is_varchar_slice,
+                            &page,
+                            decompress_buffer,
+                            varchar_slice_page_bufs,
+                            varchar_slice_buf_pool,
+                            bufs,
+                            zstd_dctx,
+                        )?;
                         decode_page(
                             &page,
                             dict.as_ref(),
@@ -275,18 +286,19 @@ pub fn decode_column_chunk_with_params(
                         })?;
                     }
                     row_count = row_count_end;
+                    if row_count >= row_hi {
+                        break;
+                    }
                 } else {
-                    let page = if is_varchar_slice {
-                        decompress_varchar_slice_data(
-                            &page,
-                            decompress_buffer,
-                            &mut varchar_slice_page_bufs,
-                            varchar_slice_buf_pool,
-                            bufs,
-                        )?
-                    } else {
-                        decompress_sliced_data(&page, decompress_buffer)?
-                    };
+                    let page = decompress_data_page(
+                        is_varchar_slice,
+                        &page,
+                        decompress_buffer,
+                        varchar_slice_page_bufs,
+                        varchar_slice_buf_pool,
+                        bufs,
+                        zstd_dctx,
+                    )?;
                     let page_row_count = page_row_count(&page, col_info.column_type)?;
                     let row_count_end = row_count.checked_add(page_row_count).ok_or_else(|| {
                         fmt_err!(
@@ -315,6 +327,9 @@ pub fn decode_column_chunk_with_params(
                         })?;
                     }
                     row_count = row_count_end;
+                    if row_count >= row_hi {
+                        break;
+                    }
                 }
             }
         };
@@ -323,15 +338,14 @@ pub fn decode_column_chunk_with_params(
     finish_varchar_slice(
         is_varchar_slice,
         bufs,
-        &mut varchar_slice_page_bufs,
+        varchar_slice_page_bufs,
         varchar_slice_dict_bufs,
-        varchar_slice_buf_pool,
     );
     if let Some(top_rows) = top_rows {
         bufs.restore_top_rows(top_rows);
     }
     bufs.refresh_ptrs()?;
-    Ok(row_count)
+    Ok(row_count.min(row_hi).saturating_sub(row_lo))
 }
 
 /// Decode a column chunk with row filtering given explicit metadata parameters.
@@ -351,8 +365,25 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
     row_group_index: usize,
     records_top_rows: bool,
 ) -> ParquetResult<usize> {
+    let filter_count = rows_filter.len();
+    let DecodeContext {
+        decompress_buffer,
+        dict_decompress_buffer,
+        varchar_slice_buf_pool,
+        varchar_slice_page_bufs_scratch: varchar_slice_page_bufs,
+        varchar_slice_dict_bufs_scratch: varchar_slice_dict_bufs,
+        zstd_dctx,
+        ..
+    } = ctx;
+
+    bufs.reset_for_decode(varchar_slice_buf_pool);
+    if row_lo >= row_hi || (!FILL_NULLS && filter_count == 0) {
+        bufs.refresh_ptrs()?;
+        return Ok(0);
+    }
+
     let col_len = col_data.len();
-    let page_reader = SlicePageReader::from_parts(
+    let mut page_reader = SlicePageReader::from_parts(
         col_data,
         0,
         col_len,
@@ -365,24 +396,17 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
     let mut dict = None;
     let mut page_row_start = 0usize;
     let mut filter_idx = 0usize;
-    let filter_count = rows_filter.len();
     let is_varchar_slice = col_info.column_type.tag() == ColumnTypeTag::VarcharSlice;
 
-    let DecodeContext {
-        decompress_buffer,
-        dict_decompress_buffer,
-        varchar_slice_buf_pool,
-        varchar_slice_dict_bufs_scratch: varchar_slice_dict_bufs,
-        ..
-    } = ctx;
-
-    bufs.reset_for_decode(varchar_slice_buf_pool);
     let mut top_rows = records_top_rows.then(|| bufs.take_top_rows());
 
-    let mut varchar_slice_page_bufs: Vec<Vec<u8>> = Vec::new();
+    varchar_slice_page_bufs.clear();
     varchar_slice_dict_bufs.clear();
 
-    for maybe_page in page_reader {
+    // Reach the first page of the range without parsing the full header of every page before
+    // it, as decode_column_chunk_with_params() does.
+    page_row_start += page_reader.skip_data_pages(row_lo)?;
+    while let Some(maybe_page) = page_reader.next() {
         let sliced_page = maybe_page?;
 
         match sliced_page {
@@ -393,11 +417,14 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
                         varchar_slice_dict_bufs,
                         varchar_slice_buf_pool,
                         bufs,
+                        zstd_dctx,
                     )?
                 } else {
                     decompress_sliced_dict(dict_page, dict_decompress_buffer)?
                 };
                 dict = Some(page);
+                page_row_start +=
+                    page_reader.skip_data_pages(row_lo.saturating_sub(page_row_start))?;
             }
             SlicedPage::Data(page) => {
                 let page_row_count_opt = sliced_page_row_count(&page, col_info.column_type);
@@ -415,20 +442,21 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
                         page_row_start = page_end;
                         continue;
                     }
-                    if page_row_start >= row_hi {
-                        break;
-                    }
+                    debug_assert!(page_row_start < row_hi);
 
+                    let page_row_hi = page_end.min(row_hi);
                     let page_filter_start = filter_idx;
                     if filter_count - filter_idx <= 64 {
                         while filter_idx < filter_count
-                            && (rows_filter[filter_idx] as usize).saturating_add(row_lo) < page_end
+                            && (rows_filter[filter_idx] as usize).saturating_add(row_lo)
+                                < page_row_hi
                         {
                             filter_idx += 1;
                         }
                     } else {
-                        filter_idx += rows_filter[filter_idx..]
-                            .partition_point(|&r| (r as usize).saturating_add(row_lo) < page_end);
+                        filter_idx += rows_filter[filter_idx..].partition_point(|&r| {
+                            (r as usize).saturating_add(row_lo) < page_row_hi
+                        });
                     }
 
                     if FILL_NULLS {
@@ -438,9 +466,10 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
                             is_varchar_slice,
                             &page,
                             decompress_buffer,
-                            &mut varchar_slice_page_bufs,
+                            varchar_slice_page_bufs,
                             varchar_slice_buf_pool,
                             bufs,
+                            zstd_dctx,
                         )?;
                         decode_page_filtered::<true>(
                             &page,
@@ -466,9 +495,10 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
                             is_varchar_slice,
                             &page,
                             decompress_buffer,
-                            &mut varchar_slice_page_bufs,
+                            varchar_slice_page_bufs,
                             varchar_slice_buf_pool,
                             bufs,
+                            zstd_dctx,
                         )?;
                         decode_page_filtered::<false>(
                             &page,
@@ -491,18 +521,21 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
                         })?;
                     }
                     page_row_start = page_end;
-                } else {
                     if page_row_start >= row_hi || (!FILL_NULLS && filter_idx >= filter_count) {
                         break;
                     }
+                } else {
+                    debug_assert!(page_row_start < row_hi);
+                    debug_assert!(FILL_NULLS || filter_idx < filter_count);
 
                     let page = decompress_data_page(
                         is_varchar_slice,
                         &page,
                         decompress_buffer,
-                        &mut varchar_slice_page_bufs,
+                        varchar_slice_page_bufs,
                         varchar_slice_buf_pool,
                         bufs,
+                        zstd_dctx,
                     )?;
                     let page_row_count = page_row_count(&page, col_info.column_type)?;
                     let page_end = page_row_start.checked_add(page_row_count).ok_or_else(|| {
@@ -519,16 +552,19 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
                         continue;
                     }
 
+                    let page_row_hi = page_end.min(row_hi);
                     let page_filter_start = filter_idx;
                     if filter_count - filter_idx <= 64 {
                         while filter_idx < filter_count
-                            && (rows_filter[filter_idx] as usize).saturating_add(row_lo) < page_end
+                            && (rows_filter[filter_idx] as usize).saturating_add(row_lo)
+                                < page_row_hi
                         {
                             filter_idx += 1;
                         }
                     } else {
-                        filter_idx += rows_filter[filter_idx..]
-                            .partition_point(|&r| (r as usize).saturating_add(row_lo) < page_end);
+                        filter_idx += rows_filter[filter_idx..].partition_point(|&r| {
+                            (r as usize).saturating_add(row_lo) < page_row_hi
+                        });
                     }
 
                     if FILL_NULLS {
@@ -575,7 +611,7 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
                         })?;
                     }
                     page_row_start = page_end;
-                    if !FILL_NULLS && filter_idx >= filter_count {
+                    if page_row_start >= row_hi || (!FILL_NULLS && filter_idx >= filter_count) {
                         break;
                     }
                 }
@@ -586,18 +622,17 @@ pub fn decode_column_chunk_filtered_with_params<const FILL_NULLS: bool>(
     finish_varchar_slice(
         is_varchar_slice,
         bufs,
-        &mut varchar_slice_page_bufs,
+        varchar_slice_page_bufs,
         varchar_slice_dict_bufs,
-        varchar_slice_buf_pool,
     );
     if let Some(top_rows) = top_rows {
         bufs.restore_top_rows(top_rows);
     }
     bufs.refresh_ptrs()?;
     if FILL_NULLS {
-        Ok(row_hi - row_lo)
+        Ok(page_row_start.min(row_hi).saturating_sub(row_lo))
     } else {
-        Ok(filter_count)
+        Ok(filter_idx)
     }
 }
 
@@ -608,6 +643,7 @@ fn decompress_data_page<'a>(
     varchar_slice_page_bufs: &'a mut Vec<Vec<u8>>,
     varchar_slice_buf_pool: &mut PageBufferPool,
     bufs: &mut ColumnChunkBuffers,
+    zstd_dctx: &mut Option<zstd::zstd_safe::DCtx<'static>>,
 ) -> ParquetResult<crate::parquet_read::page::DataPage<'a>> {
     if is_varchar_slice {
         decompress_varchar_slice_data(
@@ -616,6 +652,7 @@ fn decompress_data_page<'a>(
             varchar_slice_page_bufs,
             varchar_slice_buf_pool,
             bufs,
+            zstd_dctx,
         )
     } else {
         decompress_sliced_data(page, decompress_buffer)
@@ -627,17 +664,16 @@ fn finish_varchar_slice(
     bufs: &mut ColumnChunkBuffers,
     varchar_slice_page_bufs: &mut Vec<Vec<u8>>,
     varchar_slice_dict_bufs: &mut Vec<Vec<u8>>,
-    _varchar_slice_buf_pool: &mut PageBufferPool,
 ) {
     if is_varchar_slice {
         if !bufs.data_vec.is_empty() {
             fixup_varchar_slice_spill_pointers(bufs);
         }
-        // Move dict buffers in too — aux entries from
+        // Move dict buffers in too -- aux entries from
         // RleDictVarcharSliceDecoder hold raw pointers into them and
         // require them to outlive the column chunk decode.
-        varchar_slice_page_bufs.append(varchar_slice_dict_bufs);
         bufs.page_buffers.append(varchar_slice_page_bufs);
+        bufs.page_buffers.append(varchar_slice_dict_bufs);
     }
 }
 
@@ -954,6 +990,416 @@ mod tests {
         assert_eq!(values, vec![5, 6, 7, 8, 9]);
     }
 
+    // A REQUIRED INT64 column of `0..row_count` in pages of `page_rows` rows, as `version` pages,
+    // optionally with a dictionary.
+    fn write_paged_i64_parquet(
+        row_count: usize,
+        page_rows: usize,
+        version: WriterVersion,
+        is_dictionary: bool,
+    ) -> Vec<u8> {
+        let data: Vec<i64> = (0..row_count as i64).map(|v| v % 1000).collect();
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![Arc::new(
+                    Type::primitive_type_builder("col", parquet::basic::Type::INT64)
+                        .with_repetition(P1Repetition::REQUIRED)
+                        .build()
+                        .unwrap(),
+                )])
+                .build()
+                .unwrap(),
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_writer_version(version)
+                .set_dictionary_enabled(is_dictionary)
+                .set_data_page_row_count_limit(page_rows)
+                .set_write_batch_size(page_rows)
+                .build(),
+        );
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = SerializedFileWriter::new(&mut cursor, schema, props).unwrap();
+        let mut rg = writer.next_row_group().unwrap();
+        if let Some(mut col) = rg.next_column().unwrap() {
+            for batch in data.chunks(page_rows) {
+                col.typed::<Int64Type>()
+                    .write_batch(batch, None, None)
+                    .unwrap();
+            }
+            col.close().unwrap();
+        }
+        rg.close().unwrap();
+        writer.close().unwrap();
+        cursor.into_inner()
+    }
+
+    fn data_page_count(buf: &[u8]) -> usize {
+        let mut cursor = Cursor::new(buf);
+        let metadata = read_metadata_with_size(&mut cursor, buf.len() as u64).unwrap();
+        let chunk = &metadata.row_groups[0].columns()[0];
+        parquet2::read::SlicePageReader::new(buf, chunk, 1 << 20)
+            .unwrap()
+            .filter(|p| matches!(p, Ok(parquet2::read::SlicedPage::Data(_))))
+            .count()
+    }
+
+    #[test]
+    fn row_ranges_of_a_paged_chunk_decode_their_rows() {
+        let row_count = 100usize;
+        for version in [WriterVersion::PARQUET_1_0, WriterVersion::PARQUET_2_0] {
+            for is_dictionary in [false, true] {
+                let buf = write_paged_i64_parquet(row_count, 8, version, is_dictionary);
+                assert!(
+                    data_page_count(&buf) >= 12,
+                    "{version:?} dict {is_dictionary}"
+                );
+                for lo in 0..=row_count {
+                    for hi in [lo, lo + 1, lo + 7, lo + 8, lo + 9, lo + 33, row_count] {
+                        let hi = hi.min(row_count);
+                        let values = read_i64s(&decode_row_range(&buf, lo, hi));
+                        let expected: Vec<i64> = (lo as i64..hi as i64).map(|v| v % 1000).collect();
+                        assert_eq!(
+                            values, expected,
+                            "{version:?} dict {is_dictionary} rows [{lo}, {hi})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // A chunk of uncompressed PLAIN INT64 V1 pages of `page_rows` values each; the page at
+    // `bad_page` declares an encoding that no reader of its full header accepts.
+    fn handmade_chunk(page_count: usize, page_rows: i32, bad_page: usize) -> Vec<u8> {
+        use parquet_format_safe::thrift::protocol::TCompactOutputProtocol;
+        use parquet_format_safe::{DataPageHeader, Encoding, PageHeader, PageType};
+        let mut out = Vec::new();
+        for page in 0..page_count {
+            let body: Vec<u8> = (0..page_rows as i64)
+                .flat_map(|i| (page as i64 * page_rows as i64 + i).to_le_bytes())
+                .collect();
+            let header = PageHeader {
+                type_: PageType::DATA_PAGE,
+                uncompressed_page_size: body.len() as i32,
+                compressed_page_size: body.len() as i32,
+                crc: None,
+                data_page_header: Some(DataPageHeader {
+                    num_values: page_rows,
+                    encoding: if page == bad_page {
+                        Encoding(99)
+                    } else {
+                        Encoding::PLAIN
+                    },
+                    definition_level_encoding: Encoding::RLE,
+                    repetition_level_encoding: Encoding::RLE,
+                    statistics: None,
+                }),
+                index_page_header: None,
+                dictionary_page_header: None,
+                data_page_header_v2: None,
+            };
+            let mut protocol = TCompactOutputProtocol::new(&mut out);
+            header.write_to_out_protocol(&mut protocol).unwrap();
+            out.extend_from_slice(&body);
+        }
+        out
+    }
+
+    fn decode_handmade_with_count(
+        chunk: &[u8],
+        total: i64,
+        row_lo: usize,
+        row_hi: usize,
+    ) -> crate::parquet::error::ParquetResult<(usize, Vec<i64>)> {
+        let tas = TestAllocatorState::new();
+        let mut ctx = DecodeContext::new(chunk.as_ptr(), chunk.len() as u64);
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        let decoded = super::decode_column_chunk_with_params(
+            &mut ctx,
+            &mut bufs,
+            chunk,
+            parquet2::compression::Compression::Uncompressed,
+            reconstruct_descriptor(2, 0, 0, 0, Repetition::Required),
+            total,
+            QdbMetaCol {
+                column_type: ColumnType::new(ColumnTypeTag::Long, 0),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            },
+            row_lo,
+            row_hi,
+            "col",
+            0,
+            true,
+            false,
+        )?;
+        Ok((decoded, read_i64s(&bufs.data_vec)))
+    }
+
+    fn decode_handmade(
+        chunk: &[u8],
+        total: i64,
+        row_lo: usize,
+        row_hi: usize,
+    ) -> crate::parquet::error::ParquetResult<Vec<i64>> {
+        decode_handmade_with_count(chunk, total, row_lo, row_hi).map(|(_, values)| values)
+    }
+
+    #[test]
+    fn row_range_skips_the_pages_before_it_without_reading_their_full_headers() {
+        // Page 1 has a header that a full read rejects: a range past it decodes, because the
+        // decode reaches its first page through the headers' row counts alone.
+        let chunk = handmade_chunk(5, 10, 1);
+        assert_eq!(
+            decode_handmade(&chunk, 50, 20, 30).unwrap(),
+            (20..30).collect::<Vec<i64>>()
+        );
+        assert_eq!(
+            decode_handmade(&chunk, 50, 45, 50).unwrap(),
+            (45..50).collect::<Vec<i64>>()
+        );
+        assert!(decode_handmade(&chunk, 50, 10, 20).is_err());
+        assert!(decode_handmade(&chunk, 50, 5, 15).is_err());
+    }
+
+    fn decode_handmade_filtered_with_count<const FILL_NULLS: bool>(
+        chunk: &[u8],
+        total: i64,
+        row_lo: usize,
+        row_hi: usize,
+        rows_filter: &[i64],
+    ) -> crate::parquet::error::ParquetResult<(usize, Vec<i64>)> {
+        let tas = TestAllocatorState::new();
+        let mut ctx = DecodeContext::new(chunk.as_ptr(), chunk.len() as u64);
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        let decoded = super::decode_column_chunk_filtered_with_params::<FILL_NULLS>(
+            &mut ctx,
+            &mut bufs,
+            chunk,
+            parquet2::compression::Compression::Uncompressed,
+            reconstruct_descriptor(2, 0, 0, 0, Repetition::Required),
+            total,
+            QdbMetaCol {
+                column_type: ColumnType::new(ColumnTypeTag::Long, 0),
+                column_top: 0,
+                format: None,
+                ascii: None,
+                id: None,
+            },
+            row_lo,
+            row_hi,
+            rows_filter,
+            "col",
+            0,
+            false,
+        )?;
+        Ok((decoded, read_i64s(&bufs.data_vec)))
+    }
+
+    fn expected_null_filled(len: usize, entries: &[(usize, i64)]) -> Vec<i64> {
+        let mut out = vec![i64::MIN; len];
+        for &(idx, val) in entries {
+            out[idx] = val;
+        }
+        out
+    }
+
+    #[test]
+    fn filtered_row_range_skips_the_pages_before_it_without_reading_their_full_headers() {
+        let chunk = handmade_chunk(5, 10, 1);
+        assert_eq!(
+            decode_handmade_filtered_with_count::<false>(&chunk, 50, 20, 40, &[1, 5, 12, 19])
+                .unwrap(),
+            (4, vec![21, 25, 32, 39])
+        );
+        assert!(
+            decode_handmade_filtered_with_count::<false>(&chunk, 50, 10, 30, &[1, 15]).is_err()
+        );
+    }
+
+    #[test]
+    fn row_range_stops_at_its_last_page() {
+        // Page 3 has a header that a full read rejects: a range that ends before it decodes.
+        let chunk = handmade_chunk(5, 10, 3);
+        assert_eq!(
+            decode_handmade(&chunk, 50, 0, 30).unwrap(),
+            (0..30).collect::<Vec<i64>>()
+        );
+        assert_eq!(
+            decode_handmade(&chunk, 50, 12, 18).unwrap(),
+            (12..18).collect::<Vec<i64>>()
+        );
+        assert!(decode_handmade(&chunk, 50, 25, 31).is_err());
+    }
+
+    #[test]
+    fn filtered_row_range_stops_at_row_hi() {
+        // Page 3 (rows 30..40) has a corrupt header: both filtered modes stop at row_hi <= 30
+        // without calling page_reader.next() on page 3.
+        let chunk = handmade_chunk(5, 10, 3);
+
+        assert_eq!(
+            decode_handmade_filtered_with_count::<true>(&chunk, 50, 0, 30, &[1, 15, 29]).unwrap(),
+            (30, expected_null_filled(30, &[(1, 1), (15, 15), (29, 29)]))
+        );
+        assert_eq!(
+            decode_handmade_filtered_with_count::<true>(&chunk, 50, 12, 28, &[0, 5]).unwrap(),
+            (16, expected_null_filled(16, &[(0, 12), (5, 17)]))
+        );
+        assert!(decode_handmade_filtered_with_count::<true>(&chunk, 50, 25, 31, &[0]).is_err());
+
+        assert_eq!(
+            decode_handmade_filtered_with_count::<false>(&chunk, 50, 0, 30, &[1, 15, 29]).unwrap(),
+            (3, vec![1, 15, 29])
+        );
+        // Filter entry past row_hi leaves filter_idx < filter_count, so the page_row_start >=
+        // row_hi break alone prevents reading corrupt page 3.
+        assert_eq!(
+            decode_handmade_filtered_with_count::<false>(&chunk, 50, 0, 30, &[1, 15, 29, 35])
+                .unwrap(),
+            (3, vec![1, 15, 29])
+        );
+        assert_eq!(
+            decode_handmade_filtered_with_count::<false>(&chunk, 50, 12, 28, &[0, 15]).unwrap(),
+            (2, vec![12, 27])
+        );
+        assert!(decode_handmade_filtered_with_count::<false>(&chunk, 50, 25, 35, &[0, 6]).is_err());
+    }
+
+    #[test]
+    fn filtered_skip_stops_after_last_matched_row() {
+        // Page 2 (rows 20..30) has a corrupt header still inside [row_lo, row_hi):
+        // FILL_NULLS = false stops right after page 1 once it decodes all matched rows.
+        let chunk = handmade_chunk(5, 10, 2);
+
+        assert_eq!(
+            decode_handmade_filtered_with_count::<false>(&chunk, 50, 0, 50, &[2, 15]).unwrap(),
+            (2, vec![2, 15])
+        );
+        assert_eq!(
+            decode_handmade_filtered_with_count::<false>(&chunk, 50, 10, 50, &[0, 9]).unwrap(),
+            (2, vec![10, 19])
+        );
+        // FILL_NULLS = true still needs pages up to row_hi = 50, so it hits corrupt page 2.
+        assert!(decode_handmade_filtered_with_count::<true>(&chunk, 50, 0, 50, &[2, 15]).is_err());
+        assert!(
+            decode_handmade_filtered_with_count::<false>(&chunk, 50, 0, 50, &[2, 15, 25]).is_err()
+        );
+    }
+
+    #[test]
+    fn empty_range_and_empty_filter_do_not_read_corrupt_pages() {
+        let corrupt_header = handmade_chunk(3, 10, 0);
+        let garbage = [0xFFu8; 16];
+
+        for chunk in [&corrupt_header[..], &garbage[..]] {
+            for (lo, hi) in [(0, 0), (10, 10), (15, 10)] {
+                assert_eq!(
+                    decode_handmade_with_count(chunk, 30, lo, hi).unwrap(),
+                    (0, vec![])
+                );
+                assert_eq!(
+                    decode_handmade_filtered_with_count::<true>(chunk, 30, lo, hi, &[]).unwrap(),
+                    (0, vec![])
+                );
+                assert_eq!(
+                    decode_handmade_filtered_with_count::<true>(chunk, 30, lo, hi, &[0]).unwrap(),
+                    (0, vec![])
+                );
+                assert_eq!(
+                    decode_handmade_filtered_with_count::<false>(chunk, 30, lo, hi, &[0]).unwrap(),
+                    (0, vec![])
+                );
+            }
+            assert_eq!(
+                decode_handmade_filtered_with_count::<false>(chunk, 30, 10, 30, &[]).unwrap(),
+                (0, vec![])
+            );
+        }
+
+        // Empty range honors reset_bufs: false preserves prior data, true clears it.
+        let valid = handmade_chunk(2, 5, usize::MAX);
+        let tas = TestAllocatorState::new();
+        let mut ctx = DecodeContext::new(valid.as_ptr(), valid.len() as u64);
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        let col_info = QdbMetaCol {
+            column_type: ColumnType::new(ColumnTypeTag::Long, 0),
+            column_top: 0,
+            format: None,
+            ascii: None,
+            id: None,
+        };
+        let mut decode = |bufs: &mut ColumnChunkBuffers, chunk: &[u8], lo, hi, reset_bufs| {
+            super::decode_column_chunk_with_params(
+                &mut ctx,
+                bufs,
+                chunk,
+                parquet2::compression::Compression::Uncompressed,
+                reconstruct_descriptor(2, 0, 0, 0, Repetition::Required),
+                10,
+                col_info,
+                lo,
+                hi,
+                "col",
+                0,
+                reset_bufs,
+                false,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(decode(&mut bufs, &valid, 0, 3, true), 3);
+        assert_eq!(read_i64s(&bufs.data_vec), vec![0, 1, 2]);
+
+        assert_eq!(decode(&mut bufs, &garbage, 5, 5, false), 0);
+        assert_eq!(read_i64s(&bufs.data_vec), vec![0, 1, 2]);
+        assert_eq!(bufs.data_size, 3 * 8);
+
+        assert_eq!(decode(&mut bufs, &garbage, 5, 5, true), 0);
+        assert!(bufs.data_vec.is_empty());
+        assert_eq!(bufs.data_size, 0);
+    }
+
+    #[test]
+    fn partial_range_returns_decoded_row_count() {
+        let chunk = handmade_chunk(5, 10, usize::MAX);
+
+        for (lo, hi, expected) in [
+            (0, 50, 0..50),
+            (0, 1, 0..1),
+            (12, 18, 12..18),
+            (12, 35, 12..35),
+            (35, 100, 35..50),
+            (60, 70, 0..0),
+        ] {
+            assert_eq!(
+                decode_handmade_with_count(&chunk, 50, lo, hi).unwrap(),
+                (expected.len(), expected.map(|v| v as i64).collect())
+            );
+        }
+
+        assert_eq!(
+            decode_handmade_filtered_with_count::<true>(&chunk, 50, 35, 100, &[0, 5]).unwrap(),
+            (15, expected_null_filled(15, &[(0, 35), (5, 40)]))
+        );
+        assert_eq!(
+            decode_handmade_filtered_with_count::<false>(&chunk, 50, 35, 100, &[0, 5, 20]).unwrap(),
+            (2, vec![35, 40])
+        );
+        // Filter partitioning clamps to mid-page row_hi even when the page holds the extra row.
+        assert_eq!(
+            decode_handmade_filtered_with_count::<false>(&chunk, 50, 35, 45, &[0, 5, 12]).unwrap(),
+            (2, vec![35, 40])
+        );
+        assert_eq!(
+            decode_handmade_filtered_with_count::<true>(&chunk, 50, 35, 45, &[0, 5, 12]).unwrap(),
+            (10, expected_null_filled(10, &[(0, 35), (5, 40)]))
+        );
+    }
+
     #[test]
     fn truncated_column_chunk_returns_error() {
         let buf = write_i64_parquet(5);
@@ -1098,5 +1544,187 @@ mod tests {
             neg.is_some(),
             "ColumnType::new_raw(-1) should be Some (non-zero)"
         );
+    }
+
+    fn write_compressed_varchar_chunk(
+        row_count: usize,
+        page_rows: usize,
+        is_dictionary: bool,
+    ) -> Vec<u8> {
+        use parquet::basic::Compression as P1Compression;
+        use parquet::data_type::{ByteArray, ByteArrayType};
+
+        let values: Vec<ByteArray> = (0..row_count)
+            .map(|i| ByteArray::from(format!("varchar_value_{}", i % 4).as_str()))
+            .collect();
+        let field = Type::primitive_type_builder("s", parquet::basic::Type::BYTE_ARRAY)
+            .with_repetition(P1Repetition::REQUIRED)
+            .build()
+            .unwrap();
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![Arc::new(field)])
+                .build()
+                .unwrap(),
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_writer_version(WriterVersion::PARQUET_1_0)
+                .set_compression(P1Compression::SNAPPY)
+                .set_dictionary_enabled(is_dictionary)
+                .set_data_page_row_count_limit(page_rows)
+                .set_write_batch_size(page_rows)
+                .build(),
+        );
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = SerializedFileWriter::new(&mut cursor, schema, props).unwrap();
+        let mut rg = writer.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        for batch in values.chunks(page_rows) {
+            col.typed::<ByteArrayType>()
+                .write_batch(batch, None, None)
+                .unwrap();
+        }
+        col.close().unwrap();
+        rg.close().unwrap();
+        writer.close().unwrap();
+
+        let buf = cursor.into_inner();
+        let meta = read_metadata_with_size(&mut Cursor::new(&*buf), buf.len() as u64).unwrap();
+        let (start, len) = meta.row_groups[0].columns()[0].byte_range();
+        buf[start as usize..(start + len) as usize].to_vec()
+    }
+
+    fn assert_varchar_slice_rows(aux: &[u8], expected_rows: &[usize]) {
+        for (out_idx, &row) in expected_rows.iter().enumerate() {
+            let base = out_idx * 16;
+            let header = u32::from_le_bytes(aux[base..base + 4].try_into().unwrap());
+            assert_eq!(header & 0x4, 0, "expected non-null varchar slice");
+            let len = (header >> 4) as usize;
+            let ptr = u64::from_le_bytes(aux[base + 8..base + 16].try_into().unwrap()) as *const u8;
+            // Safety: `ptr` points into `bufs.page_buffers` or `bufs.data_vec`, which are live.
+            let actual = unsafe { std::slice::from_raw_parts(ptr, len) };
+            assert_eq!(actual, format!("varchar_value_{}", row % 4).as_bytes());
+        }
+    }
+
+    #[test]
+    fn varchar_slice_reuses_page_bufs_scratch() {
+        const ROWS: usize = 24;
+        let all_rows: Vec<usize> = (0..ROWS).collect();
+        let col_info = QdbMetaCol {
+            column_type: ColumnType::new(ColumnTypeTag::VarcharSlice, 0),
+            column_top: 0,
+            format: None,
+            ascii: Some(true),
+            id: None,
+        };
+        let desc = reconstruct_descriptor(6, 0, 0, 0, Repetition::Required);
+        let tas = TestAllocatorState::new();
+        let mut bufs = ColumnChunkBuffers::new(tas.allocator());
+        let alloc = |v: &Vec<Vec<u8>>| (v.as_ptr(), v.capacity());
+        let decode = |ctx: &mut DecodeContext, bufs: &mut ColumnChunkBuffers, chunk: &[u8]| {
+            super::decode_column_chunk_with_params(
+                ctx,
+                bufs,
+                chunk,
+                super::Compression::Snappy,
+                desc.clone(),
+                ROWS as i64,
+                col_info,
+                0,
+                ROWS,
+                "s",
+                0,
+                true,
+                false,
+            )
+            .unwrap()
+        };
+        let decode_filtered = |ctx: &mut DecodeContext,
+                               bufs: &mut ColumnChunkBuffers,
+                               chunk: &[u8],
+                               filter: &[i64]| {
+            super::decode_column_chunk_filtered_with_params::<false>(
+                ctx,
+                bufs,
+                chunk,
+                super::Compression::Snappy,
+                desc.clone(),
+                ROWS as i64,
+                col_info,
+                0,
+                ROWS,
+                filter,
+                "s",
+                0,
+                false,
+            )
+            .unwrap()
+        };
+
+        // Unfiltered compressed PLAIN pages populate, drain, and reuse `page_bufs_scratch`.
+        let plain = write_compressed_varchar_chunk(ROWS, 8, false);
+        let mut ctx = DecodeContext::new(plain.as_ptr(), plain.len() as u64);
+        assert_eq!(ctx.varchar_slice_page_bufs_scratch.capacity(), 0);
+        assert_eq!(decode(&mut ctx, &mut bufs, &plain), ROWS);
+        assert!(ctx.varchar_slice_page_bufs_scratch.is_empty());
+        let page_alloc = alloc(&ctx.varchar_slice_page_bufs_scratch);
+        assert!(page_alloc.1 > 0);
+        assert!(bufs.page_buffers.len() >= 3);
+        assert_varchar_slice_rows(&bufs.aux_vec, &all_rows);
+
+        // Pre-seed stale entries to verify defensive `.clear()` and outer-Vec reuse.
+        ctx.varchar_slice_page_bufs_scratch
+            .push(b"stale_p".to_vec());
+        ctx.varchar_slice_dict_bufs_scratch
+            .push(b"stale_d".to_vec());
+        assert_eq!(decode(&mut ctx, &mut bufs, &plain), ROWS);
+        assert!(ctx.varchar_slice_page_bufs_scratch.is_empty());
+        assert!(ctx.varchar_slice_dict_bufs_scratch.is_empty());
+        assert_eq!(alloc(&ctx.varchar_slice_page_bufs_scratch), page_alloc);
+        assert!(bufs
+            .page_buffers
+            .iter()
+            .all(|b| b.as_slice() != b"stale_p" && b.as_slice() != b"stale_d"));
+
+        // Filtered path populates, drains, clears stale entries, and reuses the outer Vec.
+        let mut fctx = DecodeContext::new(plain.as_ptr(), plain.len() as u64);
+        assert_eq!(fctx.varchar_slice_page_bufs_scratch.capacity(), 0);
+        let filter = [0i64, 9, 17, 23];
+        assert_eq!(
+            decode_filtered(&mut fctx, &mut bufs, &plain, &filter),
+            filter.len()
+        );
+        assert!(fctx.varchar_slice_page_bufs_scratch.is_empty());
+        let filt_alloc = alloc(&fctx.varchar_slice_page_bufs_scratch);
+        assert!(filt_alloc.1 > 0);
+        assert_varchar_slice_rows(&bufs.aux_vec, &[0, 9, 17, 23]);
+
+        fctx.varchar_slice_page_bufs_scratch
+            .push(b"stale_f".to_vec());
+        assert_eq!(
+            decode_filtered(&mut fctx, &mut bufs, &plain, &filter),
+            filter.len()
+        );
+        assert!(fctx.varchar_slice_page_bufs_scratch.is_empty());
+        assert_eq!(alloc(&fctx.varchar_slice_page_bufs_scratch), filt_alloc);
+        assert!(bufs.page_buffers.iter().all(|b| b.as_slice() != b"stale_f"));
+
+        // Dictionary pages drain `dict_bufs_scratch` directly without allocating `page_bufs_scratch`.
+        let dict = write_compressed_varchar_chunk(ROWS, 8, true);
+        let mut dctx = DecodeContext::new(dict.as_ptr(), dict.len() as u64);
+        assert_eq!(decode(&mut dctx, &mut bufs, &dict), ROWS);
+        assert!(dctx.varchar_slice_dict_bufs_scratch.is_empty());
+        let dict_alloc = alloc(&dctx.varchar_slice_dict_bufs_scratch);
+        assert!(dict_alloc.1 > 0);
+        assert_eq!(dctx.varchar_slice_page_bufs_scratch.capacity(), 0);
+        assert_eq!(bufs.page_buffers.len(), 1);
+        assert_varchar_slice_rows(&bufs.aux_vec, &all_rows);
+
+        assert_eq!(decode(&mut dctx, &mut bufs, &dict), ROWS);
+        assert!(dctx.varchar_slice_dict_bufs_scratch.is_empty());
+        assert_eq!(alloc(&dctx.varchar_slice_dict_bufs_scratch), dict_alloc);
+        assert_eq!(dctx.varchar_slice_page_bufs_scratch.capacity(), 0);
     }
 }

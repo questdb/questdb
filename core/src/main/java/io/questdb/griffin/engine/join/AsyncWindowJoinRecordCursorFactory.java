@@ -1666,7 +1666,7 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             }
             record.init(frameMemory);
 
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
+            if (compiledFilter == null || frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 applyFilter(filter, rows, record, frameRowCount);
             } else {
                 applyCompiledFilter(compiledFilter, atom.getBindVarMemory(), atom.getBindVarFunctions(), task);
@@ -1822,7 +1822,7 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             }
             record.init(frameMemory);
 
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
+            if (compiledFilter == null || frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 applyFilter(filter, rows, record, frameRowCount);
             } else {
                 applyCompiledFilter(compiledFilter, atom.getBindVarMemory(), atom.getBindVarFunctions(), task);
@@ -2008,7 +2008,7 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             }
             record.init(frameMemory);
 
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
+            if (compiledFilter == null || frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 applyFilter(filter, rows, record, frameRowCount);
             } else {
                 applyCompiledFilter(compiledFilter, atom.getBindVarMemory(), atom.getBindVarFunctions(), task);
@@ -2191,7 +2191,7 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             }
             record.init(frameMemory);
 
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
+            if (compiledFilter == null || frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 applyFilter(filter, rows, record, frameRowCount);
             } else {
                 applyCompiledFilter(compiledFilter, atom.getBindVarMemory(), atom.getBindVarFunctions(), task);
@@ -2461,7 +2461,7 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             }
             record.init(frameMemory);
 
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
+            if (compiledFilter == null || frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 applyFilter(filter, rows, record, frameRowCount);
             } else {
                 applyCompiledFilter(compiledFilter, atom.getBindVarMemory(), atom.getBindVarFunctions(), task);
@@ -2625,7 +2625,7 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             }
             record.init(frameMemory);
 
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
+            if (compiledFilter == null || frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 applyFilter(filter, rows, record, frameRowCount);
             } else {
                 applyCompiledFilter(compiledFilter, atom.getBindVarMemory(), atom.getBindVarFunctions(), task);
@@ -2788,7 +2788,7 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             }
             record.init(frameMemory);
 
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
+            if (compiledFilter == null || frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 applyFilter(filter, rows, record, frameRowCount);
             } else {
                 applyCompiledFilter(compiledFilter, atom.getBindVarMemory(), atom.getBindVarFunctions(), task);
@@ -2940,7 +2940,7 @@ public class AsyncWindowJoinRecordCursorFactory extends AbstractRecordCursorFact
             }
             record.init(frameMemory);
 
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
+            if (compiledFilter == null || frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 applyFilter(filter, rows, record, frameRowCount);
             } else {
                 applyCompiledFilter(compiledFilter, atom.getBindVarMemory(), atom.getBindVarFunctions(), task);

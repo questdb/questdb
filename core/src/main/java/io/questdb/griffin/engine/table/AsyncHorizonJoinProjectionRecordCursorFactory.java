@@ -331,7 +331,7 @@ public class AsyncHorizonJoinProjectionRecordCursorFactory extends AbstractRecor
             record.init(frameMemory);
 
             final CompiledFilter compiledFilter = atom.getCompiledFilter();
-            if (compiledFilter == null || frameMemory.hasColumnTops() || frameMemory.hasColumnTypeCasts()) {
+            if (compiledFilter == null || frameMemory.hasColumnTops(atom.getFilterUsedColumnIndexes()) || frameMemory.hasColumnTypeCasts()) {
                 applyFilter(atom.getFilter(slotId), rows, record, frameRowCount);
             } else {
                 applyCompiledFilter(
