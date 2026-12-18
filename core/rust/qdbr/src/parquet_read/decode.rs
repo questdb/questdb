@@ -1,6 +1,7 @@
 use crate::allocator::{AcVec, QdbAllocator};
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMetaCol, QdbMetaColFormat};
+use crate::parquet_read::array_levels::LevelRuns;
 use crate::parquet_read::column_sink::var::{
     BinaryColumnSink, RawArrayColumnSink, StringColumnSink, VarcharColumnSink,
     VarcharSliceColumnSink, VarcharSliceSpillSink,
@@ -23,16 +24,13 @@ use crate::parquet_read::decoders::{
 use crate::parquet_read::page::{split_buffer, DataPage, DictPage};
 use crate::parquet_read::slicer::rle::RleDictionarySlicer;
 use crate::parquet_read::slicer::{
-    DataPageFixedSlicer, DataPageSlicer, DeltaBytesArraySlicer, DeltaLengthArraySlicer,
-    PlainVarSlicer,
+    DataPageFixedSlicer, DeltaBytesArraySlicer, DeltaLengthArraySlicer, PlainVarSlicer,
 };
 use crate::parquet_read::{ColumnChunkBuffers, ExternalColumnView, PageBufferPool};
 use parquet2::deserialize::{HybridDecoderBitmapIter, HybridEncoded};
 
-use parquet2::encoding::hybrid_rle::HybridRleDecoder;
 use parquet2::encoding::{hybrid_rle, Encoding};
 use parquet2::page::DataPageHeader;
-use parquet2::read::levels::get_bit_width;
 use parquet2::read::{SlicedDataPage, SlicedDictPage};
 use parquet2::schema::types::{PhysicalType, PrimitiveConvertedType, PrimitiveLogicalType};
 use qdb_core::col_type::{nulls, ColumnType, ColumnTypeTag, Long128, Long256};
@@ -42,7 +40,7 @@ use std::ptr;
 mod array;
 mod decimal;
 
-use self::array::{decode_array_page, decode_array_page_filtered};
+use self::array::decode_array_page;
 
 impl ColumnChunkBuffers {
     pub fn new(allocator: QdbAllocator) -> Self {
@@ -456,31 +454,6 @@ impl<T: Pushable, const FILL_NULLS: bool> Pushable for TopRowRecorder<'_, '_, T,
     #[inline]
     fn skip(&mut self, count: usize) -> ParquetResult<()> {
         self.sink.skip(count)
-    }
-}
-
-#[inline(always)]
-fn decode_array_page_mode<T: DataPageSlicer, const FILTERED: bool, const FILL_NULLS: bool>(
-    page: &DataPage,
-    mode: DecodeModeContext<'_>,
-    slicer: &mut T,
-    bufs: &mut ColumnChunkBuffers,
-) -> ParquetResult<()> {
-    if FILTERED {
-        let filter = mode.filtered_context();
-        decode_array_page_filtered::<_, FILL_NULLS>(
-            page,
-            filter.page_row_start,
-            filter.page_row_count,
-            filter.row_group_lo,
-            mode.row_lo,
-            mode.row_hi,
-            filter.rows_filter,
-            slicer,
-            bufs,
-        )
-    } else {
-        decode_array_page(page, mode.row_lo, mode.row_hi, slicer, bufs)
     }
 }
 
@@ -2134,7 +2107,7 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
         }
         (Encoding::Plain, _, ColumnTypeTag::Array) => {
             let mut slicer = DataPageFixedSlicer::<8>::new(values_buffer, row_count);
-            decode_array_page_mode::<_, FILTERED, FILL_NULLS>(page, mode, &mut slicer, bufs)?;
+            decode_array_page::<_, FILL_NULLS>(page, mode, &mut slicer, bufs)?;
             Ok(true)
         }
         (
@@ -2143,9 +2116,15 @@ fn decode_double_dispatch<const FILTERED: bool, const FILL_NULLS: bool>(
             ColumnTypeTag::Array,
         ) => {
             let dict_decoder = FixedDictDecoder::<8>::try_new(dict_page)?;
-            let mut slicer =
-                RleDictionarySlicer::try_new(values_buffer, dict_decoder, row_hi, row_count)?;
-            decode_array_page_mode::<_, FILTERED, FILL_NULLS>(page, mode, &mut slicer, bufs)?;
+            // Zero-bit dictionaries repeat index 0 for each present element.
+            // A single LIST row can consume up to num_values indices.
+            let mut slicer = RleDictionarySlicer::try_new(
+                values_buffer,
+                dict_decoder,
+                page.num_values(),
+                row_count,
+            )?;
+            decode_array_page::<_, FILL_NULLS>(page, mode, &mut slicer, bufs)?;
             Ok(true)
         }
         // -- Type conversion arms: Double physical → narrower QDB type --
@@ -3465,28 +3444,12 @@ pub(super) fn page_row_count(page: &DataPage, column_type: ColumnType) -> Parque
                         // It's native array encoding, so we can just use the number of values.
                         Ok(header.num_values as usize)
                     } else {
-                        // Slow path: array as LIST encoding + V1 format.
-                        // We have to calculate the number of rows based on the repetition levels.
                         let (rep_levels, _, _) = split_buffer(page)?;
-
-                        let num_rows = HybridRleDecoder::try_new(
+                        LevelRuns::count_rows(
                             rep_levels,
-                            get_bit_width(page.descriptor.max_rep_level),
+                            page.descriptor.max_rep_level,
                             header.num_values as usize,
-                        )?
-                        .fold(
-                            Ok(0usize) as ParquetResult<_>,
-                            |acc, rep_level| {
-                                acc.and_then(|count| {
-                                    if rep_level? == 0 {
-                                        Ok(count + 1)
-                                    } else {
-                                        Ok(count)
-                                    }
-                                })
-                            },
-                        )?;
-                        Ok(num_rows)
+                        )
                     }
                 }
                 // For primitive types number of rows matches the number of values.

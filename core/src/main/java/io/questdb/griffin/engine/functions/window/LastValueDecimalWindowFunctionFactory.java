@@ -136,6 +136,8 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             };
         }
 
+        validateRowsBounds(windowContext);
+
         return switch (tag) {
             case ColumnType.DECIMAL8 -> windowContext.isIgnoreNulls()
                     ? generateDecimal8IgnoreNulls(position, args, configuration, windowContext, argType)
@@ -1918,20 +1920,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (!scratch.isNull()) {
                     if (size == capacity) {
@@ -1941,17 +1942,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putDecimal128(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHigh(), scratch.getLow());
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putDecimal128(slotOffset + Long.BYTES, scratch.getHigh(), scratch.getLow());
                     size++;
                 }
 
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
@@ -2083,20 +2086,22 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 if (!scratch.isNull() && frameIncludesCurrentValue) {
                     lastValue.copyFrom(scratch);
                 } else if (frameLoBounded) {
-                    memory.getDecimal128(startOffset + (loIdx + frameSize - 1) % bufferSize * Decimal128.BYTES, last);
+                    memory.getDecimal128(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES, last);
                     if (!last.isNull()) {
                         lastValue.copyFrom(last);
-                    } else if (lastValue.isNull()) {
+                    } else if (lastValue.isNull() && frameSize >= 2) {
+                        long idx = wrapRingIndex(loIdx + frameSize - 2, bufferSize);
                         for (int i = frameSize - 2; 0 <= i; i--) {
-                            memory.getDecimal128(startOffset + (loIdx + i) % bufferSize * Decimal128.BYTES, last);
+                            memory.getDecimal128(startOffset + idx * Decimal128.BYTES, last);
                             if (!last.isNull()) {
                                 lastValue.copyFrom(last);
                                 break;
                             }
+                            idx = prevRingIndex(idx, bufferSize);
                         }
                     }
                 } else {
-                    memory.getDecimal128(startOffset + loIdx % bufferSize * Decimal128.BYTES, last);
+                    memory.getDecimal128(startOffset + loIdx * Decimal128.BYTES, last);
                     if (!last.isNull()) {
                         lastValue.copyFrom(last);
                     } else {
@@ -2107,13 +2112,13 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
             cacheValue.copyFrom(lastValue);
             if (frameLoBounded) {
-                memory.getDecimal128(startOffset + loIdx % bufferSize * Decimal128.BYTES, slotValue);
+                memory.getDecimal128(startOffset + loIdx * Decimal128.BYTES, slotValue);
                 if (!slotValue.isNull() && slotValue.getHigh() == lastValue.getHigh() && slotValue.getLow() == lastValue.getLow()) {
                     cacheValue.ofRawNull();
                 }
             }
             value.putDecimal128(0, cacheValue);
-            value.putLong(1, (loIdx + 1) % bufferSize);
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);
             memory.putDecimal128(startOffset + loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
         }
@@ -2299,21 +2304,20 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
         @Override
         public void computeNext(Record record) {
-            long newFirstIdx = firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
             arg.getDecimal128(record, scratch);
             if (!scratch.isNull()) {
                 if (size == capacity) {
@@ -2330,17 +2334,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDecimal128(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHigh(), scratch.getLow());
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDecimal128(slotOffset + Long.BYTES, scratch.getHigh(), scratch.getLow());
                 size++;
             }
 
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     break;
@@ -2410,20 +2416,22 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             if (!scratch.isNull() && frameIncludesCurrentValue) {
                 lastValue.copyFrom(scratch);
             } else if (frameLoBounded) {
-                buffer.getDecimal128((long) (loIdx + frameSize - 1) % bufferSize * Decimal128.BYTES, slotValue);
+                buffer.getDecimal128(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal128.BYTES, slotValue);
                 if (!slotValue.isNull()) {
                     lastValue.copyFrom(slotValue);
-                } else if (lastValue.isNull()) {
+                } else if (lastValue.isNull() && frameSize >= 2) {
+                    long idx = wrapRingIndex((long) loIdx + frameSize - 2, bufferSize);
                     for (int i = frameSize - 2; 0 <= i; i--) {
-                        buffer.getDecimal128((long) (loIdx + i) % bufferSize * Decimal128.BYTES, slotValue);
+                        buffer.getDecimal128(idx * Decimal128.BYTES, slotValue);
                         if (!slotValue.isNull()) {
                             lastValue.copyFrom(slotValue);
                             break;
                         }
+                        idx = prevRingIndex(idx, bufferSize);
                     }
                 }
             } else {
-                buffer.getDecimal128((long) loIdx % bufferSize * Decimal128.BYTES, slotValue);
+                buffer.getDecimal128((long) loIdx * Decimal128.BYTES, slotValue);
                 if (!slotValue.isNull()) {
                     lastValue.copyFrom(slotValue);
                 } else {
@@ -2433,13 +2441,13 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
             cacheValue.copyFrom(lastValue);
             if (frameLoBounded) {
-                buffer.getDecimal128((long) loIdx % bufferSize * Decimal128.BYTES, slotValue);
+                buffer.getDecimal128((long) loIdx * Decimal128.BYTES, slotValue);
                 if (!slotValue.isNull() && slotValue.getHigh() == lastValue.getHigh() && slotValue.getLow() == lastValue.getLow()) {
                     cacheValue.ofRawNull();
                 }
             }
             buffer.putDecimal128((long) loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -3044,27 +3052,27 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
@@ -3088,8 +3096,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                     startOffset = memoryDesc.startOffset;
                     firstIdx = memoryDesc.firstIdx;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDecimal128(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHigh(), scratch.getLow());
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDecimal128(slotOffset + Long.BYTES, scratch.getHigh(), scratch.getLow());
                 size++;
             }
 
@@ -3439,9 +3448,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 startOffset = value.getLong(1);
             }
 
-            memory.getDecimal128(startOffset + loIdx % bufferSize * Decimal128.BYTES, lastValue);
-            value.putLong(0, (loIdx + 1) % bufferSize);
-            memory.putDecimal128(startOffset + loIdx % bufferSize * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
+            memory.getDecimal128(startOffset + loIdx * Decimal128.BYTES, lastValue);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
+            memory.putDecimal128(startOffset + loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
         }
 
         @Override
@@ -3662,27 +3671,27 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             arg.getDecimal128(record, scratch);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     break;
@@ -3713,8 +3722,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 startOffset = newAddress - memory.getPageAddress(0);
                 capacity <<= 1;
             }
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putDecimal128(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHigh(), scratch.getLow());
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putDecimal128(slotOffset + Long.BYTES, scratch.getHigh(), scratch.getLow());
             size++;
         }
 
@@ -3827,7 +3837,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             buffer.getDecimal128((long) loIdx * Decimal128.BYTES, lastValue);
             arg.getDecimal128(record, scratch);
             buffer.putDecimal128((long) loIdx * Decimal128.BYTES, scratch.getHigh(), scratch.getLow());
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -4202,20 +4212,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (s != Decimals.DECIMAL16_NULL) {
                     if (size == capacity) {
@@ -4225,17 +4234,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putShort(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, s);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putShort(slotOffset + Long.BYTES, s);
                     size++;
                 }
 
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
@@ -4361,20 +4372,22 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 if (s != Decimals.DECIMAL16_NULL && frameIncludesCurrentValue) {
                     lastValue = s;
                 } else if (frameLoBounded) {
-                    short last = memory.getShort(startOffset + (loIdx + frameSize - 1) % bufferSize * Short.BYTES);
+                    short last = memory.getShort(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Short.BYTES);
                     if (last != Decimals.DECIMAL16_NULL) {
                         lastValue = last;
-                    } else if (lastValue == Decimals.DECIMAL16_NULL) {
+                    } else if (lastValue == Decimals.DECIMAL16_NULL && frameSize >= 2) {
+                        long idx = wrapRingIndex(loIdx + frameSize - 2, bufferSize);
                         for (int i = frameSize - 2; 0 <= i; i--) {
-                            short v = memory.getShort(startOffset + (loIdx + i) % bufferSize * Short.BYTES);
+                            short v = memory.getShort(startOffset + idx * Short.BYTES);
                             if (v != Decimals.DECIMAL16_NULL) {
                                 lastValue = v;
                                 break;
                             }
+                            idx = prevRingIndex(idx, bufferSize);
                         }
                     }
                 } else {
-                    short last = memory.getShort(startOffset + loIdx % bufferSize * Short.BYTES);
+                    short last = memory.getShort(startOffset + loIdx * Short.BYTES);
                     if (last != Decimals.DECIMAL16_NULL) {
                         lastValue = last;
                     } else {
@@ -4384,11 +4397,11 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             short nextLastValue = lastValue;
-            if (frameLoBounded && memory.getShort(startOffset + loIdx % bufferSize * Short.BYTES) == lastValue) {
+            if (frameLoBounded && memory.getShort(startOffset + loIdx * Short.BYTES) == lastValue) {
                 nextLastValue = Decimals.DECIMAL16_NULL;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, (loIdx + 1) % bufferSize);
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);
             memory.putShort(startOffset + loIdx * Short.BYTES, s);
         }
@@ -4568,21 +4581,20 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
         @Override
         public void computeNext(Record record) {
-            long newFirstIdx = firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
             short s = arg.getDecimal16(record);
             if (s != Decimals.DECIMAL16_NULL) {
                 if (size == capacity) {
@@ -4599,17 +4611,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putShort(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, s);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putShort(slotOffset + Long.BYTES, s);
                 size++;
             }
 
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     break;
@@ -4674,20 +4688,22 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             if (s != Decimals.DECIMAL16_NULL && frameIncludesCurrentValue) {
                 lastValue = s;
             } else if (frameLoBounded) {
-                short last = buffer.getShort((long) (loIdx + frameSize - 1) % bufferSize * Short.BYTES);
+                short last = buffer.getShort(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Short.BYTES);
                 if (last != Decimals.DECIMAL16_NULL) {
                     lastValue = last;
-                } else if (lastValue == Decimals.DECIMAL16_NULL) {
+                } else if (lastValue == Decimals.DECIMAL16_NULL && frameSize >= 2) {
+                    long idx = wrapRingIndex((long) loIdx + frameSize - 2, bufferSize);
                     for (int i = frameSize - 2; 0 <= i; i--) {
-                        short v = buffer.getShort((long) (loIdx + i) % bufferSize * Short.BYTES);
+                        short v = buffer.getShort(idx * Short.BYTES);
                         if (v != Decimals.DECIMAL16_NULL) {
                             lastValue = v;
                             break;
                         }
+                        idx = prevRingIndex(idx, bufferSize);
                     }
                 }
             } else {
-                short last = buffer.getShort((long) loIdx % bufferSize * Short.BYTES);
+                short last = buffer.getShort((long) loIdx * Short.BYTES);
                 if (last != Decimals.DECIMAL16_NULL) {
                     lastValue = last;
                 } else {
@@ -4696,11 +4712,11 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             cacheValue = lastValue;
-            if (frameLoBounded && buffer.getShort((long) loIdx % bufferSize * Short.BYTES) == lastValue) {
+            if (frameLoBounded && buffer.getShort((long) loIdx * Short.BYTES) == lastValue) {
                 cacheValue = Decimals.DECIMAL16_NULL;
             }
             buffer.putShort((long) loIdx * Short.BYTES, s);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -5285,27 +5301,27 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
@@ -5329,8 +5345,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                     startOffset = memoryDesc.startOffset;
                     firstIdx = memoryDesc.firstIdx;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putShort(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, s);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putShort(slotOffset + Long.BYTES, s);
                 size++;
             }
 
@@ -5668,9 +5685,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 startOffset = value.getLong(1);
             }
 
-            lastValue = memory.getShort(startOffset + loIdx % bufferSize * Short.BYTES);
-            value.putLong(0, (loIdx + 1) % bufferSize);
-            memory.putShort(startOffset + loIdx % bufferSize * Short.BYTES, s);
+            lastValue = memory.getShort(startOffset + loIdx * Short.BYTES);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
+            memory.putShort(startOffset + loIdx * Short.BYTES, s);
         }
 
         @Override
@@ -5884,27 +5901,27 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             short s = arg.getDecimal16(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     break;
@@ -5935,8 +5952,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 startOffset = newAddress - memory.getPageAddress(0);
                 capacity <<= 1;
             }
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putShort(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, s);
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putShort(slotOffset + Long.BYTES, s);
             size++;
         }
 
@@ -6043,7 +6061,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             lastValue = buffer.getShort((long) loIdx * Short.BYTES);
             buffer.putShort((long) loIdx * Short.BYTES, arg.getDecimal16(record));
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -6436,20 +6454,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (!scratch.isNull()) {
                     if (size == capacity) {
@@ -6459,17 +6476,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putDecimal256(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putDecimal256(slotOffset + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
                     size++;
                 }
 
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
@@ -6601,20 +6620,22 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 if (!scratch.isNull() && frameIncludesCurrentValue) {
                     lastValue.copyRaw(scratch);
                 } else if (frameLoBounded) {
-                    memory.getDecimal256(startOffset + (loIdx + frameSize - 1) % bufferSize * Decimal256.BYTES, last);
+                    memory.getDecimal256(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES, last);
                     if (!last.isNull()) {
                         lastValue.copyRaw(last);
-                    } else if (lastValue.isNull()) {
+                    } else if (lastValue.isNull() && frameSize >= 2) {
+                        long idx = wrapRingIndex(loIdx + frameSize - 2, bufferSize);
                         for (int i = frameSize - 2; 0 <= i; i--) {
-                            memory.getDecimal256(startOffset + (loIdx + i) % bufferSize * Decimal256.BYTES, last);
+                            memory.getDecimal256(startOffset + idx * Decimal256.BYTES, last);
                             if (!last.isNull()) {
                                 lastValue.copyRaw(last);
                                 break;
                             }
+                            idx = prevRingIndex(idx, bufferSize);
                         }
                     }
                 } else {
-                    memory.getDecimal256(startOffset + loIdx % bufferSize * Decimal256.BYTES, last);
+                    memory.getDecimal256(startOffset + loIdx * Decimal256.BYTES, last);
                     if (!last.isNull()) {
                         lastValue.copyRaw(last);
                     } else {
@@ -6625,7 +6646,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
             cacheValue.copyRaw(lastValue);
             if (frameLoBounded) {
-                memory.getDecimal256(startOffset + loIdx % bufferSize * Decimal256.BYTES, slotValue);
+                memory.getDecimal256(startOffset + loIdx * Decimal256.BYTES, slotValue);
                 if (!slotValue.isNull()
                         && slotValue.getHh() == lastValue.getHh()
                         && slotValue.getHl() == lastValue.getHl()
@@ -6635,7 +6656,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 }
             }
             value.putDecimal256(0, cacheValue);
-            value.putLong(2, (loIdx + 1) % bufferSize);
+            value.putLong(2, advanceRingIndex(loIdx, bufferSize));
             value.putLong(3, startOffset);
             memory.putDecimal256(startOffset + loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
         }
@@ -6823,21 +6844,20 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
         @Override
         public void computeNext(Record record) {
-            long newFirstIdx = firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
             arg.getDecimal256(record, scratch);
             if (!scratch.isNull()) {
                 if (size == capacity) {
@@ -6854,17 +6874,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDecimal256(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDecimal256(slotOffset + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
                 size++;
             }
 
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     break;
@@ -6934,20 +6956,22 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             if (!scratch.isNull() && frameIncludesCurrentValue) {
                 lastValue.copyRaw(scratch);
             } else if (frameLoBounded) {
-                buffer.getDecimal256((long) (loIdx + frameSize - 1) % bufferSize * Decimal256.BYTES, slotValue);
+                buffer.getDecimal256(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Decimal256.BYTES, slotValue);
                 if (!slotValue.isNull()) {
                     lastValue.copyRaw(slotValue);
-                } else if (lastValue.isNull()) {
+                } else if (lastValue.isNull() && frameSize >= 2) {
+                    long idx = wrapRingIndex((long) loIdx + frameSize - 2, bufferSize);
                     for (int i = frameSize - 2; 0 <= i; i--) {
-                        buffer.getDecimal256((long) (loIdx + i) % bufferSize * Decimal256.BYTES, slotValue);
+                        buffer.getDecimal256(idx * Decimal256.BYTES, slotValue);
                         if (!slotValue.isNull()) {
                             lastValue.copyRaw(slotValue);
                             break;
                         }
+                        idx = prevRingIndex(idx, bufferSize);
                     }
                 }
             } else {
-                buffer.getDecimal256((long) loIdx % bufferSize * Decimal256.BYTES, slotValue);
+                buffer.getDecimal256((long) loIdx * Decimal256.BYTES, slotValue);
                 if (!slotValue.isNull()) {
                     lastValue.copyRaw(slotValue);
                 } else {
@@ -6957,7 +6981,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
             cacheValue.copyRaw(lastValue);
             if (frameLoBounded) {
-                buffer.getDecimal256((long) loIdx % bufferSize * Decimal256.BYTES, slotValue);
+                buffer.getDecimal256((long) loIdx * Decimal256.BYTES, slotValue);
                 if (!slotValue.isNull()
                         && slotValue.getHh() == lastValue.getHh()
                         && slotValue.getHl() == lastValue.getHl()
@@ -6967,7 +6991,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 }
             }
             buffer.putDecimal256((long) loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -7584,27 +7608,27 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
@@ -7628,8 +7652,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                     startOffset = memoryDesc.startOffset;
                     firstIdx = memoryDesc.firstIdx;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putDecimal256(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putDecimal256(slotOffset + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
                 size++;
             }
 
@@ -7983,9 +8008,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 startOffset = value.getLong(1);
             }
 
-            memory.getDecimal256(startOffset + loIdx % bufferSize * Decimal256.BYTES, lastValue);
-            value.putLong(0, (loIdx + 1) % bufferSize);
-            memory.putDecimal256(startOffset + loIdx % bufferSize * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
+            memory.getDecimal256(startOffset + loIdx * Decimal256.BYTES, lastValue);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
+            memory.putDecimal256(startOffset + loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
         }
 
         @Override
@@ -8208,27 +8233,27 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             arg.getDecimal256(record, scratch);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     break;
@@ -8259,8 +8284,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 startOffset = newAddress - memory.getPageAddress(0);
                 capacity <<= 1;
             }
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putDecimal256(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putDecimal256(slotOffset + Long.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
             size++;
         }
 
@@ -8375,7 +8401,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             buffer.getDecimal256((long) loIdx * Decimal256.BYTES, lastValue);
             arg.getDecimal256(record, scratch);
             buffer.putDecimal256((long) loIdx * Decimal256.BYTES, scratch.getHh(), scratch.getHl(), scratch.getLh(), scratch.getLl());
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -8754,20 +8780,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long j = 0, n = size; j < n; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (i != Decimals.DECIMAL32_NULL) {
                     if (size == capacity) {
@@ -8777,17 +8802,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putInt(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, i);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putInt(slotOffset + Long.BYTES, i);
                     size++;
                 }
 
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long j = 0, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
@@ -8913,20 +8940,22 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 if (i != Decimals.DECIMAL32_NULL && frameIncludesCurrentValue) {
                     lastValue = i;
                 } else if (frameLoBounded) {
-                    int last = memory.getInt(startOffset + (loIdx + frameSize - 1) % bufferSize * Integer.BYTES);
+                    int last = memory.getInt(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
                     if (last != Decimals.DECIMAL32_NULL) {
                         lastValue = last;
-                    } else if (lastValue == Decimals.DECIMAL32_NULL) {
+                    } else if (lastValue == Decimals.DECIMAL32_NULL && frameSize >= 2) {
+                        long idx = wrapRingIndex(loIdx + frameSize - 2, bufferSize);
                         for (int j = frameSize - 2; 0 <= j; j--) {
-                            int v = memory.getInt(startOffset + (loIdx + j) % bufferSize * Integer.BYTES);
+                            int v = memory.getInt(startOffset + idx * Integer.BYTES);
                             if (v != Decimals.DECIMAL32_NULL) {
                                 lastValue = v;
                                 break;
                             }
+                            idx = prevRingIndex(idx, bufferSize);
                         }
                     }
                 } else {
-                    int last = memory.getInt(startOffset + loIdx % bufferSize * Integer.BYTES);
+                    int last = memory.getInt(startOffset + loIdx * Integer.BYTES);
                     if (last != Decimals.DECIMAL32_NULL) {
                         lastValue = last;
                     } else {
@@ -8936,11 +8965,11 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             int nextLastValue = lastValue;
-            if (frameLoBounded && memory.getInt(startOffset + loIdx % bufferSize * Integer.BYTES) == lastValue) {
+            if (frameLoBounded && memory.getInt(startOffset + loIdx * Integer.BYTES) == lastValue) {
                 nextLastValue = Decimals.DECIMAL32_NULL;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, (loIdx + 1) % bufferSize);
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);
             memory.putInt(startOffset + loIdx * Integer.BYTES, i);
         }
@@ -9120,21 +9149,20 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
         @Override
         public void computeNext(Record record) {
-            long newFirstIdx = firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long j = 0, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
             int i = arg.getDecimal32(record);
             if (i != Decimals.DECIMAL32_NULL) {
                 if (size == capacity) {
@@ -9151,17 +9179,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putInt(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, i);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putInt(slotOffset + Long.BYTES, i);
                 size++;
             }
 
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long j = 0, n = size; j < n; j++) {
-                long idx = (firstIdx + j) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     break;
@@ -9226,20 +9256,22 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             if (i != Decimals.DECIMAL32_NULL && frameIncludesCurrentValue) {
                 lastValue = i;
             } else if (frameLoBounded) {
-                int last = buffer.getInt((long) (loIdx + frameSize - 1) % bufferSize * Integer.BYTES);
+                int last = buffer.getInt(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Integer.BYTES);
                 if (last != Decimals.DECIMAL32_NULL) {
                     lastValue = last;
-                } else if (lastValue == Decimals.DECIMAL32_NULL) {
+                } else if (lastValue == Decimals.DECIMAL32_NULL && frameSize >= 2) {
+                    long idx = wrapRingIndex((long) loIdx + frameSize - 2, bufferSize);
                     for (int j = frameSize - 2; 0 <= j; j--) {
-                        int v = buffer.getInt((long) (loIdx + j) % bufferSize * Integer.BYTES);
+                        int v = buffer.getInt(idx * Integer.BYTES);
                         if (v != Decimals.DECIMAL32_NULL) {
                             lastValue = v;
                             break;
                         }
+                        idx = prevRingIndex(idx, bufferSize);
                     }
                 }
             } else {
-                int last = buffer.getInt((long) loIdx % bufferSize * Integer.BYTES);
+                int last = buffer.getInt((long) loIdx * Integer.BYTES);
                 if (last != Decimals.DECIMAL32_NULL) {
                     lastValue = last;
                 } else {
@@ -9248,11 +9280,11 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             cacheValue = lastValue;
-            if (frameLoBounded && buffer.getInt((long) loIdx % bufferSize * Integer.BYTES) == lastValue) {
+            if (frameLoBounded && buffer.getInt((long) loIdx * Integer.BYTES) == lastValue) {
                 cacheValue = Decimals.DECIMAL32_NULL;
             }
             buffer.putInt((long) loIdx * Integer.BYTES, i);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -9837,27 +9869,27 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long j = 0, n = size; j < n; j++) {
-                        long idx = (firstIdx + j) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long j = 0, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
@@ -9881,8 +9913,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                     startOffset = memoryDesc.startOffset;
                     firstIdx = memoryDesc.firstIdx;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putInt(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, i);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putInt(slotOffset + Long.BYTES, i);
                 size++;
             }
 
@@ -10220,9 +10253,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 startOffset = value.getLong(1);
             }
 
-            lastValue = memory.getInt(startOffset + loIdx % bufferSize * Integer.BYTES);
-            value.putLong(0, (loIdx + 1) % bufferSize);
-            memory.putInt(startOffset + loIdx % bufferSize * Integer.BYTES, i);
+            lastValue = memory.getInt(startOffset + loIdx * Integer.BYTES);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
+            memory.putInt(startOffset + loIdx * Integer.BYTES, i);
         }
 
         @Override
@@ -10436,27 +10469,27 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             int i = arg.getDecimal32(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long j = 0, n = size; j < n; j++) {
-                    long idx = (firstIdx + j) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long j = 0, n = size; j < n; j++) {
-                long idx = (firstIdx + j) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     break;
@@ -10487,8 +10520,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 startOffset = newAddress - memory.getPageAddress(0);
                 capacity <<= 1;
             }
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putInt(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, i);
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putInt(slotOffset + Long.BYTES, i);
             size++;
         }
 
@@ -10595,7 +10629,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             lastValue = buffer.getInt((long) loIdx * Integer.BYTES);
             buffer.putInt((long) loIdx * Integer.BYTES, arg.getDecimal32(record));
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -10961,20 +10995,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (d != Decimals.DECIMAL64_NULL) {
                     if (size == capacity) {
@@ -10984,17 +11017,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putLong(slotOffset + Long.BYTES, d);
                     size++;
                 }
 
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
@@ -11120,20 +11155,22 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 if (d != Decimals.DECIMAL64_NULL && frameIncludesCurrentValue) {
                     lastValue = d;
                 } else if (frameLoBounded) {
-                    long last = memory.getLong(startOffset + (loIdx + frameSize - 1) % bufferSize * Long.BYTES);
+                    long last = memory.getLong(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Long.BYTES);
                     if (last != Decimals.DECIMAL64_NULL) {
                         lastValue = last;
-                    } else if (lastValue == Decimals.DECIMAL64_NULL) {
+                    } else if (lastValue == Decimals.DECIMAL64_NULL && frameSize >= 2) {
+                        long idx = wrapRingIndex(loIdx + frameSize - 2, bufferSize);
                         for (int i = frameSize - 2; 0 <= i; i--) {
-                            long v = memory.getLong(startOffset + (loIdx + i) % bufferSize * Long.BYTES);
+                            long v = memory.getLong(startOffset + idx * Long.BYTES);
                             if (v != Decimals.DECIMAL64_NULL) {
                                 lastValue = v;
                                 break;
                             }
+                            idx = prevRingIndex(idx, bufferSize);
                         }
                     }
                 } else {
-                    long last = memory.getLong(startOffset + loIdx % bufferSize * Long.BYTES);
+                    long last = memory.getLong(startOffset + loIdx * Long.BYTES);
                     if (last != Decimals.DECIMAL64_NULL) {
                         lastValue = last;
                     } else {
@@ -11143,11 +11180,11 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             long nextLastValue = lastValue;
-            if (frameLoBounded && memory.getLong(startOffset + loIdx % bufferSize * Long.BYTES) == lastValue) {
+            if (frameLoBounded && memory.getLong(startOffset + loIdx * Long.BYTES) == lastValue) {
                 nextLastValue = Decimals.DECIMAL64_NULL;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, (loIdx + 1) % bufferSize);
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);
             memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
@@ -11327,21 +11364,20 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
         @Override
         public void computeNext(Record record) {
-            long newFirstIdx = firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
             long d = arg.getDecimal64(record);
             if (d != Decimals.DECIMAL64_NULL) {
                 if (size == capacity) {
@@ -11358,17 +11394,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putLong(slotOffset + Long.BYTES, d);
                 size++;
             }
 
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     break;
@@ -11433,20 +11471,22 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             if (d != Decimals.DECIMAL64_NULL && frameIncludesCurrentValue) {
                 lastValue = d;
             } else if (frameLoBounded) {
-                long last = buffer.getLong((long) (loIdx + frameSize - 1) % bufferSize * Long.BYTES);
+                long last = buffer.getLong(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Long.BYTES);
                 if (last != Decimals.DECIMAL64_NULL) {
                     lastValue = last;
-                } else if (lastValue == Decimals.DECIMAL64_NULL) {
+                } else if (lastValue == Decimals.DECIMAL64_NULL && frameSize >= 2) {
+                    long idx = wrapRingIndex((long) loIdx + frameSize - 2, bufferSize);
                     for (int i = frameSize - 2; 0 <= i; i--) {
-                        long v = buffer.getLong((long) (loIdx + i) % bufferSize * Long.BYTES);
+                        long v = buffer.getLong(idx * Long.BYTES);
                         if (v != Decimals.DECIMAL64_NULL) {
                             lastValue = v;
                             break;
                         }
+                        idx = prevRingIndex(idx, bufferSize);
                     }
                 }
             } else {
-                long last = buffer.getLong((long) loIdx % bufferSize * Long.BYTES);
+                long last = buffer.getLong((long) loIdx * Long.BYTES);
                 if (last != Decimals.DECIMAL64_NULL) {
                     lastValue = last;
                 } else {
@@ -11455,11 +11495,11 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             cacheValue = lastValue;
-            if (frameLoBounded && buffer.getLong((long) loIdx % bufferSize * Long.BYTES) == lastValue) {
+            if (frameLoBounded && buffer.getLong((long) loIdx * Long.BYTES) == lastValue) {
                 cacheValue = Decimals.DECIMAL64_NULL;
             }
             buffer.putLong((long) loIdx * Long.BYTES, d);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -12039,27 +12079,27 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
@@ -12083,8 +12123,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                     startOffset = memoryDesc.startOffset;
                     firstIdx = memoryDesc.firstIdx;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putLong(slotOffset + Long.BYTES, d);
                 size++;
             }
 
@@ -12422,9 +12463,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 startOffset = value.getLong(1);
             }
 
-            lastValue = memory.getLong(startOffset + loIdx % bufferSize * Long.BYTES);
-            value.putLong(0, (loIdx + 1) % bufferSize);
-            memory.putLong(startOffset + loIdx % bufferSize * Long.BYTES, d);
+            lastValue = memory.getLong(startOffset + loIdx * Long.BYTES);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
+            memory.putLong(startOffset + loIdx * Long.BYTES, d);
         }
 
         @Override
@@ -12638,27 +12679,27 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             long d = arg.getDecimal64(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     break;
@@ -12689,8 +12730,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 startOffset = newAddress - memory.getPageAddress(0);
                 capacity <<= 1;
             }
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, d);
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putLong(slotOffset + Long.BYTES, d);
             size++;
         }
 
@@ -12797,7 +12839,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             lastValue = buffer.getLong((long) loIdx * Long.BYTES);
             buffer.putLong((long) loIdx * Long.BYTES, arg.getDecimal64(record));
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -13158,20 +13200,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 if (b != Decimals.DECIMAL8_NULL) {
                     if (size == capacity) {
@@ -13181,17 +13222,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                         startOffset = memoryDesc.startOffset;
                         firstIdx = memoryDesc.firstIdx;
                     }
-                    memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                    memory.putByte(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, b);
+                    long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                    memory.putLong(slotOffset, timestamp);
+                    memory.putByte(slotOffset + Long.BYTES, b);
                     size++;
                 }
 
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
@@ -13317,20 +13360,22 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 if (b != Decimals.DECIMAL8_NULL && frameIncludesCurrentValue) {
                     lastValue = b;
                 } else if (frameLoBounded) {
-                    byte last = memory.getByte(startOffset + (loIdx + frameSize - 1) % bufferSize * Byte.BYTES);
+                    byte last = memory.getByte(startOffset + wrapRingIndex(loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
                     if (last != Decimals.DECIMAL8_NULL) {
                         lastValue = last;
-                    } else if (lastValue == Decimals.DECIMAL8_NULL) {
+                    } else if (lastValue == Decimals.DECIMAL8_NULL && frameSize >= 2) {
+                        long idx = wrapRingIndex(loIdx + frameSize - 2, bufferSize);
                         for (int i = frameSize - 2; 0 <= i; i--) {
-                            byte v = memory.getByte(startOffset + (loIdx + i) % bufferSize * Byte.BYTES);
+                            byte v = memory.getByte(startOffset + idx * Byte.BYTES);
                             if (v != Decimals.DECIMAL8_NULL) {
                                 lastValue = v;
                                 break;
                             }
+                            idx = prevRingIndex(idx, bufferSize);
                         }
                     }
                 } else {
-                    byte last = memory.getByte(startOffset + loIdx % bufferSize * Byte.BYTES);
+                    byte last = memory.getByte(startOffset + loIdx * Byte.BYTES);
                     if (last != Decimals.DECIMAL8_NULL) {
                         lastValue = last;
                     } else {
@@ -13340,11 +13385,11 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             byte nextLastValue = lastValue;
-            if (frameLoBounded && memory.getByte(startOffset + loIdx % bufferSize * Byte.BYTES) == lastValue) {
+            if (frameLoBounded && memory.getByte(startOffset + loIdx * Byte.BYTES) == lastValue) {
                 nextLastValue = Decimals.DECIMAL8_NULL;
             }
             value.putLong(0, nextLastValue);
-            value.putLong(1, (loIdx + 1) % bufferSize);
+            value.putLong(1, advanceRingIndex(loIdx, bufferSize));
             value.putLong(2, startOffset);
             memory.putByte(startOffset + loIdx * Byte.BYTES, b);
         }
@@ -13524,21 +13569,20 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
 
         @Override
         public void computeNext(Record record) {
-            long newFirstIdx = firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
             byte b = arg.getDecimal8(record);
             if (b != Decimals.DECIMAL8_NULL) {
                 if (size == capacity) {
@@ -13555,17 +13599,19 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                     startOffset = newAddress - memory.getPageAddress(0);
                     capacity <<= 1;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putByte(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, b);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putByte(slotOffset + Long.BYTES, b);
                 size++;
             }
 
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     break;
@@ -13630,20 +13676,22 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             if (b != Decimals.DECIMAL8_NULL && frameIncludesCurrentValue) {
                 lastValue = b;
             } else if (frameLoBounded) {
-                byte last = buffer.getByte((long) (loIdx + frameSize - 1) % bufferSize * Byte.BYTES);
+                byte last = buffer.getByte(wrapRingIndex((long) loIdx + frameSize - 1, bufferSize) * Byte.BYTES);
                 if (last != Decimals.DECIMAL8_NULL) {
                     lastValue = last;
-                } else if (lastValue == Decimals.DECIMAL8_NULL) {
+                } else if (lastValue == Decimals.DECIMAL8_NULL && frameSize >= 2) {
+                    long idx = wrapRingIndex((long) loIdx + frameSize - 2, bufferSize);
                     for (int i = frameSize - 2; 0 <= i; i--) {
-                        byte v = buffer.getByte((long) (loIdx + i) % bufferSize * Byte.BYTES);
+                        byte v = buffer.getByte(idx * Byte.BYTES);
                         if (v != Decimals.DECIMAL8_NULL) {
                             lastValue = v;
                             break;
                         }
+                        idx = prevRingIndex(idx, bufferSize);
                     }
                 }
             } else {
-                byte last = buffer.getByte((long) loIdx % bufferSize * Byte.BYTES);
+                byte last = buffer.getByte((long) loIdx * Byte.BYTES);
                 if (last != Decimals.DECIMAL8_NULL) {
                     lastValue = last;
                 } else {
@@ -13652,11 +13700,11 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
             }
 
             cacheValue = lastValue;
-            if (frameLoBounded && buffer.getByte((long) loIdx % bufferSize * Byte.BYTES) == lastValue) {
+            if (frameLoBounded && buffer.getByte((long) loIdx * Byte.BYTES) == lastValue) {
                 cacheValue = Decimals.DECIMAL8_NULL;
             }
             buffer.putByte((long) loIdx * Byte.BYTES, b);
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
@@ -14241,27 +14289,27 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 capacity = mapValue.getLong(2);
                 firstIdx = mapValue.getLong(3);
 
-                long newFirstIdx = firstIdx;
                 if (frameLoBounded) {
+                    long idx = firstIdx;
                     for (long i = 0, n = size; i < n; i++) {
-                        long idx = (firstIdx + i) % capacity;
                         long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                         if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                            newFirstIdx = (idx + 1) % capacity;
+                            idx = nextRingIndex(idx, capacity);
                             size--;
                         } else {
                             break;
                         }
                     }
+                    firstIdx = idx;
                 }
-                firstIdx = newFirstIdx;
 
                 long lastIndex = -1;
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                        lastIndex = (int) (idx % capacity);
+                        lastIndex = idx;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
@@ -14285,8 +14333,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                     startOffset = memoryDesc.startOffset;
                     firstIdx = memoryDesc.firstIdx;
                 }
-                memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-                memory.putByte(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, b);
+                long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+                memory.putLong(slotOffset, timestamp);
+                memory.putByte(slotOffset + Long.BYTES, b);
                 size++;
             }
 
@@ -14624,9 +14673,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 startOffset = value.getLong(1);
             }
 
-            lastValue = memory.getByte(startOffset + loIdx % bufferSize * Byte.BYTES);
-            value.putLong(0, (loIdx + 1) % bufferSize);
-            memory.putByte(startOffset + loIdx % bufferSize * Byte.BYTES, b);
+            lastValue = memory.getByte(startOffset + loIdx * Byte.BYTES);
+            value.putLong(0, advanceRingIndex(loIdx, bufferSize));
+            memory.putByte(startOffset + loIdx * Byte.BYTES, b);
         }
 
         @Override
@@ -14840,27 +14889,27 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             long timestamp = record.getTimestamp(timestampIndex);
             byte b = arg.getDecimal8(record);
-            long newFirstIdx = firstIdx;
             if (frameLoBounded) {
+                long idx = firstIdx;
                 for (long i = 0, n = size; i < n; i++) {
-                    long idx = (firstIdx + i) % capacity;
                     long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                     if (Numbers.saturatedAbsDiff(timestamp, ts) > maxDiff) {
-                        newFirstIdx = (idx + 1) % capacity;
+                        idx = nextRingIndex(idx, capacity);
                         size--;
                     } else {
                         break;
                     }
                 }
+                firstIdx = idx;
             }
-            firstIdx = newFirstIdx;
 
             long lastIndex = -1;
+            long idx = firstIdx;
             for (long i = 0, n = size; i < n; i++) {
-                long idx = (firstIdx + i) % capacity;
                 long ts = memory.getLong(startOffset + idx * RECORD_SIZE);
                 if (Numbers.saturatedAbsDiff(timestamp, ts) >= minDiff) {
-                    lastIndex = (int) (idx % capacity);
+                    lastIndex = idx;
+                    idx = nextRingIndex(idx, capacity);
                     size--;
                 } else {
                     break;
@@ -14891,8 +14940,9 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
                 startOffset = newAddress - memory.getPageAddress(0);
                 capacity <<= 1;
             }
-            memory.putLong(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE, timestamp);
-            memory.putByte(startOffset + ((firstIdx + size) % capacity) * RECORD_SIZE + Long.BYTES, b);
+            long slotOffset = startOffset + wrapRingIndex(firstIdx + size, capacity) * RECORD_SIZE;
+            memory.putLong(slotOffset, timestamp);
+            memory.putByte(slotOffset + Long.BYTES, b);
             size++;
         }
 
@@ -14999,7 +15049,7 @@ public class LastValueDecimalWindowFunctionFactory extends AbstractWindowFunctio
         public void computeNext(Record record) {
             lastValue = buffer.getByte((long) loIdx * Byte.BYTES);
             buffer.putByte((long) loIdx * Byte.BYTES, arg.getDecimal8(record));
-            loIdx = (loIdx + 1) % bufferSize;
+            loIdx = advanceRingIndex(loIdx, bufferSize);
         }
 
         @Override
