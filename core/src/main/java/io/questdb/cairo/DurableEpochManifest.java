@@ -46,6 +46,7 @@ public final class DurableEpochManifest {
     public static final String FILE_NAME = "_epoch.manifest";
     // The header; the sections follow it.
     public static final int FILE_SIZE = 120;
+    public static final int GENERATION_COUNT = 2;
     private static final int BODY_SIZE = 104;
     private static final int FORMAT_VERSION = 3;
     private static final int HEADER_ABSENT = 0;
@@ -68,6 +69,36 @@ public final class DurableEpochManifest {
                 || ff.exists(tablePath.trimTo(rootLen).concat(FILE_NAME).put(".1").$());
         tablePath.trimTo(rootLen);
         return exists;
+    }
+
+    /**
+     * Returns whether the saved {@code _meta} section inside the specified adaptive save point
+     * generation is in Delta write mode ({@link TableWriteMode#DELTA_RUNS}).
+     */
+    public static boolean isDeltaMeta(FilesFacade ff, Path tablePath, int rootLen, int generation) {
+        final int savedLen = tablePath.size();
+        try {
+            tablePath.trimTo(rootLen).concat(FILE_NAME).put('.').put(generation);
+            final long fd = ff.openRO(tablePath.$());
+            if (fd < 0) {
+                return false;
+            }
+            try {
+                final long txnSize = ff.readNonNegativeLong(fd, OFFSET_TXN_SIZE);
+                final long cvSize = ff.readNonNegativeLong(fd, OFFSET_CV_SIZE);
+                final long metaSize = ff.readNonNegativeLong(fd, OFFSET_META_SIZE);
+                if (txnSize < 0 || cvSize < 0 || metaSize < TableUtils.META_OFFSET_WRITE_MODE + Integer.BYTES) {
+                    return false;
+                }
+                final long metaOffset = FILE_SIZE + txnSize + cvSize;
+                return ff.readNonNegativeInt(fd, metaOffset + TableUtils.META_OFFSET_VERSION) == TableUtils.META_FORMAT_VERSION_DELTA
+                        && ff.readNonNegativeInt(fd, metaOffset + TableUtils.META_OFFSET_WRITE_MODE) == TableWriteMode.DELTA_RUNS;
+            } finally {
+                ff.close(fd);
+            }
+        } finally {
+            tablePath.trimTo(savedLen);
+        }
     }
 
     /**

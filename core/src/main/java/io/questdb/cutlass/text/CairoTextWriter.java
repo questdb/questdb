@@ -28,6 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.IndexType;
 import io.questdb.cairo.PartitionBy;
@@ -131,7 +132,7 @@ public class CairoTextWriter implements Closeable, Mutable {
 
     public void commit() {
         if (writer != null) {
-            writer.commit();
+            writer.commitWithRoleFence(engine, false);
         }
     }
 
@@ -267,7 +268,19 @@ public class CairoTextWriter implements Closeable, Mutable {
 
     private void checkUncommittedRowCount() {
         if (writer != null && maxUncommittedRows > 0 && writer.getUncommittedRowCount() >= maxUncommittedRows) {
-            writer.ic(o3MaxLag);
+            if (writer.supportsMultipleWriters()) {
+                try {
+                    writer.commitWithRoleFence(engine, false);
+                } catch (EntryUnavailableException e) {
+                    // TextImportProcessor retries EntryUnavailableException by re-parsing the HTTP chunk;
+                    // rows are already appended into this writer, so fail without retrying to avoid duplicates.
+                    throw CairoException.nonCritical()
+                            .put("table busy during text import [table=").put(tableName)
+                            .put(", reason=").put(e.getFlyweightMessage()).put(']');
+                }
+            } else {
+                writer.ic(o3MaxLag);
+            }
         }
     }
 

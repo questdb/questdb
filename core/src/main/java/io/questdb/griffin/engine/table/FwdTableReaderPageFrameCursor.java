@@ -243,6 +243,8 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                     frame.rowGroupIndex = -1;
                     frame.rowGroupLo = -1;
                     frame.rowGroupHi = -1;
+                    frame.partitionFrameRowLo = -1;
+                    frame.partitionFrameRowHi = -1;
                     final ParquetPartitionDecoder partitionDecoder = partitionFrame.getParquetMetaDecoder();
                     frame.parquetMetaDecoder = frame.format == PartitionFormat.PARQUET ? partitionDecoder : null;
                     frame.partitionFrameState = 0;
@@ -421,8 +423,6 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                     adjustedHi = Math.addExact(partitionLo, adjustedPhysicalHi - physicalLo);
                     fillNativeAddresses(base, physicalLo, adjustedPhysicalHi);
                 }
-                final int rowGroupLo = TablePageFrameCursor.toWindowRow(reader, reenterPartitionIndex, window, partitionLo - windowStartRow);
-                final int rowGroupHi = TablePageFrameCursor.toWindowRow(reader, reenterPartitionIndex, window, adjustedHi - windowStartRow);
 
                 if (adjustedHi < partitionHi) {
                     reenterPartitionLo = adjustedHi;
@@ -451,9 +451,13 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                 frame.partitionHi = adjustedHi;
                 frame.partitionIndex = reenterPartitionIndex;
                 frame.partitionLo = partitionLo;
-                frame.rowGroupHi = rowGroupHi;
                 frame.rowGroupIndex = window;
-                frame.rowGroupLo = rowGroupLo;
+                setFrameRowBounds(
+                        window,
+                        partitionLo - windowStartRow,
+                        adjustedHi - windowStartRow,
+                        requiresMaterialization
+                );
                 return frame;
             }
             baseStartRow = Math.addExact(baseStartRow, baseRows);
@@ -526,7 +530,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                     final MemoryR auxCol = reader.getColumn(readerColIndex + 1);
                     final long auxAddress = auxCol.getPageAddress(0);
                     final long auxOffsetLo = columnTypeDriver.getAuxVectorOffset(partitionLoAdjusted);
-                    final long auxOffsetHi = columnTypeDriver.getAuxVectorOffset(partitionHiAdjusted);
+                    final long auxOffsetHi = columnTypeDriver.getAuxVectorSize(partitionHiAdjusted);
 
                     final long dataSize = columnTypeDriver.getDataVectorSizeAt(auxAddress, partitionHiAdjusted - 1);
                     // some var-size columns may not have data memory (fully inlined)
@@ -573,6 +577,8 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         frame.rowGroupIndex = -1;
         frame.rowGroupLo = -1;
         frame.rowGroupHi = -1;
+        frame.partitionFrameRowLo = -1;
+        frame.partitionFrameRowHi = -1;
         frame.partitionIndex = reenterPartitionIndex;
         return frame;
     }
@@ -605,6 +611,8 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         frame.rowGroupIndex = -1;
         frame.rowGroupLo = -1;
         frame.rowGroupHi = -1;
+        frame.partitionFrameRowLo = -1;
+        frame.partitionFrameRowHi = -1;
         frame.partitionIndex = reenterPartitionIndex;
         return frame;
     }
@@ -673,8 +681,6 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                             : Long.MAX_VALUE;
                     adjustedHi = Math.min(Math.min(partitionHi, rowGroupEndRow), frameLimitedHi);
                 }
-                final int rowGroupLo = TablePageFrameCursor.toWindowRow(reader, reenterPartitionIndex, i, partitionLo - rowGroupStartRow);
-                final int rowGroupHi = TablePageFrameCursor.toWindowRow(reader, reenterPartitionIndex, i, adjustedHi - rowGroupStartRow);
                 if (adjustedHi < partitionHi) {
                     reenterPartitionLo = adjustedHi;
                     reenterPartitionHi = partitionHi;
@@ -705,8 +711,12 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                 frame.skipSkeleton = false;
                 frame.format = PartitionFormat.PARQUET;
                 frame.rowGroupIndex = i;
-                frame.rowGroupLo = rowGroupLo;
-                frame.rowGroupHi = rowGroupHi;
+                setFrameRowBounds(
+                        i,
+                        partitionLo - rowGroupStartRow,
+                        adjustedHi - rowGroupStartRow,
+                        requiresMaterialization
+                );
                 frame.partitionIndex = reenterPartitionIndex;
                 return frame;
             }
@@ -744,7 +754,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
                     final MemoryR auxCol = reader.getColumn(readerColIndex + 1);
                     final long auxAddress = auxCol.getPageAddress(0);
                     final long auxOffsetLo = columnTypeDriver.getAuxVectorOffset(partitionLoAdjusted);
-                    final long auxOffsetHi = columnTypeDriver.getAuxVectorOffset(partitionHiAdjusted);
+                    final long auxOffsetHi = columnTypeDriver.getAuxVectorSize(partitionHiAdjusted);
 
                     final long dataSize = columnTypeDriver.getDataVectorSizeAt(auxAddress, partitionHiAdjusted - 1);
                     // some var-size columns may not have data memory (fully inlined)
@@ -921,6 +931,18 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         frame.partitionFrameState = requiresMaterialization ? reenterPartitionFrameState : 0;
     }
 
+    private void setFrameRowBounds(int window, long logicalLo, long logicalHi, boolean requiresMaterialization) {
+        frame.partitionFrameRowLo = logicalLo;
+        frame.partitionFrameRowHi = logicalHi;
+        if (requiresMaterialization) {
+            frame.rowGroupLo = 0;
+            frame.rowGroupHi = Math.toIntExact(logicalHi - logicalLo);
+        } else {
+            frame.rowGroupLo = TablePageFrameCursor.toWindowRow(reader, reenterPartitionIndex, window, logicalLo);
+            frame.rowGroupHi = TablePageFrameCursor.toWindowRow(reader, reenterPartitionIndex, window, logicalHi);
+        }
+    }
+
     private void setReenterPartitionFrameState(PartitionFrame partitionFrame) {
         reenterPartitionFrameState = partitionFrame.getPartitionFrameState();
         initDedupKeyPages(reader.getMetadata(), reenterPartitionFrameState);
@@ -987,6 +1009,8 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
     private class TableReaderPageFrame implements PageFrame {
         private byte format;
         private ParquetPartitionDecoder parquetMetaDecoder;
+        private long partitionFrameRowHi;
+        private long partitionFrameRowLo;
         private long partitionFrameState;
         private long partitionHi;
         private int partitionIndex;
@@ -1081,6 +1105,16 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         @Override
         public int getParquetRowGroupLo() {
             return rowGroupLo;
+        }
+
+        @Override
+        public long getPartitionFrameRowHi() {
+            return partitionFrameRowHi;
+        }
+
+        @Override
+        public long getPartitionFrameRowLo() {
+            return partitionFrameRowLo;
         }
 
         @Override

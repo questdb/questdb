@@ -91,6 +91,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     // SET_DEDUP_ENABLE, which carries only the dedup key writer indexes, implies the UPSERT mode. The builder
     // keeps emitting SET_DEDUP_ENABLE for UPSERT so that versions predating the dedup mode can still apply it.
     public final static short SET_DEDUP_ENABLE_WITH_MODE = FORCE_REINDEX + 1; // 30
+    public final static short SET_TABLE_TYPE_DELTA = SET_DEDUP_ENABLE_WITH_MODE + 1; // 31
     private static final int ADD_COLUMN_FLAGS_OFFSET = 3;
     private static final int ADD_COLUMN_PARAM_COUNT = 6;
     // V2 layout (this branch onwards): index type fits in low 3 bits, dedup
@@ -237,6 +238,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             case SET_PARAM_MAX_UNCOMMITTED_ROWS, SET_PARAM_COMMIT_LAG, SET_TTL, SET_EXPIRE ->
                     securityContext.authorizeAlterTableSetParam(tableToken);
             case SET_TABLE_FORMAT -> securityContext.authorizeAlterTableSetFormat(tableToken);
+            case SET_TABLE_TYPE_DELTA -> securityContext.authorizeAlterTableSetType(tableToken);
             case SET_DEDUP_ENABLE, SET_DEDUP_ENABLE_WITH_MODE ->
                     securityContext.authorizeAlterTableDedupEnable(tableToken);
             case SET_DEDUP_DISABLE -> securityContext.authorizeAlterTableDedupDisable(tableToken);
@@ -359,6 +361,19 @@ public class AlterOperation extends AbstractOperation implements Mutable {
         return command;
     }
 
+    public CharSequence getColumnNameArgument(int index) {
+        return activeExtraStrInfo.getStrA(index);
+    }
+
+    /**
+     * The INCLUDE column count of an ADD INDEX. Their names follow the indexed column's in
+     * {@link #getColumnNameArgument}.
+     */
+    public int getIndexCoverCount() {
+        assert command == ADD_INDEX;
+        return extraInfo.size() > 2 ? (int) extraInfo.get(2) : 0;
+    }
+
     /**
      * The state of the materialized view that this ALTER MATERIALIZED VIEW ... SET REFRESH LIMIT gives a non-zero limit,
      * in which the view's WAL writer records the ALTER as it sequences it, see
@@ -381,7 +396,7 @@ public class AlterOperation extends AbstractOperation implements Mutable {
     public boolean isForceableWhenSuspended() {
         // Any non-structural change may be force-applied directly to a hard-suspended table,
         // mirroring FORCE DROP PARTITION. Structural changes must stay versioned through the WAL.
-        return !isStructural();
+        return command != SET_TABLE_TYPE_DELTA && !isStructural();
     }
 
     public boolean isIndexedColumnAdded() {
@@ -393,6 +408,14 @@ public class AlterOperation extends AbstractOperation implements Mutable {
             }
         }
         return false;
+    }
+
+    public boolean isSingleColumnStructureChange() {
+        return switch (command) {
+            case ADD_COLUMN, DROP_COLUMN -> activeExtraStrInfo.size() == 1;
+            case RENAME_COLUMN -> activeExtraStrInfo.size() == 2;
+            default -> false;
+        };
     }
 
     @Override
@@ -1067,6 +1090,56 @@ public class AlterOperation extends AbstractOperation implements Mutable {
                         .$(" ,table=").$(svc.getTableToken())
                         .I$();
                 throw CairoException.critical(0).put("invalid alter table command [code=").put(command).put(']');
+        }
+    }
+
+    public void validateDedupEnable(TableRecordMetadata metadata) {
+        final boolean hasMode = command == SET_DEDUP_ENABLE_WITH_MODE;
+        final int keyColumnIndexesLo = hasMode ? 1 : 0;
+        if (extraInfo.size() <= keyColumnIndexesLo) {
+            throw CairoException.nonCritical().put("invalid dedup enable statement, no dedup keys [table=")
+                    .put(tableToken.getTableName()).put(']');
+        }
+        final int dedupMode = hasMode ? (int) extraInfo.getQuick(0) : TableUtils.DEDUP_MODE_UPSERT;
+        if (dedupMode != TableUtils.DEDUP_MODE_UPSERT && dedupMode != TableUtils.DEDUP_MODE_SKIP) {
+            throw CairoException.nonCritical().put("invalid dedup mode [table=").put(tableToken.getTableName())
+                    .put(", mode=").put(dedupMode).put(']');
+        }
+        dedupKeyColumnIndexes.clear();
+        boolean hasTimestamp = false;
+        final int tsIndex = metadata.getTimestampIndex();
+        final int columnCount = metadata.getColumnCount();
+        for (int i = keyColumnIndexesLo, n = extraInfo.size(); i < n; i++) {
+            final long rawIndex = extraInfo.getQuick(i);
+            if (rawIndex < 0 || rawIndex >= columnCount) {
+                throw CairoException.nonCritical().put("invalid column index to make a dedup key [table=")
+                        .put(tableToken.getTableName()).put(", columnIndex=").put(rawIndex).put(']');
+            }
+            final int colIndex = (int) rawIndex;
+            final int columnType = metadata.getColumnType(colIndex);
+            if (columnType < 0) {
+                throw CairoException.nonCritical().put("invalid column used as deduplicate key, column is dropped [table=")
+                        .put(tableToken.getTableName()).put(", columnIndex=").put(colIndex).put(']');
+            }
+            if (io.questdb.cairo.ColumnType.isArray(columnType)) {
+                throw CairoException.nonCritical().put("deduplicate key column cannot be of ARRAY type [table=")
+                        .put(tableToken.getTableName()).put(", column=").put(metadata.getColumnName(colIndex)).put(']');
+            }
+            if (colIndex == tsIndex) {
+                hasTimestamp = true;
+            }
+            dedupKeyColumnIndexes.add(colIndex);
+        }
+        if (!hasTimestamp) {
+            throw CairoException.nonCritical().put("deduplicate key list must include dedicated timestamp column [table=")
+                    .put(tableToken.getTableName()).put(']');
+        }
+        dedupKeyColumnIndexes.sort();
+        for (int i = 1, n = dedupKeyColumnIndexes.size(); i < n; i++) {
+            if (dedupKeyColumnIndexes.getQuick(i) == dedupKeyColumnIndexes.getQuick(i - 1)) {
+                throw CairoException.nonCritical().put("duplicate column in deduplicate key list [table=")
+                        .put(tableToken.getTableName()).put(']');
+            }
         }
     }
 

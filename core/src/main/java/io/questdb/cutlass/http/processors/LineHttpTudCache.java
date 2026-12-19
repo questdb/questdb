@@ -28,11 +28,15 @@ import io.questdb.Telemetry;
 import io.questdb.TelemetryEvent;
 import io.questdb.TelemetryOrigin;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitFailedException;
 import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.StagedTableWriter;
+import io.questdb.cairo.StagedTableWriterBatch;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.mv.MatViewBackfillValidator;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryMARW;
@@ -54,19 +58,25 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import io.questdb.tasks.TelemetryTask;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.concurrent.locks.Lock;
 
 public class LineHttpTudCache implements QuietCloseable {
     private final boolean autoCreateNewColumns;
     private final boolean autoCreateNewTables;
     private final MemoryMARW ddlMem = Vm.getCMARWInstance();
     private final DefaultColumnTypes defaultColumnTypes;
+    private final ObjList<WalTableUpdateDetails> droppedTuds = new ObjList<>();
     private final CairoEngine engine;
     private final TableCreateException parseException = new TableCreateException();
     private final Path path = new Path();
+    private final StagedTableWriterBatch<WalTableUpdateDetails> stagedBatch = new StagedTableWriterBatch<>();
     private final StringSink tableNameUtf16 = new StringSink();
     private final TableStructureAdapter tableStructureAdapter;
     private final LowerCaseUtf8SequenceObjHashMap<WalTableUpdateDetails> tableUpdateDetails = new LowerCaseUtf8SequenceObjHashMap<>();
     private final Telemetry<TelemetryTask> telemetry;
+    private boolean committedAnyInLastBatch = false;
     private boolean distressed = false;
 
     public LineHttpTudCache(
@@ -99,6 +109,8 @@ public class LineHttpTudCache implements QuietCloseable {
             tableUpdateDetails.clear();
             distressed = false;
         }
+        stagedBatch.clear();
+        droppedTuds.clear();
     }
 
     @Override
@@ -111,43 +123,22 @@ public class LineHttpTudCache implements QuietCloseable {
             Misc.free(tud);
         }
         tableUpdateDetails.clear();
+        stagedBatch.clear();
+        droppedTuds.clear();
         Misc.free(ddlMem);
         Misc.free(path);
     }
 
     public void commitAll() throws Throwable {
-        validateViewRows();
-        boolean droppedTableFound;
-        do {
-            droppedTableFound = false;
-            ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
-            for (int i = 0, n = keys.size(); i < n; i++) {
-                Utf8Sequence tableName = tableUpdateDetails.keys().get(i);
-                WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
-                try {
-                    if (!tud.isDropped()) {
-                        tud.commit(false);
-                    }
-                } catch (CommitFailedException e) {
-                    // We can ignore dropped tables and simply roll back the transaction
-                    if (!e.isTableDropped()) {
-                        // This real commit error, abort the batch commit
-                        throw e.getReason();
-                    } else {
-                        // Remove dropped table TUD from cache
-                        // and repeat the commit procedure
-                        tud.setIsDropped();
-                    }
-                }
-
-                if (tud.isDropped()) {
-                    tableUpdateDetails.remove(tableName);
-                    Misc.free(tud);
-                    droppedTableFound = true;
-                    break;
-                }
-            }
-        } while (droppedTableFound);
+        committedAnyInLastBatch = false;
+        validatePreCommit();
+        if (hasDirectStagedWriter()) {
+            commitAllWithStagedWriters();
+            return;
+        }
+        // Commit buffered Delta tables before WAL tables so fallback busy refusals happen first.
+        commitLoop(true);
+        commitLoop(false);
     }
 
     public WalTableUpdateDetails getTableUpdateDetails(
@@ -158,10 +149,12 @@ public class LineHttpTudCache implements QuietCloseable {
         int key = tableUpdateDetails.keyIndex(parser.getMeasurementName());
         if (key < 0) {
             WalTableUpdateDetails tud = tableUpdateDetails.valueAt(key);
-            // We only need to check for rename or drop if there are no uncommitted rows
-            // it's too taxing to check for them for every row. A dropped WAL table keeps
-            // its token under its directory name until purge, so the rename check misses it.
-            if (!tud.isFirstRow() || !(tud.isTableRenamed() || engine.isTableDropped(tud.getTableToken()))) {
+            // We only need to check for rename, drop, or completed WAL->Delta switch if there are no
+            // uncommitted rows; it's too taxing to check for them for every row.
+            final boolean isStaleWalAfterSwitch = tud.getWriter() instanceof WalWriter
+                    && engine.isDeltaTableSwitchComplete(tud.getTableToken(), -1);
+            if (!tud.isFirstRow()
+                    || !(tud.isTableRenamed() || engine.isTableDropped(tud.getTableToken()) || isStaleWalAfterSwitch)) {
                 // The cache lives as long as the TCP connection, but every HTTP request on that
                 // connection authenticates separately, so the identity that created this entry is
                 // not necessarily the identity writing now. Rebind it, otherwise the commit would
@@ -193,7 +186,7 @@ public class LineHttpTudCache implements QuietCloseable {
         WalTableUpdateDetails tud = new WalTableUpdateDetails(
                 engine,
                 securityContext,
-                engine.getWalWriter(tableToken),
+                engine.getTableWriterAPI(tableToken, "ilpHttp"),
                 defaultColumnTypes,
                 nameUtf8,
                 symbolCachePool,
@@ -206,6 +199,10 @@ public class LineHttpTudCache implements QuietCloseable {
         return tud;
     }
 
+    public boolean hasCommittedAny() {
+        return committedAnyInLastBatch;
+    }
+
     public void reset() {
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         for (int i = 0, n = keys.size(); i < n; i++) {
@@ -214,10 +211,160 @@ public class LineHttpTudCache implements QuietCloseable {
             Misc.free(tud);
         }
         tableUpdateDetails.clear();
+        stagedBatch.clear();
+        droppedTuds.clear();
     }
 
     public void setDistressed() {
         this.distressed = true;
+    }
+
+    // Stage all direct Delta writers before committing any table so busy refusals (503) happen
+    // with zero rows committed across the request.
+    private void commitAllWithStagedWriters() throws Throwable {
+        stagedBatch.clear();
+        droppedTuds.clear();
+        Throwable failure = null;
+        try {
+            final boolean hasWalWriter = prepareStagedWriters();
+            if (stagedBatch.size() == 0) {
+                commitLoop(false);
+            } else {
+                stagedBatch.sortAndCheckDuplicates();
+                stagedBatch.acquireAndStage(engine, true, droppedTuds);
+                if (stagedBatch.size() == 0) {
+                    removeDroppedTuds();
+                    validatePreCommit();
+                    commitLoop(false);
+                } else {
+                    commitUnderRoleFence(hasWalWriter);
+                }
+            }
+        } catch (Throwable th) {
+            failure = th;
+        } finally {
+            failure = finishStagedBatch(failure);
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private void commitLoop(boolean deltaOnly) throws Throwable {
+        boolean droppedTableFound;
+        do {
+            droppedTableFound = false;
+            ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                Utf8Sequence tableName = keys.getQuick(i);
+                WalTableUpdateDetails tud = tableUpdateDetails.get(tableName);
+                if (!tud.isDropped() && (tud.getWriter() instanceof StagedTableWriter) != deltaOnly) {
+                    continue;
+                }
+                try {
+                    if (!tud.isDropped()) {
+                        final boolean hadRows = tud.getWriter() != null && tud.getWriter().getUncommittedRowCount() > 0;
+                        tud.commit(false);
+                        if (hadRows) {
+                            committedAnyInLastBatch = true;
+                        }
+                    }
+                } catch (CommitFailedException e) {
+                    // We can ignore dropped tables and simply roll back the transaction
+                    if (!e.isTableDropped()) {
+                        // This real commit error, abort the batch commit
+                        throw e.getReason();
+                    } else {
+                        // Remove dropped table TUD from cache
+                        // and repeat the commit procedure
+                        tud.setIsDropped();
+                    }
+                }
+
+                if (tud.isDropped()) {
+                    tableUpdateDetails.remove(tableName);
+                    Misc.free(tud);
+                    droppedTableFound = true;
+                    break;
+                }
+            }
+        } while (droppedTableFound);
+    }
+
+    private void commitNonStagedWritersUnderFence() throws Throwable {
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.get(keys.getQuick(i));
+            if (tud.isDropped()) {
+                droppedTuds.add(tud);
+                continue;
+            }
+            final TableWriterAPI writer = tud.getWriter();
+            if (writer == null || writer instanceof StagedTableWriter || writer.getUncommittedRowCount() <= 0) {
+                continue;
+            }
+            try {
+                tud.commitUnderRoleSwitchFence();
+                committedAnyInLastBatch = true;
+                markErrorIfTableRenamed(tud);
+            } catch (CommitFailedException e) {
+                if (!e.isTableDropped()) {
+                    throw e.getReason();
+                }
+                droppedTuds.add(tud);
+            }
+        }
+    }
+
+    private void commitUnderRoleFence(boolean hasWalWriter) throws Throwable {
+        final Lock roleLock = engine.getRoleSwitchReadLock();
+        final Lock switchFence = hasWalWriter ? engine.getDeltaSwitchFenceReadLock() : null;
+        roleLock.lock();
+        try {
+            if (switchFence != null) {
+                switchFence.lock();
+            }
+            try {
+                if (engine.isReadOnlyMode()) {
+                    throw CairoException.readOnlyAccess();
+                }
+                if (hasWalWriter) {
+                    validatePreCommit();
+                }
+                commitNonStagedWritersUnderFence();
+                if (stagedBatch.acceptAll(true, droppedTuds)) {
+                    committedAnyInLastBatch = true;
+                }
+            } finally {
+                if (switchFence != null) {
+                    switchFence.unlock();
+                }
+            }
+        } finally {
+            roleLock.unlock();
+        }
+    }
+
+    private @Nullable Throwable finishStagedBatch(@Nullable Throwable primaryFailure) {
+        final Throwable cleanupFailure = stagedBatch.finishAll(primaryFailure);
+        for (int i = 0, n = stagedBatch.size(); i < n; i++) {
+            if (stagedBatch.isAccepted(i)) {
+                committedAnyInLastBatch = true;
+                markErrorIfTableRenamed(stagedBatch.getTag(i));
+            }
+        }
+        removeDroppedTuds();
+        stagedBatch.clear();
+        if (cleanupFailure == null) {
+            return primaryFailure;
+        }
+        if (primaryFailure == null) {
+            return cleanupFailure;
+        }
+        if (cleanupFailure != primaryFailure) {
+            primaryFailure.addSuppressed(cleanupFailure);
+        }
+        return primaryFailure;
     }
 
     private TableToken getOrCreateTable(SecurityContext securityContext, @NotNull LineTcpParser parser, StringSink tableNameUtf16) throws TableCreateException {
@@ -265,19 +412,89 @@ public class LineHttpTudCache implements QuietCloseable {
         return tableToken;
     }
 
-    // commitAll() commits one table at a time and undoes none, so a view whose commit refuses the request's rows
-    // would refuse them after the tables ahead of it committed, and the client's retry would commit those again.
-    // Refuses the request before its first commit instead, with what the view's commit runs: the insert
-    // authorization, then the view's frozen-zone check on the request's rows. Skips the entries the commits skip:
-    // dropped ones and ones without rows, whose identity may be an earlier request's.
-    private void validateViewRows() {
+    private boolean hasDirectStagedWriter() {
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.get(keys.getQuick(i));
+            if (!tud.isDropped()
+                    && tud.getWriter() instanceof StagedTableWriter sw
+                    && tud.getWriter().getUncommittedRowCount() > 0
+                    && sw.prefersStagedCommit()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void markErrorIfTableRenamed(WalTableUpdateDetails tud) {
+        if (tud.isWal() && tud.getTableToken() != engine.getTableTokenIfExists(tud.getTableToken().getTableName())) {
+            tud.setWriterInError();
+        }
+    }
+
+    private boolean prepareStagedWriters() {
+        boolean hasWalWriter = false;
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = tableUpdateDetails.get(keys.getQuick(i));
+            if (tud.isDropped()) {
+                droppedTuds.add(tud);
+                continue;
+            }
+            final TableWriterAPI writer = tud.getWriter();
+            if (writer == null || writer.getUncommittedRowCount() <= 0) {
+                continue;
+            }
+            if (writer instanceof StagedTableWriter dw) {
+                tud.authorizeCommit();
+                try {
+                    final TableToken currentToken = dw.prepareForStagedCommit();
+                    if (currentToken != null) {
+                        stagedBatch.addPrepared(dw, currentToken, tud);
+                    }
+                } catch (CairoException ex) {
+                    if (!ex.isTableDropped()) {
+                        throw ex;
+                    }
+                    droppedTuds.add(tud);
+                }
+            } else if (writer instanceof WalWriter) {
+                hasWalWriter = true;
+            }
+        }
+        removeDroppedTuds();
+        return hasWalWriter;
+    }
+
+    private void removeDroppedTuds() {
+        for (int i = 0, n = droppedTuds.size(); i < n; i++) {
+            final WalTableUpdateDetails tud = droppedTuds.getQuick(i);
+            tud.setIsDropped();
+            final Utf8Sequence tableName = tud.getTableNameUtf8();
+            if (tableUpdateDetails.get(tableName) == tud) {
+                tableUpdateDetails.remove(tableName);
+                Misc.free(tud);
+            }
+        }
+        droppedTuds.clear();
+    }
+
+    // Refuse view frozen-zone violations and pending WAL->Delta mode switches before the first commit
+    // so retryable 503 responses never follow a partial commit.
+    private void validatePreCommit() {
         ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
         for (int i = 0, n = keys.size(); i < n; i++) {
             WalTableUpdateDetails tud = tableUpdateDetails.get(keys.getQuick(i));
-            if (!tud.isDropped() && tud.getTableToken().isMatView() && !tud.isFirstRow()) {
+            if (tud.isDropped() || tud.isFirstRow()) {
+                continue;
+            }
+            if (tud.getTableToken().isMatView()) {
                 tud.authorizeCommit();
                 // the cache takes only WAL tables, and a materialized view is always one
                 ((WalWriter) tud.getWriter()).validateUncommittedUserRows();
+            } else if (tud.getWriter() instanceof WalWriter ww && ww.needsDeltaSwitch()) {
+                throw CairoException.tableModeTransition()
+                        .put("Delta table switch is pending or complete [table=").put(tud.getTableToken()).put(']');
             }
         }
     }

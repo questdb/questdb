@@ -325,8 +325,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         }
         // PageFrameAddressCache rejects inexact frames without a custom decode.
         assert usesCustomDecode(addressCache, frameIndex);
-        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+        final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+        final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
         final DecodedFrameBuffers cached = byFrameIndex.get(frameIndex);
         if (cached != null && cached.trailingMaxRows == 0) {
             assert !cached.isRowFiltered && cached.decodedRowLo <= rowGroupLo;
@@ -384,8 +384,10 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             return Math.min(addressCache.getFrameSize(frameIndex), maxRows);
         }
         assert usesCustomDecode(addressCache, frameIndex);
-        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+        final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+        final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
+        final int requestedRows = Math.toIntExact(rowGroupHi - rowGroupLo);
+        assert requestedRows > 0;
         final DecodedFrameBuffers cached = byFrameIndex.get(frameIndex);
         if (cached != null) {
             assert !cached.isRowFiltered;
@@ -659,8 +661,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             // sourceColumnTypes) during remapColumns() / remapRemainingColumns(), so a full cache hit
             // skips prepareDecode() completely and passes the cached frame's metadata to record.initDecoded().
             DecodedFrameBuffers parquetBuffers = tryHit(frameIndex, usageBit);
-            final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-            final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+            final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+            final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
             if (parquetBuffers == null) {
                 try {
                     prepareDecode(frameIndex);
@@ -780,11 +782,11 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 throw th;
             }
         } else if (format == PartitionFormat.PARQUET || hasCustomDecode) {
-            final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-            final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
-            final int decodeLo = (int) Math.min(rowGroupHi, rowGroupLo + (long) inFrameRowLo);
-            final int decodeHi = (int) Math.min(rowGroupHi, rowGroupLo + (long) inFrameRowHi);
-            final int frameRowLo = decodeLo - rowGroupLo;
+            final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+            final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
+            final long decodeLo = Math.min(rowGroupHi, Math.addExact(rowGroupLo, inFrameRowLo));
+            final long decodeHi = Math.min(rowGroupHi, Math.addExact(rowGroupLo, inFrameRowHi));
+            final int frameRowLo = Math.toIntExact(decodeLo - rowGroupLo);
             if (decodeLo == decodeHi) {
                 // Nothing will be read from this frame (e.g. skipRows with a zero
                 // post-skip cap); publish NULL addresses instead of decoding.
@@ -956,8 +958,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         if (frameMemory.frameIndex == frameIndex && isFrameMemoryCoveringLeadingRows(frameIndex, maxRows)) {
             return frameMemory;
         }
-        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+        final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+        final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
         if (maxRows >= rowGroupHi - rowGroupLo) {
             return navigateTo(frameIndex, 0, Integer.MAX_VALUE);
         }
@@ -1018,8 +1020,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         if (frameMemory.frameIndex == frameIndex && isFrameMemoryCoveringTrailingRows(frameIndex, maxRows)) {
             return frameMemory;
         }
-        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+        final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+        final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
         if (maxRows >= rowGroupHi - rowGroupLo) {
             return navigateTo(frameIndex, 0, Integer.MAX_VALUE);
         }
@@ -1061,8 +1063,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             navigateTo(frameIndex, record);
             return;
         }
-        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+        final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+        final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
         if (maxRows >= rowGroupHi - rowGroupLo) {
             navigateTo(frameIndex, record);
             return;
@@ -1589,9 +1591,9 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
     private long countRowsTrailingUncached(PageFrameAddressCache cache, int frameIndex, int maxRows) {
         assert usesCustomDecode(cache, frameIndex);
-        final int rowGroupLo = cache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = cache.getParquetRowGroupHi(frameIndex);
-        final int requestedRows = rowGroupHi - rowGroupLo;
+        final long rowGroupLo = cache.getPartitionFrameRowLo(frameIndex);
+        final long rowGroupHi = cache.getPartitionFrameRowHi(frameIndex);
+        final int requestedRows = Math.toIntExact(rowGroupHi - rowGroupLo);
         assert requestedRows > 0;
         if (countRowGroupBuffers == null) {
             countRowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
@@ -1634,9 +1636,9 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     private long countRowsUncached(PageFrameAddressCache cache, int frameIndex, int maxRows) {
         // PageFrameAddressCache rejects inexact frames without a custom decode.
         assert usesCustomDecode(cache, frameIndex);
-        final int rowGroupLo = cache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = cache.getParquetRowGroupHi(frameIndex);
-        final int requestedRows = rowGroupHi - rowGroupLo;
+        final long rowGroupLo = cache.getPartitionFrameRowLo(frameIndex);
+        final long rowGroupHi = cache.getPartitionFrameRowHi(frameIndex);
+        final int requestedRows = Math.toIntExact(rowGroupHi - rowGroupLo);
         // PageFrameAddressCache requires 0 <= rowCountLo < frameSize for every inexact frame.
         assert requestedRows > 0;
         if (countRowGroupBuffers == null) {
@@ -1649,7 +1651,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             final boolean isBounded = maxRows < requestedRows;
             if (isBounded) {
                 partitionFrameWindowContext.prepareWindowForward(
-                        cache, frameIndex, countRowGroupBuffers, (long) rowGroupLo + maxRows
+                        cache, frameIndex, countRowGroupBuffers, rowGroupLo + maxRows
                 );
             } else {
                 partitionFrameWindowContext.prepareWindow(cache, frameIndex, countRowGroupBuffers);
@@ -1676,8 +1678,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     private void decodeAndAccount(int frameIndex, DecodedFrameBuffers decodedFrameBuffers) {
-        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+        final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+        final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
         decodeWindowAndAccount(frameIndex, decodedFrameBuffers, rowGroupLo, rowGroupHi, 0);
     }
 
@@ -1732,10 +1734,10 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         return buffers;
     }
 
-    private void decodeLeadingAndAccount(int frameIndex, DecodedFrameBuffers decodedFrameBuffers, int rowLo, int rowHi, int maxRows) {
+    private void decodeLeadingAndAccount(int frameIndex, DecodedFrameBuffers decodedFrameBuffers, long rowLo, long rowHi, int maxRows) {
         try {
             partitionFrameWindowContext.prepareWindowForward(
-                    addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers, (long) rowLo + maxRows
+                    addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers, rowLo + maxRows
             );
             decodedFrameBuffers.decodeLeading(partitionFrameWindowContext.decoder(), decodeColumns, rowLo, rowHi, maxRows);
         } catch (Throwable th) {
@@ -1752,7 +1754,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         accountDecode(decodedFrameBuffers);
     }
 
-    private void decodeTrailingAndAccount(int frameIndex, DecodedFrameBuffers decodedFrameBuffers, int rowLo, int rowHi, int maxRows) {
+    private void decodeTrailingAndAccount(int frameIndex, DecodedFrameBuffers decodedFrameBuffers, long rowLo, long rowHi, int maxRows) {
         final boolean isFullProjection = hasFullProjectionMap;
         try {
             final long frameState = addressCache.getPartitionFrameState(frameIndex);
@@ -1781,7 +1783,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         accountDecode(decodedFrameBuffers);
     }
 
-    private void decodeTrailingParquetTwoPhase(int frameIndex, DecodedFrameBuffers decodedFrameBuffers, int rowLo, int rowHi, int maxRows) {
+    private void decodeTrailingParquetTwoPhase(int frameIndex, DecodedFrameBuffers decodedFrameBuffers, long rowLo, long rowHi, int maxRows) {
         if (countRowGroupBuffers == null) {
             countRowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
         }
@@ -1791,7 +1793,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         hasFullProjectionMap = false;
         partitionFrameWindowContext.prepareKeysOnlyWindow(addressCache, frameIndex, countRowGroupBuffers);
         final PartitionFrameDecoder decoder = partitionFrameWindowContext.decoder();
-        final int requestedRows = rowHi - rowLo;
+        final int requestedRows = Math.toIntExact(rowHi - rowLo);
         final long keysResource = decoder.decodeTrailingSubframe(countRowGroupBuffers, rowLo, rowHi, maxRows, true);
         final long reported;
         final int consumed;
@@ -1848,8 +1850,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         final int sliceLo = Numbers.decodeLowInt(slice);
         final int sliceHi = Numbers.decodeHighInt(slice);
         final int rowGroupIndex = addressCache.getParquetRowGroup(frameIndex);
-        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+        final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+        final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
         try {
             if (isPartitionFrameDecodeActive()) {
                 partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers);
@@ -1859,7 +1861,11 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 );
             } else {
                 decodedFrameBuffers.decodeRowFiltered(
-                        activeDecoder, decodeColumns, rowGroupIndex, rowGroupLo, rowGroupHi,
+                        activeDecoder,
+                        decodeColumns,
+                        rowGroupIndex,
+                        Math.toIntExact(rowGroupLo),
+                        Math.toIntExact(rowGroupHi),
                         recordAtRows.getAddress() + 8L * sliceLo, sliceHi - sliceLo
                 );
             }
@@ -1875,12 +1881,12 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         accountDecode(decodedFrameBuffers);
     }
 
-    private void decodeWindowAndAccount(int frameIndex, DecodedFrameBuffers decodedFrameBuffers, int decodeLo, int decodeHi, int frameRowLo) {
+    private void decodeWindowAndAccount(int frameIndex, DecodedFrameBuffers decodedFrameBuffers, long decodeLo, long decodeHi, int frameRowLo) {
         final int rowGroupIndex = addressCache.getParquetRowGroup(frameIndex);
         try {
             if (isPartitionFrameDecodeActive()) {
-                final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-                final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+                final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+                final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
                 final boolean isExact = addressCache.isFrameRowCountExact(frameIndex);
                 if (isExact && decodeHi < rowGroupHi) {
                     partitionFrameWindowContext.prepareWindowForward(
@@ -1892,14 +1898,22 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                         && decodeHi == PartitionFrameState.getLogicalRowCount(
                         addressCache.getPartitionFrameState(frameIndex), rowGroupIndex)) {
                     partitionFrameWindowContext.prepareWindowTrailing(
-                            addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers, decodeLo, decodeHi - decodeLo
+                            addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers,
+                            decodeLo, Math.toIntExact(decodeHi - decodeLo)
                     );
                 } else {
                     partitionFrameWindowContext.prepareWindow(addressCache, frameIndex, decodedFrameBuffers.rowGroupBuffers);
                 }
                 decodedFrameBuffers.decode(partitionFrameWindowContext.decoder(), decodeColumns, decodeLo, decodeHi, frameRowLo);
             } else {
-                decodedFrameBuffers.decode(activeDecoder, decodeColumns, rowGroupIndex, decodeLo, decodeHi, frameRowLo);
+                decodedFrameBuffers.decode(
+                        activeDecoder,
+                        decodeColumns,
+                        rowGroupIndex,
+                        Math.toIntExact(decodeLo),
+                        Math.toIntExact(decodeHi),
+                        frameRowLo
+                );
             }
         } catch (Throwable th) {
             evictHalfInitialized(decodedFrameBuffers);
@@ -1991,6 +2005,18 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         return addressCache.getPartitionFrameState(frameIndex) != 0 ? PartitionFormat.NATIVE : storageFormat;
     }
 
+    private long getFrameDecodeRowHi(int frameIndex) {
+        return addressCache.getPartitionFrameState(frameIndex) != 0
+                ? addressCache.getPartitionFrameRowHi(frameIndex)
+                : addressCache.getParquetRowGroupHi(frameIndex);
+    }
+
+    private long getFrameDecodeRowLo(int frameIndex) {
+        return addressCache.getPartitionFrameState(frameIndex) != 0
+                ? addressCache.getPartitionFrameRowLo(frameIndex)
+                : addressCache.getParquetRowGroupLo(frameIndex);
+    }
+
     private DirectLongList getNullColumnAddresses() {
         final int columnCount = addressCache.getColumnCount();
         if (nullColumnAddresses == null) {
@@ -2026,14 +2052,14 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         if (buffers == null || buffers.frameIndex != frameIndex || buffers.isRowFiltered || buffers.trailingMaxRows > 0) {
             return false;
         }
-        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
-        final int decodeLo = (int) Math.min(rowGroupHi, rowGroupLo + (long) inFrameRowLo);
-        final int decodeHi = (int) Math.min(rowGroupHi, rowGroupLo + (long) inFrameRowHi);
+        final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+        final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
+        final long decodeLo = Math.min(rowGroupHi, Math.addExact(rowGroupLo, inFrameRowLo));
+        final long decodeHi = Math.min(rowGroupHi, Math.addExact(rowGroupLo, inFrameRowHi));
         return buffers.decodedRowLo <= decodeLo && buffers.decodedRowHi >= decodeHi;
     }
 
-    private boolean isBufferCoveringTrailingRows(DecodedFrameBuffers buffers, int rowGroupLo, int rowGroupHi, int maxRows) {
+    private boolean isBufferCoveringTrailingRows(DecodedFrameBuffers buffers, long rowGroupLo, long rowGroupHi, int maxRows) {
         if (buffers.isRowFiltered) {
             return false;
         }
@@ -2050,8 +2076,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             return false;
         }
         assert buffers.frameIndex == frameIndex && !buffers.isRowFiltered;
-        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+        final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+        final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
         assert buffers.decodedRowLo <= rowGroupLo;
         return buffers.rowCount >= maxRows || buffers.decodedRowHi >= rowGroupHi;
     }
@@ -2063,8 +2089,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             return false;
         }
         assert buffers.frameIndex == frameIndex;
-        final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-        final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+        final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+        final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
         return isBufferCoveringTrailingRows(buffers, rowGroupLo, rowGroupHi, maxRows);
     }
 
@@ -2083,7 +2109,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
     }
 
     private boolean isRowFilterEligible(int frameIndex, long declaredRowCount) {
-        return declaredRowCount * 2 < addressCache.getParquetRowGroupHi(frameIndex) - addressCache.getParquetRowGroupLo(frameIndex);
+        return declaredRowCount * 2 < getFrameDecodeRowHi(frameIndex) - getFrameDecodeRowLo(frameIndex);
     }
 
     private void lruAppend(DecodedFrameBuffers b) {
@@ -3042,8 +3068,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         private byte decodedFrameFormat = -1;
         // decoded window bounds (row group coordinates); a cached buffer serves a
         // request only when its window covers the requested [lo, hi)
-        private int decodedRowHi = -1;
-        private int decodedRowLo = -1;
+        private long decodedRowHi = -1;
+        private long decodedRowLo = -1;
         private int frameIndex = -1;
         private boolean hasTypeCasts;
         private boolean isFullProjection;
@@ -3192,17 +3218,17 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             remapColumns(frameRowLo);
         }
 
-        public void decode(PartitionFrameDecoder decoder, DirectIntList columns, int rowLo, int rowHi, int frameRowLo) {
+        public void decode(PartitionFrameDecoder decoder, DirectIntList columns, long rowLo, long rowHi, int frameRowLo) {
             // This buffer is being repurposed for a new frame; drop the prior frame's pins.
             releaseDecodeResources();
             clearAddresses();
             final long resource = decoder.decodeSubframe(rowGroupBuffers, rowLo, rowHi);
             retainDecodeResource(decoder, resource);
-            rowCount = decodedRowCount(decoder, resource, rowHi - rowLo, frameRowLo);
+            rowCount = decodedRowCount(decoder, resource, Math.toIntExact(rowHi - rowLo), frameRowLo);
             if (frameRowLo == 0) {
                 sourceRowRefsAddress = decoder.sourceRowRefsAddress(resource);
                 // An inexact frame decodes densely: its source rows are the rows that survived.
-                sourceRowRefsRowCount = addressCache.isFrameRowCountExact(frameIndex) ? rowHi - rowLo : (int) rowCount;
+                sourceRowRefsRowCount = addressCache.isFrameRowCountExact(frameIndex) ? Math.toIntExact(rowHi - rowLo) : (int) rowCount;
                 sourceRowTimestampsAddress = decoder.sourceRowTimestampsAddress(resource);
                 // Every hit of a frame that decoded no rows resolves to absent.
                 sourceRowsKnown = sourceRowRefsRowCount == 0 || (sourceRowRefsAddress != 0 && sourceRowTimestampsAddress != 0);
@@ -3221,12 +3247,12 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             remapColumns(frameRowLo);
         }
 
-        public void decodeLeading(PartitionFrameDecoder decoder, DirectIntList columns, int rowLo, int rowHi, int maxRows) {
+        public void decodeLeading(PartitionFrameDecoder decoder, DirectIntList columns, long rowLo, long rowHi, int maxRows) {
             releaseDecodeResources();
             clearAddresses();
             final long resource = decoder.decodeSubframe(rowGroupBuffers, rowLo, rowHi, maxRows);
             retainDecodeResource(decoder, resource);
-            final int requestedRows = rowHi - rowLo;
+            final int requestedRows = Math.toIntExact(rowHi - rowLo);
             final long reported = decodedRowCount(decoder, resource, requestedRows, 0);
             final int consumedInputRows = validateLeadingInputRowCount(
                     frameIndex, requestedRows, maxRows, reported, decoder.decodedInputRowCount(resource)
@@ -3255,8 +3281,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 DirectIntList columns,
                 long baseViewsAddress,
                 int baseViewCount,
-                int rowLo,
-                int rowHi,
+                long rowLo,
+                long rowHi,
                 int maxRows,
                 long expectedRowCount,
                 int consumedInputRows
@@ -3272,7 +3298,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                     baseViewCount
             );
             retainDecodeResource(decoder, resource);
-            final int requestedRows = rowHi - rowLo;
+            final int requestedRows = Math.toIntExact(rowHi - rowLo);
             final long reported = decodedRowCount(decoder, resource, requestedRows, 0);
             if (reported != expectedRowCount) {
                 throw CairoException.critical(0)
@@ -3300,12 +3326,12 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             remapColumns(0);
         }
 
-        public void decodeTrailing(PartitionFrameDecoder decoder, DirectIntList columns, int rowLo, int rowHi, int maxRows) {
+        public void decodeTrailing(PartitionFrameDecoder decoder, DirectIntList columns, long rowLo, long rowHi, int maxRows) {
             releaseDecodeResources();
             clearAddresses();
             final long resource = decoder.decodeTrailingSubframe(rowGroupBuffers, rowLo, rowHi, maxRows, false);
             retainDecodeResource(decoder, resource);
-            final int requestedRows = rowHi - rowLo;
+            final int requestedRows = Math.toIntExact(rowHi - rowLo);
             final long reported = decodedRowCount(decoder, resource, requestedRows, 0);
             final int consumedInputRows = validateLeadingInputRowCount(
                     frameIndex, requestedRows, maxRows, reported, decoder.decodedInputRowCount(resource)
@@ -3329,7 +3355,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
             remapColumns(0);
         }
 
-        public void installEmptyTrailing(int rowLo, int rowHi, int maxRows, int consumedInputRows) {
+        public void installEmptyTrailing(long rowLo, long rowHi, int maxRows, int consumedInputRows) {
             releaseDecodeResources();
             clearAddresses();
             rowCount = 0;
@@ -3499,8 +3525,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 PartitionFrameDecoder decoder,
                 IntHashSet filterColumnIndexes,
                 DirectIntList columns,
-                int rowLo,
-                int rowHi,
+                long rowLo,
+                long rowHi,
                 DirectLongList filteredRows,
                 boolean fillWithNulls
         ) {
@@ -3558,8 +3584,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
         public void decodeRowFiltered(
                 PartitionFrameDecoder decoder,
                 DirectIntList columns,
-                int rowLo,
-                int rowHi,
+                long rowLo,
+                long rowHi,
                 long localRowsAddr,
                 long localRowCount
         ) {
@@ -3574,7 +3600,7 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                 retainDecodeResource(decoder, resource);
                 // Null-filled output spans the whole requested range, so the decoder's
                 // count is the frame's dense row count in both the exact and inexact case.
-                rowCount = decodedRowCount(decoder, resource, rowHi - rowLo, 0);
+                rowCount = decodedRowCount(decoder, resource, Math.toIntExact(rowHi - rowLo), 0);
                 slotCount = (int) (columns.size() / 2);
                 decodedBytes = isAccountingEnabled() ? rowGroupBuffers.sumChunkBytes(0, slotCount) : 0;
             } else {
@@ -4160,8 +4186,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
 
             prepareDecode(frameIndex, filterColumnIndexes, false);
             final int rowGroupIndex = addressCache.getParquetRowGroup(frameIndex);
-            final int rowGroupLo = addressCache.getParquetRowGroupLo(frameIndex);
-            final int rowGroupHi = addressCache.getParquetRowGroupHi(frameIndex);
+            final long rowGroupLo = getFrameDecodeRowLo(frameIndex);
+            final long rowGroupHi = getFrameDecodeRowHi(frameIndex);
             if (filteredRows.size() != 0) {
                 final long extra;
                 try {
@@ -4182,8 +4208,8 @@ public class PageFrameMemoryPool implements RecordRandomAccess, QuietCloseable, 
                                 filterColumnIndexes,
                                 decodeColumns,
                                 rowGroupIndex,
-                                rowGroupLo,
-                                rowGroupHi,
+                                Math.toIntExact(rowGroupLo),
+                                Math.toIntExact(rowGroupHi),
                                 filteredRows,
                                 fillWithNulls
                         );

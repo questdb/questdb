@@ -109,6 +109,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // tud.commitIfMaxUncommittedRowsCountReached()) also has no direct consumer
     // hook; the commit entry points reconcile that advance through
     // reportCommittedTxn() before acknowledging the frame.
+    private boolean awaitBufferedCommit;
     private CommittedTxnConsumer committedTxnConsumer;
     private MemoryMARW ddlMem;
     // Latched when any materialized view commits rows on this connection until
@@ -724,7 +725,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         // Copy table name to heap - needed for WalTableUpdateDetails and cache key
         Utf8String tableNameCopy = Utf8String.newInstance(tableNameUtf8);
 
-        TableWriterAPI walWriter = engine.getWalWriter(tableToken);
+        TableWriterAPI walWriter = engine.getTableWriterAPI(tableToken, "qwp");
         WalTableUpdateDetails tud = null;
         try {
             tud = new WalTableUpdateDetails(
@@ -738,6 +739,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
                     false,
                     maxUncommittedRows
             );
+            if (awaitBufferedCommit) {
+                tud.setAwaitBufferedCommit(true);
+            }
             tableUpdateDetails.putAt(key, tableNameCopy, tud);
             cachedTableCount = tableUpdateDetails.size();
             return tud;
@@ -825,6 +829,14 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * {@link #salvageBufferedRows}, called from both {@link #evictStaleTud}
      * and {@link #applyPendingStructureChanges}. See {@link #committedTxnConsumer}.
      */
+    public void setAwaitBufferedCommit(boolean await) {
+        this.awaitBufferedCommit = await;
+        final ObjList<Utf8Sequence> keys = tableUpdateDetails.keys();
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            tableUpdateDetails.valueQuick(i).setAwaitBufferedCommit(await);
+        }
+    }
+
     public void setCommittedTxnConsumer(CommittedTxnConsumer consumer) {
         this.committedTxnConsumer = consumer;
     }
@@ -885,10 +897,12 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // after a failed goActive(); rows it still holds are already lost, and the caller
     // refuses the frame or datagram, so no ack covers them.
     private static void throwIfWriterDistressed(WalTableUpdateDetails tud) {
-        if (tud.getWriter() instanceof WalWriter walWriter && walWriter.isDistressed()) {
+        final TableWriterAPI writer = tud.getWriter();
+        if (writer.isDistressed()) {
             throw CairoException.critical(0)
-                    .put("WAL writer is distressed, discarding cached table [table=").put(tud.getTableNameUtf8())
-                    .put(", uncommittedRows=").put(walWriter.getUncommittedRowCount()).put(']');
+                    .put(writer instanceof WalWriter ? "WAL writer is distressed, discarding cached table [table=" : "table writer is distressed, discarding cached table [table=")
+                    .put(tud.getTableNameUtf8())
+                    .put(", uncommittedRows=").put(writer.getUncommittedRowCount()).put(']');
         }
     }
 
@@ -948,17 +962,7 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
      * the same way, see QwpWalAppender.addColumn(), and gets the same answer.
      */
     private void applyPendingStructureChanges(WalTableUpdateDetails tud) {
-        if (!(tud.getWriter() instanceof WalWriter walWriter)) {
-            return;
-        }
         final TableToken cachedToken = tud.getTableToken();
-        if (walWriter.getTableToken() != cachedToken) {
-            // A column add replayed a RENAME into the writer and refused its
-            // block, and nothing has refused this entry since: a WebSocket
-            // connection takes no more frames after that error, but the UDP
-            // receiver goes on to its next datagram.
-            throw refuseReboundWriter(tud, walWriter, cachedToken);
-        }
         final TableToken tokenByDir = engine.getTableTokenByDirName(cachedToken.getDirName());
         // What the sequencer's token check at commit compares: equal tokens, so that a
         // token re-minted for the same table commits. A commit batch refuses a renamed
@@ -966,6 +970,16 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         // that no longer resolves, a drop racing this lookup, is refused the same way: its
         // commit fails too.
         tud.setRenamedAtLookup(!cachedToken.equals(tokenByDir));
+        if (!(tud.getWriter() instanceof WalWriter walWriter)) {
+            return;
+        }
+        if (walWriter.getTableToken() != cachedToken) {
+            // A column add replayed a RENAME into the writer and refused its
+            // block, and nothing has refused this entry since: a WebSocket
+            // connection takes no more frames after that error, but the UDP
+            // receiver goes on to its next datagram.
+            throw refuseReboundWriter(tud, walWriter, cachedToken);
+        }
         // Never bring a renamed table's writer up to date here: the change log
         // contains the RENAME TABLE entry, and replaying it rebinds the writer's
         // token -- defeating the sequencer's token-mismatch check and silently
@@ -1060,7 +1074,9 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
     // discarded; a renamed table's rows are salvaged below instead.
     private void evictStaleTud(int key, Utf8Sequence tableNameUtf8, WalTableUpdateDetails tud) {
         final boolean hadBufferedRows = !tud.isFirstRow();
-        final boolean isRenamed = engine.getTableTokenByDirName(tud.getTableToken().getDirName()) != null;
+        final TableToken liveByDir = engine.getTableTokenByDirName(tud.getTableToken().getDirName());
+        final boolean switchedToDelta = liveByDir != null && liveByDir.isDelta() && !tud.getTableToken().isDelta();
+        final boolean isRenamed = liveByDir != null && !switchedToDelta;
         boolean isSalvaged = false;
         Throwable reportFailure = null;
         if (hadBufferedRows && isRenamed && tud.getWriter() instanceof WalWriter walWriter) {
@@ -1117,6 +1133,11 @@ public class QwpTudCache implements QwpSchemaCache, QuietCloseable {
         // rejects instead of acknowledging them; the UDP receiver has no ack and
         // simply drops the datagram.
         if (hadBufferedRows && !isSalvaged) {
+            if (switchedToDelta) {
+                throw CairoException.tableModeTransition()
+                        .put("table switched to Delta and discarded buffered rows, cannot acknowledge: ")
+                        .put(tableNameUtf8);
+            }
             throw CairoException.nonCritical()
                     .put(isRenamed ? "renamed" : "dropped")
                     .put(" table discarded buffered rows, cannot acknowledge: ")

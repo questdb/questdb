@@ -3400,7 +3400,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                     final int[] currentWindow = {-1};
                     try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{4, 16}, new long[]{1_000, 20_000}) {
                         @Override
-                        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi) {
+                        public long decodeSubframe(RowGroupBuffers buffers, long rowLo, long rowHi) {
                             final long res = super.decodeSubframe(buffers, rowLo, rowHi);
                             if (currentWindow[0] == 0) {
                                 resolvedF0[0] = 4;
@@ -3409,7 +3409,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                         }
 
                         @Override
-                        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows) {
+                        public long decodeSubframe(RowGroupBuffers buffers, long rowLo, long rowHi, int maxRows) {
                             final long res = super.decodeSubframe(buffers, rowLo, rowHi, maxRows);
                             if (currentWindow[0] == 0) {
                                 resolvedF0[0] = 4;
@@ -3568,7 +3568,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                     final int[] currentWindow = {-1};
                     try (TrackingInexactDecoder decoder = new TrackingInexactDecoder(new int[]{4, 16}, new long[]{1_000, 20_000}) {
                         @Override
-                        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi) {
+                        public long decodeSubframe(RowGroupBuffers buffers, long rowLo, long rowHi) {
                             if (currentWindow[0] == 0 && shouldFail[0]) {
                                 shouldFail[0] = false;
                                 resolvedF0[0] = 4;
@@ -3968,8 +3968,8 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         public long decodeFilteredSubframe(
                 RowGroupBuffers buffers,
                 int columnOffset,
-                int rowLo,
-                int rowHi,
+                long rowLo,
+                long rowHi,
                 long survivorRowsAddress,
                 long survivorRowCount,
                 boolean fillNulls
@@ -3978,7 +3978,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         }
 
         @Override
-        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi) {
+        public long decodeSubframe(RowGroupBuffers buffers, long rowLo, long rowHi) {
             fullCalls++;
             if (lastProjectionPairCount == 0) {
                 emptyProjectionFullCalls++;
@@ -3991,7 +3991,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         }
 
         @Override
-        public long decodeSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows) {
+        public long decodeSubframe(RowGroupBuffers buffers, long rowLo, long rowHi, int maxRows) {
             leadingCalls++;
             if (lastProjectionPairCount == 0) {
                 emptyProjectionLeadingCalls++;
@@ -3999,7 +3999,7 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 fullProjectionLeadingCalls++;
             }
             lastMaxRows = maxRows;
-            final int requested = rowHi - rowLo;
+            final int requested = Math.toIntExact(rowHi - rowLo);
             final int total = survivors[activeWindow];
             lastDecodedRows = Math.min(total, maxRows);
             lastConsumedInput = lastDecodedRows < maxRows ? requested : Math.min(requested, lastDecodedRows * 2);
@@ -4007,9 +4007,9 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
         }
 
         @Override
-        public long decodeTrailingSubframe(RowGroupBuffers buffers, int rowLo, int rowHi, int maxRows, boolean retainRuns) {
+        public long decodeTrailingSubframe(RowGroupBuffers buffers, long rowLo, long rowHi, int maxRows, boolean retainRuns) {
             trailingCalls++;
-            final int requested = rowHi - rowLo;
+            final int requested = Math.toIntExact(rowHi - rowLo);
             final int total = survivors[activeWindow];
             lastDecodedRows = Math.min(total, maxRows);
             lastConsumedInput = lastDecodedRows < maxRows ? requested : Math.min(requested, lastDecodedRows * 2);
@@ -4043,8 +4043,8 @@ public class PageFrameRecordCursorImplFactoryTest extends AbstractCairoTest {
                 RowGroupBuffers buffers,
                 int columnOffset,
                 DirectIntList columns,
-                int rowLo,
-                int rowHi,
+                long rowLo,
+                long rowHi,
                 long survivorRowsAddress,
                 long survivorRowCount,
                 boolean fillNulls

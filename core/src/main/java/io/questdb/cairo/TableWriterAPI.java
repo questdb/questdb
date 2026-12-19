@@ -31,6 +31,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
+import java.util.concurrent.locks.Lock;
 
 public interface TableWriterAPI extends Closeable {
 
@@ -87,6 +88,91 @@ public interface TableWriterAPI extends Closeable {
     void commit();
 
     /**
+     * Waits outside a shared role-switch fence for any table-level barrier required before
+     * executing a fenced operation (such as draining a Delta write buffer or waiting for an
+     * exclusive Delta writer before a DDL command).
+     */
+    default void awaitDeltaSwitchIfNeeded() {
+    }
+
+    /**
+     * Commits while the caller already holds {@link CairoEngine#getRoleSwitchReadLock()}
+     * and has checked {@link CairoEngine#isReadOnlyMode()}.
+     */
+    default void commitUnderRoleFence(boolean withLag) {
+        if (withLag) {
+            ic();
+        } else {
+            commit();
+        }
+    }
+
+    /**
+     * Commits ingress data while excluding a role change. Writers that wait for a
+     * mode transition must perform that wait before acquiring the role fence.
+     */
+    default void commitWithRoleFence(CairoEngine engine, boolean withLag) {
+        if (engine.isReadOnlyMode()) {
+            throw CairoException.readOnlyAccess();
+        }
+        final Lock lock = engine.getRoleSwitchReadLock();
+        lock.lock();
+        try {
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
+            if (withLag) {
+                ic();
+            } else {
+                commit();
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Runs any pre-commit validation on user rows in {@code [minTimestamp, maxTimestamp]}
+     * without committing or mutating the writer. No-op for writers without a pre-commit validator.
+     */
+    default void validateUserRows(long minTimestamp, long maxTimestamp) {
+    }
+
+    /**
+     * Returns true when this writer encountered an unrecoverable error and must be discarded
+     * rather than reused.
+     */
+    default boolean isDistressed() {
+        return false;
+    }
+
+    /**
+     * Returns true when committing this writer would currently block on exclusive table writer
+     * contention (for example, a Delta table with an active DDL/index build).
+     */
+    default boolean isCommitContended(CairoEngine engine) {
+        return false;
+    }
+
+    /**
+     * Attempts to commit ingress data while excluding a role change without blocking on
+     * exclusive table writer contention. Returns {@code true} if committed, or {@code false}
+     * if the writer is currently contended and buffered rows were kept intact for retry.
+     */
+    default boolean tryCommitWithRoleFence(CairoEngine engine, boolean withLag) {
+        commitWithRoleFence(engine, withLag);
+        return true;
+    }
+
+    /**
+     * Returns this writer's optional synchronous columnar append capability.
+     * Batches share the existing transaction and never commit implicitly.
+     */
+    default @Nullable ColumnarRowAppender getColumnarRowAppender() {
+        return null;
+    }
+
+    /**
      * Returns the sequencer txn assigned to the most recent commit on this writer,
      * or -1 if no commit has happened yet or the writer does not participate in a
      * sequencer (non-WAL writers).
@@ -133,6 +219,14 @@ public interface TableWriterAPI extends Closeable {
     long getUncommittedRowCount();
 
     /**
+     * Returns whether this writer holds uncommitted rows or pending out-of-order lag that should be
+     * committed before closing.
+     */
+    default boolean hasPendingDataToCommit() {
+        return getUncommittedRowCount() > 0;
+    }
+
+    /**
      * Intermediate commit. It provides the best effort guarantee to commit as much data from the RSS to storage.
      * However, it also takes into account O3 data overlap from the previous intermediate commits and adjust
      * the internal "lag" to absorb merges while data is in RSS rather than disk.
@@ -148,6 +242,37 @@ public interface TableWriterAPI extends Closeable {
     TableWriter.Row newRow(long timestamp);
 
     void rollback();
+
+    /**
+     * When write buffering is enabled on this writer, controls whether {@link #commit()} waits for
+     * the flush that publishes the handed-off rows (so {@link #getLastSeqTxn()} reflects that flush
+     * immediately, e.g. for durable-ack QWP connections). Writers without write buffering ignore this.
+     */
+    default void setAwaitBufferedCommit(boolean await) {
+    }
+
+    /**
+     * Enables transaction-budget-aware retries for a producer whose existing
+     * contract permits independent intermediate commits. Call only with no
+     * uncommitted rows. Writers without adaptive batching ignore this hint.
+     */
+    default void setBatchAdaptive(boolean isAdaptive) {
+    }
+
+    /**
+     * Selects preparation for a producer that guarantees nondecreasing designated
+     * timestamps across the next transaction. Call only with no uncommitted rows.
+     * The default preserves existing writers' behavior. Equal timestamps are valid.
+     */
+    default void setBatchOrdered(boolean isOrdered) {
+    }
+
+    /**
+     * Enables opt-in write buffering for protocol ingestion writers (QWP, ILP) when the server
+     * enables it. Call only with no uncommitted rows. Writers without write buffering ignore this.
+     */
+    default void setWriteBuffered(boolean buffered) {
+    }
 
     /**
      * Declares type of behavior of the implementing class.

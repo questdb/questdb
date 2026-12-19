@@ -27,6 +27,7 @@ package io.questdb.cutlass.http.processors;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CommitFailedException;
+import io.questdb.cairo.EntryUnavailableException;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cutlass.http.ConnectionAware;
@@ -147,7 +148,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             ilpTudCache.commitAll();
         } catch (Throwable th) {
             ilpTudCache.setDistressed();
-            currentStatus = handleCommitError(th);
+            currentStatus = handleCommitError(th, ilpTudCache.hasCommittedAny());
         }
     }
 
@@ -323,7 +324,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
                 return Status.OK;
             } else {
                 ilpTudCache.setDistressed();
-                return handleCommitError(ex.getReason());
+                return handleCommitError(ex.getReason(), false);
             }
         } catch (CairoException e) {
             if (e.isTableDropped()) {
@@ -342,7 +343,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
         return Math.min(parser.getBufferAddress() + 1, recvBuffer.getBufPos());
     }
 
-    private Status handleCommitError(Throwable ex) {
+    private Status handleCommitError(Throwable ex, boolean hasCommittedAny) {
         errorId = ERROR_COUNT.incrementAndGet();
         errorLine = -1;
 
@@ -359,15 +360,32 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
                 errorRec = LOG.error();
                 status = Status.APPEND_ERROR;
             } else if (exception.isManagedZoneRefusal()) {
-                // refreshes, base rows and the clock move the view's frozen-zone boundary on, past the rows: the
-                // client retries
+                // Refreshes, base rows and the clock move the view's frozen-zone boundary on, past the rows: the
+                // client retries (intentionally ahead of hasCommittedAny per LineHttpSenderTest contract).
                 errorRec = LOG.error();
                 status = Status.MANAGED_ZONE_REFUSAL;
+            } else if (hasCommittedAny) {
+                // Earlier tables in this request have already committed; see Status.PARTIAL_COMMIT_ERROR
+                // for why 409 Conflict is returned instead of a retryable 500/503.
+                errorRec = LOG.critical();
+                status = Status.PARTIAL_COMMIT_ERROR;
+            } else if (exception.isTableModeTransition()) {
+                errorRec = LOG.info();
+                status = Status.TABLE_SCHEMA_CHANGED;
+            } else if (exception instanceof EntryUnavailableException) {
+                errorRec = LOG.info();
+                status = Status.SERVER_BUSY;
             } else {
                 errorRec = LOG.critical();
                 status = Status.INTERNAL_ERROR;
             }
         } else if (ex instanceof TableReferenceOutOfDateException) {
+            if (hasCommittedAny) {
+                error.put(", error: table renamed after partial commit");
+                LOG.critical().$('[').$(fd).$("] table renamed after partial commit, refusing retryable status [errorId=")
+                        .$(ERROR_ID).$('-').$(errorId).I$();
+                return Status.PARTIAL_COMMIT_ERROR;
+            }
             errorId = ERROR_COUNT.incrementAndGet();
             errorLine = -1;
             error.put("table renamed during request, retry the operation");
@@ -377,7 +395,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
         } else {
             error.put(", error: ").put(ex.getClass().getCanonicalName());
             errorRec = LOG.critical();
-            status = Status.INTERNAL_ERROR;
+            status = hasCommittedAny ? Status.PARTIAL_COMMIT_ERROR : Status.INTERNAL_ERROR;
         }
 
         errorRec.$('[').$(fd).$("] could not commit [table=").$(parser.getMeasurementName())
@@ -441,7 +459,7 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
 
     private Status handleLineError(LineTcpParser parser, CairoException ex) {
         errorId = ERROR_COUNT.incrementAndGet();
-        final LogRecord errorRec = ex.isCritical() ? LOG.critical() : LOG.error();
+        final LogRecord errorRec = ex.isCritical() ? LOG.critical() : (ex instanceof EntryUnavailableException ? LOG.info() : LOG.error());
         errorRec
                 .$('[').$(fd).$("] could not process line data 4 [table=").$(parser.getMeasurementName())
                 .$(", errorId=").$(ERROR_ID).$('-').$(errorId)
@@ -459,6 +477,12 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
             // the backfill gate's refusal of a view whose REFRESH LIMIT waits in its WAL, which the WAL apply lifts
             // without user action: the client retries
             return Status.MANAGED_ZONE_REFUSAL;
+        }
+        if (ex.isTableModeTransition()) {
+            return Status.TABLE_SCHEMA_CHANGED;
+        }
+        if (ex instanceof EntryUnavailableException) {
+            return Status.SERVER_BUSY;
         }
         return ex.isAuthorizationError() ? Status.SECURITY_ERROR : Status.INTERNAL_ERROR;
     }
@@ -562,12 +586,24 @@ public class LineHttpProcessorState implements QuietCloseable, ConnectionAware {
         METHOD_NOT_SUPPORTED("invalid", 404),
         SECURITY_ERROR("unauthorised", 403),
         INTERNAL_ERROR("internal error", 500),
+        /**
+         * Returned when a multi-table {@code /write} request fails after at least one earlier table
+         * has already committed. Although the underlying failure is typically server-side (e.g. a
+         * mid-batch I/O error, concurrent rename, or fallback busy refusal), HTTP 409 Conflict is
+         * used intentionally instead of 500/503 because QuestDB's ILP HTTP clients automatically
+         * retry every general 5xx status code (500, 503, 504, 507, 509, 523, 524, 529, 599), which
+         * would silently duplicate the already-committed tables. Routine pre-detectable refusals
+         * (Delta busyness, Run pressure, pending WAL-to-Delta switches, mat-view frozen zones) are
+         * validated/staged before the first commit and still return retryable 503.
+         */
+        PARTIAL_COMMIT_ERROR("partial commit error", 409),
         MESSAGE_TOO_LARGE("request too large", 413),
         COLUMN_ADD_ERROR("invalid", 400),
         COMMITTED(null, 204),
         NOT_ACCEPTING_WRITES("not accepting writes", 421),
         TABLE_SCHEMA_CHANGED("retry operation", 503),
-        MANAGED_ZONE_REFUSAL("retry operation", 503);
+        MANAGED_ZONE_REFUSAL("retry operation", 503),
+        SERVER_BUSY("retry operation", 503);
 
         private final String codeStr;
         private final int responseCode;

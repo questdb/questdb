@@ -66,20 +66,32 @@ public class CompiledQueryImpl implements CompiledQuery, Mutable {
         updateOperationDispatcher = new OperationDispatcher<>(engine, "sync 'UPDATE' execution") {
             @Override
             protected long apply(UpdateOperation operation, TableWriterAPI writerAPI) {
+                boolean retry = false;
                 try {
                     return writerAPI.apply(operation);
+                } catch (Throwable th) {
+                    retry = CairoEngine.isDeltaPublicationRetry(th);
+                    throw th;
                 } finally {
-                    operation.clearSecurityContext();
+                    if (!retry) {
+                        operation.clearSecurityContext();
+                    }
                 }
             }
         };
         alterOperationDispatcher = new OperationDispatcher<>(engine, "Alter table execute") {
             @Override
             protected long apply(AlterOperation operation, TableWriterAPI writerAPI) {
+                boolean retry = false;
                 try {
                     return writerAPI.apply(operation, true);
+                } catch (Throwable th) {
+                    retry = CairoEngine.isDeltaPublicationRetry(th);
+                    throw th;
                 } finally {
-                    operation.clearSecurityContext();
+                    if (!retry) {
+                        operation.clearSecurityContext();
+                    }
                 }
             }
         };

@@ -589,6 +589,10 @@ public class CreateMatViewOperationImpl implements CreateMatViewOperation {
         if (!baseTableToken.isWal()) {
             throw SqlException.$(baseTableNamePosition, "base table has to be WAL enabled");
         }
+        if (baseTableToken.isDelta()) {
+            throw CairoException.nonCritical()
+                    .put("live and materialized views are not supported for Delta tables [table=").put(baseTableToken).put(']');
+        }
         if (baseTableToken.isLiveView()) {
             // A live view is implicitly WAL, so it slips past the isWal() gate above. Reject it for
             // the same reason CREATE LIVE VIEW rejects live-on-live: a mat view refreshes through

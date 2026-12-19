@@ -60,6 +60,8 @@ public class DependentViewGraph implements Mutable {
     private final ConcurrentHashMap<MatViewDefinition> definitionsByTableDirName = new ConcurrentHashMap<>();
     // Note: this map is grow-only, i.e. keys are never removed.
     private final ConcurrentHashMap<ViewDependencyList> dependentViewsByTableName = new ConcurrentHashMap<>(false);
+    // Views whose ALTER MATERIALIZED VIEW ... WITH BASE has sequenced its WAL event but not yet applied.
+    private final ObjList<PendingBase> pendingBases = new ObjList<>();
 
     public DependentViewGraph() {
         this.createDependencyList = name -> new ViewDependencyList();
@@ -155,6 +157,59 @@ public class DependentViewGraph implements Mutable {
         synchronized (this) {
             definitionsByTableDirName.clear();
             dependentViewsByTableName.clear();
+            pendingBases.clear();
+        }
+    }
+
+    public boolean hasPendingDependentView(@NotNull TableToken baseTableToken) {
+        synchronized (this) {
+            for (int i = 0, n = pendingBases.size(); i < n; i++) {
+                if (Chars.equalsIgnoreCase(pendingBases.getQuick(i).baseTableName, baseTableToken.getTableName())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    public void recordPendingBaseTable(@NotNull TableToken viewToken, long seqTxn, @NotNull String baseTableName) {
+        synchronized (this) {
+            final String viewDir = viewToken.getDirName();
+            final MatViewDefinition currentDef = definitionsByTableDirName.get(viewDir);
+            if (currentDef == null || currentDef.getSqlDefinitionSeqTxn() >= seqTxn) {
+                return;
+            }
+            for (int i = 0, n = pendingBases.size(); i < n; i++) {
+                final PendingBase pending = pendingBases.getQuick(i);
+                if (pending.seqTxn == seqTxn && Chars.equalsIgnoreCase(pending.viewDir, viewDir)) {
+                    return;
+                }
+            }
+            pendingBases.add(new PendingBase(viewDir, seqTxn, baseTableName));
+        }
+    }
+
+    public void clearPendingBaseTable(@NotNull TableToken viewToken, long seqTxn) {
+        synchronized (this) {
+            final String viewDir = viewToken.getDirName();
+            for (int i = pendingBases.size() - 1; i >= 0; i--) {
+                final PendingBase pending = pendingBases.getQuick(i);
+                if (pending.seqTxn == seqTxn && Chars.equalsIgnoreCase(pending.viewDir, viewDir)) {
+                    pendingBases.remove(i);
+                }
+            }
+        }
+    }
+
+    public void clearPendingBaseTablesUpTo(@NotNull TableToken viewToken, long maxSeqTxn) {
+        synchronized (this) {
+            final String viewDir = viewToken.getDirName();
+            for (int i = pendingBases.size() - 1; i >= 0; i--) {
+                final PendingBase pending = pendingBases.getQuick(i);
+                if (pending.seqTxn <= maxSeqTxn && Chars.equalsIgnoreCase(pending.viewDir, viewDir)) {
+                    pendingBases.remove(i);
+                }
+            }
         }
     }
 
@@ -246,7 +301,13 @@ public class DependentViewGraph implements Mutable {
 
     public void removeView(TableToken viewToken) {
         synchronized (this) {
-            final MatViewDefinition viewDefinition = definitionsByTableDirName.remove(viewToken.getDirName());
+            final String viewDir = viewToken.getDirName();
+            for (int i = pendingBases.size() - 1; i >= 0; i--) {
+                if (Chars.equalsIgnoreCase(pendingBases.getQuick(i).viewDir, viewDir)) {
+                    pendingBases.remove(i);
+                }
+            }
+            final MatViewDefinition viewDefinition = definitionsByTableDirName.remove(viewDir);
             if (viewDefinition != null) {
                 final CharSequence baseTableName = viewDefinition.getBaseTableName();
                 final ViewDependencyList dependentViews = dependentViewsByTableName.get(baseTableName);
@@ -327,7 +388,8 @@ public class DependentViewGraph implements Mutable {
      */
     public void updateViewDefinition(@NotNull TableToken viewToken, @NotNull MatViewDefinition newDefinition) {
         synchronized (this) {
-            final MatViewDefinition oldDefinition = definitionsByTableDirName.replace(viewToken.getDirName(), newDefinition);
+            final String viewDir = viewToken.getDirName();
+            final MatViewDefinition oldDefinition = definitionsByTableDirName.replace(viewDir, newDefinition);
             if (oldDefinition == null) {
                 throw CairoException.nonCritical().put("previous view definition was not found: ").put(viewToken.getTableName());
             }
@@ -351,6 +413,15 @@ public class DependentViewGraph implements Mutable {
                     matViews.add(newDefinition.getMatViewToken());
                 } finally {
                     newDependents.unlockAfterWrite();
+                }
+            }
+            final long defSeqTxn = newDefinition.getSqlDefinitionSeqTxn();
+            if (defSeqTxn >= 0) {
+                for (int i = pendingBases.size() - 1; i >= 0; i--) {
+                    final PendingBase pending = pendingBases.getQuick(i);
+                    if (pending.seqTxn <= defSeqTxn && Chars.equalsIgnoreCase(pending.viewDir, viewDir)) {
+                        pendingBases.remove(i);
+                    }
                 }
             }
         }
@@ -444,5 +515,8 @@ public class DependentViewGraph implements Mutable {
                 stack.pop();
             }
         }
+    }
+
+    private record PendingBase(String viewDir, long seqTxn, String baseTableName) {
     }
 }

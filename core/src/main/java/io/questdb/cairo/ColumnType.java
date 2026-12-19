@@ -181,7 +181,8 @@ public final class ColumnType {
     public static final int DELTA_STORAGE_VERSION = 433;
     // Delta partitions and _cv checksum trailers at once.
     public static final int DOWNGRADE_LOCKED_DELTA_STORAGE_VERSION = 434;
-    // The highest storage version this binary can read and write.
+    // The highest storage version this binary can read and write. 435, TableUtils.META_FORMAT_VERSION_DELTA, is
+    // taken by Delta-mode tables.
     public static final int MAX_STORAGE_VERSION = DOWNGRADE_LOCKED_DELTA_STORAGE_VERSION;
     static final int[] GEO_TYPE_SIZE_POW2;
     private static final boolean ALLOW_DEFAULT_STRING_CHANGE = false;

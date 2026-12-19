@@ -345,6 +345,53 @@ public class DependentViewGraphAndStateStoreTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPendingBaseTablesTrackedBySeqTxn() {
+        final TableToken base1 = newTableToken("base1");
+        final TableToken base2 = newTableToken("base2");
+        final TableToken base3 = newTableToken("base3");
+        final TableToken base4 = newTableToken("base4");
+        final TableToken view1 = newMatViewToken("view1");
+        addDefinition(view1, base1);
+
+        // Two queued WITH BASE alters for the same view do not overwrite each other.
+        graph.recordPendingBaseTable(view1, 10L, base2.getTableName());
+        graph.recordPendingBaseTable(view1, 11L, base3.getTableName());
+        graph.recordPendingBaseTable(view1, 12L, base4.getTableName());
+        // Recording the same seqTxn again (e.g. ApplyWal2TableJob after MatViewAlter) is idempotent.
+        graph.recordPendingBaseTable(view1, 10L, base2.getTableName());
+        Assert.assertTrue(graph.hasPendingDependentView(base2));
+        Assert.assertTrue(graph.hasPendingDependentView(base3));
+        Assert.assertTrue(graph.hasPendingDependentView(base4));
+
+        // A non-base-change definition update (sqlDefinitionSeqTxn unchanged = -1) must not clear queued WITH BASE claims.
+        graph.updateViewDefinition(view1, createDefinition(view1, base1));
+        Assert.assertTrue(graph.hasPendingDependentView(base2));
+        Assert.assertTrue(graph.hasPendingDependentView(base3));
+
+        // Applying sqlDefinitionSeqTxn=10 atomically clears seqTxn <= 10 while preserving 11 and 12.
+        final MatViewDefinition applied10 = graph.getViewDefinition(view1).updateSql(base2.getTableName(), "SELECT ts FROM base2", ColumnType.TIMESTAMP_MICRO, 10L);
+        graph.updateViewDefinition(view1, applied10);
+        Assert.assertFalse(graph.hasPendingDependentView(base2));
+        Assert.assertTrue(graph.hasPendingDependentView(base3));
+        Assert.assertTrue(graph.hasPendingDependentView(base4));
+
+        // Late/replayed recordPendingBaseTable for seqTxn <= applied sqlDefinitionSeqTxn is ignored.
+        graph.recordPendingBaseTable(view1, 10L, base2.getTableName());
+        Assert.assertFalse(graph.hasPendingDependentView(base2));
+
+        // RESUME WAL FROM TRANSACTION skipping up to 11 clears 11 while leaving 12 intact.
+        graph.clearPendingBaseTablesUpTo(view1, 11L);
+        Assert.assertFalse(graph.hasPendingDependentView(base3));
+        Assert.assertTrue(graph.hasPendingDependentView(base4));
+
+        // Removing the view clears every remaining pending base claim and rejects late zombie records.
+        graph.removeView(view1);
+        Assert.assertFalse(graph.hasPendingDependentView(base4));
+        graph.recordPendingBaseTable(view1, 99L, base4.getTableName());
+        Assert.assertFalse(graph.hasPendingDependentView(base4));
+    }
+
+    @Test
     public void testConcurrentRemoveViewAndUpdateViewDefinitionDoesNotLeakToken() throws Exception {
         final TableToken base1 = newTableToken("base1");
         final TableToken base2 = newTableToken("base2");

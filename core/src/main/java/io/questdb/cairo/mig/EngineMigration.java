@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.TableWriteMode;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.vm.api.MemoryMARW;
@@ -204,10 +205,12 @@ public class EngineMigration {
                             // latestTableVersion is never written over it (ver <= latestTableVersion is false
                             // from firstVersion on); the writer folds the composite marker back and a downgrade
                             // start the lock. Any other version above latestTableVersion comes from a newer
-                            // binary and is left alone.
+                            // binary and is left alone, as is META_FORMAT_VERSION_DELTA without the Delta write mode.
                             final boolean isMarked = ColumnType.isCompositeStorageVersion(storedTableVersion)
                                     || ColumnType.isDeltaStorageVersion(storedTableVersion)
-                                    || ColumnType.isDowngradeLockedStorageVersion(storedTableVersion);
+                                    || ColumnType.isDowngradeLockedStorageVersion(storedTableVersion)
+                                    || storedTableVersion == TableUtils.META_FORMAT_VERSION_DELTA
+                                    && TableUtils.readIntOrFail(ff, fdMeta, TableUtils.META_OFFSET_WRITE_MODE, mem, path) == TableWriteMode.DELTA_RUNS;
                             final int currentTableVersion = isMarked ? latestTableVersion : storedTableVersion;
                             // _upgrade.d records the compatible migrations every table at the table version has received
                             final int firstVersion = currentTableVersion < latestTableVersion

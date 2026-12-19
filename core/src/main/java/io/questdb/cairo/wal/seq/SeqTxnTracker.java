@@ -41,7 +41,11 @@ import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.TestOnly;
 
 public class SeqTxnTracker {
+    public static final long DELTA_SWITCH_COMPLETED = -1;
+    public static final long DELTA_SWITCH_NONE = 0;
+    public static final long DELTA_SWITCH_UNKNOWN = Long.MIN_VALUE;
     public static final long UNINITIALIZED_TXN = -1;
+    private static final long DELTA_TABLE_SWITCH_STATE_OFFSET = Unsafe.getFieldOffset(SeqTxnTracker.class, "deltaTableSwitchState");
     private static final long SEQ_TXN_OFFSET = Unsafe.getFieldOffset(SeqTxnTracker.class, "seqTxn");
     private static final long WAITER_REGISTRATION_COUNT_OFFSET = Unsafe.getFieldOffset(SeqTxnTracker.class, "waiterRegistrationCount");
     private static final long WRITER_TXN_OFFSET = Unsafe.getFieldOffset(SeqTxnTracker.class, "writerTxn");
@@ -57,6 +61,10 @@ public class SeqTxnTracker {
     // that base too once a restart rewinds there, so base installs wait for save points past it. In memory only: no
     // reader predates a restart, and the first writer after one covers every save point.
     private volatile long deltaCatalogInitTxn = -1;
+    // Cached Delta table switch state mirrored from TableSequencerImpl and surviving idle sequencer close:
+    // DELTA_SWITCH_UNKNOWN (Long.MIN_VALUE) until the sequencer opens once; DELTA_SWITCH_NONE (0) for an
+    // ordinary WAL table; > 0 for a pending WAL -> DELTA switch seqTxn; DELTA_SWITCH_COMPLETED (-1) once Delta.
+    private volatile long deltaTableSwitchState = DELTA_SWITCH_UNKNOWN;
     // The seqTxn of the table's newest durable save point. 0 means none yet, which keeps all WAL of a fresh
     // adaptive table; it advances as save points publish. WalPurgeJob reads it as the purge floor under
     // adaptive, and in any mode while the table holds a save point pin.
@@ -84,7 +92,7 @@ public class SeqTxnTracker {
     private volatile long lastEpochTs = 0;
     // Rows applied to this table since its last save point, for the adaptive backlog gate.
     // ApplyWal2TableJob.advance() resets it when a save point publishes. Same single-thread access as lastEpochTs.
-    private long rowsSinceEpoch = 0;
+    private volatile long rowsSinceEpoch = 0;
     // The pin of the other save point generation, held in the slot pinnedEpochTxn does not use, or -1 if none.
     // Recovery falls back to that generation when the current one is damaged, so its partition versions stay
     // until the next save point overwrites it.
@@ -235,6 +243,19 @@ public class SeqTxnTracker {
         return deltaCatalogInitTxn;
     }
 
+    public long getDeltaTableSwitchState() {
+        return deltaTableSwitchState;
+    }
+
+    public boolean isDeltaOrSwitchPending() {
+        final long state = deltaTableSwitchState;
+        return state > 0 || state == DELTA_SWITCH_COMPLETED;
+    }
+
+    public boolean isDeltaTableSwitchPending() {
+        return deltaTableSwitchState > 0;
+    }
+
     public String getErrorMessage() {
         return errorMessage;
     }
@@ -372,6 +393,11 @@ public class SeqTxnTracker {
      */
     public long getStructureVersion() {
         return structureVersion;
+    }
+
+    @TestOnly
+    public int getActiveWaiterCount() {
+        return fiberWaiters.size();
     }
 
     @TestOnly
@@ -1000,6 +1026,27 @@ public class SeqTxnTracker {
                 recentWrites.setFloorSeqTxn(token, logTxn);
             }
             isWalRowCountFloorInitialized = true;
+        }
+    }
+
+    /**
+     * Atomically updates the cached Delta switch state and returns the change to the engine-wide
+     * pending-switch counter (+1 entering pending, -1 leaving pending, 0 otherwise).
+     */
+    int setDeltaTableSwitchState(long newState) {
+        while (true) {
+            final long prev = deltaTableSwitchState;
+            if (prev == newState) {
+                return 0;
+            }
+            if (Unsafe.cas(this, DELTA_TABLE_SWITCH_STATE_OFFSET, prev, newState)) {
+                final boolean wasPending = prev > 0;
+                final boolean isPending = newState > 0;
+                if (wasPending == isPending) {
+                    return 0;
+                }
+                return isPending ? 1 : -1;
+            }
         }
     }
 

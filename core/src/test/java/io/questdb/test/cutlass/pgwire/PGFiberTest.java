@@ -25,6 +25,9 @@
 package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.Metrics;
+import io.questdb.PropertyKey;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cutlass.pgwire.PGConfiguration;
 import io.questdb.cutlass.pgwire.PGConnectionContext;
 import io.questdb.cutlass.pgwire.PGServer;
@@ -55,6 +58,112 @@ import java.util.concurrent.atomic.AtomicReference;
  * Exercises PGWire query execution on pooled fibers.
  */
 public class PGFiberTest extends BasePGTest {
+
+    @Test
+    public void testPendingDeltaSwitchParksWriterFibersWithoutStallingQueries() throws Exception {
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_WRITER_ALTER_MAX_WAIT_TIMEOUT, 5_000);
+            execute("CREATE TABLE converting (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE other (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO other VALUES (42, '2020-01-01')");
+            drainWalQueue();
+
+            final TableToken converting = engine.verifyTableName("converting");
+            final long switchTxn = engine.getTableSequencerAPI().beginDeltaTableSwitch(
+                    converting,
+                    TestUtils.getSequencerMetadataVersion(engine, converting)
+            );
+            Assert.assertEquals(1, switchTxn);
+            final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(converting);
+
+            final PGConfiguration conf = new Port0PGConfiguration(-1) {
+                @Override
+                public int getWorkerCount() {
+                    return 1;
+                }
+
+                @Override
+                public WorkerPoolMode getWorkerPoolMode() {
+                    return WorkerPoolMode.FIBER_HOST;
+                }
+
+                @Override
+                public boolean isFiberEnabled() {
+                    return true;
+                }
+            };
+            try (
+                    PGServer server = createPGServer(conf);
+                    WorkerPool workerPool = server.getWorkerPool()
+            ) {
+                workerPool.start(LOG);
+                TestUtils.assertEventually(() -> Assert.assertTrue(server.isListening()));
+
+                final CountDownLatch writersStarted = new CountDownLatch(2);
+                final CountDownLatch writersDone = new CountDownLatch(2);
+                final AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+                final Thread[] writers = new Thread[2];
+                for (int i = 0; i < writers.length; i++) {
+                    final int id = i;
+                    writers[i] = new Thread(() -> {
+                        try (
+                                Connection conn = getConnection(Mode.EXTENDED, server.getPort(), true);
+                                Statement stmt = conn.createStatement()
+                        ) {
+                            writersStarted.countDown();
+                            stmt.execute("INSERT INTO converting VALUES (" + id + ", '2020-01-01')");
+                        } catch (Throwable th) {
+                            if (th.getMessage() == null || !th.getMessage().contains("does not exist")) {
+                                writerFailure.compareAndSet(null, th);
+                            }
+                        } finally {
+                            writersDone.countDown();
+                        }
+                    }, "pg-delta-switch-writer-" + i);
+                    writers[i].start();
+                }
+
+                boolean dropped = false;
+                try {
+                    Assert.assertTrue(writersStarted.await(10, TimeUnit.SECONDS));
+                    // Wait until both writer fibers are actively parked on the pending Delta switch.
+                    TestUtils.assertEventually(() -> Assert.assertTrue(tracker.getActiveWaiterCount() >= 2));
+
+                    // With 2 writers parked on a 1-worker PGWire fiber server, a SELECT on an unrelated table must answer promptly.
+                    final long selectStart = System.nanoTime();
+                    try (
+                            Connection conn = getConnection(Mode.EXTENDED, server.getPort(), true);
+                            Statement stmt = conn.createStatement();
+                            ResultSet rs = stmt.executeQuery("SELECT x FROM other")
+                    ) {
+                        Assert.assertTrue(rs.next());
+                        Assert.assertEquals(42L, rs.getLong(1));
+                    }
+                    final long selectMs = (System.nanoTime() - selectStart) / 1_000_000L;
+                    Assert.assertTrue("SELECT on unrelated table stalled behind parked writers: " + selectMs + "ms", selectMs < 2_000);
+
+                    // Drop converting: notifyOnDrop wakes both parked fibers immediately without waiting for timeout.
+                    final long dropStart = System.nanoTime();
+                    execute("DROP TABLE converting");
+                    dropped = true;
+                    Assert.assertTrue("parked writers did not wake after DROP", writersDone.await(10, TimeUnit.SECONDS));
+                    final long wakeMs = (System.nanoTime() - dropStart) / 1_000_000L;
+                    Assert.assertTrue("parked writers waited for timeout instead of waking on DROP: " + wakeMs + "ms", wakeMs < 2_500);
+                } finally {
+                    if (!dropped) {
+                        execute("DROP TABLE IF EXISTS converting");
+                    }
+                    for (Thread writer : writers) {
+                        writer.join(10_000);
+                        Assert.assertFalse("writer thread did not exit", writer.isAlive());
+                    }
+                }
+                if (writerFailure.get() != null) {
+                    throw new AssertionError("parked writer failed unexpectedly", writerFailure.get());
+                }
+            }
+        });
+    }
 
     @Test
     public void testQueriesRunOnFiberHostPool() throws Exception {

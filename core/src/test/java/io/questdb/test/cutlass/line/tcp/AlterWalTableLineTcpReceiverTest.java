@@ -83,6 +83,58 @@ public class AlterWalTableLineTcpReceiverTest extends AbstractLineTcpReceiverTes
     }
 
     @Test
+    public void testPendingDeltaSwitchDoesNotStallOtherTableOverIlpTcp() throws Exception {
+        // Keep the cached WalTableUpdateDetails alive well past the commit interval so the cached-writer
+        // deferral paths (LineTcpMeasurementScheduler:356+ and LineTcpConnectionContext:119/142/165) run.
+        commitIntervalDefault = 200;
+        runInContext((_) -> {
+            node1.setProperty(PropertyKey.CAIRO_WRITER_ALTER_MAX_WAIT_TIMEOUT, 5_000);
+            execute("CREATE TABLE converting (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE other (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final TableToken converting = engine.verifyTableName("converting");
+            final TableToken other = engine.verifyTableName("other");
+
+            try (Socket cachedSocket = newSocket(); Socket freshSocket = newSocket()) {
+                // Warm one connection with a cached WalTableUpdateDetails before the switch starts.
+                // Commit interval (100 ms) commits the row while the 60 s idle timeout keeps the TUD cached.
+                sendToSocket(cachedSocket, "converting x=0i 1577836800000000000\n");
+                TestUtils.assertEventually(() -> Assert.assertTrue(
+                        engine.getTableSequencerAPI().getTxnTracker(converting).getSeqTxn() >= 1
+                ));
+                Assert.assertEquals("cached WAL writer must remain open before switch starts", 1, engine.getBusyWalWriterCount());
+
+                final long switchTxn = engine.getTableSequencerAPI().beginDeltaTableSwitch(
+                        converting,
+                        TestUtils.getSequencerMetadataVersion(engine, converting)
+                );
+                Assert.assertTrue(switchTxn >= 2);
+
+                // Both the cached-writer connection and a fresh connection send to the converting table
+                // on this 1-worker ILP/TCP server. Neither may starve unrelated tables or hold the global lock.
+                sendToSocket(cachedSocket, "converting x=1i 1577836800000000000\n");
+                sendToSocket(freshSocket, "converting x=2i 1577836800000000000\n");
+                // Wait past commitInterval (100 ms) so commitWalTables() runs with the cached writer open.
+                Os.sleep(150);
+
+                final long start = System.nanoTime();
+                try (Socket otherSocket = newSocket()) {
+                    sendToSocket(otherSocket, "other x=7i 1577836800000000000\n");
+                }
+                TestUtils.assertEventually(() -> Assert.assertTrue(
+                        engine.getTableSequencerAPI().getTxnTracker(other).getSeqTxn() >= 1
+                ));
+                final long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
+                Assert.assertTrue("unrelated ILP/TCP table stalled behind pending Delta switch: " + elapsedMs + "ms", elapsedMs < 2_500);
+            } finally {
+                execute("DROP TABLE IF EXISTS converting");
+            }
+
+            drainWalQueue();
+            assertTable("x\tts\n7\t2020-01-01T00:00:00.000000Z\n", "other");
+        }, false, 60_000);
+    }
+
+    @Test
     public void testAlterCommandAddColumn() throws Exception {
         runInContext((_) -> {
             String lineData = """

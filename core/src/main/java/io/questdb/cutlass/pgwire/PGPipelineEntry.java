@@ -29,7 +29,9 @@ import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GeoHashes;
+import io.questdb.cairo.StagedTableWriter;
 import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TableWriterAPI;
 import io.questdb.cairo.arr.ArrayTypeDriver;
 import io.questdb.cairo.arr.ArrayView;
@@ -45,6 +47,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.WalWriter;
+import io.questdb.cairo.wal.seq.WalTxnFiberWait;
 import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
@@ -57,12 +60,14 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
 import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.griffin.engine.functions.bind.ArrayBindVariable;
+import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.SCSequence;
 import io.questdb.mp.continuation.CancellationBinding;
+import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.network.NoSpaceLeftInResponseBufferException;
 import io.questdb.network.PeerDisconnectedException;
 import io.questdb.std.AssociativeCache;
@@ -138,13 +143,8 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private static final int SYNC_DESCRIBE = 2;
     private static final int SYNC_DONE = 5;
     private static final int SYNC_PARSE = 0;
-    // Test seam: when non-null, fireParkedUpdateMintObserver() runs this hook just before the parked-writer
-    // UPDATE branch (index < 0) externalizes via commit() + apply(), i.e. inside the role-switch read-lock
-    // hold once the fence below is in place. This branch never reaches OperationDispatcher, so the
-    // dispatcher pre-apply hook cannot pause it; this hook is its counterpart. A test installs a hook that
-    // pauses there so a concurrent PRIMARY-to-REPLICA demote either blocks behind the read hold or expires
-    // its tryLock budget, exercising the demote race deterministically without host load. Null in
-    // production (the default): the fire-site is a single static volatile read with no side effect.
+    // Test seam before the parked INSERT commit and subsequent UPDATE apply fences.
+    // A demotion here must refuse before either mutation is accepted.
     @TestOnly
     private static volatile Runnable parkedUpdateMintObserver;
     // Test seam: when non-null, fireSyncCommitObserver() runs this hook at the top of commit(), just before
@@ -184,6 +184,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private final IntList pgResultSetColumnTypes;
     private final CancellationBinding queryCancellation = new CancellationBinding();
     private final StringSink selectCacheKeySink = new StringSink();
+    private final ObjList<TableToken> stagedKeys = new ObjList<>();
+    private final ObjList<TableToken> stagedTokens = new ObjList<>();
+    private final ObjList<StagedTableWriter> stagedWriters = new ObjList<>();
     private final Utf8StringSink utf8StringSink = new Utf8StringSink();
     private final ObjectPool<PGNonNullVarcharArrayView> varcharArrayViewPool = new ObjectPool<>(PGNonNullVarcharArrayView::new, 1);
     private final SqlExecutionOwner sqlExecutionOwner = new SqlExecutionOwner();
@@ -404,6 +407,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         arrayViewPool.clear();
         varcharArrayViewPool.clear();
         utf8StringSink.clear();
+        stagedWriters.clear();
+        stagedTokens.clear();
+        stagedKeys.clear();
         selectIsCacheable = true;
     }
 
@@ -450,59 +456,293 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
             return;
         }
         fireSyncCommitObserver();
-        // Cheap early-out: if the node is already read-only before we attempt to acquire the lock, skip
-        // the lock entirely. This is NOT the authoritative refusal -- the in-lock re-check below is.
         if (engine.isReadOnlyMode()) {
-            rollback(pendingWriters);
-            throw kaput().put((Throwable) CairoException.readOnlyAccess());
+            failCommit(pendingWriters, CairoException.readOnlyAccess());
         }
-        // Hold the role-switch READ lock across the authoritative re-check and the actual commit. The
-        // role-flip path in EntCairoEngine acquires the WRITE side of this lock around the REPLICA flag
-        // publish, so either (a) the flip runs first: we see REPLICA on the in-lock re-check and refuse
-        // without committing; or (b) we run first: we commit as PRIMARY and the flip's write acquire
-        // waits for this read hold to release. This closes the TOCTOU window between the gate-read and
-        // writerAPI.commit(), while concurrent commits on other protocols share the read side.
-        final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
-        try {
-            // Authoritative in-lock re-check. The refusal is thrown wrapped as a processing exception (via
-            // kaput()) carrying the standard read-only authorization message, so the implicit-commit-at-SYNC
-            // path -- whose catch handles only the processing exception type -- delivers it to the client as a
-            // clean read-only error with the connection kept open, rather than escaping to the connection's
-            // last-resort catch and force-disconnecting. The COMMIT-arm path has its own catch and is
-            // unaffected. The parked writers are rolled back so nothing lands on the demoting node.
-            if (engine.isReadOnlyMode()) {
-                rollback(pendingWriters);
-                throw kaput().put((Throwable) CairoException.readOnlyAccess());
-            }
+        // Single-table COMMIT (the common case): let the writer manage its own role-switch fence so
+        // writers that stage payloads outside the fence (DeltaTableWriter) keep role-lock hold short.
+        if (pendingWriters.size() == 1) {
             try {
-                // The loop below commits one table at a time and undoes none, so a materialized view whose commit
-                // refuses the transaction's rows would refuse them after the tables ahead of it committed. Run the
-                // check the view's commit runs on every pending writer first, so that a refusal fails COMMIT before
-                // any table commits. The check does nothing on writers without a pre-commit validator.
                 for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
-                    if (pendingWriter.value instanceof WalWriter walWriter) {
-                        walWriter.validateUncommittedUserRows();
+                    final TableWriterAPI writer = pendingWriter.value;
+                    if (writer != null) {
+                        if (writer instanceof WalWriter walWriter) {
+                            validatePendingWalWriter(walWriter, false);
+                        }
+                        writer.commitWithRoleFence(engine, false);
+                        pendingWriters.put(pendingWriter.key, null);
+                        Misc.free(writer);
                     }
-                }
-                for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
-                    final TableWriterAPI w = pendingWriter.value;
-                    if (w != null) {
-                        w.commit();
-                    }
-                    // We rely on the fact that writer will roll back itself when it is returned to the pool.
-                    // The pool will also handle a case, when rollback fails. This will release the writer object
-                    // fully and force next writer to load its state from disk.
-                    pendingWriter.value = Misc.free(w);
                 }
                 pendingWriters.clear();
+                return;
             } catch (Throwable th) {
-                // free remaining writers
-                rollback(pendingWriters);
-                throw kaput().put(th);
+                failCommit(pendingWriters, th);
             }
+        }
+        commitMultiTable(pendingWriters);
+    }
+
+    private void commitMultiTable(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters) throws PGMessageProcessingException {
+        boolean hasWalWriter = false;
+        boolean hasNonWalTableWriter = false;
+        boolean hasStagedWriter = false;
+        for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
+            final TableWriterAPI writer = entry.value;
+            if (writer instanceof StagedTableWriter) {
+                hasStagedWriter = true;
+            } else if (writer instanceof WalWriter) {
+                hasWalWriter = true;
+            } else if (writer instanceof TableWriter) {
+                hasNonWalTableWriter = true;
+            }
+        }
+
+        // Multi-table COMMIT:
+        // When Delta writers are present, prepare/acquire/stage all of them outside roleLock (sorted by
+        // tableId, releasing all acquired writers before parking on contention). Then take one short
+        // roleLock (+ deltaSwitchFenceReadLock if WAL writers are present) to commit non-Delta writers
+        // and accept+publish all pre-staged Delta writers atomically against demotion and SET TYPE DELTA.
+        stagedWriters.clear();
+        stagedTokens.clear();
+        stagedKeys.clear();
+        int acceptedDeltas = 0;
+        Throwable primaryFailure = null;
+        try {
+            checkPendingWalWriters(pendingWriters);
+            if (hasStagedWriter) {
+                for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
+                    if (entry.value instanceof StagedTableWriter dw) {
+                        final TableToken currentToken = dw.prepareForStagedCommit();
+                        if (currentToken != null) {
+                            stagedWriters.add(dw);
+                            stagedTokens.add(currentToken);
+                            stagedKeys.add(entry.key);
+                        }
+                    }
+                }
+                sortByTableId(stagedWriters, stagedTokens, stagedKeys);
+                if (stagedWriters.size() > 0) {
+                    acquireAndStageDeltas(stagedWriters, pendingWriters, hasNonWalTableWriter);
+                }
+            }
+
+            final var roleLock = engine.getRoleSwitchReadLock();
+            final var switchFence = hasWalWriter ? engine.getDeltaSwitchFenceReadLock() : null;
+            roleLock.lock();
+            try {
+                if (switchFence != null) {
+                    switchFence.lock();
+                }
+                try {
+                    if (engine.isReadOnlyMode()) {
+                        throw CairoException.readOnlyAccess();
+                    }
+                    checkPendingWalWriters(pendingWriters);
+                    for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
+                        final TableWriterAPI writer = entry.value;
+                        if (writer != null && !(writer instanceof StagedTableWriter)) {
+                            writer.commitUnderRoleFence(false);
+                            // Clear the map slot before freeing so rollback() never double-closes a committed writer.
+                            pendingWriters.put(entry.key, null);
+                            Misc.free(writer);
+                        }
+                    }
+                    for (int i = 0, n = stagedWriters.size(); i < n; i++) {
+                        stagedWriters.getQuick(i).acceptAndPublishStagedCommit();
+                        acceptedDeltas = i + 1;
+                    }
+                } finally {
+                    if (switchFence != null) {
+                        switchFence.unlock();
+                    }
+                }
+            } finally {
+                roleLock.unlock();
+            }
+        } catch (Throwable th) {
+            primaryFailure = th;
         } finally {
-            lock.unlock();
+            Throwable cleanupFailure = null;
+            for (int i = stagedWriters.size() - 1; i >= 0; i--) {
+                final StagedTableWriter dw = stagedWriters.getQuick(i);
+                final boolean wasAccepted = i < acceptedDeltas;
+                try {
+                    dw.finishStagedCommit(wasAccepted ? null : primaryFailure);
+                } catch (Throwable th) {
+                    cleanupFailure = chainThrowable(cleanupFailure, th);
+                }
+                if (wasAccepted) {
+                    final TableToken key = stagedKeys.getQuick(i);
+                    final TableWriterAPI writer = pendingWriters.get(key);
+                    pendingWriters.put(key, null);
+                    try {
+                        Misc.free(writer);
+                    } catch (Throwable th) {
+                        cleanupFailure = chainThrowable(cleanupFailure, th);
+                    }
+                }
+            }
+            stagedWriters.clear();
+            stagedTokens.clear();
+            stagedKeys.clear();
+            if (cleanupFailure != null) {
+                primaryFailure = chainThrowable(primaryFailure, cleanupFailure);
+            }
+        }
+
+        if (primaryFailure != null) {
+            failCommit(pendingWriters, primaryFailure);
+        }
+
+        // Release any remaining empty Delta writers that had zero uncommitted rows.
+        for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
+            final TableWriterAPI writer = entry.value;
+            if (writer != null) {
+                pendingWriters.put(entry.key, null);
+                Misc.free(writer);
+            }
+        }
+        pendingWriters.clear();
+    }
+
+    private void acquireAndStageDeltas(
+            ObjList<StagedTableWriter> activeDeltas,
+            ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters,
+            boolean hasNonWalTableWriter
+    ) {
+        final long deadline = System.nanoTime() + engine.getConfiguration().getWriterAsyncCommandMaxTimeout() * 1_000_000L;
+        while (true) {
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
+            checkPendingWalWriters(pendingWriters);
+            StagedTableWriter blocker = null;
+            int acquiredCount = 0;
+            for (int i = 0, n = activeDeltas.size(); i < n; i++) {
+                final StagedTableWriter dw = activeDeltas.getQuick(i);
+                if (!dw.tryAcquireStagedPublication()) {
+                    blocker = dw;
+                    break;
+                }
+                acquiredCount = i + 1;
+            }
+            if (blocker == null) {
+                break;
+            }
+            // Release every acquired exclusive writer BEFORE waiting so no TableWriter is ever held
+            // across fiber suspension or Run-pressure waits.
+            for (int i = acquiredCount - 1; i >= 0; i--) {
+                activeDeltas.getQuick(i).releaseAcquiredStagedPublication();
+            }
+            awaitStagedPublicationRetry(blocker, deadline, hasNonWalTableWriter);
+        }
+
+        // Stage all Delta writers outside roleLock.
+        for (int i = 0, n = activeDeltas.size(); i < n; i++) {
+            if (engine.isReadOnlyMode()) {
+                throw CairoException.readOnlyAccess();
+            }
+            activeDeltas.getQuick(i).stagePreparedCommit();
+        }
+    }
+
+    private static void sortByTableId(
+            ObjList<StagedTableWriter> writers,
+            ObjList<TableToken> tokens,
+            ObjList<TableToken> keys
+    ) {
+        // Insertion sort by ascending tableId (N is small) for deadlock-free lock acquisition.
+        for (int i = 1, n = writers.size(); i < n; i++) {
+            final StagedTableWriter dw = writers.getQuick(i);
+            final TableToken tok = tokens.getQuick(i);
+            final TableToken key = keys.getQuick(i);
+            final int tableId = tok.getTableId();
+            int j = i - 1;
+            while (j >= 0 && tokens.getQuick(j).getTableId() > tableId) {
+                writers.setQuick(j + 1, writers.getQuick(j));
+                tokens.setQuick(j + 1, tokens.getQuick(j));
+                keys.setQuick(j + 1, keys.getQuick(j));
+                j--;
+            }
+            writers.setQuick(j + 1, dw);
+            tokens.setQuick(j + 1, tok);
+            keys.setQuick(j + 1, key);
+        }
+        for (int i = 1, n = tokens.size(); i < n; i++) {
+            if (tokens.getQuick(i).getTableId() == tokens.getQuick(i - 1).getTableId()) {
+                throw TableReferenceOutOfDateException.of(tokens.getQuick(i));
+            }
+        }
+    }
+
+    private static Throwable chainThrowable(Throwable primary, Throwable next) {
+        if (primary == null) {
+            return next;
+        }
+        if (next != primary) {
+            primary.addSuppressed(next);
+        }
+        return primary;
+    }
+
+    private void failCommit(
+            ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters,
+            Throwable failure
+    ) throws PGMessageProcessingException {
+        rollback(pendingWriters);
+        if (failure instanceof PGMessageProcessingException e) {
+            throw e;
+        }
+        throw kaput().put(failure);
+    }
+
+    private static void awaitStagedPublicationRetry(
+            StagedTableWriter blocker,
+            long deadlineNanos,
+            boolean hasNonWalTableWriter
+    ) {
+        if (!hasNonWalTableWriter) {
+            blocker.awaitStagedPublicationRetry(deadlineNanos);
+            return;
+        }
+        // WriterPool checks owning OS thread id on close; prevent carrier migration while a non-WAL
+        // TableWriter is parked in pendingWriters.
+        final SuspensionScope.CarrierScope scope = SuspensionScope.scope();
+        final SuspensionScope.Mode previousMode = SuspensionScope.enterBlocking(scope);
+        try {
+            blocker.awaitStagedPublicationRetry(deadlineNanos);
+        } finally {
+            SuspensionScope.restoreMode(scope, previousMode);
+        }
+    }
+
+    private void checkPendingWalWriters(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters) {
+        for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
+            if (entry.value instanceof WalWriter walWriter) {
+                validatePendingWalWriter(walWriter, true);
+            }
+        }
+    }
+
+    private void validatePendingWalWriter(WalWriter walWriter, boolean checkDropAndRename) {
+        walWriter.validateUncommittedUserRows();
+        if (walWriter.getUncommittedRowCount() > 0) {
+            final TableToken token = walWriter.getTableToken();
+            if (walWriter.needsDeltaSwitch()) {
+                throw CairoException.tableModeTransition()
+                        .put("WAL writes are not supported for Delta tables [table=")
+                        .put(token).put(']');
+            }
+            if (checkDropAndRename) {
+                final TableToken current = engine.getUpdatedTableToken(token);
+                if (current == null || engine.isTableDropped(token)) {
+                    throw CairoException.tableDropped(token);
+                }
+                if (!Chars.equals(current.getTableName(), token.getTableName())) {
+                    throw TableReferenceOutOfDateException.of(token);
+                }
+            }
         }
     }
 
@@ -726,9 +966,15 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         // demote fence so the gate set and the fence set cannot drift apart -- the routing
                         // decision consults the shared ReadOnlyStatementGate predicate, not a second
                         // hand-built case list.
-                        if (ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine.getConfiguration())) {
+                        // TRUNCATE fences each table individually inside SqlCompilerImpl.compileTruncate
+                        // so a multi-table TRUNCATE can retry table B without re-truncating table A.
+                        if (this.sqlType != CompiledQuery.TRUNCATE
+                                && ReadOnlyStatementGate.isRefusedOnReadOnly(this.sqlType, operation, engine.getConfiguration())) {
                             executeFenced(sqlExecutionContext);
                         } else {
+                            if (this.sqlType == CompiledQuery.TRUNCATE && engine.isReadOnlyMode()) {
+                                throw CairoException.readOnlyAccess();
+                            }
                             engine.getMetrics().pgWireMetrics().markStart();
                             try {
                                 engine.execute(sqlText, sqlExecutionContext);
@@ -1030,15 +1276,31 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     public void rollback(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters) {
+        Throwable firstError = null;
         try {
             for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> pendingWriter : pendingWriters) {
-                // We rely on the fact that writer will roll back itself when it is returned to the pool.
-                // The pool will also handle a case, when rollback fails. This will release the writer object
-                // fully and force next writer to load its state from disk.
-                pendingWriter.value = Misc.free(pendingWriter.value);
+                final TableWriterAPI writer = pendingWriter.value;
+                if (writer != null) {
+                    pendingWriters.put(pendingWriter.key, null);
+                    try {
+                        // We rely on the fact that writer will roll back itself when it is returned to the pool.
+                        // The pool will also handle a case, when rollback fails. This will release the writer object
+                        // fully and force next writer to load its state from disk.
+                        Misc.free(writer);
+                    } catch (Throwable th) {
+                        if (firstError == null) {
+                            firstError = th;
+                        } else {
+                            firstError.addSuppressed(th);
+                        }
+                    }
+                }
             }
         } finally {
             pendingWriters.clear();
+        }
+        if (firstError != null) {
+            LOG.error().$("error rolling back pending PG writers [error=").$(firstError).I$();
         }
     }
 
@@ -1476,25 +1738,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     /**
-     * Demote write-fence for the pg-wire CTAS/CREATE/DROP arms. These operations execute outside the
-     * pendingWriters funnel that {@link #commit} fences, so the pre-execution gate in msgExecute is
-     * their only read-only check -- and that gate read is check-then-act: the operation can begin while
-     * the node is still PRIMARY and externalize its effect (a fresh table, a CTAS data commit, a drop)
-     * on a node that flips to REPLICA mid-execute, acknowledging success for a change no uploader will
-     * replicate. Holding the role-switch lock across the in-lock re-check AND the execute serializes the
-     * whole operation against the flip: either the flip ran first (we see REPLICA and refuse without
-     * executing) or the operation runs fully as PRIMARY and the flip's flag publish waits behind it.
-     * <p>
-     * This takes the role-switch READ lock the ILP and pg-wire commit fences take, held across the
-     * in-lock re-check AND operation.execute() because the DDL externalizes inside execute() with no
-     * separable commit chokepoint. The READ side lets concurrent commits on other tables/protocols run
-     * in parallel with this DDL; only the role flip (which takes the WRITE side) is excluded from it.
-     * <p>
-     * Both refusal checks consult the SAME ReadOnlyStatementGate predicate the pre-execution gate in
-     * msgExecute uses -- NOT a blanket isReadOnlyMode() refusal -- because the gate carries the one
-     * DDL exemption a read-only replica must keep: the admin's DROP of the HTTP parquet exporter's
-     * leftover temp table (the only DROP a replica permits; see ReadOnlyStatementGate). A blanket
-     * refusal here would refuse the exempted DROP the pre-gate just allowed through.
+     * Fences DDL against demotion. WAL CTAS owns narrower fences for metadata
+     * creation and each commit, allowing a mode-switch wait between batches.
+     * Other DDL retains its operation-wide fence and read-only DROP exemption.
      */
     private long executeDdlFenced(
             SqlExecutionContext sqlExecutionContext,
@@ -1508,25 +1754,35 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         long affectedRowCount = 0;
         engine.getMetrics().pgWireMetrics().markStart();
         try {
-            final Lock lock = engine.getRoleSwitchReadLock();
+            // WAL CTAS fences its metadata creation and individual commits, so F1 waits can release the role fence.
+            final boolean fenced = !(operation instanceof CreateTableOperation create
+                    && create.isWalEnabled() && create.getSelectText() != null);
             final OperationFuture future;
-            lock.lock();
-            try {
-                // Authoritative in-lock re-check against the role flip, which holds the WRITE side of this
-                // lock around the REPLICA flag publish. The execute runs inside the read hold so the flip
-                // cannot interleave (its write acquire waits), while other commits share the read side.
+            if (fenced) {
+                future = engine.runUnderRoleFence(
+                        () -> {
+                            if (engine.isReadOnlyMode()
+                                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+                                throw CairoException.readOnlyAccess();
+                            }
+                            return operation.execute(sqlExecutionContext, tempSequence);
+                        },
+                        () -> {
+                            engine.flushDeltaWriteBuffersForDdl();
+                            WalTxnFiberWait.sleepOrPark(engine, 10);
+                        }
+                );
+            } else {
                 if (engine.isReadOnlyMode()
                         && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
                     throw CairoException.readOnlyAccess();
                 }
                 future = operation.execute(sqlExecutionContext, tempSequence);
-            } finally {
-                lock.unlock();
             }
-            try (future) {
-                future.await();
+            try (OperationFuture f = future) {
+                f.await();
                 if (reportAffectedRows) {
-                    affectedRowCount = future.getAffectedRowsCount();
+                    affectedRowCount = f.getAffectedRowsCount();
                 }
             }
         } finally {
@@ -1552,16 +1808,22 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
      */
     private void executeFenced(SqlExecutionContext sqlExecutionContext) throws SqlException {
         engine.getMetrics().pgWireMetrics().markStart();
-        final Lock lock = engine.getRoleSwitchReadLock();
-        lock.lock();
         try {
-            if (engine.isReadOnlyMode()
-                    && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
-                throw CairoException.readOnlyAccess();
-            }
-            engine.execute(sqlText, sqlExecutionContext);
+            engine.runUnderRoleFence(
+                    () -> {
+                        if (engine.isReadOnlyMode()
+                                && ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, operation, engine.getConfiguration())) {
+                            throw CairoException.readOnlyAccess();
+                        }
+                        engine.execute(sqlText, sqlExecutionContext);
+                        return null;
+                    },
+                    () -> {
+                        engine.flushDeltaWriteBuffersForDdl();
+                        WalTxnFiberWait.sleepOrPark(engine, 10);
+                    }
+            );
         } finally {
-            lock.unlock();
             engine.getMetrics().pgWireMetrics().markComplete();
         }
     }
@@ -1649,12 +1911,14 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                             // The method borrows the writer an earlier statement of the transaction
                             // parked, if there is one, and with it the rows that statement appended.
                             final TableWriterAPI borrowed = m.getWriter();
-                            final boolean isParked = pendingWriters.get(borrowed.getTableToken()) == borrowed;
+                            final boolean isParked = isParkedWriter(pendingWriters, borrowed);
                             final long parkedRowCount = isParked ? borrowed.getUncommittedRowCount() : 0;
                             try {
                                 sqlAffectedRowCount = m.execute(sqlExecutionContext);
                                 TableWriterAPI writer = m.popWriter();
-                                pendingWriters.put(writer.getTableToken(), writer);
+                                if (!isParkedWriter(pendingWriters, writer)) {
+                                    pendingWriters.put(writer.getTableToken(), writer);
+                                }
                             } catch (Throwable th) {
                                 TableWriterAPI w = m.popWriter();
                                 if (isParked && th instanceof TableReferenceOutOfDateException) {
@@ -1672,7 +1936,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                     isRetryable = false;
                                 }
                                 if (w != null) {
-                                    pendingWriters.remove(w.getTableToken());
+                                    removeParkedWriter(pendingWriters, w);
                                 }
                                 Misc.free(w);
                                 throw th;
@@ -1681,6 +1945,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                         } catch (TableReferenceOutOfDateException e) {
                             tai = Misc.free(tai);
                             if (!isRetryable || attempt == maxRecompileAttempts) {
+                                rollback(pendingWriters);
                                 throw e;
                             }
                             compileNewSQL(sqlText, engine, sqlExecutionContext, taiPool, true);
@@ -1696,6 +1961,33 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 break;
             default:
                 assert false : "unknown transaction state: " + transactionState;
+        }
+    }
+
+    private static TableToken findParkedWriterKey(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters, TableWriterAPI writer) {
+        if (writer == null) {
+            return null;
+        }
+        final TableToken token = writer.getTableToken();
+        if (pendingWriters.get(token) == writer) {
+            return token;
+        }
+        for (ObjObjHashMap.Entry<TableToken, TableWriterAPI> entry : pendingWriters) {
+            if (entry.value == writer) {
+                return entry.key;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isParkedWriter(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters, TableWriterAPI writer) {
+        return findParkedWriterKey(pendingWriters, writer) != null;
+    }
+
+    private static void removeParkedWriter(ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters, TableWriterAPI writer) {
+        final TableToken key = findParkedWriterKey(pendingWriters, writer);
+        if (key != null) {
+            pendingWriters.remove(key);
         }
     }
 
@@ -1776,18 +2068,14 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                             // cached writers to remain in the list until transaction end
                             @SuppressWarnings("resource")
                             TableWriterAPI tableWriterAPI = pendingWriters.valueAt(index);
-                            // Demote write-fence for the parked-writer UPDATE, mirroring the sibling
-                            // commit(pendingWriters) fence. The UPDATE implicitly commits the parked
-                            // writer mid-transaction (commit() + apply() below) -- so the explicit COMMIT
-                            // fence never sees these writes. Acquire the writer was done while PRIMARY; a
-                            // demote landing before commit()/apply() would externalize an unreplicated
-                            // change the drain never waited on. Hold the role-switch READ lock across an
-                            // authoritative in-lock re-check and the commit()/apply(): either the flip ran
-                            // first (we see read-only and refuse, rolling back the parked writers) or this
-                            // runs fully as PRIMARY while the flip's write acquire waits for the read hold.
-                            if (engine.isReadOnlyMode()) {
-                                rollback(pendingWriters);
-                                throw CairoException.readOnlyAccess();
+                            fireParkedUpdateMintObserver();
+                            try {
+                                tableWriterAPI.commitWithRoleFence(engine, false);
+                            } catch (CairoException e) {
+                                if (e.isReadOnlyAccessRefusal()) {
+                                    rollback(pendingWriters);
+                                }
+                                throw e;
                             }
                             final Lock lock = engine.getRoleSwitchReadLock();
                             lock.lock();
@@ -1796,9 +2084,6 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                     rollback(pendingWriters);
                                     throw CairoException.readOnlyAccess();
                                 }
-                                // Update implicitly commits. WAL table cannot do 2 commits in 1 call and require commits to be made upfront.
-                                fireParkedUpdateMintObserver();
-                                tableWriterAPI.commit();
                                 sqlAffectedRowCount = tableWriterAPI.apply(updateOperation);
                             } finally {
                                 lock.unlock();

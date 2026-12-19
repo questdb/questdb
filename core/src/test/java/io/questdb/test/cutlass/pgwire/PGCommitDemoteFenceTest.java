@@ -26,6 +26,7 @@ package io.questdb.test.cutlass.pgwire;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
@@ -36,6 +37,7 @@ import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -137,6 +139,79 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testMultiTableCommitFailureDoesNotDoubleCloseCommittedWriter() throws Exception {
+        assertMemoryLeak(() -> {
+            AtomicInteger commitCalls = new AtomicInteger(0);
+            AtomicInteger firstCloses = new AtomicInteger(0);
+            AtomicInteger secondCloses = new AtomicInteger(0);
+            try (CairoEngine primaryEngine = buildPrimaryEngine()) {
+                PGPipelineEntry entry = new PGPipelineEntry(primaryEngine);
+                TableToken firstToken = new TableToken("parked_a", "parked_a~1", null, 1, false, false, false);
+                TableToken secondToken = new TableToken("parked_b", "parked_b~2", null, 2, false, false, false);
+                TableWriterAPI firstWriter = (TableWriterAPI) Proxy.newProxyInstance(
+                        TableWriterAPI.class.getClassLoader(),
+                        new Class[]{TableWriterAPI.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "awaitDeltaSwitchIfNeeded", "commitUnderRoleFence", "commitWithRoleFence" ->
+                                    InvocationHandler.invokeDefault(proxy, method, args);
+                            case "commit" -> {
+                                if (commitCalls.incrementAndGet() == 2) {
+                                    throw CairoException.nonCritical().put("injected second commit failure");
+                                }
+                                yield null;
+                            }
+                            case "close" -> {
+                                if (firstCloses.incrementAndGet() > 1) {
+                                    throw new AssertionError("double close");
+                                }
+                                yield null;
+                            }
+                            case "getTableToken" -> firstToken;
+                            case "rollback" -> null;
+                            default -> throw new UnsupportedOperationException(method.getName() + " not stubbed");
+                        }
+                );
+                TableWriterAPI secondWriter = (TableWriterAPI) Proxy.newProxyInstance(
+                        TableWriterAPI.class.getClassLoader(),
+                        new Class[]{TableWriterAPI.class},
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "awaitDeltaSwitchIfNeeded", "commitUnderRoleFence", "commitWithRoleFence" ->
+                                    InvocationHandler.invokeDefault(proxy, method, args);
+                            case "commit" -> {
+                                if (commitCalls.incrementAndGet() == 2) {
+                                    throw CairoException.nonCritical().put("injected second commit failure");
+                                }
+                                yield null;
+                            }
+                            case "close" -> {
+                                if (secondCloses.incrementAndGet() > 1) {
+                                    throw new AssertionError("double close");
+                                }
+                                yield null;
+                            }
+                            case "getTableToken" -> secondToken;
+                            case "rollback" -> null;
+                            default -> throw new UnsupportedOperationException(method.getName() + " not stubbed");
+                        }
+                );
+                ObjObjHashMap<TableToken, TableWriterAPI> pendingWriters = new ObjObjHashMap<>();
+                pendingWriters.put(firstToken, firstWriter);
+                pendingWriters.put(secondToken, secondWriter);
+                try {
+                    entry.commit(pendingWriters);
+                    Assert.fail("commit() must propagate the second writer's failure");
+                } catch (PGMessageProcessingException e) {
+                    Assert.assertTrue(e.getFlyweightMessage().toString().contains("injected second commit failure"));
+                }
+                Assert.assertEquals(2, commitCalls.get());
+                Assert.assertEquals(0, pendingWriters.size());
+                Assert.assertEquals(1, firstCloses.get());
+                Assert.assertEquals(1, secondCloses.get());
+            }
+        });
+    }
+
     private static void assertReadOnlyRefusal(PGMessageProcessingException e) {
         Assert.assertTrue(
                 "message must be 'replica access is read-only'",
@@ -154,6 +229,8 @@ public class PGCommitDemoteFenceTest extends AbstractCairoTest {
                 TableWriterAPI.class.getClassLoader(),
                 new Class[]{TableWriterAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
+                    case "awaitDeltaSwitchIfNeeded", "commitUnderRoleFence", "commitWithRoleFence" ->
+                            InvocationHandler.invokeDefault(proxy, method, args);
                     case "commit" -> {
                         commitCalled.incrementAndGet();
                         yield null;

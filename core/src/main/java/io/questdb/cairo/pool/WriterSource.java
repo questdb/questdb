@@ -26,10 +26,30 @@ package io.questdb.cairo.pool;
 
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriterAPI;
+import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public interface WriterSource {
+    /**
+     * Returns whether multi-batch statements such as {@code INSERT INTO ... SELECT} may commit
+     * intermediate batches on writers obtained from this source. Explicit transactions return
+     * {@code false} so a later {@code ROLLBACK} still rolls back the whole statement.
+     */
+    default boolean allowsIntermediateCommits() {
+        return true;
+    }
+
     TableWriterAPI getTableWriterAPI(TableToken tableToken, @NotNull String lockReason);
 
     TableWriterAPI getTableWriterAPI(CharSequence tableName, @NotNull String lockReason);
+
+    /**
+     * Releases a writer obtained from {@link #getTableWriterAPI} when it cannot be used
+     * (for example, because a cached insert plan is out of date). Implementations that return
+     * a writer parked in an active transaction must leave the parked writer open.
+     */
+    default void releaseWriter(@Nullable TableWriterAPI writer) {
+        Misc.free(writer);
+    }
 }
