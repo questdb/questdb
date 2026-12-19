@@ -1118,7 +1118,8 @@ final class AccessPathPlanning implements Mutable {
             case WindowJoinPlan windowJoin -> walkWindowJoin(windowJoin, isTimestampRequired);
             case HorizonJoinPlan horizon -> walkHorizon(horizon, isTimestampRequired);
             case GuardedReadPlan read -> walkGuardedRead(read, isTimestampRequired);
-            case SampleByPlan sample -> walk(PlanToFactoryRules.sampleByBase(sample), operatorPlanning.requiresInputTimestamp(sample, 0, isTimestampRequired));
+            case SampleByPlan sample ->
+                    walk(PlanToFactoryRules.sampleByBase(sample), operatorPlanning.requiresInputTimestamp(sample, 0, isTimestampRequired));
             default -> {
                 for (int i = 0, n = plan.inputCount(); i < n; i++) {
                     walk(plan.inputAt(i), operatorPlanning.requiresInputTimestamp(plan, i, isTimestampRequired));
