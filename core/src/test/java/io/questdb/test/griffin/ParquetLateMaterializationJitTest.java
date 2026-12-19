@@ -34,6 +34,7 @@ import io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory;
 import io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncGroupByRecordCursorFactory;
+import io.questdb.griffin.engine.table.AsyncGroupingSetsRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinProjectionRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncHorizonJoinRecordCursorFactory;
@@ -153,6 +154,33 @@ public class ParquetLateMaterializationJitTest extends AbstractCairoTest {
                 compiled(
                         "SELECT count(), avg(n) FROM {t} WHERE " + FILTER + " AND v > 0",
                         AsyncGroupByNotKeyedRecordCursorFactory.class
+                )
+        );
+    }
+
+    @Test
+    public void testGroupingSets() throws Exception {
+        // GROUPING SETS decode whole frames, so only real column tops matter: day 1 has one on n.
+        runChecks(
+                // Day 1 only, filtering on v: unrelated to n's column top, JIT runs.
+                compiled(
+                        "SELECT sym, grouping_id(sym) g, count(), sum(v), max(n) FROM {t} WHERE ts IN '2024-01-01' AND "
+                                + FILTER + " GROUP BY ROLLUP(sym) ORDER BY g, sym",
+                        AsyncGroupingSetsRecordCursorFactory.class
+                ),
+                // Day 1 only, filtering on n: column top forces Java fallback.
+                fallback(
+                        "SELECT sym, grouping_id(sym) g, count(), sum(v) FROM {t} WHERE ts IN '2024-01-01' AND n > 0.9 AND v > 50"
+                                + " GROUP BY ROLLUP(sym) ORDER BY g, sym",
+                        AsyncGroupingSetsRecordCursorFactory.class,
+                        "Async JIT Group By"
+                ),
+                // All days, filtering on n: day 1 falls back to Java, days 2 and 3 run JIT.
+                compiled(
+                        "SELECT sym, grouping_id(sym) g, count(), sum(v) FROM {t} WHERE n > 0.9 AND v > 50"
+                                + " GROUP BY ROLLUP(sym) ORDER BY g, sym",
+                        AsyncGroupingSetsRecordCursorFactory.class,
+                        2
                 )
         );
     }
