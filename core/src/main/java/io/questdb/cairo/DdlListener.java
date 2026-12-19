@@ -34,6 +34,20 @@ package io.questdb.cairo;
  */
 public interface DdlListener {
 
+    /**
+     * Validates whether adding a column or changing a column's type is allowed on the table.
+     * Called by {@link io.questdb.cairo.wal.WalWriter} before sequencing the structural change,
+     * covering SQL {@code ALTER TABLE} (including cached prepared statements), ILP, and QWP.
+     *
+     * @param tableToken the target table token
+     * @param command    {@link io.questdb.griffin.engine.ops.AlterOperation#ADD_COLUMN} or
+     *                   {@link io.questdb.griffin.engine.ops.AlterOperation#CHANGE_COLUMN_TYPE}
+     * @param columnName the column name
+     * @param columnType the requested column type
+     */
+    default void checkColumnAllowed(TableToken tableToken, short command, CharSequence columnName, int columnType) {
+    }
+
     default void clear() {
     }
 
