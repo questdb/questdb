@@ -52,7 +52,9 @@ import java.util.regex.Pattern;
  * The generator is random, so each assertion runs over a corpus; the seed is fixed so a failure is reproducible.
  */
 public class FuzzSourceShapeCoverageTest {
-    private static final int BIND_IN_CORPUS_SIZE = 50_000;
+    // each bind IN shape comes up about once in 10,000 queries of its kind: a corpus that holds about ten of each keeps
+    // finding them when a change to the generator shifts its random draws
+    private static final int BIND_IN_CORPUS_SIZE = 200_000;
     private static final Pattern COMPUTED_COLUMN = Pattern.compile("\\((\\w+) IS NULL\\) AS (r\\d+)");
     private static final int CORPUS_SIZE = 2_000;
 
