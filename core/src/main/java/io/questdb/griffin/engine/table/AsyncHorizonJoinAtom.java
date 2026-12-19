@@ -78,9 +78,7 @@ public class AsyncHorizonJoinAtom extends BaseAsyncHorizonJoinAtom {
             int masterColumnCount,
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices,
-            @Nullable HorizonJoinSharedKeyCheckTemplate sharedKeyCheckTemplate,
             @Transient @NotNull ListColumnFilter groupByColumnFilter,
-            @NotNull ObjList<Function> keyFunctions,
             int @NotNull [] columnSources,
             int @NotNull [] columnIndexes,
             @NotNull ObjList<GroupByFunction> ownerGroupByFunctions,
@@ -101,7 +99,6 @@ public class AsyncHorizonJoinAtom extends BaseAsyncHorizonJoinAtom {
                 masterColumnCount,
                 masterSymbolKeyColumnIndices,
                 slaveSymbolKeyColumnIndices,
-                sharedKeyCheckTemplate,
                 columnSources,
                 columnIndexes,
                 ownerGroupByFunctions,
@@ -113,7 +110,7 @@ public class AsyncHorizonJoinAtom extends BaseAsyncHorizonJoinAtom {
 
         try {
             // Store key functions for init() and close()
-            this.ownerKeyFunctions = keyFunctions;
+            this.ownerKeyFunctions = resources.takeKeyFunctions();
             this.perWorkerKeyFunctions = resources.takePerWorkerKeyFunctions();
 
             // Create per-worker map sinks to support expression keys
@@ -123,7 +120,7 @@ public class AsyncHorizonJoinAtom extends BaseAsyncHorizonJoinAtom {
                     asm,
                     markoutMetadata,
                     groupByColumnFilter,
-                    keyFunctions,
+                    ownerKeyFunctions,
                     null,
                     null,
                     null,
@@ -133,7 +130,7 @@ public class AsyncHorizonJoinAtom extends BaseAsyncHorizonJoinAtom {
                     sinkClass,
                     markoutMetadata,
                     groupByColumnFilter,
-                    keyFunctions,
+                    ownerKeyFunctions,
                     null,
                     null,
                     null,
@@ -213,22 +210,7 @@ public class AsyncHorizonJoinAtom extends BaseAsyncHorizonJoinAtom {
             Function.init(ownerKeyFunctions, horizonJoinSymbolTableSource, executionContext, null);
         }
 
-        if (perWorkerKeyFunctions != null) {
-            final boolean current = executionContext.getCloneSymbolTables();
-            executionContext.setCloneSymbolTables(true);
-            try {
-                for (int i = 0, n = perWorkerKeyFunctions.size(); i < n; i++) {
-                    PerWorkerFunctionList.init(
-                            perWorkerKeyFunctions.getQuick(i),
-                            ownerKeyFunctions,
-                            horizonJoinSymbolTableSource,
-                            executionContext
-                    );
-                }
-            } finally {
-                executionContext.setCloneSymbolTables(current);
-            }
-        }
+        PerWorkerFunctionList.initPerWorker(perWorkerKeyFunctions, ownerKeyFunctions, horizonJoinSymbolTableSource, executionContext);
     }
 
     public boolean isSharded() {
@@ -280,10 +262,12 @@ public class AsyncHorizonJoinAtom extends BaseAsyncHorizonJoinAtom {
 
     @Override
     protected void clearAggregationState() {
+        final Throwable failure = PerWorkerFunctionList.cursorClosedPerWorker(
+                Function.cursorClosed(null, ownerKeyFunctions),
+                perWorkerKeyFunctions
+        );
         shardingCtx.clear();
-        Throwable cleanupFailure = Function.cursorClosedBestEffort(null, ownerKeyFunctions);
-        cleanupFailure = PerWorkerFunctionList.cursorClosedEachBestEffort(cleanupFailure, perWorkerKeyFunctions);
-        CairoException.rethrowCleanupFailure(cleanupFailure);
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -293,21 +277,7 @@ public class AsyncHorizonJoinAtom extends BaseAsyncHorizonJoinAtom {
         Throwable cleanupFailure = null;
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, shardingCtx);
         cleanupFailure = Misc.freeObjListBestEffort(cleanupFailure, ownerKeyFunctions);
-        if (perWorkerKeyFunctions != null) {
-            for (int i = 0, n = perWorkerKeyFunctions.size(); i < n; i++) {
-                final ObjList<Function> functions = perWorkerKeyFunctions.getQuick(i);
-                perWorkerKeyFunctions.setQuick(i, null);
-                try {
-                    PerWorkerFunctionList.close(functions);
-                } catch (Throwable th) {
-                    if (cleanupFailure == null) {
-                        cleanupFailure = th;
-                    } else if (cleanupFailure != th) {
-                        cleanupFailure.addSuppressed(th);
-                    }
-                }
-            }
-        }
+        cleanupFailure = PerWorkerFunctionList.closePerWorker(cleanupFailure, perWorkerKeyFunctions);
         CairoException.rethrowCleanupFailure(cleanupFailure);
     }
 }

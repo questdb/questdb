@@ -362,10 +362,10 @@ public class AppendPageFailureTest extends AbstractCairoTest {
                 try (TableReader reader = getReader("tab")) {
                     Assert.assertEquals(partitionBy, ROWS_PER_PAGE + 50, reader.getMaxTimestamp());
                 }
-                // the max of the designated timestamp: the first row of a backward scan of the table
+                // the max of the designated timestamp, which designates no timestamp: a keyless max can
+                // return a NULL row
                 assertQuery("SELECT max(ts) FROM tab")
                         .noLeakCheck()
-                        .timestampDesc("max")
                         .expectSize()
                         .returns("max\n" + timestampOf(ROWS_PER_PAGE + 50) + "\n");
                 execute("DROP TABLE tab");

@@ -47,20 +47,24 @@ import java.util.Arrays;
 import java.util.regex.Pattern;
 
 /**
- * Fuzzes the conditions after INNER hash joins that SqlCodeGenerator moves into the joins, see
- * {@link HashJoinKeyConditionTest}. Each query joins two or three tables on one or two key pairs of random
- * columns, of one type, or of two types whose equal values the join matches: SYMBOL, STRING and VARCHAR, or
- * TIMESTAMP and TIMESTAMP_NS. Its WHERE holds random conjuncts over the joined table, the key column of the
- * table it joins, and columns of the earlier tables that are no key, with constants, an INT bind variable,
- * BETWEEN, CASE, OR, functions, extract() and a scalar sub-query. Some joins add a cast to DECIMAL that fails
- * on some rows, and a guard that drops those rows, see appendGuardedCast(). The tables have random sizes, so a
- * light hash join hashes either side, and hold NULL keys and keys that one side lacks.
+ * Fuzzes the conditions after INNER hash joins that read the joined table and the key columns of the table it
+ * joins, which the optimiser moves into the scan of the joined table when they cannot fail, and the code
+ * generator into the light hash joins otherwise, see {@link HashJoinKeyConditionTest}. Each query joins two or
+ * three tables on one or two key pairs of random columns, of one type, or of two types whose equal values the
+ * join matches: SYMBOL, STRING and VARCHAR, or TIMESTAMP and TIMESTAMP_NS. Its WHERE holds random conjuncts over
+ * the joined table, the key column of the table it joins, and columns of the earlier tables that are no key, with
+ * constants, an INT bind variable, BETWEEN, CASE, OR, functions, extract() and a scalar sub-query. Some
+ * conjuncts are ORed with a cast that may fail and holds on no row, see appendFallibleOr(), which keeps them out
+ * of the scan. Some joins add a cast to DECIMAL that fails on some rows, and a guard that drops those rows, see
+ * appendGuardedCast(). The tables have random sizes, so a light hash join hashes either side, and hold NULL keys
+ * and keys that one side lacks.
  * <p>
- * Full-fat hash joins, which copy their slave and keep every condition in the filter after the join, give the
- * reference rows, or fail on the cast. The light hash joins must return those rows, again after toTop(), and
- * calculateSize() must count them, or fail as the full-fat joins do. The test counts the queries whose plan moves
- * a condition into a join, those whose plan keeps one after a join, those that a guard keeps from failing, and
- * those that fail, so that a generator that stopped making any of them fails.
+ * Full-fat hash joins, which copy their slave and keep every condition that may fail in the filter after the
+ * join, give the reference rows, or fail on the cast. The light hash joins must return those rows, again after
+ * toTop(), and calculateSize() must count them, or fail as the full-fat joins do. The test counts the queries
+ * whose plan moves a condition into a join, those whose plan moves one into the scan of a joined table, those
+ * whose plan keeps one after a join, those that a guard keeps from failing, and those that fail, so that a
+ * generator that stopped making any of them fails.
  */
 public class HashJoinKeyConditionFuzzTest extends AbstractCairoTest {
     // values of the INT bind variable
@@ -77,6 +81,9 @@ public class HashJoinKeyConditionFuzzTest extends AbstractCairoTest {
     // a light hash join that evaluates a condition, see HashJoinLightRecordCursorFactory.toPlan()
     private static final Pattern MOVED_CONDITION = Pattern.compile("Hash Join Light\n\\s+condition: [^\n]*\n(\\s+symbolKeyJoin: true\n)?\\s+filter: ");
     private static final int QUERIES_PER_TABLE_SET = 20;
+    // a filter of a scan, which names its columns without a table, that reads v: the scan of a joined table took a
+    // condition that read the key column of the table it joins, as every generated condition reads two tables
+    private static final Pattern SCAN_CONDITION = Pattern.compile("filter: (?![^\\n]*\\bt\\d\\.)[^\\n]*\\bv\\b");
     private static final int TABLE_COUNT = 3;
 
     @Test
@@ -89,6 +96,7 @@ public class HashJoinKeyConditionFuzzTest extends AbstractCairoTest {
             // the statements that made the tables of the current query, which a failure reports
             String tables = null;
             int movedCount = 0;
+            int scannedCount = 0;
             int keptCount = 0;
             int guardedCount = 0;
             int failedCount = 0;
@@ -107,6 +115,9 @@ public class HashJoinKeyConditionFuzzTest extends AbstractCairoTest {
                     printSql("EXPLAIN " + sql, sink);
                     if (MOVED_CONDITION.matcher(sink).find()) {
                         movedCount++;
+                    }
+                    if (SCAN_CONDITION.matcher(sink).find()) {
+                        scannedCount++;
                     }
                     if (Chars.contains(sink, "Filter filter: ")) {
                         keptCount++;
@@ -165,10 +176,11 @@ public class HashJoinKeyConditionFuzzTest extends AbstractCairoTest {
                     }
                 }
             }
-            final String counts = "moved=" + movedCount + ", kept=" + keptCount + ", guarded=" + guardedCount
-                    + ", failed=" + failedCount + " of " + queryCount;
+            final String counts = "moved=" + movedCount + ", scanned=" + scannedCount + ", kept=" + keptCount
+                    + ", guarded=" + guardedCount + ", failed=" + failedCount + " of " + queryCount;
             LOG.info().$(counts).$();
             Assert.assertTrue(counts, movedCount * 4 >= queryCount);
+            Assert.assertTrue(counts, scannedCount * 4 >= queryCount);
             Assert.assertTrue(counts, keptCount * 4 >= queryCount);
             // each comes with about 6% of the queries; once per 300 queries keeps the check from failing by chance
             Assert.assertTrue(counts, guardedCount * 300 >= queryCount);
@@ -249,6 +261,15 @@ public class HashJoinKeyConditionFuzzTest extends AbstractCairoTest {
         }
     }
 
+    // Appends a conjunct of appendConjunct() ORed with a cast of the slave's v to DECIMAL(3,0), which fails on a value
+    // above 999, and so may fail, but holds on no row, as v lies between 0 and 9 or is NULL: the conjunct keeps its
+    // rows, but no scan may evaluate it on rows that the join drops
+    private static void appendFallibleOr(Rnd rnd, StringBuilder where, int slave, String masterKey, String masterKeyColumn) {
+        where.append('(');
+        appendConjunct(rnd, where, slave, masterKey, masterKeyColumn, rnd.nextInt(slave));
+        where.append(" OR t").append(slave).append(".v::DECIMAL(3,0) < 0)");
+    }
+
     // Appends a cast to DECIMAL of the slave's text column dt, which fails on the rows of a NULL v, ORed with a check
     // of the master key column, so that only a join can evaluate it, and a guard that drops those rows: the
     // difference of the slave's v and the v of an earlier table, which is no key, so that the guard stays after the
@@ -322,7 +343,11 @@ public class HashJoinKeyConditionFuzzTest extends AbstractCairoTest {
             }
             for (int c = 0, n = 1 + rnd.nextInt(2); c < n; c++) {
                 appendAnd(where);
-                appendConjunct(rnd, where, slave, masterKey, key[1], rnd.nextInt(slave));
+                if (rnd.nextBoolean()) {
+                    appendFallibleOr(rnd, where, slave, masterKey, key[1]);
+                } else {
+                    appendConjunct(rnd, where, slave, masterKey, key[1], rnd.nextInt(slave));
+                }
             }
             if (guardedCast == 2) {
                 appendAnd(where);

@@ -73,6 +73,11 @@ public abstract class AbstractSetRecordCursorFactory extends AbstractRecordCurso
     }
 
     @Override
+    public boolean isLegacyStableWithinExecution() {
+        return factoryA.isLegacyStableWithinExecution() && factoryB.isLegacyStableWithinExecution();
+    }
+
+    @Override
     public boolean isRewindRecomputing() {
         return factoryA.isRewindRecomputing() || (!isSecondFactoryHashed() && factoryB.isRewindRecomputing());
     }
@@ -80,11 +85,6 @@ public abstract class AbstractSetRecordCursorFactory extends AbstractRecordCurso
     @Override
     public boolean isStableAcrossRewinds() {
         return factoryA.isStableAcrossRewinds() && factoryB.isStableAcrossRewinds();
-    }
-
-    @Override
-    public boolean isStableWithinExecution() {
-        return factoryA.isStableWithinExecution() && factoryB.isStableWithinExecution();
     }
 
     // A set operation reads externally if either input does. getBaseFactory() cannot express this

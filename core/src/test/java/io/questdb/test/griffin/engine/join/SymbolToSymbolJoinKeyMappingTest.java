@@ -214,18 +214,21 @@ public class SymbolToSymbolJoinKeyMappingTest extends AbstractCairoTest {
                     2000\t1000\t499500.0
                     """;
 
-            // 1. SqlOptimiser stores ON conjuncts in reverse order, so m.v1 = s.a AND m.s1 = s.a keeps s.a = m.s1
-            // at the earliest shared slave position -> residual SymbolToSymbolJoinKeyMapping(s1, a) +
-            // SymbolTranslatingRecord(k1 -> k1): 2 native caches total, both released on cursor close.
-            final String residualSymbolCacheQuery = "SELECT count(), count(s.price), sum(s.price) FROM master m ASOF JOIN slave s ON m.v1 = s.a AND m.s1 = s.a AND m.k1 = s.k1";
-            assertQuery(residualSymbolCacheQuery).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true", "sharedKeyCheck: true");
-            assertCachesReleased(residualSymbolCacheQuery, AsOfJoinFastRecordCursorFactory.class, expected, 2);
+            // 1. The join looks up the earliest key of a shared slave column and checks the others against it, so
+            // m.s1 = s.a AND m.v1 = s.a looks up s.a = m.s1 -> SymbolTranslatingRecord(s1 -> a, k1 -> k1), no
+            // residual mapping: 2 native caches total, both released on cursor close.
+            if (isCacheCapped) {
+                setProperty(PropertyKey.CAIRO_SQL_JOIN_SYMBOL_TRANSLATION_CACHE_CAPACITY, CAPPED_CACHE_CAPACITY);
+            }
+            final String translatedSymbolCacheQuery = "SELECT count(), count(s.price), sum(s.price) FROM master m ASOF JOIN slave s ON m.s1 = s.a AND m.v1 = s.a AND m.k1 = s.k1";
+            assertQuery(translatedSymbolCacheQuery).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true", "keyCheck: s1=v1");
+            assertCachesReleased(translatedSymbolCacheQuery, AsOfJoinFastRecordCursorFactory.class, expected, 2);
 
-            // 2. Reversed order keeps s.a = m.v1 at the earliest shared slave position -> residual
+            // 2. The reversed order looks up s.a = m.v1 -> residual
             // VarcharToSymbolJoinKeyMapping(v1, a) (0 native bytes) + SymbolTranslatingRecord(k1 -> k1):
             // 1 native cache total, released on cursor close.
-            final String residualVarcharQuery = "SELECT count(), count(s.price), sum(s.price) FROM master m ASOF JOIN slave s ON m.s1 = s.a AND m.v1 = s.a AND m.k1 = s.k1";
-            assertQuery(residualVarcharQuery).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true", "sharedKeyCheck: true");
+            final String residualVarcharQuery = "SELECT count(), count(s.price), sum(s.price) FROM master m ASOF JOIN slave s ON m.v1 = s.a AND m.s1 = s.a AND m.k1 = s.k1";
+            assertQuery(residualVarcharQuery).noLeakCheck().assertsPlanContaining("symbolKeyJoin: true", "keyCheck: s1=v1");
             assertExactNativeCacheUsageAndRelease(residualVarcharQuery, expected, INITIAL_CACHE_SIZE + PAGE_SIZE);
 
             // 3. Unshared STRING = SYMBOL + static SYMBOL = SYMBOL -> residual StringToSymbolJoinKeyMapping + SymbolTranslatingRecord.

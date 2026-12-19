@@ -32,17 +32,20 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
-import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8StringSink;
 import org.jetbrains.annotations.Nullable;
 
 public class CastTimestampToVarcharFunctionFactory implements FunctionFactory {
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.VARCHAR;
+    }
 
     @Override
     public String getSignature() {
@@ -59,15 +62,22 @@ public class CastTimestampToVarcharFunctionFactory implements FunctionFactory {
     ) {
         Function func = args.getQuick(0);
         if (func.isConstant()) {
-            StringSink sink = Misc.getThreadLocalSink();
-            sink.put(func.getTimestamp(null));
-            final Function result = new VarcharConstant(Chars.toString(sink));
+            final Function result = VarcharConstant.fromValue(toVarchar(ColumnType.getTimestampDriver(ColumnType.getTimestampType(func.getType())), func.getTimestamp(null), Misc.getThreadLocalUtf8Sink()));
             Misc.freeObjList(args);
             return result;
         }
         final Function result = new Func(args.getQuick(0), ColumnType.getTimestampType(args.getQuick(0).getType()));
         Misc.free(args.getQuick(1));
         return result;
+    }
+
+    public static @Nullable Utf8Sequence toVarchar(TimestampDriver driver, long value, Utf8StringSink sink) {
+        if (value == Numbers.LONG_NULL) {
+            return null;
+        }
+        sink.clear();
+        driver.append(sink, value);
+        return sink;
     }
 
     public static class Func extends AbstractCastToVarcharFunction {
@@ -82,22 +92,12 @@ public class CastTimestampToVarcharFunctionFactory implements FunctionFactory {
 
         @Override
         public Utf8Sequence getVarcharA(Record rec) {
-            return toSink(rec, sinkA);
+            return toVarchar(timestampDriver, arg.getTimestamp(rec), sinkA);
         }
 
         @Override
         public Utf8Sequence getVarcharB(Record rec) {
-            return toSink(rec, sinkB);
-        }
-
-        private @Nullable Utf8StringSink toSink(Record rec, Utf8StringSink sink) {
-            final long value = arg.getTimestamp(rec);
-            if (value == Numbers.LONG_NULL) {
-                return null;
-            }
-            sink.clear();
-            timestampDriver.append(sink, value);
-            return sink;
+            return toVarchar(timestampDriver, arg.getTimestamp(rec), sinkB);
         }
     }
 }

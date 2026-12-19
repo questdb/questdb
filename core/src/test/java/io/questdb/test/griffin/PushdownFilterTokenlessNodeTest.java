@@ -28,7 +28,7 @@ import io.questdb.test.AbstractCairoTest;
 import org.junit.Test;
 
 // Regression test for claim C1: a retained filter containing a tokenless
-// (sub-query) node must not NPE in PushdownFilterExtractor when the table has
+// (sub-query) node must not NPE in Parquet pushdown planning when the table has
 // parquet-format partitions. Extraction skips the tokenless node (best-effort;
 // fewer extracted conditions is always safe) and the filter evaluates normally.
 public class PushdownFilterTokenlessNodeTest extends AbstractCairoTest {
@@ -54,7 +54,7 @@ public class PushdownFilterTokenlessNodeTest extends AbstractCairoTest {
     public void testTokenlessOrOperandOnParquetPartitionTimestamp() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // the retained-filter shape produced by the WhereClauseParser tokenless-node fix
+            // the retained-filter shape for a tokenless OR operand
             assertQuery("select * from p where ts = '2018-01-01' or (select b from x limit 1)")
                     .timestamp("ts")
                     .noLeakCheck()

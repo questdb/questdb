@@ -40,8 +40,8 @@ import io.questdb.std.str.Utf8String;
 import org.jetbrains.annotations.NotNull;
 
 public abstract class BooleanFunction implements Function {
-    protected static final Utf8String UTF_8_FALSE = new Utf8String("false");
-    protected static final Utf8String UTF_8_TRUE = new Utf8String("true");
+    public static final Utf8String UTF_8_FALSE = new Utf8String("false");
+    public static final Utf8String UTF_8_TRUE = new Utf8String("true");
 
     @Override
     public ArrayView getArray(Record rec) {

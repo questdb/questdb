@@ -24,12 +24,14 @@
 
 package io.questdb.griffin.engine.functions;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public interface MultiArgFunction extends Function {
@@ -47,16 +49,7 @@ public interface MultiArgFunction extends Function {
 
     @Override
     default void close() {
-        final ObjList<Function> args = args();
-        if (args != null) {
-            for (int i = 0, n = args.size(); i < n; i++) {
-                final Function arg = args.getQuick(i);
-                if (arg != null) {
-                    arg.close();
-                    args.setQuick(i, null);
-                }
-            }
-        }
+        CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args()));
     }
 
     @Override
@@ -79,11 +72,22 @@ public interface MultiArgFunction extends Function {
         Function.init(args(), symbolTableSource, executionContext, null);
     }
 
+    /**
+     * Checks the leaf arguments before the composite ones, so a non-constant leaf settles the answer without walking
+     * an argument subtree, and each group from last to first, as a left-deep chain nests in its first argument.
+     */
     @Override
     default boolean isConstant() {
-        ObjList<Function> args = args();
-        for (int i = 0, n = args.size(); i < n; i++) {
-            if (!args.getQuick(i).isConstant()) {
+        final ObjList<Function> args = args();
+        for (int i = args.size() - 1; i > -1; i--) {
+            final Function arg = args.getQuick(i);
+            if (!RuntimeConstFunction.isComposite(arg) && !arg.isConstant()) {
+                return false;
+            }
+        }
+        for (int i = args.size() - 1; i > -1; i--) {
+            final Function arg = args.getQuick(i);
+            if (RuntimeConstFunction.isComposite(arg) && !arg.isConstant()) {
                 return false;
             }
         }
@@ -128,18 +132,32 @@ public interface MultiArgFunction extends Function {
         return false;
     }
 
+    /**
+     * Checks the leaf arguments before the composite ones, as {@link #isConstant()} does.
+     */
     @Override
     default boolean isRuntimeConstant() {
         // never both constant and runtime constant, see Function#isRuntimeConstant()
-        // walk right-to-left so left-deep chains short-circuit before visiting the left subtree
         final ObjList<Function> args = args();
         boolean hasRuntimeConstant = false;
-        for (int i = args.size() - 1; i >= 0; i--) {
-            final Function function = args.getQuick(i);
-            if (function.isRuntimeConstant()) {
-                hasRuntimeConstant = true;
-            } else if (!function.isConstant()) {
-                return false;
+        for (int i = args.size() - 1; i > -1; i--) {
+            final Function arg = args.getQuick(i);
+            if (!RuntimeConstFunction.isComposite(arg)) {
+                if (arg.isRuntimeConstant()) {
+                    hasRuntimeConstant = true;
+                } else if (!arg.isConstant()) {
+                    return false;
+                }
+            }
+        }
+        for (int i = args.size() - 1; i > -1; i--) {
+            final Function arg = args.getQuick(i);
+            if (RuntimeConstFunction.isComposite(arg)) {
+                if (arg.isRuntimeConstant()) {
+                    hasRuntimeConstant = true;
+                } else if (!arg.isConstant()) {
+                    return false;
+                }
             }
         }
         return hasRuntimeConstant;

@@ -50,6 +50,85 @@ import java.lang.reflect.Field;
 
 public class LatestByCompiledFilterTest extends AbstractTest {
     @Test
+    public void testConstructorAndInitFailureDoNotLeakNativeMemory() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // Failure partway through constructor cleans up earlier buffers.
+            for (int failAt = 1; failAt <= 3; failAt++) {
+                final int target = failAt;
+                final int[] calls = {0};
+                final CairoConfiguration failingConfig = new DefaultTestCairoConfiguration(root) {
+                    @Override
+                    public int getPageFrameReduceColumnListCapacity() {
+                        if (++calls[0] == target) {
+                            throw CairoException.nonCritical().setOutOfMemory(true).put("synthetic oom");
+                        }
+                        return super.getPageFrameReduceColumnListCapacity();
+                    }
+
+                    @Override
+                    public int getPageFrameReduceRowIdListCapacity() {
+                        if (++calls[0] == target) {
+                            throw CairoException.nonCritical().setOutOfMemory(true).put("synthetic oom");
+                        }
+                        return super.getPageFrameReduceRowIdListCapacity();
+                    }
+                };
+                final CapturingFilter compiled = new CapturingFilter(16);
+                try {
+                    final CairoException thrown = Assert.assertThrows(
+                            CairoException.class,
+                            () -> new LatestByCompiledFilter(
+                                    failingConfig,
+                                    BooleanConstant.TRUE,
+                                    compiled,
+                                    new ObjList<>(),
+                                    IntList.createWithValues(0)
+                            )
+                    );
+                    Assert.assertTrue(thrown.isOutOfMemory());
+                } finally {
+                    compiled.close();
+                }
+            }
+
+            // OOM partway through init() closes buffers opened so far immediately, leaving zero RSS leak.
+            final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+            final long rowIdsBytes = Math.min(
+                    LatestByCompiledFilter.BATCH_SIZE,
+                    configuration.getPageFrameReduceRowIdListCapacity()
+            ) * Long.BYTES;
+            final long colListBytes = (long) configuration.getPageFrameReduceColumnListCapacity() * Long.BYTES;
+            final long[] headrooms = {
+                    0,
+                    rowIdsBytes,
+                    rowIdsBytes + colListBytes,
+            };
+            final long savedLimit = Unsafe.getRssMemLimit();
+            try (LatestByCompiledFilter filter = new LatestByCompiledFilter(
+                    configuration,
+                    BooleanConstant.TRUE,
+                    new CapturingFilter(16),
+                    new ObjList<>(),
+                    IntList.createWithValues(0)
+            )) {
+                for (long headroom : headrooms) {
+                    final long usedBefore = Unsafe.getRssMemUsed();
+                    Unsafe.setRssMemLimit(usedBefore + headroom);
+                    try {
+                        filter.init(null, null);
+                        Assert.fail("expected OOM during init for headroom=" + headroom);
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isOutOfMemory());
+                    } finally {
+                        Unsafe.setRssMemLimit(savedLimit);
+                    }
+                    Assert.assertEquals(usedBefore, Unsafe.getRssMemUsed());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testEligibilityRecheckedAfterErrorAndReopen() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final CairoConfiguration configuration = new DefaultTestCairoConfiguration(root);

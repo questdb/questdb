@@ -44,6 +44,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StatefulAtom;
+import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.sql.async.WorkStealingStrategy;
 import io.questdb.cairo.sql.async.WorkStealingStrategyFactory;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
@@ -52,6 +53,7 @@ import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.engine.table.AbstractAsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
@@ -77,13 +79,17 @@ import org.junit.Test;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * The scan ahead of a RIGHT or FULL join takes no LIMIT, so a LIMIT above the join reads it until
- * the join has its rows. Its parallel filter pulls and reduces ramped frames locally on the owner
- * thread up to cairo.sql.page.frame.ramp.start.rows scanned rows before preparing the remaining
- * frames for parallel dispatch, so a small LIMIT returns its first rows without opening every
- * partition, enumerating every frame, or waking workers. Once a read continues past that local
- * prefix, the remaining frames ramp up to their regular size and run in parallel. Reads that do
- * not stop early, and filters that feed no RIGHT or FULL join, keep their regular frames.
+ * A LIMIT above a join reads the filtered rows the join reads first only until the join has its rows.
+ * The parallel filter of those rows pulls and reduces ramped frames locally on the owner thread up to
+ * cairo.sql.page.frame.ramp.start.rows scanned rows before preparing the remaining frames for parallel
+ * dispatch, so a small LIMIT returns its first rows without opening every partition, enumerating every
+ * frame, or waking workers. Once a read continues past that local prefix, the remaining frames ramp up
+ * to their regular size and run in parallel. Reads that do not stop early, and filters that apply the
+ * LIMIT themselves, keep their regular frames.
+ * <p>
+ * The WHERE clauses of the RIGHT and FULL joins below reject the NULL-extended rows, so the planner runs
+ * them as INNER and LEFT joins with the filter on the scan; the RIGHT and FULL joins whose filter sits in
+ * the ON clause of an earlier INNER join run as written.
  * <p>
  * No worker pool runs in the single-threaded tests below: the query owner reduces the frames
  * itself, so a LIMIT satisfied by the first frame leaves only that single frame listed and
@@ -153,7 +159,10 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
     @Test
     public void testBindVariableLimitOnOneFactory() throws Exception {
         // the same factory runs with a positive, a negative and a positive LIMIT again, as a
-        // prepared statement does: only the reads of the first rows stay on the lazy ramped prefix
+        // prepared statement does: the reads of the first rows stay on the lazy ramped prefix, and
+        // the negative LIMIT, over the INNER join that the WHERE makes of the RIGHT join, reads the
+        // newest rows backwards in ramped frames and filters only the newest frame, whose rows 991
+        // to 1000 hold the last three matches
         assertMemoryLeak(() -> {
             createTables();
             bindVariableService.clear();
@@ -161,7 +170,7 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(RIGHT_JOIN + " LIMIT $1")) {
                 assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
                 bindVariableService.setLong(0, -3);
-                assertReads(factory, "992\t2\n996\t1\n997\t2\n", REGULAR_FRAMES, 1);
+                assertReads(factory, "992\t2\n996\t1\n997\t2\n", RAMPED_FRAMES, 1);
                 bindVariableService.setLong(0, 3);
                 assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
                 bindVariableService.setLong(0, 5);
@@ -297,122 +306,6 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testConditionalIntervalAndParquetResidualRampsUpOnReorderedMaster() throws Exception {
-        assertMemoryLeak(() -> {
-            createMultiPartitionTables(engine, sqlExecutionContext, 20, 100);
-            execute("CREATE TABLE a (k INT)");
-            execute("INSERT INTO a VALUES (1)");
-            execute("CREATE TABLE c (k INT)");
-            execute("INSERT INTO c VALUES (1), (2)");
-
-            // a (joinModel 0) has no join keys and defers before the RIGHT JOIN, while t (joinModel 1,
-            // i > 0) has keyed dependent c so t is reordered to orderedJoinModels[0] (the master scan).
-            // hasRightOrFullJoin(t) is false on joinModel 1, so generateConditionalTableQuery()'s
-            // rampUpLimitedReads() calls are load-bearing for both JIT and Java async residual filters
-            // over interval and Parquet scans.
-            final String intervalResidualSql = "SELECT t.id, w.k FROM a CROSS JOIN t JOIN c ON c.k = t.k"
-                    + " RIGHT JOIN w ON w.k = t.k WHERE t.ts >= $1 AND t.x >= $2 LIMIT 3";
-            final String parquetResidualSql = "SELECT t.id, w.k FROM a CROSS JOIN t JOIN c ON c.k = t.k"
-                    + " RIGHT JOIN w ON w.k = t.k WHERE t.x >= $1 LIMIT 3";
-
-            final int savedJit = sqlExecutionContext.getJitMode();
-            final boolean savedPruning = sqlExecutionContext.isParquetRowGroupPruningEnabled();
-            try {
-                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
-                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
-                        continue;
-                    }
-                    sqlExecutionContext.setJitMode(jitMode);
-                    bindVariableService.clear();
-                    bindVariableService.setStr(0, "2024-01-01");
-                    bindVariableService.setInt(1, 1);
-
-                    final StringSink plan = new StringSink();
-                    TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + intervalResidualSql, plan);
-                    final String planStr = plan.toString();
-                    Assert.assertTrue("expected Conditional Filter + Interval scan in plan:\n" + planStr,
-                            planStr.contains("Conditional Filter")
-                                    && planStr.contains("Interval forward scan on: t"));
-                    // Verify t (joinModel 1) was reordered ahead of a (joinModel 0): Conditional Filter
-                    // appears before Frame forward scan on: a in the plan tree.
-                    Assert.assertTrue("expected t reordered ahead of a in plan:\n" + planStr,
-                            planStr.indexOf("Conditional Filter") < planStr.indexOf("Frame forward scan on: a"));
-
-                    engine.releaseAllReaders();
-                    try (RecordCursorFactory factory = select(intervalResidualSql)) {
-                        final RecordCursorFactory scanFilter = findScanFilter(factory);
-                        if (jitMode == SqlJitMode.JIT_MODE_ENABLED) {
-                            Assert.assertTrue(scanFilter instanceof AsyncJitFilteredRecordCursorFactory);
-                        } else {
-                            Assert.assertTrue(scanFilter instanceof AsyncFilteredRecordCursorFactory);
-                        }
-                        assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
-                        try (TableReader reader = engine.getReader("t")) {
-                            Assert.assertEquals(20, reader.getPartitionCount());
-                            Assert.assertEquals(1, reader.getOpenPartitionCount());
-                        }
-                        // NULL binds fall back to the unfiltered delegate and preserve the NULL-extended w row.
-                        bindVariableService.setStr(0, null);
-                        bindVariableService.setInt(1, Numbers.INT_NULL);
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            assertRows(factory, cursor, "null\t7\n");
-                        }
-                    }
-                }
-
-                // Convert non-active partitions 0..18 of t to Parquet and verify Parquet pushdown +
-                // residual async/JIT filter on the reordered joinModel 1 master scan also ramps up.
-                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0");
-                try (TableReader reader = engine.getReader("t")) {
-                    Assert.assertTrue("expected Parquet partitions in t", reader.hasParquetPartitions());
-                }
-                sqlExecutionContext.setParquetRowGroupPruningEnabled(true);
-                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
-                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
-                        continue;
-                    }
-                    sqlExecutionContext.setJitMode(jitMode);
-                    bindVariableService.clear();
-                    bindVariableService.setInt(0, 1);
-
-                    final StringSink plan = new StringSink();
-                    TestUtils.printSql(engine, sqlExecutionContext, "EXPLAIN " + parquetResidualSql, plan);
-                    final String planStr = plan.toString();
-                    final int firstScan = planStr.indexOf("Frame forward scan on: t");
-                    final int secondScan = firstScan < 0 ? -1 : planStr.indexOf("Frame forward scan on: t", firstScan + 1);
-                    Assert.assertTrue("expected Conditional Filter with Parquet-pruned + unfiltered scan on reordered t in plan:\n" + planStr,
-                            planStr.contains("Conditional Filter")
-                                    && secondScan > firstScan
-                                    && planStr.indexOf("Conditional Filter") < planStr.indexOf("Frame forward scan on: a"));
-
-                    engine.releaseAllReaders();
-                    try (RecordCursorFactory factory = select(parquetResidualSql)) {
-                        final RecordCursorFactory scanFilter = findScanFilter(factory);
-                        if (jitMode == SqlJitMode.JIT_MODE_ENABLED) {
-                            Assert.assertTrue(scanFilter instanceof AsyncJitFilteredRecordCursorFactory);
-                        } else {
-                            Assert.assertTrue(scanFilter instanceof AsyncFilteredRecordCursorFactory);
-                        }
-                        assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
-                        try (TableReader reader = engine.getReader("t")) {
-                            Assert.assertEquals(20, reader.getPartitionCount());
-                            Assert.assertEquals(1, reader.getOpenPartitionCount());
-                        }
-                        bindVariableService.setInt(0, Numbers.INT_NULL);
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            assertRows(factory, cursor, "null\t7\n");
-                        }
-                    }
-                }
-            } finally {
-                bindVariableService.clear();
-                sqlExecutionContext.setJitMode(savedJit);
-                sqlExecutionContext.setParquetRowGroupPruningEnabled(savedPruning);
-            }
-        });
-    }
-
-    @Test
     public void testCoveringIndexLegacyUnrankedEfClippedPreservesTrailingGensUnderConcurrentCommit() throws Exception {
         // A clipped legacy unranked EF covering generation (pre-10.2.0 format, without rank
         // trailer) makes countMatchesClamped() return LONG_NULL, forcing the single-key covering
@@ -476,17 +369,17 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
             final String baseSelect = "SELECT k, v, ts FROM t WHERE k = 'A'"
                     + " AND ts >= '" + tsLo + "' AND ts < '" + tsHi + "'";
             final String[] queries = {
-                    "SELECT a.k, a.v, t2.k FROM v_a a RIGHT JOIN t2 ON t2.k = a.k WHERE a.v >= $1 LIMIT 1000",
-                    "SELECT a.k, a.v, t2.k FROM v_a a FULL JOIN t2 ON t2.k = a.k WHERE a.v >= $1 LIMIT 1000",
+                    "SELECT a.k, a.v, t2.k FROM v_a a RIGHT JOIN t2 ON t2.k = a.k WHERE a.v >= $1 AND a.v > -1 LIMIT 1000",
+                    "SELECT a.k, a.v, t2.k FROM v_a a FULL JOIN t2 ON t2.k = a.k WHERE a.v >= $1 AND a.v > -1 LIMIT 1000",
                     "WITH cte_a AS (" + baseSelect + ")"
-                            + " SELECT a.k, a.v, t2.k FROM cte_a a RIGHT JOIN t2 ON t2.k = a.k WHERE a.v >= $1 LIMIT 1000",
+                            + " SELECT a.k, a.v, t2.k FROM cte_a a RIGHT JOIN t2 ON t2.k = a.k WHERE a.v >= $1 AND a.v > -1 LIMIT 1000",
                     "WITH cte_a AS (" + baseSelect + ")"
-                            + " SELECT a.k, a.v, t2.k FROM cte_a a FULL JOIN t2 ON t2.k = a.k WHERE a.v >= $1 LIMIT 1000",
+                            + " SELECT a.k, a.v, t2.k FROM cte_a a FULL JOIN t2 ON t2.k = a.k WHERE a.v >= $1 AND a.v > -1 LIMIT 1000",
                     "SELECT a.k, a.v, t2.k FROM (" + baseSelect + ") a"
-                            + " RIGHT JOIN t2 ON t2.k = a.k WHERE a.v >= $1 LIMIT 1000",
+                            + " RIGHT JOIN t2 ON t2.k = a.k WHERE a.v >= $1 AND a.v > -1 LIMIT 1000",
                     "SELECT a.k, a.v, t2.k FROM (" + baseSelect + ") a"
-                            + " FULL JOIN t2 ON t2.k = a.k WHERE a.v >= $1 LIMIT 1000",
-                    "SELECT a.k, a.v, t2.k FROM v_a a RIGHT JOIN t2 ON t2.k = a.k WHERE a.v >= year(now()) - 10000 LIMIT 1000"
+                            + " FULL JOIN t2 ON t2.k = a.k WHERE a.v >= $1 AND a.v > -1 LIMIT 1000",
+                    "SELECT a.k, a.v, t2.k FROM v_a a RIGHT JOIN t2 ON t2.k = a.k WHERE a.v >= year(now()) - 10000 AND a.v > -1 LIMIT 1000"
             };
 
             final WorkerPool pool = new TestWorkerPool(4);
@@ -609,7 +502,7 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
 
             final String sql = "SELECT a.k, a.v, t2.k FROM v_a a"
                     + " RIGHT JOIN t2 ON t2.k = a.k"
-                    + " WHERE a.v >= $1"
+                    + " WHERE a.v >= $1 AND a.v > -1"
                     + " LIMIT 10";
 
             final WorkerPool pool = new TestWorkerPool(4);
@@ -716,17 +609,17 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                 final String rightJoinSql = "SELECT s.x, w.k"
                         + " FROM (SELECT ts, sym, k, x FROM t WHERE sym = 'A') s"
                         + " RIGHT JOIN w ON s.k = w.k"
-                        + " WHERE s.x >= $1"
+                        + " WHERE s.x >= $1 AND s.x > -1"
                         + " LIMIT 5";
                 final String fullJoinSql = "SELECT s.x, w.k"
                         + " FROM (SELECT ts, sym, k, x FROM t WHERE sym = 'A') s"
                         + " FULL JOIN w ON s.k = w.k"
-                        + " WHERE s.x >= $1"
+                        + " WHERE s.x >= $1 AND s.x > -1"
                         + " LIMIT 1005";
                 final String multiKeySql = "SELECT s.x, w.k"
                         + " FROM (SELECT ts, sym, k, x FROM t WHERE sym IN ('A', 'B')) s"
                         + " RIGHT JOIN w ON s.k = w.k"
-                        + " WHERE s.x >= $1"
+                        + " WHERE s.x >= $1 AND s.x > -1"
                         + " LIMIT 5";
 
                 int commitSeq = 0;
@@ -810,6 +703,94 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConditionalIntervalAndParquetResidualRampsUp() throws Exception {
+        // t joins after a CROSS JOIN and an INNER JOIN, before the RIGHT JOIN of w: the guarded read of t ramps up its
+        // filtered interval and Parquet scans under LIMIT, with a JIT and a Java filter, and a NULL bind reads every
+        // row of t and keeps the row of w that the RIGHT JOIN NULL-extends
+        assertMemoryLeak(() -> {
+            createMultiPartitionTables(engine, sqlExecutionContext, 20, 100);
+            execute("CREATE TABLE a (k INT)");
+            execute("INSERT INTO a VALUES (1)");
+            execute("CREATE TABLE c (k INT)");
+            execute("INSERT INTO c VALUES (1), (2)");
+            final String intervalResidualSql = "SELECT t.id, w.k FROM a CROSS JOIN t JOIN c ON c.k = t.k"
+                    + " RIGHT JOIN w ON w.k = t.k WHERE t.ts >= $1 AND t.x >= $2 LIMIT 3";
+            final String parquetResidualSql = "SELECT t.id, w.k FROM a CROSS JOIN t JOIN c ON c.k = t.k"
+                    + " RIGHT JOIN w ON w.k = t.k WHERE t.x >= $1 LIMIT 3";
+            final int savedJit = sqlExecutionContext.getJitMode();
+            final boolean savedPruning = sqlExecutionContext.isParquetRowGroupPruningEnabled();
+            try {
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    sqlExecutionContext.setJitMode(jitMode);
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "2024-01-01");
+                    bindVariableService.setInt(1, 1);
+                    assertQuery(intervalResidualSql)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Conditional Filter", "Interval forward scan on: t");
+                    engine.releaseAllReaders();
+                    try (RecordCursorFactory factory = select(intervalResidualSql)) {
+                        Assert.assertSame(
+                                jitMode == SqlJitMode.JIT_MODE_ENABLED ? AsyncJitFilteredRecordCursorFactory.class : AsyncFilteredRecordCursorFactory.class,
+                                findScanFilter(factory).getClass()
+                        );
+                        assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
+                        try (TableReader reader = engine.getReader("t")) {
+                            Assert.assertEquals(20, reader.getPartitionCount());
+                            Assert.assertEquals(1, reader.getOpenPartitionCount());
+                        }
+                        bindVariableService.setStr(0, null);
+                        bindVariableService.setInt(1, Numbers.INT_NULL);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertRows(factory, cursor, "null\t7\n");
+                        }
+                    }
+                }
+
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET WHERE ts >= 0");
+                try (TableReader reader = engine.getReader("t")) {
+                    Assert.assertTrue(reader.hasParquetPartitions());
+                }
+                sqlExecutionContext.setParquetRowGroupPruningEnabled(true);
+                for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
+                    if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
+                        continue;
+                    }
+                    sqlExecutionContext.setJitMode(jitMode);
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, 1);
+                    assertQuery(parquetResidualSql)
+                            .noLeakCheck()
+                            .assertsPlanContaining("Conditional Filter", "Frame forward scan on: t");
+                    engine.releaseAllReaders();
+                    try (RecordCursorFactory factory = select(parquetResidualSql)) {
+                        Assert.assertSame(
+                                jitMode == SqlJitMode.JIT_MODE_ENABLED ? AsyncJitFilteredRecordCursorFactory.class : AsyncFilteredRecordCursorFactory.class,
+                                findScanFilter(factory).getClass()
+                        );
+                        assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
+                        try (TableReader reader = engine.getReader("t")) {
+                            Assert.assertEquals(20, reader.getPartitionCount());
+                            Assert.assertEquals(1, reader.getOpenPartitionCount());
+                        }
+                        bindVariableService.setInt(0, Numbers.INT_NULL);
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            assertRows(factory, cursor, "null\t7\n");
+                        }
+                    }
+                }
+            } finally {
+                bindVariableService.clear();
+                sqlExecutionContext.setJitMode(savedJit);
+                sqlExecutionContext.setParquetRowGroupPruningEnabled(savedPruning);
+            }
+        });
+    }
+
+    @Test
     public void testDefaultRampStart() throws Exception {
         // cairo.sql.page.frame.ramp.start.rows defaults to 1_000 rows: one day of 100_000 rows in
         // regular frames of 100_000 rows keeps LIMIT 3 on the first 1_000-row frame, and ramps up
@@ -860,8 +841,15 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                     + " FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
             execute("CREATE TABLE w (k INT)");
             execute("INSERT INTO w VALUES (1), (2)");
+            // the cast of t.s may fail, so it stays after a RIGHT join, which drops the row of 'bad', as k = 3 matches no
+            // key of w; an INNER join filters the scan of t with it
+            assertQuery("SELECT count(*) FROM t RIGHT JOIN w ON t.k = w.k WHERE t.s > 0")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n40\n");
             try (RecordCursorFactory factory = select(
-                    "SELECT t.id, w.k FROM t RIGHT JOIN w ON t.k = w.k WHERE t.s > 0 LIMIT 3"
+                    "SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.s > 0 LIMIT 3"
             )) {
                 Assert.assertTrue(findScanFilter(factory) instanceof AsyncFilteredRecordCursorFactory);
                 try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
@@ -875,28 +863,11 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testFiltersOutsideRightAndFullJoinsKeepRegularFrames() throws Exception {
+    public void testFilterWithItsOwnLimitKeepsRegularFrames() throws Exception {
         assertMemoryLeak(() -> {
             createTables();
-            // the filter takes the LIMIT itself
             try (RecordCursorFactory factory = select("SELECT id, k FROM t WHERE x > 0 LIMIT 3")) {
                 assertReads(factory, "1\t1\n2\t2\n3\t3\n", REGULAR_FRAMES, 1);
-            }
-            // the filter takes the LIMIT as advice
-            try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 0 LIMIT 3")) {
-                assertReads(factory, "1\t1\n2\t2\n3\tnull\n", REGULAR_FRAMES, 1);
-            }
-            // LIMIT lo, hi gives the filter no advice, and the join reads it until the LIMIT stops
-            try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 0 LIMIT 1, 4")) {
-                assertReads(factory, "2\t2\n6\t1\n7\t2\n", REGULAR_FRAMES, 1);
-            }
-            // an INNER join, or a filter after a LEFT join, drops rows, so the filter takes no LIMIT advice,
-            // see JoinScanLimitTest, and the join reads it until the LIMIT stops
-            try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 0 LIMIT 3")) {
-                assertReads(factory, "1\t1\n2\t2\n6\t1\n", REGULAR_FRAMES, 1);
-            }
-            try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 0 AND w.k > 0 LIMIT 3")) {
-                assertReads(factory, "1\t1\n2\t2\n6\t1\n", REGULAR_FRAMES, 1);
             }
         });
     }
@@ -968,6 +939,26 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
             try (RecordCursorFactory factory = select(RIGHT_JOIN + " LIMIT 5")) {
                 Assert.assertTrue(findScanFilter(factory) instanceof AsyncJitFilteredRecordCursorFactory);
                 assertReads(factory, "1\t1\n2\t2\n6\t1\n7\t2\n11\t1\n", RAMPED_FRAMES, -1);
+            }
+        });
+    }
+
+    @Test
+    public void testInnerAndLeftJoinLimitRampsUpScanFrames() throws Exception {
+        assertMemoryLeak(() -> {
+            createTables();
+            // the LEFT join returns a row for each row of t, so the filter takes the LIMIT as well
+            try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 0 LIMIT 3")) {
+                assertReads(factory, "1\t1\n2\t2\n3\tnull\n", FIRST_RAMPED_FRAME, 1);
+            }
+            try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 0 LIMIT 1, 4")) {
+                assertReads(factory, "2\t2\n6\t1\n7\t2\n", FIRST_RAMPED_FRAME, 1);
+            }
+            try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM t JOIN w ON t.k = w.k WHERE t.x > 0 LIMIT 3")) {
+                assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
+            }
+            try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 0 AND w.k > -t.id LIMIT 3")) {
+                assertReads(factory, "1\t1\n2\t2\n6\t1\n", FIRST_RAMPED_FRAME, 1);
             }
         });
     }
@@ -1052,10 +1043,8 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                 final String hitSql = "SELECT t.id, w.k FROM t JOIN a ON t.k = a.k AND t.x > 0 RIGHT JOIN w ON a.k = w.k LIMIT 3";
                 final String missToRg3Sql = "SELECT t.id, w.k FROM t JOIN a ON t.k = a.k AND t.x > 350 FULL JOIN w ON a.k = w.k LIMIT 3";
                 final String zeroMatchFullSql = "SELECT t.id, w.k FROM t JOIN a ON t.k = a.k AND sin(t.x) > 2.0 FULL JOIN w ON a.k = w.k LIMIT 3";
-                // Bind-parameterized WHERE over an ORDER BY ts DESC subquery goes through
-                // generateConditionalFilterOverFactory(), which calls rampUpLimitedReads() on an
-                // AsyncFilter backed by BwdTableReaderPageFrameCursor.
-                final String descCondSql = "SELECT t.id, w.k FROM (SELECT * FROM t ORDER BY ts DESC) t RIGHT JOIN w ON t.k = w.k WHERE t.x >= $1 LIMIT 3";
+                // The filter over an ORDER BY ts DESC subquery reads its frames from a BwdTableReaderPageFrameCursor.
+                final String descCondSql = "SELECT t.id, w.k FROM (SELECT * FROM t ORDER BY ts DESC) t RIGHT JOIN w ON t.k = w.k WHERE t.x >= $1 AND t.x > -1 LIMIT 3";
 
                 final int savedJit = ctx.getJitMode();
                 try {
@@ -1119,12 +1108,22 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                                 Assert.assertEquals("10", scanFilter.frames());
                                 Assert.assertEquals(1, scanFilter.dispatchedTaskCount());
                             }
+                            // the bound prunes every row group
                             ctx.getBindVariableService().setInt(0, 500);
+                            try (RecordCursor cursor = factory.getCursor(ctx)) {
+                                assertRows(factory, cursor, "");
+                                Assert.assertEquals("", scanFilter.frames());
+                            }
+                        }
+                        ctx.setParquetRowGroupPruningEnabled(false);
+                        try (RecordCursorFactory factory = engine.select(descCondSql, ctx)) {
+                            final AsyncScanFilter scanFilter = new AsyncScanFilter(findScanFilter(factory, ctx));
                             try (RecordCursor cursor = factory.getCursor(ctx)) {
                                 assertRows(factory, cursor, "");
                                 Assert.assertEquals("10 90 100 100 100", scanFilter.frames());
                             }
                         }
+                        ctx.setParquetRowGroupPruningEnabled(true);
 
                         // 5) Bit-packed BOOLEAN + VARCHAR + ARRAY spanning the split boundary (rows 8..16).
                         final String spanSql = "SELECT t.id, t.b, t.v, t.arr, w.k FROM t JOIN a ON t.k = a.k"
@@ -1243,7 +1242,7 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                 final String[] queries = {
                         "SELECT t.id, t.b, t.v, t.late_v, t.arr, w.k FROM t JOIN a ON t.k = a.k AND t.b = true RIGHT JOIN w ON a.k = w.k LIMIT 15",
                         "SELECT t.id, t.b, t.v, t.late_v, t.arr, w.k FROM t JOIN a ON t.k = a.k AND t.id >= 8 FULL JOIN w ON a.k = w.k LIMIT 15",
-                        "SELECT t.id, t.b, t.v, t.late_v, t.arr, w.k FROM (SELECT * FROM t ORDER BY ts DESC) t RIGHT JOIN w ON t.k = w.k WHERE t.id >= $1 AND t.b = false LIMIT 15"
+                        "SELECT t.id, t.b, t.v, t.late_v, t.arr, w.k FROM (SELECT * FROM t ORDER BY ts DESC) t RIGHT JOIN w ON t.k = w.k WHERE t.id >= $1 AND t.id > -1 AND t.b = false LIMIT 15"
                 };
 
                 ctx.getBindVariableService().clear();
@@ -1340,12 +1339,13 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createTables();
             // no LIMIT
-            try (RecordCursorFactory factory = select("SELECT count() FROM (" + RIGHT_JOIN + ")")) {
-                assertReads(factory, "400\n", REGULAR_FRAMES, 1);
+            try (RecordCursorFactory factory = select("SELECT * FROM (" + RIGHT_JOIN + ") WHERE id > 990")) {
+                assertReads(factory, "991\t1\n992\t2\n996\t1\n997\t2\n", REGULAR_FRAMES, 1);
             }
-            // LIMIT -3 reads every row to find the last ones
-            try (RecordCursorFactory factory = select(RIGHT_JOIN + " LIMIT -3")) {
-                assertReads(factory, "992\t2\n996\t1\n997\t2\n", REGULAR_FRAMES, 1);
+            // LIMIT -3 over a RIGHT join that no WHERE turns INNER reads every row of t, as the w row no
+            // t row matches comes last
+            try (RecordCursorFactory factory = select("SELECT t.id, w.k FROM (SELECT * FROM t WHERE x > 0) t RIGHT JOIN w ON t.k = w.k LIMIT -3")) {
+                assertReads(factory, "996\t1\n997\t2\nnull\t7\n", REGULAR_FRAMES, 1);
             }
             // the sort reads every row before the LIMIT
             try (RecordCursorFactory factory = select(RIGHT_JOIN + " ORDER BY t.id DESC LIMIT 3")) {
@@ -1380,7 +1380,7 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
             createMultiPartitionTables(engine, sqlExecutionContext, 50, 100);
             bindVariableService.clear();
             bindVariableService.setInt(0, 1);
-            final String condRightJoin = "SELECT t.id, w.k FROM t RIGHT JOIN w ON t.k = w.k WHERE t.x >= $1 LIMIT 3";
+            final String condRightJoin = "SELECT t.id, w.k FROM t RIGHT JOIN w ON t.k = w.k WHERE t.x >= $1 AND t.x > -1 LIMIT 3";
 
             for (int jitMode : new int[]{SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_DISABLED}) {
                 if (jitMode == SqlJitMode.JIT_MODE_ENABLED && !JitUtil.isJitSupported()) {
@@ -1512,9 +1512,9 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
         final TextPlanSink sink = new TextPlanSink() {
             @Override
             public PlanSink child(Plannable p) {
-                if (p instanceof AsyncJitFilteredRecordCursorFactory || p instanceof AsyncFilteredRecordCursorFactory) {
+                if (p instanceof AbstractAsyncFilteredRecordCursorFactory<?> filter) {
                     Assert.assertNull("one parallel filter", found[0]);
-                    found[0] = (RecordCursorFactory) p;
+                    found[0] = filter;
                 }
                 return super.child(p);
             }
@@ -1552,15 +1552,15 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
     // the page frames that the open cursor of a parallel filter lists, by their rows
     private record AsyncScanFilter(RecordCursorFactory factory) {
         int dispatchedTaskCount() {
-            return factory instanceof AsyncJitFilteredRecordCursorFactory jit
-                    ? jit.getDispatchedTaskCount()
-                    : ((AsyncFilteredRecordCursorFactory) factory).getDispatchedTaskCount();
+            return frameSequence().getDispatchedTaskCount();
         }
 
         int frameCount() {
-            return factory instanceof AsyncJitFilteredRecordCursorFactory jit
-                    ? jit.getFrameCount()
-                    : ((AsyncFilteredRecordCursorFactory) factory).getFrameCount();
+            return frameSequence().getFrameCount();
+        }
+
+        PageFrameSequence<?> frameSequence() {
+            return ((AbstractAsyncFilteredRecordCursorFactory<?>) factory).getFrameSequence();
         }
 
         String frames() {
@@ -1570,9 +1570,7 @@ public class RightFullJoinScanRampUpTest extends AbstractCairoTest {
                 if (i > 0) {
                     sink.put(' ');
                 }
-                sink.put(factory instanceof AsyncJitFilteredRecordCursorFactory jit
-                        ? jit.getFrameRowCount(i)
-                        : ((AsyncFilteredRecordCursorFactory) factory).getFrameRowCount(i));
+                sink.put(frameSequence().getFrameRowCount(i));
             }
             return sink.toString();
         }

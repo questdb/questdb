@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.engine.table;
 
-import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -34,7 +33,6 @@ import io.questdb.std.DirectLongLongSortedList;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
-import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 class SelectedRecordCursor implements RecordCursor {
@@ -65,8 +63,8 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
-    public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
-        baseCursor.collectFrameMemoryPools(out);
+    public void expectLastRows(long rowCount) {
+        baseCursor.expectLastRows(rowCount);
     }
 
     @Override
@@ -123,8 +121,8 @@ class SelectedRecordCursor implements RecordCursor {
     }
 
     @Override
-    public long resolveBaseRowId(long rowId) {
-        return baseCursor.resolveBaseRowId(rowId);
+    public long remainingMasterRowCount() {
+        return baseCursor.remainingMasterRowCount();
     }
 
     @Override
@@ -152,16 +150,6 @@ class SelectedRecordCursor implements RecordCursor {
     @Override
     public void setRecordAtRows(@Nullable RowIdSource source) {
         baseCursor.setRecordAtRows(source);
-    }
-
-    @Override
-    public void cancelTailWindow() {
-        baseCursor.cancelTailWindow();
-    }
-
-    @Override
-    public long getTailWindowOriginalSize() {
-        return baseCursor.getTailWindowOriginalSize();
     }
 
     @Override

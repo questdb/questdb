@@ -42,11 +42,14 @@ public class WindowContextImpl implements WindowContext, Mutable {
     private int exclusionKindPos;
     private int framingMode;
     private boolean ignoreNulls;
+    private boolean isDesignatedTimestampRead;
+    private boolean isTimestampOrderRead;
     private boolean liveView;
     private int nullsDescPos;
     private int orderByDirection;
     private int orderByPos;
     private boolean ordered;
+    private boolean isPartitioned;
     private ColumnTypes partitionByKeyTypes;
     private VirtualRecord partitionByRecord;
     private RecordSink partitionBySink;
@@ -72,8 +75,8 @@ public class WindowContextImpl implements WindowContext, Mutable {
      * where it can name both the width that does not fit and the widest one that does.
      * <p>
      * The check is sign-symmetric, which matters because the two callers use opposite sign
-     * conventions: a plain RANGE frame negates a PRECEDING bound, while {@code SqlOptimiser}
-     * stores a WINDOW JOIN PRECEDING bound positive. The {@code Long.MIN_VALUE} special case
+     * conventions: a plain RANGE frame negates a PRECEDING bound, while the WINDOW JOIN
+     * binding stores a PRECEDING bound positive. The {@code Long.MIN_VALUE} special case
      * below is reachable only from the negating caller, and only on the frame's START bound: a
      * bound reaches this method only when it carries a time unit, which the parser allows on
      * RANGE frames alone, and on a RANGE frame {@code normalizeWindowFrame()} folds a literal
@@ -114,9 +117,18 @@ public class WindowContextImpl implements WindowContext, Mutable {
         return driver.from(bound, unit);
     }
 
+    /**
+     * The error of a frame end that is a number FOLLOWING: a window frame ends at the current row or before it, or at
+     * UNBOUNDED FOLLOWING.
+     */
+    public static SqlException unsupportedFrameEnd(int rowsHiKindPos) {
+        return SqlException.$(rowsHiKindPos, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+    }
+
     @Override
     public void clear() {
         this.empty = true;
+        this.isPartitioned = false;
         this.partitionByRecord = null;
         this.partitionBySink = null;
         this.partitionByKeyTypes = null;
@@ -135,6 +147,8 @@ public class WindowContextImpl implements WindowContext, Mutable {
         this.timestampIndex = -1;
         this.timestampType = ColumnType.UNDEFINED;
         this.ignoreNulls = false;
+        this.isDesignatedTimestampRead = false;
+        this.isTimestampOrderRead = false;
         this.liveView = false;
         this.nullsDescPos = 0;
     }
@@ -226,6 +240,7 @@ public class WindowContextImpl implements WindowContext, Mutable {
 
     @Override
     public int getTimestampIndex() {
+        isDesignatedTimestampRead = true;
         return timestampIndex;
     }
 
@@ -241,6 +256,16 @@ public class WindowContextImpl implements WindowContext, Mutable {
         return framingMode == WindowExpression.FRAMING_RANGE
                 && rowsLo == Long.MIN_VALUE
                 && (rowsHi == 0 || rowsHi == Long.MAX_VALUE);
+    }
+
+    @Override
+    public boolean isDesignatedTimestampRead() {
+        return isDesignatedTimestampRead;
+    }
+
+    @Override
+    public boolean isPartitioned() {
+        return isPartitioned;
     }
 
     @Override
@@ -264,10 +289,18 @@ public class WindowContextImpl implements WindowContext, Mutable {
     }
 
     public boolean isOrderedByDesignatedTimestamp() {
+        isDesignatedTimestampRead = true;
+        isTimestampOrderRead = true;
         return orderByDirection == RecordCursorFactory.SCAN_DIRECTION_FORWARD || orderByDirection == RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
     }
 
+    @Override
+    public boolean isTimestampOrderRead() {
+        return isTimestampOrderRead;
+    }
+
     public void of(
+            boolean isPartitioned,
             VirtualRecord partitionByRecord,
             @Nullable RecordSink partitionBySink,
             @Transient @Nullable ColumnTypes partitionByKeyTypes,
@@ -305,6 +338,7 @@ public class WindowContextImpl implements WindowContext, Mutable {
                 ? toTimestampUnits(timestampType, rowsHi, rowsHiUint, rowsHiExprPos, "end")
                 : rowsHi;
         this.empty = false;
+        this.isPartitioned = isPartitioned;
         this.partitionByRecord = partitionByRecord;
         this.partitionBySink = partitionBySink;
         this.partitionByKeyTypes = partitionByKeyTypes;
@@ -323,6 +357,8 @@ public class WindowContextImpl implements WindowContext, Mutable {
         this.timestampIndex = timestampIndex;
         this.timestampType = timestampType;
         this.ignoreNulls = ignoreNulls;
+        this.isDesignatedTimestampRead = false;
+        this.isTimestampOrderRead = false;
         this.nullsDescPos = nullsDescPos;
         this.timestampType = timestampType;
     }
@@ -347,7 +383,7 @@ public class WindowContextImpl implements WindowContext, Mutable {
             }
             if (rowsHi > 0) {
                 if (rowsHi != Long.MAX_VALUE) {
-                    throw SqlException.$(getRowsHiKindPos(), "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                    throw unsupportedFrameEnd(getRowsHiKindPos());
                 } else if (rowsLo != Long.MIN_VALUE) {
                     throw SqlException.$(getRowsHiKindPos(), "frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING");
                 }

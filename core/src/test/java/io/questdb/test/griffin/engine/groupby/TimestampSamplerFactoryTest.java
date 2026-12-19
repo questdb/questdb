@@ -28,6 +28,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
+import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.Rnd;
@@ -55,6 +56,68 @@ public class TimestampSamplerFactoryTest {
     public static Collection<Object[]> testParams() {
         return Arrays.asList(new Object[][]{
                 {TestTimestampType.MICRO}, {TestTimestampType.NANO}
+        });
+    }
+
+    @Test
+    public void testBucketBeyondLong() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        for (char unit : new char[]{'U', 'T', 's', 'm', 'h', 'd', 'w'}) {
+            final long unitSize = driver.from(1, unit);
+            if (unitSize == 1) {
+                continue;
+            }
+            final long maxInterval = Long.MAX_VALUE / unitSize;
+            Assert.assertNotNull(TimestampSamplerFactory.getInstance(driver, maxInterval, unit, 7));
+            try {
+                TimestampSamplerFactory.getInstance(driver, maxInterval + 1, unit, 7);
+                Assert.fail();
+            } catch (SqlException e) {
+                Assert.assertEquals(7, e.getPosition());
+                TestUtils.assertEquals("invalid sample value [value=" + (maxInterval + 1) + "]", e.getFlyweightMessage());
+            }
+        }
+    }
+
+    @Test
+    public void testValidationMatchesSamplerConstruction() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TimestampDriver driver = timestampType.getDriver();
+            final LongList strides = new LongList();
+            for (long stride : new long[]{Numbers.LONG_NULL, Long.MIN_VALUE + 1, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, -1_000, -1, 0, 1,
+                    2, 3, 7, 12, 999, 1_000, 1_001, Integer.MAX_VALUE - 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L, Long.MAX_VALUE - 1, Long.MAX_VALUE}) {
+                strides.add(stride);
+            }
+            for (char unit : new char[]{'U', 'T', 's', 'm', 'h', 'd', 'w'}) {
+                final long maxInterval = Long.MAX_VALUE / driver.from(1, unit);
+                strides.add(maxInterval, maxInterval + 1, -maxInterval, -maxInterval - 1);
+            }
+            int validCount = 0;
+            int invalidCount = 0;
+            for (char unit : new char[]{'n', 'U', 'T', 's', 'm', 'h', 'd', 'w', 'M', 'y', 'x', 'D', 'Y', 'N', 'u', ' '}) {
+                for (int i = 0, n = strides.size(); i < n; i++) {
+                    final long stride = strides.getQuick(i);
+                    final String label = "unit=" + unit + ", stride=" + stride;
+                    final String expected = samplerError(() -> TimestampSamplerFactory.getSampleByInstance(driver, stride, unit, 7));
+                    Assert.assertEquals(label, expected, samplerError(() -> {
+                        TimestampSamplerFactory.validateSampleByInstance(driver, stride, unit, 7);
+                        return null;
+                    }));
+                    if (stride > 0) {
+                        Assert.assertEquals(label, samplerError(() -> TimestampSamplerFactory.getInstance(driver, stride, unit, 11)), samplerError(() -> {
+                            driver.validateTimestampSampler(stride, unit, 11);
+                            return null;
+                        }));
+                    }
+                    if (expected == null) {
+                        validCount++;
+                    } else {
+                        invalidCount++;
+                    }
+                }
+            }
+            Assert.assertTrue(validCount > 100);
+            Assert.assertTrue(invalidCount > 100);
         });
     }
 
@@ -113,6 +176,22 @@ public class TimestampSamplerFactoryTest {
         assertFindPositiveIntervalEndIndexFailure(100, "negative interval is not allowed", "-", 100);
 
         Assert.assertEquals(0, CommonUtils.findPositiveIntervalEndIndex("m", 11, "sample"));
+    }
+
+    @Test
+    public void testIntervalBeyondIntForIntSamplers() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        for (char unit : new char[]{'M', 'y'}) {
+            Assert.assertNotNull(TimestampSamplerFactory.getInstance(driver, Integer.MAX_VALUE, unit, 7));
+            try {
+                TimestampSamplerFactory.getInstance(driver, Integer.MAX_VALUE + 1L, unit, 7);
+                Assert.fail();
+            } catch (SqlException e) {
+                Assert.assertEquals(7, e.getPosition());
+                TestUtils.assertEquals("invalid sample value [value=2147483648]", e.getFlyweightMessage());
+            }
+        }
+        Assert.assertNotNull(TimestampSamplerFactory.getInstance(driver, Integer.MAX_VALUE + 1L, 's', 7));
     }
 
     @Test
@@ -286,6 +365,22 @@ public class TimestampSamplerFactoryTest {
     }
 
     @Test
+    public void testUnderscoreSeparatedInterval() throws SqlException {
+        final TimestampDriver driver = timestampType.getDriver();
+        Assert.assertEquals(5, CommonUtils.findPositiveIntervalEndIndex("1_200s", 0, "sample"));
+        Assert.assertEquals(6, CommonUtils.findIntervalEndIndex("-1_200s", 0));
+        Assert.assertEquals(-1_200, CommonUtils.parseInterval("-1_200s", 6, 0));
+        final TimestampSampler underscored = TimestampSamplerFactory.getInstance(driver, "1_200s", 0);
+        final TimestampSampler plain = TimestampSamplerFactory.getInstance(driver, "1200s", 0);
+        final long ts = driver.fromSeconds(86_400 + 3_601);
+        Assert.assertEquals(plain.round(ts), underscored.round(ts));
+        Assert.assertEquals(plain.nextTimestamp(ts), underscored.nextTimestamp(ts));
+        assertFailure(10, "invalid sample value", "5_s", 10);
+        assertFailure(10, "invalid sample value", "1__0s", 10);
+        assertFailure(10, "expected single letter qualifier", "_5s", 10);
+    }
+
+    @Test
     public void testUnsupportedQualifier() {
         assertFailure(130, "unsupported interval qualifier", "K", 130);
     }
@@ -336,5 +431,19 @@ public class TimestampSamplerFactoryTest {
         final TimestampSampler sampler = TimestampSamplerFactory.getInstance(driver, sink, 120);
         Assert.assertNotNull(sampler);
         return sampler;
+    }
+
+    private static String samplerError(SamplerSupplier supplier) {
+        try {
+            supplier.get();
+            return null;
+        } catch (SqlException e) {
+            return e.getPosition() + ": " + e.getFlyweightMessage();
+        }
+    }
+
+    @FunctionalInterface
+    private interface SamplerSupplier {
+        TimestampSampler get() throws SqlException;
     }
 }

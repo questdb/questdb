@@ -135,7 +135,7 @@ public class PGDdlDemoteFenceTest extends AbstractCairoTest {
                     return new io.questdb.griffin.SqlCompilerImpl(this) {
                         @Override
                         public CompiledQuery compile(CharSequence query, SqlExecutionContext executionContext) {
-                            final io.questdb.griffin.CompiledQueryImpl cq = new io.questdb.griffin.CompiledQueryImpl(getEngine());
+                            final io.questdb.griffin.CompiledQueryImpl cq = new io.questdb.griffin.CompiledQueryImpl(getEngine(), true);
                             if (compileCount.incrementAndGet() == 1) {
                                 // Initial parse sees an existing view -> ALTER_VIEW.
                                 cq.ofAlterView();
@@ -250,7 +250,7 @@ public class PGDdlDemoteFenceTest extends AbstractCairoTest {
                     return new io.questdb.griffin.SqlCompilerImpl(this) {
                         @Override
                         public CompiledQuery compile(CharSequence query, SqlExecutionContext executionContext) {
-                            final io.questdb.griffin.CompiledQueryImpl cq = new io.questdb.griffin.CompiledQueryImpl(getEngine());
+                            final io.questdb.griffin.CompiledQueryImpl cq = new io.questdb.griffin.CompiledQueryImpl(getEngine(), true);
                             cq.ofCreateView(createViewOp);
                             return cq;
                         }
