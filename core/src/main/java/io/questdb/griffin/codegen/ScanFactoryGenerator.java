@@ -455,11 +455,12 @@ final class ScanFactoryGenerator {
                         intervalBounds, expressionRewriter, scan.getDepth(), executionContext);
                 final RuntimeIntrinsicIntervalModel outerModel = frame.own(frame.intervals.build(table.getPartitionedBy()));
                 assert outerModel != null;
-                final LowerBoundRuntimeIntervalModel wrapped = new LowerBoundRuntimeIntervalModel(
-                        outerModel, intervalModel, table.getPartitionedBy());
-                frame.untrack(mark, outerModel);
-                frame.untrack(mark, intervalModel);
-                intervalModel = frame.own(wrapped);
+                intervalModel = frame.adopt(
+                        mark,
+                        outerModel,
+                        intervalModel,
+                        new LowerBoundRuntimeIntervalModel(outerModel, intervalModel, table.getPartitionedBy())
+                );
             }
             frame.untrack(mark, intervalModel);
             final PartitionFrameCursorFactory frames = frame.own(newFrames(scan, intervalModel, table, frameOrder(scan)));

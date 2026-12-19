@@ -647,6 +647,44 @@ public class KeepLatestIntervalPushdownTest extends AbstractCairoTest {
                             BTCSOrderID
                             o2
                             """);
+
+            // 8. Non-temporal numeric ordering bounds (DOUBLE/FLOAT/SHORT/BYTE literals, casts, and binds)
+            // must not fail advisory analysis with "Invalid date", and sibling valid timestamp conjuncts still push down.
+            final String allOrders = """
+                    BTCSOrderID
+                    o1
+                    o2
+                    """;
+            for (String numericBound : new String[]{"1.5", "10::DOUBLE", "10::FLOAT", "10::SHORT", "10::BYTE"}) {
+                assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime > " + numericBound + " ORDER BY BTCSOrderID")
+                        .withPlanContaining("Frame backward scan on: mv")
+                        .returns(allOrders);
+                assertQuery("SELECT BTCSOrderID FROM mv WHERE " + numericBound + " < TransactTime ORDER BY BTCSOrderID")
+                        .withPlanContaining("Frame backward scan on: mv")
+                        .returns(allOrders);
+                assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime >= '2026-01-04' AND TransactTime > " + numericBound)
+                        .withPlanContaining("Interval backward scan on: mv")
+                        .returns("""
+                                BTCSOrderID
+                                o2
+                                """);
+            }
+            bindVariableService.clear();
+            bindVariableService.setDouble("d", 1.5);
+            bindVariableService.setFloat("f", 1.5f);
+            bindVariableService.setShort("sh", (short) 10);
+            bindVariableService.setByte("by", (byte) 10);
+            for (String bindName : new String[]{":d", ":f", ":sh", ":by"}) {
+                assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime > " + bindName + " ORDER BY BTCSOrderID")
+                        .withPlanContaining("Frame backward scan on: mv")
+                        .returns(allOrders);
+                assertQuery("SELECT BTCSOrderID FROM mv WHERE TransactTime >= '2026-01-04' AND TransactTime > " + bindName)
+                        .withPlanContaining("Interval backward scan on: mv")
+                        .returns("""
+                                BTCSOrderID
+                                o2
+                                """);
+            }
         });
     }
 

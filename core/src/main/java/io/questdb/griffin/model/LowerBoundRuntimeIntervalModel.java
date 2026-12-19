@@ -91,17 +91,28 @@ public final class LowerBoundRuntimeIntervalModel implements RuntimeIntrinsicInt
             srcIntervals = lowerBoundSource.calculateIntervals(sqlExecutionContext);
         } catch (ImplicitCastException ignored) {
             srcIntervals = null;
+        } finally {
+            lowerBoundSource.clearIntervalPlanState();
         }
         if (srcIntervals == null) {
             if (baseModel != null) {
-                outIntervals.add(baseModel.calculateIntervals(sqlExecutionContext));
+                try {
+                    outIntervals.add(baseModel.calculateIntervals(sqlExecutionContext));
+                } finally {
+                    baseModel.clearIntervalPlanState();
+                }
             } else {
                 outIntervals.add(Numbers.LONG_NULL, Long.MAX_VALUE);
             }
         } else if (srcIntervals.size() > 0) {
             final long minLo = srcIntervals.getQuick(0);
             if (baseModel != null) {
-                final LongList baseIntervals = baseModel.calculateIntervals(sqlExecutionContext);
+                final LongList baseIntervals;
+                try {
+                    baseIntervals = baseModel.calculateIntervals(sqlExecutionContext);
+                } finally {
+                    baseModel.clearIntervalPlanState();
+                }
                 if (baseIntervals.size() > 0) {
                     outIntervals.add(baseIntervals);
                     if (minLo > Numbers.LONG_NULL) {
@@ -123,7 +134,14 @@ public final class LowerBoundRuntimeIntervalModel implements RuntimeIntrinsicInt
     }
 
     @Override
+    public void clearIntervalPlanState() {
+        intervalPlanContext = null;
+        intervalPlanGeneration = 0;
+    }
+
+    @Override
     public void close() {
+        clearIntervalPlanState();
         Throwable failure = Misc.freeBestEffort(null, lowerBoundSource);
         failure = Misc.freeBestEffort(failure, baseModel);
         CairoException.rethrowCleanupFailure(failure);
@@ -135,14 +153,14 @@ public final class LowerBoundRuntimeIntervalModel implements RuntimeIntrinsicInt
     }
 
     @Override
-    public boolean isNonDeterministic() {
-        return lowerBoundSource.isNonDeterministic() || (baseModel != null && baseModel.isNonDeterministic());
-    }
-
-    @Override
     public boolean isLegacyStableWithinExecution() {
         return lowerBoundSource.isLegacyStableWithinExecution()
                 && (baseModel == null || baseModel.isLegacyStableWithinExecution());
+    }
+
+    @Override
+    public boolean isNonDeterministic() {
+        return lowerBoundSource.isNonDeterministic() || (baseModel != null && baseModel.isNonDeterministic());
     }
 
     @Override

@@ -37,6 +37,9 @@ public interface RuntimeIntrinsicIntervalModel extends QuietCloseable, Plannable
 
     LongList calculateIntervals(SqlExecutionContext sqlExecutionContext) throws SqlException;
 
+    default void clearIntervalPlanState() {
+    }
+
     TimestampDriver getTimestampDriver();
 
     /**

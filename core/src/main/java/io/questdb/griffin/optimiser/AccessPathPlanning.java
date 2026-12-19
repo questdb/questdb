@@ -30,7 +30,9 @@ import io.questdb.cairo.IndexType;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.IntervalAnalysis;
+import io.questdb.griffin.IntervalExtractor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SymbolKeyExtractor;
@@ -107,6 +109,8 @@ final class AccessPathPlanning implements Mutable {
     // merge drains into its bit set in the same time, as SymbolIndexTopKBenchmark measures it.
     private static final double HEAP_LEVEL_POSTING_COST = 1.5;
     private static final int MODEL_NONE = -1;
+    private final ConjunctTest advisoryLatestByConjuncts = this::isAdvisoryLatestByConjunct;
+    private final ExpressionVisitor advisoryNodeChecker = this::checkAdvisoryNode;
     private final ObjList<LongList> capturedIntervals = new ObjList<>();
     private final IntList capturedTypes;
     private final CairoConfiguration configuration;
@@ -133,8 +137,6 @@ final class AccessPathPlanning implements Mutable {
     private final ObjList<Subquery> subqueries = new ObjList<>();
     private final IntList tableColumnIndexes;
     private final ConjunctTest unfoldedConjuncts = this::isUnfoldedConjunct;
-    private final ConjunctTest advisoryLatestByConjuncts = this::isAdvisoryLatestByConjunct;
-    private final ExpressionVisitor advisoryNodeChecker = this::checkAdvisoryNode;
     private int advisoryTimestampColumnId = -1;
     private IntList countKeyCounts;
     private IntList countKeyIds;
@@ -376,6 +378,14 @@ final class AccessPathPlanning implements Mutable {
                     }
                 }
             }
+            if (call.getArgumentCount() == 2 && FunctionResolver.isOrderingOperator(call.getName())) {
+                final BoundExpression left = call.argumentAt(0);
+                final BoundExpression right = call.argumentAt(1);
+                if (left instanceof ColumnExpression col && col.getColumnId() == advisoryTimestampColumnId && !IntervalExtractor.isValidRangeBound(right)
+                        || right instanceof ColumnExpression col2 && col2.getColumnId() == advisoryTimestampColumnId && !IntervalExtractor.isValidRangeBound(left)) {
+                    return TreeWalk.STOP;
+                }
+            }
             if (factory.isFallible(call.getArguments())) {
                 return TreeWalk.STOP;
             }
@@ -386,10 +396,6 @@ final class AccessPathPlanning implements Mutable {
             }
         }
         return TreeWalk.CONTINUE;
-    }
-
-    private boolean isAdvisoryLatestByConjunct(BoundExpression conjunct) {
-        return !LogicalPlans.isUnstableWithinExecution(conjunct) && conjunct.walk(advisoryNodeChecker);
     }
 
     /**
@@ -438,6 +444,10 @@ final class AccessPathPlanning implements Mutable {
         falseComparisonPosition = -1;
         final BoundExpression folded = context.getRewriter().retainConjuncts(predicate, unfoldedConjuncts);
         return falseComparisonPosition < 0 ? folded : context.getRewriter().newFalseConstant(falseComparisonPosition);
+    }
+
+    private boolean isAdvisoryLatestByConjunct(BoundExpression conjunct) {
+        return !LogicalPlans.isUnstableWithinExecution(conjunct) && conjunct.walk(advisoryNodeChecker);
     }
 
     private boolean isIndexedSymbolColumn(BoundExpression expression, OutputSchema output) {

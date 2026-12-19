@@ -113,72 +113,6 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
         return floorMethod.floor(intervals.getQuick(0)) == floorMethod.floor(intervals.getLast());
     }
 
-    @Override
-    public boolean allIntervalsHitOnePartition() {
-        return allIntervalsHitOnePartition(timestampDriver, partitionBy, intervals, isStatic());
-    }
-
-    @Override
-    public LongList calculateIntervals(SqlExecutionContext sqlExecutionContext) throws SqlException {
-        if (isStatic()) {
-            return intervals;
-        }
-
-        final long currentIntervalPlanGeneration = sqlExecutionContext.getIntervalPlanGeneration();
-        intervalPlanContext = null;
-        intervalPlanGeneration = 0;
-        if (outIntervals == null) {
-            outIntervals = new LongList();
-        } else {
-            outIntervals.clear();
-        }
-
-        // Copy static part
-        int dynamicStart = intervals.size() - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
-        outIntervals.add(intervals, 0, dynamicStart);
-
-        // Evaluate intervals involving functions
-        int oldIntervalType = sqlExecutionContext.getIntervalFunctionType();
-        try {
-            sqlExecutionContext.setIntervalFunctionType(IntervalUtils.getIntervalType(timestampDriver.getTimestampType()));
-            addEvaluateDynamicIntervals(outIntervals, sqlExecutionContext);
-        } finally {
-            sqlExecutionContext.setIntervalFunctionType(oldIntervalType);
-            // outIntervals keeps the values that the dynamic functions produced, so calculateIntervals()
-            // releases their cursor state right after it evaluates them
-            for (int i = 0, n = dynamicRangeList.size(); i < n; i++) {
-                final Function function = dynamicRangeList.getQuick(i);
-                if (function != null) {
-                    function.cursorClosed();
-                }
-            }
-        }
-
-        if (currentIntervalPlanGeneration < 0) {
-            intervalPlanContext = sqlExecutionContext;
-            intervalPlanGeneration = -currentIntervalPlanGeneration;
-        }
-        return outIntervals;
-    }
-
-    @Override
-    public void close() {
-        CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, dynamicRangeList));
-    }
-
-    public ObjList<Function> getDynamicRangeList() {
-        return dynamicRangeList;
-    }
-
-    public LongList getStaticIntervals() {
-        return intervals;
-    }
-
-    @Override
-    public TimestampDriver getTimestampDriver() {
-        return timestampDriver;
-    }
-
     /**
      * Returns true when an interval model with the given encoded {@code intervals} and
      * {@code dynamicRangeList} can constrain the lower bound above {@link Numbers#LONG_NULL}
@@ -240,6 +174,78 @@ public class RuntimeIntervalModel implements RuntimeIntrinsicIntervalModel {
             hasAccumulated = true;
         }
         return isLowerBounded;
+    }
+
+    @Override
+    public boolean allIntervalsHitOnePartition() {
+        return allIntervalsHitOnePartition(timestampDriver, partitionBy, intervals, isStatic());
+    }
+
+    @Override
+    public LongList calculateIntervals(SqlExecutionContext sqlExecutionContext) throws SqlException {
+        if (isStatic()) {
+            return intervals;
+        }
+
+        final long currentIntervalPlanGeneration = sqlExecutionContext.getIntervalPlanGeneration();
+        intervalPlanContext = null;
+        intervalPlanGeneration = 0;
+        if (outIntervals == null) {
+            outIntervals = new LongList();
+        } else {
+            outIntervals.clear();
+        }
+
+        // Copy static part
+        int dynamicStart = intervals.size() - dynamicRangeList.size() * STATIC_LONGS_PER_DYNAMIC_INTERVAL;
+        outIntervals.add(intervals, 0, dynamicStart);
+
+        // Evaluate intervals involving functions
+        int oldIntervalType = sqlExecutionContext.getIntervalFunctionType();
+        try {
+            sqlExecutionContext.setIntervalFunctionType(IntervalUtils.getIntervalType(timestampDriver.getTimestampType()));
+            addEvaluateDynamicIntervals(outIntervals, sqlExecutionContext);
+        } finally {
+            sqlExecutionContext.setIntervalFunctionType(oldIntervalType);
+            // outIntervals keeps the values that the dynamic functions produced, so calculateIntervals()
+            // releases their cursor state right after it evaluates them
+            for (int i = 0, n = dynamicRangeList.size(); i < n; i++) {
+                final Function function = dynamicRangeList.getQuick(i);
+                if (function != null) {
+                    function.cursorClosed();
+                }
+            }
+        }
+
+        if (currentIntervalPlanGeneration < 0) {
+            intervalPlanContext = sqlExecutionContext;
+            intervalPlanGeneration = -currentIntervalPlanGeneration;
+        }
+        return outIntervals;
+    }
+
+    @Override
+    public void clearIntervalPlanState() {
+        intervalPlanContext = null;
+        intervalPlanGeneration = 0;
+    }
+
+    @Override
+    public void close() {
+        CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, dynamicRangeList));
+    }
+
+    public ObjList<Function> getDynamicRangeList() {
+        return dynamicRangeList;
+    }
+
+    public LongList getStaticIntervals() {
+        return intervals;
+    }
+
+    @Override
+    public TimestampDriver getTimestampDriver() {
+        return timestampDriver;
     }
 
     // Static placeholders align encoded intervals with dynamic functions and contribute no
