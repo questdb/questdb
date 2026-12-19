@@ -99,8 +99,7 @@ public class ParquetColumnTopReadTest extends AbstractCairoTest {
                 Assert.assertTrue(RowGroupBuffers.isTopRow(topRows, 1, 99));
                 Assert.assertFalse(RowGroupBuffers.isTopRow(topRows, 1, 100));
 
-                // the decode returns the rows of the pages it reads, the buffer holds the window
-                decoder.decodeRowGroup(buffers, columns, 8, 50, 100);
+                Assert.assertEquals(50, decoder.decodeRowGroup(buffers, columns, 8, 50, 100));
                 Assert.assertEquals(50, buffers.getChunkDataSize(0));
                 Assert.assertEquals(50, buffers.getChunkLeadingTopRows(0));
             }
