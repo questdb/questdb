@@ -464,19 +464,19 @@ public class OrderByLimitTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("""
                             id\td
+                            8\tnull
+                            4\tnull
                             10\t0.0
                             5\t0.0
-                            6\t1.0
-                            1\t1.0
                             """);
             assertQuery("SELECT id, d FROM " + UNION + " ORDER BY d DESC LIMIT 3")
                     .noLeakCheck()
                     .expectSize()
                     .returns("""
                             id\td
-                            8\tnull
-                            4\tnull
                             9\t4.0
+                            3\t3.0
+                            7\t2.0
                             """);
             assertQuery("SELECT id, s, v FROM " + UNION + " ORDER BY s DESC, v LIMIT 5")
                     .noLeakCheck()

@@ -7665,6 +7665,52 @@ public class MatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrderByNulls() throws Exception {
+        assertMemoryLeak(() -> {
+            execute(
+                    "create table base (sym varchar, price double, v int, ts #TIMESTAMP) timestamp(ts) partition by DAY WAL"
+                            .replace("#TIMESTAMP", timestampType.getTypeName())
+            );
+            execute("insert into base values ('a', 1.0, 1, '2024-01-01T01:00'), ('b', 2.0, 2, '2024-01-02T01:00')");
+            drainWalQueue();
+            execute("create materialized view by_first as (select ts, sum(price) sv from base sample by 1d order by ts nulls first) partition by DAY");
+            drainWalAndMatViewQueues();
+            assertQuery("select view_status from materialized_views() where view_name = 'by_first'")
+                    .noLeakCheck().noRandomAccess().returns("view_status\nvalid\n");
+            execute("insert into base values ('c', 3.0, 3, '2024-01-03T01:00')");
+            drainWalAndMatViewQueues();
+            assertQuery("select view_status from materialized_views() where view_name = 'by_first'")
+                    .noLeakCheck().noRandomAccess().returns("view_status\nvalid\n");
+            assertQuery("select count() from by_first")
+                    .noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
+
+            // the sort takes the designated timestamp away from the query; refresh fills the view's timestamp from the
+            // query column of its name
+            execute("create materialized view by_last as (select ts, sum(price) sv from base sample by 1d order by ts nulls last) partition by DAY");
+            drainWalAndMatViewQueues();
+            execute("insert into base values ('d', 4.0, 4, '2024-01-03T02:00')");
+            drainWalAndMatViewQueues();
+            assertQuery("select view_name, view_status, invalidation_reason from materialized_views() order by view_name")
+                    .noLeakCheck()
+                    .returns("""
+                            view_name\tview_status\tinvalidation_reason
+                            by_first\tvalid\t
+                            by_last\tvalid\t
+                            """);
+            assertQuery("select sv from by_last")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            sv
+                            1.0
+                            2.0
+                            7.0
+                            """);
+            assertSqlCursors("by_first", "by_last");
+        });
+    }
+
+    @Test
     public void testPeriodMatViewSmoke() throws Exception {
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp(

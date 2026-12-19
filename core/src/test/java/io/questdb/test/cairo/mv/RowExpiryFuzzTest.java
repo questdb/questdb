@@ -88,8 +88,7 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
         for (int i = 0; i < ROWS; i++) {
             id[i] = i;
             k[i] = "K" + rng.nextInt(NUM_KEYS);
-            // top-N null ordering is implementation-defined; keep that mode NULL-free so the oracle is exact.
-            vNull[i] = mode != Mode.TOP_N && rng.nextInt(10) == 0;
+            vNull[i] = rng.nextInt(10) == 0;
             v[i] = rng.nextInt(6); // small range -> ties at the group max/min
             ts[i] = BASE_TS + (long) i * STEP;
             final int text = rng.nextInt(10);
@@ -226,11 +225,19 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
             // KEEP_MAX / WINDOW_WHEN / KEEP_MAX_GLOBAL / KEEP_MIN are handled by the INDEPENDENT
             // precomputed-extreme path in expectedIds (value IS NULL OR value == separately-computed extreme),
             // deliberately NOT by a "no greater j" predicate that would mirror the SUT's v < max(v) rule.
-            case TOP_N: {
-                // keep the top 2 per key by (v desc, ts desc); NULL-free in this mode.
+            case TOP_N:
+            case BOTTOM_N: {
+                // keep the best 2 per key by (v, ts desc). NULL ranks below every value, so it is the
+                // smallest: the worst under TOP_N and the best under BOTTOM_N. A later ts breaks ties.
+                final boolean highest = mode == Mode.TOP_N;
+                final double vi = vNull[i] ? Double.NEGATIVE_INFINITY : v[i];
                 int better = 0;
                 for (int j = 0; j < v.length; j++) {
-                    if (k[j].equals(k[i]) && (v[j] > v[i] || (v[j] == v[i] && ts[j] > ts[i]))) {
+                    if (!k[j].equals(k[i])) {
+                        continue;
+                    }
+                    final double vj = vNull[j] ? Double.NEGATIVE_INFINITY : v[j];
+                    if ((highest ? vj > vi : vj < vi) || (vj == vi && ts[j] > ts[i])) {
                         better++;
                     }
                 }
@@ -256,7 +263,8 @@ public class RowExpiryFuzzTest extends AbstractCairoTest {
         TOP_N("expire rows keep 2 highest on v partition by k"),
         WINDOW_WHEN("expire rows when v < max(v) over (partition by k)"),
         SCALAR_WHEN("expire rows when v < 3"),
-        SCALAR_TEXT_WHEN("expire rows when v < s");
+        SCALAR_TEXT_WHEN("expire rows when v < s"),
+        BOTTOM_N("expire rows keep 2 lowest on v partition by k");
 
         final String clause;
 

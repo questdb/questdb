@@ -9465,6 +9465,21 @@ public class SqlParserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testInvalidOrderByNulls() throws Exception {
+        final TableModel tab = modelOf("tab").col("x", ColumnType.INT).col("y", ColumnType.INT);
+        assertSyntaxError("SELECT x FROM tab ORDER BY x NULLS", 34, "'first' or 'last' expected", tab);
+        assertSyntaxError("SELECT x FROM tab ORDER BY x NULLS FIST", 35, "'first' or 'last' expected", tab);
+        assertSyntaxError("SELECT x FROM tab ORDER BY x NULLS, y", 34, "'first' or 'last' expected", tab);
+        assertSyntaxError("SELECT x FROM (SELECT x FROM tab ORDER BY x NULLS)", 49, "'first' or 'last' expected", tab);
+        assertSyntaxError("SELECT x FROM tab ORDER BY x FIRST", 29, "unexpected token [FIRST]", tab);
+        // a column named nulls, then FIRST
+        assertSyntaxError("SELECT x FROM tab ORDER BY NULLS FIRST", 33, "unexpected token [FIRST]", tab);
+        // a quoted name is never the keyword
+        assertSyntaxError("SELECT x FROM tab ORDER BY x \"nulls\" LAST", 29, "unexpected token", tab);
+        assertSyntaxError("SELECT x FROM tab ORDER BY x NULLS FIRST DESC", 41, "unexpected token [DESC]", tab);
+    }
+
+    @Test
     public void testInvalidOuterJoin1() throws Exception {
         assertSyntaxError("select x from a a left join b z", 30, "'on'");
         assertSyntaxError("select x from a a right join b z", 31, "'on'");
@@ -13577,6 +13592,51 @@ public class SqlParserTest extends AbstractSqlParserTest {
                                                 Frame forward scan on: tab2
                             """)
                     .returns("x\ty\ts\n");
+        });
+    }
+
+    @Test
+    public void testOrderByNullsPlacement() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tab (x DOUBLE, y INT)");
+            execute("INSERT INTO tab VALUES (1.5, NULL), (NULL, 2), (2.5, 2), (NULL, NULL)");
+            // NULL sorts lowest, so DESC NULLS LAST and ASC NULLS FIRST repeat the plain order and leave no placement
+            assertQuery("select y z, x from tab order by z desc nulls last, x nulls first")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            SelectedRecord
+                                Encode sort light
+                                  keys: [y desc, x]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: tab
+                            """)
+                    .returns("""
+                            z\tx
+                            2\tnull
+                            2\t2.5
+                            null\tnull
+                            null\t1.5
+                            """);
+            assertQuery("select y z, x from tab order by z desc nulls first, x nulls last")
+                    .noLeakCheck()
+                    .expectSize()
+                    .withPlan("""
+                            SelectedRecord
+                                Encode sort light
+                                  keys: [y desc nulls first, x nulls last]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: tab
+                            """)
+                    .returns("""
+                            z\tx
+                            null\t1.5
+                            null\tnull
+                            2\t2.5
+                            2\tnull
+                            """);
         });
     }
 

@@ -388,6 +388,10 @@ public final class LogicalPlanPrinter {
                     if (sort.getDirections().getQuick(i) == SortDirection.DESCENDING) {
                         sink.put(" desc");
                     }
+                    final NullPlacement placement = sort.getNullPlacement(i);
+                    if (placement != null) {
+                        sink.put(placement == NullPlacement.FIRST ? " nulls first" : " nulls last");
+                    }
                 }
                 sink.put("]\n");
             }

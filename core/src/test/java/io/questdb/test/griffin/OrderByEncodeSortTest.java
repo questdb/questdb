@@ -400,13 +400,16 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                                 FROM long_sequence(11)
                             )"""
             );
-            // Signed zeros tie under the canonicalizing encoder, so their order is
-            // the rowId tiebreak: 0.0 (row 4) ahead of -0.0 (row 5).
+            // The encoded sort does not tie signed zeros: -0.0 sorts before 0.0.
             assertQuery("SELECT * FROM x ORDER BY d ASC")
                     .noLeakCheck()
                     .expectSize()
                     .returns("""
                             d
+                            null
+                            null
+                            null
+                            null
                             -1.0000000000000004
                             -1.0000000000000002
                             -0.0
@@ -414,20 +417,12 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                             0.5
                             1.0000000000000002
                             1.0000000000000004
-                            null
-                            null
-                            null
-                            null
                             """);
             assertQuery("SELECT * FROM x ORDER BY d DESC")
                     .noLeakCheck()
                     .expectSize()
                     .returns("""
                             d
-                            null
-                            null
-                            null
-                            null
                             1.0000000000000004
                             1.0000000000000002
                             0.5
@@ -435,6 +430,10 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                             -0.0
                             -1.0000000000000002
                             -1.0000000000000004
+                            null
+                            null
+                            null
+                            null
                             """);
         });
     }
@@ -501,6 +500,10 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("""
                             f
+                            null
+                            null
+                            null
+                            null
                             -1.0002
                             -1.0001
                             -0.0
@@ -508,10 +511,6 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                             0.5
                             1.0001
                             1.0002
-                            null
-                            null
-                            null
-                            null
                             """);
         });
     }
@@ -906,18 +905,18 @@ public class OrderByEncodeSortTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("""
                             val\tneg
+                            null\tnull
+                            null\tnull
                             3.0\t-3.0
-                            2.0\t-2.0
-                            1.0\t-1.0
                             """);
             assertQuery("SELECT val, -val neg FROM nd ORDER BY neg DESC LIMIT :n")
                     .noLeakCheck()
                     .expectSize()
                     .returns("""
                             val\tneg
-                            null\tnull
-                            null\tnull
                             1.0\t-1.0
+                            2.0\t-2.0
+                            3.0\t-3.0
                             """);
         });
     }

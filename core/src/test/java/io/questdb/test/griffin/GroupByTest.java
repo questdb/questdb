@@ -2105,9 +2105,9 @@ public class GroupByTest extends AbstractCairoTest {
                     """,
                     """
                     e0\tc
+                    null\t1
                     20.0\t2
                     40.0\t2
-                    null\t1
                     """,
                     """
                     e0\tc

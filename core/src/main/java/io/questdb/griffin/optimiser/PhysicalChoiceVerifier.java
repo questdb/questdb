@@ -1117,7 +1117,8 @@ final class PhysicalChoiceVerifier {
     /**
      * Checks the algorithm operator planning records for a sort: one that builds no sort is the one the input delivers,
      * see {@link PhysicalProperties#deliveredSortAlgorithm}, which declares the sort's designated timestamp only for a
-     * consumer that requires it; a bounded one sorts under a LIMIT, and the filtered parallel top-K steals a filter.
+     * consumer that requires it; one that moves NULLs compares encoded keys, see {@link SortPlan#getNullPlacement}, and
+     * is no long top-K; a bounded one sorts under a LIMIT, and the filtered parallel top-K steals a filter.
      */
     static String sort(SortPlan sort, boolean isPlanned) {
         final SortPlan.Algorithm algorithm = sort.getAlgorithm();
@@ -1126,6 +1127,7 @@ final class PhysicalChoiceVerifier {
         }
         return algorithm.isInputOrder() && algorithm != PhysicalProperties.deliveredSortAlgorithm(sort,
                 algorithm == SortPlan.Algorithm.TIMESTAMP_DECLARATION, OrderProof.NONE)
+                || sort.hasNullPlacement() && (algorithm == SortPlan.Algorithm.LONG_TOP_K || !sort.isEncoded())
                 || algorithm.isBounded() && !sort.isLimited()
                 || algorithm.isFilterStolen() && PlanToFactoryRules.stolenFilter(PlanToFactoryRules.parallelTopKSource(sort)) == null
                 ? PlanVerifier.SORT_ALGORITHM : null;

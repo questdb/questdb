@@ -1570,8 +1570,8 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                 "select ts, array_sum(array_cum_sum(arr)), sum(a) from tango sample by 1d order by ts, array_sum",
                                 """
                                         ts\tarray_sum\tsum
-                                        2025-06-26T00:00:00.000000Z\t220.0\t1.0
                                         2025-06-26T00:00:00.000000Z\tnull\t10.0
+                                        2025-06-26T00:00:00.000000Z\t220.0\t1.0
                                         2025-06-27T00:00:00.000000Z\t770.0\t18.0
                                         2025-06-27T00:00:00.000000Z\t1320.0\t25.0
                                         2025-06-28T00:00:00.000000Z\t770.0\t38.0
@@ -1599,8 +1599,8 @@ public class ParallelGroupByFuzzTest extends AbstractCairoTest {
                                 "select ts, dot_product(arr, 2), first(a) from tango sample by 1d order by ts, dot_product",
                                 """
                                         ts\tdot_product\tfirst
-                                        2025-06-26T00:00:00.000000Z\t110.0\t1.0
                                         2025-06-26T00:00:00.000000Z\tnull\t10.0
+                                        2025-06-26T00:00:00.000000Z\t110.0\t1.0
                                         2025-06-27T00:00:00.000000Z\t310.0\t18.0
                                         2025-06-27T00:00:00.000000Z\t510.0\t25.0
                                         2025-06-28T00:00:00.000000Z\t310.0\t38.0

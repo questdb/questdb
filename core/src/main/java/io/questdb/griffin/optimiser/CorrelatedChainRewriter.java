@@ -235,6 +235,12 @@ final class CorrelatedChainRewriter {
         }
         final SortPlan sort = orderingSort(ordered);
         if (sort != null) {
+            // the order moves into a row_number() window, which cannot move NULLs from where the type sorts them
+            for (int i = 0, n = sort.getNullPlacements().size(); i < n; i++) {
+                if (sort.getNullPlacement(i) != null) {
+                    throw SqlException.$(sort.getKeyPosition(i), "NULLS FIRST and NULLS LAST are not supported with LIMIT in a correlated lateral sub-query");
+                }
+            }
             for (int i = 0, n = sort.getColumnIds().size(); i < n; i++) {
                 final int columnId = sort.getColumnIds().getQuick(i);
                 spec.addOrderBy(columnId, sort.getDirections().getQuick(i), output.getColumnName(output.getColumnIndexById(columnId)), position);

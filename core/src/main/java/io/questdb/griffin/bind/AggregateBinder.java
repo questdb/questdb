@@ -545,7 +545,7 @@ final class AggregateBinder implements Mutable {
                 orderBinder.designateTimestamp(project, orderOutputIndexes.getQuick(0));
             }
             final ProjectPlan sortInput = ordering == null ? project : ordering;
-            sort.replaceInput(0, sortInput);
+            orderBinder.bindSortInput(sort, sortInput);
             result = sort;
             if (visibleCount < sortInput.getExpressions().size()) {
                 result = orderBinder.projectVisible(result, sortInput, sortInput);
@@ -659,7 +659,7 @@ final class AggregateBinder implements Mutable {
                 orderBinder.addSortKey(sort, distinct.getOutput(), orderOutputIndexes.getQuick(i), source.getOrderByDirection().getQuick(i),
                         source.getOrderBy().getQuick(i).position);
             }
-            sort.deriveOutput();
+            orderBinder.bindSortInput(sort, distinct);
             result = sort;
         }
         if (hasOrderWrapper) {
@@ -2089,7 +2089,7 @@ final class AggregateBinder implements Mutable {
             orderBinder.addSortKey(sort, sortInput.getOutput(), orderOutputIndexes.getQuick(i), source.getOrderByDirection().getQuick(i),
                     source.getOrderBy().getQuick(i).position);
         }
-        sort.deriveOutput();
+        orderBinder.bindSortInput(sort, sortInput);
         return project == original ? sort : orderBinder.projectVisible(sort, project, project);
     }
 

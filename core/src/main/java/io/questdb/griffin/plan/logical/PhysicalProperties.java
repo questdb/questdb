@@ -81,10 +81,14 @@ public final class PhysicalProperties {
      * only key, see {@link #isKeyOrdered}. The sort keeps the input's order, see {@link SortPlan.Algorithm#INPUT_ORDER},
      * under the advice and where it designates no other timestamp than the input, and declares its own designated
      * timestamp over the input otherwise, see {@link SortPlan.Algorithm#TIMESTAMP_DECLARATION}, unless the markout join
-     * delivers the order to a consumer that does not require the timestamp, {@code isTimestampRequired}. Adds to
+     * delivers the order to a consumer that does not require the timestamp, {@code isTimestampRequired}. No input
+     * delivers the order of a sort that moves the NULLs of a key, see {@link SortPlan#getNullPlacement}. Adds to
      * {@code proof}, when it returns an algorithm, the steps the answer relies on.
      */
     public static @Nullable SortPlan.Algorithm deliveredSortAlgorithm(SortPlan sort, boolean isTimestampRequired, OrderProof proof) {
+        if (sort.hasNullPlacement()) {
+            return null;
+        }
         final LogicalPlan input = sort.getChild();
         if (isOrderAdviceDelivered(input, proof)) {
             return SortPlan.Algorithm.INPUT_ORDER;
@@ -853,10 +857,14 @@ public final class PhysicalProperties {
 
     /**
      * The order the input of the sort emits the sort's first key in, as the plan proves it, see {@link #orderOf}, when
-     * that key is the input's designated timestamp; {@link ScanDirection#OTHER} for any other key. Adds to
-     * {@code proof} the steps a proof relies on.
+     * that key is the input's designated timestamp and keeps its NULLs where the type sorts them, see
+     * {@link SortPlan#getNullPlacement}; {@link ScanDirection#OTHER} for any other key. Adds to {@code proof} the steps
+     * a proof relies on.
      */
     public static ScanDirection timestampKeyOrder(SortPlan sort, OrderProof proof) {
+        if (sort.getNullPlacement(0) != null) {
+            return ScanDirection.OTHER;
+        }
         final LogicalPlan input = sort.getChild();
         final int keyIndex = input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0));
         return keyIndex == timestampIndex(input) ? orderOf(input, keyIndex, proof) : ScanDirection.OTHER;
@@ -1510,7 +1518,7 @@ public final class PhysicalProperties {
                 case SortPlan sort -> {
                     input = sort.getChild();
                     if (input.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)) == columnIndex) {
-                        return ScanDirection.of(sort.getDirections().getQuick(0));
+                        return sortedDirection(sort);
                     }
                     if (sort.getAlgorithm() == null || !sort.getAlgorithm().isInputOrder()) {
                         return ScanDirection.OTHER;
@@ -1788,7 +1796,15 @@ public final class PhysicalProperties {
     }
 
     private static int sorted(SortPlan sort, Capability isLimitImplemented) {
-        return properties(Capability.YES, Capability.NO, isLimitImplemented, Capability.NO, ScanDirection.of(sort.getDirections().getQuick(0)));
+        return properties(Capability.YES, Capability.NO, isLimitImplemented, Capability.NO, sortedDirection(sort));
+    }
+
+    /**
+     * The direction the sort emits its first key in: none when the key moves its NULLs from where the type sorts them,
+     * see {@link SortPlan#getNullPlacement}, as the NULLs then break the key's order.
+     */
+    private static ScanDirection sortedDirection(SortPlan sort) {
+        return sort.getNullPlacement(0) == null ? ScanDirection.of(sort.getDirections().getQuick(0)) : ScanDirection.OTHER;
     }
 
     /**

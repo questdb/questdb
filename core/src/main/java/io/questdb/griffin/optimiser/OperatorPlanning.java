@@ -790,10 +790,11 @@ final class OperatorPlanning implements Mutable {
     }
 
     /**
-     * Whether the generator sorts by encoded keys: sorting by them is enabled, and every key has an encodable type.
+     * Whether the generator sorts by encoded keys: sorting by them is enabled, or a key moves its NULLs, which only the
+     * encoded sort does, see {@link SortPlan#getNullPlacement}, and every key has an encodable type.
      */
     private boolean isEncodedSort(SortPlan sort) {
-        if (!configuration.isSqlOrderBySortEnabled()) {
+        if (!configuration.isSqlOrderBySortEnabled() && !sort.hasNullPlacement()) {
             return false;
         }
         final OutputSchema input = sort.getChild().getOutput();
@@ -1187,7 +1188,7 @@ final class OperatorPlanning implements Mutable {
             sort.setAlgorithm(SortPlan.Algorithm.PRESORTED_LIMITED);
         } else if (!isTopKCount(lo, hi)) {
             sort.setAlgorithm(SortPlan.Algorithm.LIMITED);
-        } else if (sort.getColumnIds().size() == 1
+        } else if (sort.getColumnIds().size() == 1 && !sort.hasNullPlacement()
                 && PhysicalProperties.supportsLongTopK(input, keyIndex) == PhysicalProperties.Capability.YES) {
             sort.setAlgorithm(SortPlan.Algorithm.LONG_TOP_K);
         } else {

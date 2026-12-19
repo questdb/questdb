@@ -80,6 +80,7 @@ import io.questdb.griffin.engine.join.NullRecordFactory;
 import io.questdb.griffin.engine.table.ShowColumnsRecordCursorFactory;
 import io.questdb.griffin.engine.table.ShowPartitionsRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.griffin.model.OrderDirection;
 import io.questdb.legacy.cairo.LegacyTableUtils;
 import io.questdb.legacy.griffin.engine.groupby.GroupByUtils;
 import io.questdb.legacy.griffin.model.ExpressionNode;
@@ -2618,7 +2619,12 @@ public class SqlOptimiser implements Mutable {
     }
 
     private static void pushDownLimitAdvice(IQueryModel model, IQueryModel nestedModel, boolean rowCountChanges) {
-        if ((nestedModel.getOrderBy().size() == 0 || isOrderedByDesignatedTimestamp(nestedModel)) && !rowCountChanges) {
+        // A written NULLS FIRST or NULLS LAST may make the scan run the other way. The filter would then
+        // stop after the first n rows of the wrong end.
+        if ((nestedModel.getOrderBy().size() == 0
+                || (isOrderedByDesignatedTimestamp(nestedModel)
+                && !OrderDirection.hasNullOrder(OrderDirection.toPlain(nestedModel.getOrderByDirection().getQuick(0)))))
+                && !rowCountChanges) {
             nestedModel.setLimitAdvice(model.getLimitLo(), model.getLimitHi());
         }
     }
@@ -11238,7 +11244,7 @@ public class SqlOptimiser implements Mutable {
         for (IQueryModel m = subquery; m != null && isOrdered; m = m.getNestedModel()) {
             isOrdered = m.getUnionModel() == null
                     && (m.getOrderBy().size() == 0
-                    || (isOrderedByDesignatedTimestamp(m) && m.getOrderByDirection().getQuick(0) == IQueryModel.ORDER_DIRECTION_ASCENDING));
+                    || (isOrderedByDesignatedTimestamp(m) && OrderDirection.toPlain(m.getOrderByDirection().getQuick(0)) == IQueryModel.ORDER_DIRECTION_ASCENDING));
         }
         final CharSequence timestamp = isOrdered ? findVisibleSubsampleTimestamp(subquery) : null;
         if (timestamp == null) {
@@ -15114,6 +15120,7 @@ public class SqlOptimiser implements Mutable {
         }
 
         final boolean isTsOrderPushEligible = orderByDirectionAdvice.size() == 1
+                && !OrderDirection.hasNullOrder(OrderDirection.toPlain(orderByDirectionAdvice.getQuick(0)))
                 && isDesignatedTimestampUnionAllBranch(model, orderByAdvice);
         final int tsOrderDirection = isTsOrderPushEligible ? orderByDirectionAdvice.getQuick(0) : -1;
         final boolean isTsOrderPushed = isTsOrderPushEligible
@@ -16251,7 +16258,7 @@ public class SqlOptimiser implements Mutable {
                         && !nested.isConditionalNullExtensionMatched()
                         && nested.getTimestamp() != null
                         && Chars.equalsIgnoreCase(nested.getTimestamp().token, nested.getOrderBy().get(0).token)
-                        && nested.getOrderByDirection().get(0) == IQueryModel.ORDER_DIRECTION_DESCENDING
+                        && OrderDirection.toPlain(nested.getOrderByDirection().get(0)) == IQueryModel.ORDER_DIRECTION_DESCENDING
                         && (loFunction = getLoFunction(model.getLimitLo(), executionContext)) != null
                         && (loFunction.isConstant() || loFunction.isRuntimeConstant())
                         && (limitValue = loFunction.getLong(null)) > 0
@@ -18415,7 +18422,7 @@ public class SqlOptimiser implements Mutable {
         ) {
             IQueryModel nested = model.getNestedModel();
 
-            int firstOrderByDir = nested.getOrderByDirection().get(0);
+            int firstOrderByDir = OrderDirection.toPlain(nested.getOrderByDirection().get(0));
             if (firstOrderByDir != IQueryModel.ORDER_DIRECTION_ASCENDING) {
                 return;
             }
@@ -18440,8 +18447,7 @@ public class SqlOptimiser implements Mutable {
                 copyTableScan(nested, reversedNested);
 
                 for (int i = 0, n = nested.getOrderBy().size(); i < n; i++) {
-                    int orderDirection = nested.getOrderByDirection().get(i) == IQueryModel.ORDER_DIRECTION_DESCENDING
-                            ? IQueryModel.ORDER_DIRECTION_ASCENDING : IQueryModel.ORDER_DIRECTION_DESCENDING;
+                    int orderDirection = OrderDirection.reverse(nested.getOrderByDirection().get(i));
                     reversedNested.addOrderBy(nested.getOrderBy().get(i), orderDirection);
                     reversedNested.getOrderByAdvice().add(nested.getOrderBy().get(i));
                     reversedNested.getOrderByDirectionAdvice().add(orderDirection);
@@ -18457,7 +18463,7 @@ public class SqlOptimiser implements Mutable {
                 if (nested.getOrderByAdvice().size() == 0) {
                     for (int i = 0, n = nested.getOrderBy().size(); i < n; i++) {
                         nested.getOrderByAdvice().add(nested.getOrderBy().get(i));
-                        int orderDirection = nested.getOrderByDirection().get(i) == IQueryModel.ORDER_DIRECTION_DESCENDING ? IQueryModel.ORDER_DIRECTION_ASCENDING : IQueryModel.ORDER_DIRECTION_DESCENDING;
+                        int orderDirection = OrderDirection.reverse(nested.getOrderByDirection().get(i));
                         nested.getOrderByDirectionAdvice().add(orderDirection);
                         nested.getOrderByDirection().setQuick(i, orderDirection);
                     }
@@ -18507,7 +18513,7 @@ public class SqlOptimiser implements Mutable {
                 orderDescendingByDesignatedTimestampOnly = model.getOrderByAdvice().size() == 1
                         && model.getTimestamp() != null
                         && Chars.equalsIgnoreCase(model.getOrderByAdvice().getQuick(0).token, model.getTimestamp().token)
-                        && direction.get(0) == IQueryModel.ORDER_DIRECTION_DESCENDING;
+                        && OrderDirection.toPlain(direction.get(0)) == IQueryModel.ORDER_DIRECTION_DESCENDING;
             }
 
             model.setOrderDescendingByDesignatedTimestampOnly(orderDescendingByDesignatedTimestampOnly);

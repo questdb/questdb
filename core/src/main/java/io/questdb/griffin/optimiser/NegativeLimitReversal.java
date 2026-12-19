@@ -34,6 +34,7 @@ import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.NullPlacement;
 import io.questdb.griffin.plan.logical.PlanRewriter;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
@@ -157,9 +158,15 @@ final class NegativeLimitReversal implements OptimiserPass {
             restored.getDirections().add(directions.getQuick(i));
             sourceIds.add(sourceId);
         }
+        restored.getKeyPositions().addAll(sort.getKeyPositions());
+        restored.getNullPlacements().addAll(sort.getNullPlacements());
         for (int i = 0, n = directions.size(); i < n; i++) {
             ids.setQuick(i, sourceIds.getQuick(i));
             directions.setQuick(i, directions.getQuick(i) == SortDirection.DESCENDING ? SortDirection.ASCENDING : SortDirection.DESCENDING);
+            final NullPlacement placement = sort.getNullPlacement(i);
+            if (placement != null) {
+                sort.setNullPlacement(i, placement.reverse());
+            }
         }
         sort.markReversal();
         sort.replaceInput(0, source);

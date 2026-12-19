@@ -30,6 +30,7 @@ import io.questdb.griffin.engine.functions.window.LastValueDoubleWindowFunctionF
 import io.questdb.griffin.engine.functions.window.LeadLagWindowFunctionFactoryHelper;
 import io.questdb.griffin.engine.functions.window.RankFunctionFactory;
 import io.questdb.griffin.engine.functions.window.RowNumberFunctionFactory;
+import io.questdb.griffin.model.OrderDirection;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -553,7 +554,7 @@ public final class WindowExpression extends QueryColumn {
             } else {
                 for (int i = 0, max = orderBy.size(); i < max; i++) {
                     if (!Chars.equalsIgnoreCase(modelOrder.getQuick(i).token, orderBy.getQuick(i).token) ||
-                            modelOrderDirection.getQuick(i) != orderByDirection.getQuick(i)) {
+                            OrderDirection.toPlain(modelOrderDirection.getQuick(i)) != orderByDirection.getQuick(i)) {
                         sameOrder = false;
                         break;
                     }

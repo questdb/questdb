@@ -26,6 +26,7 @@ package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -194,6 +195,7 @@ public final class PlanVerifier {
     public static final String SHARED_SOURCE_UNRECORDED = "plan reads a node from another place the statement does not record";
     public static final String SORT_ALGORITHM = "sort algorithm contradicts the sort or its input";
     public static final String SORT_KEYS = "sort has no keys or keys and directions differ in length";
+    public static final String SORT_NULL_PLACEMENTS = "sort places NULLs past its keys or by keys that do not all encode";
     public static final String SORT_TIMESTAMP = "sort designates a timestamp other than its first key";
     public static final String SOURCE_READ_ALGORITHM = "source read reads its source otherwise than the source serves it";
     public static final String SOURCE_READ_COLUMNS = "source read columns do not pair with source columns of their types";
@@ -1402,6 +1404,17 @@ public final class PlanVerifier {
         }
         site = "sort keys";
         resolveAll(sort.getOutput(), keys);
+        if (sort.getNullPlacements().size() > keys.size() || sort.getKeyPositions().size() > keys.size()) {
+            fail(SORT_NULL_PLACEMENTS);
+        }
+        if (sort.hasNullPlacement()) {
+            final OutputSchema output = sort.getOutput();
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                if (!SortKeyEncoder.isEncodable(ColumnType.tagOf(output.getColumnType(output.getColumnIndexById(keys.getQuick(i)))))) {
+                    fail(SORT_NULL_PLACEMENTS);
+                }
+            }
+        }
         forwards(sort, SORT_TIMESTAMP);
     }
 

@@ -28,7 +28,9 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.OrderDirection;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.AggregatePlan;
@@ -39,8 +41,10 @@ import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.NullPlacement;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.Chars;
@@ -192,7 +196,7 @@ final class OrderBinder implements Mutable {
         if (sort.getColumnIds().size() == 0) {
             return sortInput;
         }
-        sort.replaceInput(0, sortInput);
+        bindSortInput(sort, sortInput);
         if (visibleCount == output.getColumnCount()) {
             return sort;
         }
@@ -409,14 +413,25 @@ final class OrderBinder implements Mutable {
 
     /**
      * Adds column {@code index} of {@code output}, the sort's input, as a sort key in the model's {@code direction},
-     * unless the sort has the key; the ORDER BY expression at {@code position} must be of a type that compares.
+     * unless the sort has the key; the ORDER BY expression at {@code position} must be of a type that compares. A NULL
+     * placement the direction carries stays only where it moves the NULLs from where the type sorts them, see
+     * {@link SortKeyEncoder#isDefaultNullOrder}; {@link #bindSortInput} settles the rest once the sort's input is
+     * final.
      */
     void addSortKey(SortPlan sort, OutputSchema output, int index, int direction, int position) throws SqlException {
-        validateOrderType(output.getColumnType(index), position);
+        final int type = output.getColumnType(index);
+        validateOrderType(type, position);
         final int columnId = output.getColumnId(index);
         if (!sort.getColumnIds().contains(columnId)) {
+            final int key = sort.getColumnIds().size();
+            final boolean isDescending = OrderDirection.isDescending(direction);
+            final boolean isNullsFirst = OrderDirection.isNullsFirst(direction);
             sort.getColumnIds().add(columnId);
-            sort.getDirections().add(SqlBinder.sortDirection(direction));
+            sort.getDirections().add(isDescending ? SortDirection.DESCENDING : SortDirection.ASCENDING);
+            sort.getKeyPositions().extendAndSet(key, position);
+            if (OrderDirection.hasNullOrder(direction) && !SortKeyEncoder.isDefaultNullOrder(type, isDescending, isNullsFirst)) {
+                sort.setNullPlacement(key, isNullsFirst ? NullPlacement.FIRST : NullPlacement.LAST);
+            }
         }
     }
 
@@ -525,10 +540,39 @@ final class OrderBinder implements Mutable {
                     addSortKey(sort, aggregate.getOutput(), 0, source.getOrderByDirection().getQuick(i), order.position);
                 }
             }
-            sort.deriveOutput();
+            bindSortInput(sort, aggregate);
             result = sort;
         }
         return bindLimit(result, model, isOrderBound, executionContext);
+    }
+
+    /**
+     * Sets {@code input}, the final input of the sort, under the sort once its NULL placements hold: a placement on a key
+     * that holds the designated timestamp of a table, which holds no NULL, see {@link LogicalPlans#isTableTimestamp},
+     * changes nothing and goes; one that stays needs the encoded sort, the only sort that places NULLs, so every key
+     * must encode, see {@link SortPlan#getNullPlacement}.
+     */
+    void bindSortInput(SortPlan sort, LogicalPlan input) throws SqlException {
+        boolean isPlaced = false;
+        for (int i = 0, n = sort.getNullPlacements().size(); i < n; i++) {
+            if (sort.getNullPlacement(i) != null) {
+                if (LogicalPlans.isTableTimestamp(input, sort.getColumnIds().getQuick(i))) {
+                    sort.setNullPlacement(i, null);
+                } else {
+                    isPlaced = true;
+                }
+            }
+        }
+        if (isPlaced) {
+            final OutputSchema output = input.getOutput();
+            for (int i = 0, n = sort.getColumnIds().size(); i < n; i++) {
+                final int type = output.getColumnType(output.getColumnIndexById(sort.getColumnIds().getQuick(i)));
+                if (!SortKeyEncoder.isEncodable(ColumnType.tagOf(type))) {
+                    throw SqlException.$(sort.getKeyPosition(i), ColumnType.nameOf(type)).put(" is not a supported type in ORDER BY clause");
+                }
+            }
+        }
+        sort.replaceInput(0, input);
     }
 
     /**
@@ -562,7 +606,7 @@ final class OrderBinder implements Mutable {
         if (sort.getColumnIds().size() == 0) {
             return designateTimestamp(project);
         }
-        sort.deriveOutput();
+        bindSortInput(sort, sort.getChild());
         if (sort.getChild() instanceof WindowPlan window) {
             window.markSelectOrdered();
         }

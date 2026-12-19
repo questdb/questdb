@@ -33,6 +33,8 @@ public final class SortPlan extends ForwardingPlan {
     public static final ObjectFactory<SortPlan> FACTORY = SortPlan::new;
     private final IntList columnIds = new IntList();
     private final ObjList<SortDirection> directions = new ObjList<>();
+    private final IntList keyPositions = new IntList();
+    private final ObjList<NullPlacement> nullPlacements = new ObjList<>();
     private Algorithm algorithm;
     private boolean isEncoded;
     private boolean isLimited = true;
@@ -48,6 +50,8 @@ public final class SortPlan extends ForwardingPlan {
         super.clear();
         columnIds.clear();
         directions.clear();
+        keyPositions.clear();
+        nullPlacements.clear();
         algorithm = null;
         isEncoded = false;
         isLimited = true;
@@ -60,14 +64,14 @@ public final class SortPlan extends ForwardingPlan {
     }
 
     /**
-     * The sorted rows are ordered by the first key, so it is the designated timestamp when it is a timestamp;
-     * otherwise the output has none, as it has while the keys are not yet set against this input (the verifier
-     * rejects a key the input does not list).
+     * The sorted rows are ordered by the first key, so it is the designated timestamp when it is a timestamp whose NULLs
+     * stay where the type sorts them, see {@link #getNullPlacement}; otherwise the output has none, as it has while the
+     * keys are not yet set against this input (the verifier rejects a key the input does not list).
      */
     @Override
     public int derivedTimestampIndex() {
         final OutputSchema input = getChild().getOutput();
-        final int firstIndex = columnIds.size() > 0 ? input.getColumnIndexById(columnIds.getQuick(0)) : -1;
+        final int firstIndex = columnIds.size() > 0 && getNullPlacement(0) == null ? input.getColumnIndexById(columnIds.getQuick(0)) : -1;
         return firstIndex >= 0 && ColumnType.isTimestamp(input.getColumnType(firstIndex)) ? firstIndex : -1;
     }
 
@@ -85,6 +89,51 @@ public final class SortPlan extends ForwardingPlan {
 
     public ObjList<SortDirection> getDirections() {
         return directions;
+    }
+
+    /**
+     * The position of the ORDER BY term that wrote key {@code index}, or the position of the sort for a key that no
+     * term wrote, see {@link #getKeyPositions}.
+     */
+    public int getKeyPosition(int index) {
+        return index < keyPositions.size() ? keyPositions.getQuick(index) : getPosition();
+    }
+
+    /**
+     * The positions of the ORDER BY terms that wrote the first keys, as the binder records them; a key past the end
+     * has none.
+     */
+    public IntList getKeyPositions() {
+        return keyPositions;
+    }
+
+    /**
+     * Where key {@code index} puts its NULLs when the query moves them from where the type of the key sorts them, or
+     * null where the type's order places them, as for a key past the end of {@link #getNullPlacements}. Only the
+     * encoded sort places NULLs, see {@link io.questdb.griffin.engine.orderby.SortKeyEncoder}, so every key of a sort
+     * that places them encodes.
+     */
+    public NullPlacement getNullPlacement(int index) {
+        return index < nullPlacements.size() ? nullPlacements.getQuick(index) : null;
+    }
+
+    /**
+     * The NULL placements of the first keys, see {@link #getNullPlacement}.
+     */
+    public ObjList<NullPlacement> getNullPlacements() {
+        return nullPlacements;
+    }
+
+    /**
+     * Whether a key moves its NULLs from where the type of the key sorts them, see {@link #getNullPlacement}.
+     */
+    public boolean hasNullPlacement() {
+        for (int i = 0, n = nullPlacements.size(); i < n; i++) {
+            if (nullPlacements.getQuick(i) != null) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -204,10 +253,19 @@ public final class SortPlan extends ForwardingPlan {
         this.isEncoded = isEncoded;
     }
 
+    /**
+     * Records where key {@code index} puts its NULLs, see {@link #getNullPlacement}.
+     */
+    public void setNullPlacement(int index, NullPlacement placement) {
+        nullPlacements.extendAndSet(index, placement);
+    }
+
     @Override
     public void visitFacts(PlanFactRecorder visitor) {
         super.visitFacts(visitor);
         visitor.facts("directions", directions);
+        visitor.facts("keyPositions", keyPositions);
+        visitor.facts("nullPlacements", nullPlacements);
         visitor.fact("algorithm", algorithm);
         visitor.fact("isEncoded", isEncoded);
         visitor.fact("isLimited", isLimited);

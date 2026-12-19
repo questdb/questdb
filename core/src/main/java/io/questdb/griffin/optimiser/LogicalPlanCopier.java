@@ -411,6 +411,8 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         final SortPlan clone = planNodes.sorts.next().of(sort.getChild(), sort.getPosition());
         clone.getColumnIds().addAll(sort.getColumnIds());
         clone.getDirections().addAll(sort.getDirections());
+        clone.getKeyPositions().addAll(sort.getKeyPositions());
+        clone.getNullPlacements().addAll(sort.getNullPlacements());
         if (!sort.isLimited()) {
             clone.markUnlimited();
         }

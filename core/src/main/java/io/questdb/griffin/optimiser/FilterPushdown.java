@@ -1688,7 +1688,7 @@ final class FilterPushdown implements OptimiserPass {
                     && latest.getChild() instanceof ScanPlan && PlanToFactoryRules.latestByScan(latest) != null) {
                 if (sort.getColumnIds().size() == 1
                         && sort.getColumnIds().getQuick(0) == latest.getOutput().getTimestampColumnId()
-                        && sort.getDirections().getQuick(0) == SortDirection.ASCENDING) {
+                        && sort.getDirections().getQuick(0) == SortDirection.ASCENDING && sort.getNullPlacement(0) == null) {
                     crossedProject.replaceInput(0, filter);
                 }
             }

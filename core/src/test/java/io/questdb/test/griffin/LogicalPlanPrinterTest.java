@@ -114,6 +114,24 @@ public class LogicalPlanPrinterTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testSortNullPlacement() throws Exception {
+        assertQuery("SELECT sym, sum(price) total FROM trades GROUP BY sym ORDER BY total NULLS LAST, sym DESC NULLS FIRST")
+                .ddl(TRADES)
+                .assertsLogicalPlan("""
+                        Sort
+                          keys: [total nulls last, sym desc nulls first]
+                          Project
+                            columns: [sym, total]
+                            Aggregate
+                              keys: [sym]
+                              values: [sum(price) AS total]
+                              Scan
+                                table: trades
+                                columns: [sym, price]
+                        """);
+    }
+
+    @Test
     public void testUnionWindow() throws Exception {
         assertQuery("""
                 SELECT sym, row_number() OVER (PARTITION BY sym ORDER BY ts DESC) rn FROM trades

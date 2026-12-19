@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.view.ViewDefinition;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.table.ShowCreateDatabaseRecordCursorFactory;
+import io.questdb.griffin.model.OrderDirection;
 import io.questdb.legacy.griffin.OrderByMnemonic;
 import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
@@ -2843,9 +2844,7 @@ public class QueryModel implements IQueryModel {
                     sink.putAscii(", ");
                 }
                 sink.put(orderBy.get(i));
-                if (orderByDirection.get(i) == 1) {
-                    sink.putAscii(" desc");
-                }
+                putOrderDirection(sink, orderByDirection.get(i));
             }
         } else if (orderHash.size() > 0 && orderBy.size() > 0) {
             sink.putAscii(" order by ");
@@ -2858,9 +2857,7 @@ public class QueryModel implements IQueryModel {
 
                 CharSequence key = columnNames.getQuick(i);
                 sink.put(key);
-                if (orderHash.get(key) == 1) {
-                    sink.putAscii(" desc");
-                }
+                putOrderDirection(sink, orderHash.get(key));
             }
         }
 
@@ -2961,6 +2958,15 @@ public class QueryModel implements IQueryModel {
             sink.putAscii('\'').put(alias).putAscii('\'');
         } else {
             sink.put(alias);
+        }
+    }
+
+    private static void putOrderDirection(CharSink<?> sink, int direction) {
+        if (OrderDirection.isDescending(direction)) {
+            sink.putAscii(" desc");
+        }
+        if (OrderDirection.hasNullOrder(direction)) {
+            sink.putAscii(OrderDirection.isNullsFirst(direction) ? " nulls first" : " nulls last");
         }
     }
 

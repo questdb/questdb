@@ -1031,6 +1031,34 @@ public final class LogicalPlans {
     }
 
     /**
+     * True when column {@code columnId} of the plan holds the designated timestamp of a table, which holds no NULL: the
+     * column of a scan that reads it, passed on unchanged by the column references of projections and by the operators
+     * that keep the values of their input's columns: filters, limits, sorts, DISTINCT, LATEST ON and windows.
+     */
+    public static boolean isTableTimestamp(LogicalPlan plan, int columnId) {
+        while (true) {
+            switch (plan) {
+                case ScanPlan scan -> {
+                    return columnId == scan.getNativeTimestampColumnId();
+                }
+                case ProjectPlan project -> {
+                    final ColumnExpression column = passedColumn(project, columnId);
+                    if (column == null || column.isCast() || !column.isDirectReference()) {
+                        return false;
+                    }
+                    columnId = column.getColumnId();
+                    plan = project.getChild();
+                }
+                case DistinctPlan _, FilterPlan _, LatestByPlan _, LimitPlan _, SortPlan _, WindowPlan _ ->
+                        plan = plan.inputAt(0);
+                default -> {
+                    return false;
+                }
+            }
+        }
+    }
+
+    /**
      * True when the aggregate function reads the designated timestamp of its input or requires its ascending order.
      */
     public static boolean isTimestampAggregate(FunctionExpression aggregate) {

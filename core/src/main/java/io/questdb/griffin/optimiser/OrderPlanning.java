@@ -221,7 +221,7 @@ final class OrderPlanning implements OptimiserPass {
     }
 
     private static void markMarkoutHorizon(SortPlan sort) {
-        if (sort.getColumnIds().size() != 1 || sort.getDirections().getQuick(0) != SortDirection.ASCENDING) {
+        if (sort.getColumnIds().size() != 1 || sort.getDirections().getQuick(0) != SortDirection.ASCENDING || sort.hasNullPlacement()) {
             return;
         }
         int columnId = sort.getColumnIds().getQuick(0);
@@ -684,16 +684,24 @@ final class OrderPlanning implements OptimiserPass {
 
     /**
      * A join slave never scans backward for a sort that it re-sorts anyway, unless the sort reverses a negative LIMIT.
+     * No input delivers the order of a sort that moves the NULLs of a key, see {@link SortPlan#getNullPlacement}, so
+     * the input of such a sort takes neither that order nor its LIMIT, which would keep the first rows of another
+     * order; it may still emit the first key in its order for a sort that stops early by it.
      */
     private void requireSortInput(SortPlan sort, int orderColumnId, SortDirection direction, LimitPlan limit, OrderRequirement requirement) {
         if (requirement.isRandomAccessRequired()) {
             sort.markRowIdRead(requirement.getFrameReader());
         }
+        final boolean isPlaced = sort.hasNullPlacement();
         final OrderRequirement input = requirements.next().inputOf(requirement).rowOrderRequired(false)
                 .rowIdSorted(requirement.isRandomAccessRequired())
-                .topK(sort.getColumnIds().size() == 1 ? orderColumnId : -1, limit);
+                .topK(sort.getColumnIds().size() == 1 && !isPlaced ? orderColumnId : -1, limit);
         if (!requirement.isJoinSlaveInput() || direction != SortDirection.DESCENDING || sort.isReversal()) {
-            input.orderBy(orderColumnId, direction).order(sort).limit(limit);
+            if (!isPlaced) {
+                input.orderBy(orderColumnId, direction).order(sort).limit(limit);
+            } else if (sort.getNullPlacement(0) == null) {
+                input.orderBy(orderColumnId, direction);
+            }
         }
         require(sort.getChild(), input);
     }

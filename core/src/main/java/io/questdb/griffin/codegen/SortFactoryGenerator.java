@@ -45,6 +45,7 @@ import io.questdb.griffin.engine.orderby.LimitedSizeSortedLightRecordCursorFacto
 import io.questdb.griffin.engine.orderby.LongTopKRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
+import io.questdb.griffin.engine.orderby.SortColumn;
 import io.questdb.griffin.engine.orderby.SortKeyMaterializingRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortedLightRecordCursorFactory;
 import io.questdb.griffin.engine.orderby.SortedRecordCursorFactory;
@@ -150,9 +151,7 @@ final class SortFactoryGenerator {
                 return applyLimit(ordered, bounds);
             }
             final OutputSchema input = sort.getChild().getOutput();
-            final ListColumnFilter keys = CodegenSupport.fillSortKeys(
-                    frame.listColumnFilterB, sort.getColumnIds(), sort.getDirections(), input
-            );
+            final ListColumnFilter keys = CodegenSupport.fillSortKeys(frame.listColumnFilterB, sort, input);
             final int firstKey = keys.getQuick(0);
             final GenericRecordMetadata metadata = GenericRecordMetadata.copyOfNew(base.getMetadata());
             metadata.setTimestampIndex(PhysicalProperties.timestampIndex(sort));
@@ -164,7 +163,7 @@ final class SortFactoryGenerator {
                     assert bounds != null;
                     final boolean isPresorted = algorithm == SortPlan.Algorithm.PRESORTED_LIMITED
                             || algorithm == SortPlan.Algorithm.PRESORTED_COPIED_LIMITED;
-                    final int preSortedIndex = isPresorted ? Math.abs(firstKey) - 1 : -1;
+                    final int preSortedIndex = isPresorted ? SortColumn.columnIndex(firstKey) : -1;
                     final boolean isEncoded = sort.isEncoded();
                     final boolean isScanAgainstOrder = sort.isScanAgainstOrder();
                     frame.commitResources(mark);
@@ -210,7 +209,7 @@ final class SortFactoryGenerator {
             final ListColumnFilter keys = new ListColumnFilter();
             for (int i = 0, n = sort.getColumnIds().size(); i < n; i++) {
                 final int index = sourceIndex(projection, sorted, input, sorted.getColumnIndexById(sort.getColumnIds().getQuick(i)));
-                keys.add(CodegenSupport.encodedSortKey(index, sort.getDirections().getQuick(i)));
+                keys.add(CodegenSupport.sortKey(sort, i, index));
             }
             final RecordMetadata leafMetadata = leaf.getMetadata();
             final GenericRecordMetadata metadata = GenericRecordMetadata.copyOfNew(leafMetadata);
@@ -318,7 +317,7 @@ final class SortFactoryGenerator {
             if (bounds == null && !isMaterialized && !isEncoded && base instanceof VirtualRecordCursorFactory virtual) {
                 final int threshold = configuration.getSqlSortKeyMaterializationThreshold();
                 for (int i = 0, n = keys.size(); i < n; i++) {
-                    final int index = Math.abs(keys.getQuick(i)) - 1;
+                    final int index = SortColumn.columnIndex(keys.getQuick(i));
                     final int type = metadata.getColumnType(index);
                     final int tag = ColumnType.tagOf(type);
                     if (ColumnType.isFixedSize(tag) && tag != ColumnType.IPv4

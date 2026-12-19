@@ -33,16 +33,18 @@ import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.engine.orderby.SortColumn;
 import io.questdb.griffin.engine.table.SelectedRecordCursorFactory;
+import io.questdb.griffin.plan.logical.NullPlacement;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
+import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.std.BitSet;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
-import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -94,18 +96,12 @@ final class CodegenSupport {
     }
 
     /**
-     * Populates {@code target} with the encoded sort keys resolved against {@code schema}.
+     * Populates {@code target} with the keys of the sort resolved against {@code schema}, see {@link #sortKey}.
      */
-    static ListColumnFilter fillSortKeys(
-            ListColumnFilter target,
-            IntList columnIds,
-            ObjList<SortDirection> directions,
-            OutputSchema schema
-    ) {
+    static ListColumnFilter fillSortKeys(ListColumnFilter target, SortPlan sort, OutputSchema schema) {
         target.clear();
-        for (int i = 0, n = columnIds.size(); i < n; i++) {
-            final int index = schema.getColumnIndexById(columnIds.getQuick(i));
-            target.add(encodedSortKey(index, directions.getQuick(i)));
+        for (int i = 0, n = sort.getColumnIds().size(); i < n; i++) {
+            target.add(sortKey(sort, i, schema.getColumnIndexById(sort.getColumnIds().getQuick(i))));
         }
         return target;
     }
@@ -134,6 +130,17 @@ final class CodegenSupport {
             return base;
         }
         return select(metadata, mapping, base, false);
+    }
+
+    /**
+     * Encodes key {@code key} of the sort, which reads column {@code columnIndex}, as {@link #encodedSortKey} does, with
+     * the NULL placement of the key, see {@link SortColumn#encode(int, boolean, boolean)}.
+     */
+    static int sortKey(SortPlan sort, int key, int columnIndex) {
+        final SortDirection direction = sort.getDirections().getQuick(key);
+        final NullPlacement placement = sort.getNullPlacement(key);
+        return placement == null ? encodedSortKey(columnIndex, direction)
+                : SortColumn.encode(columnIndex, direction == SortDirection.DESCENDING, placement == NullPlacement.FIRST);
     }
 
     /**

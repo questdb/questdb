@@ -1142,9 +1142,7 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
                     sink.putAscii(", ");
                 }
                 sink.put(orderBy.get(i));
-                if (orderByDirection.get(i) == 1) {
-                    sink.putAscii(" desc");
-                }
+                putOrderDirection(sink, orderByDirection.get(i));
             }
         }
 
@@ -1217,6 +1215,15 @@ public class QueryModel implements Mutable, ExecutionModel, Sinkable {
             sink.putAscii('\'').put(alias).putAscii('\'');
         } else {
             sink.put(alias);
+        }
+    }
+
+    private static void putOrderDirection(CharSink<?> sink, int direction) {
+        if (OrderDirection.isDescending(direction)) {
+            sink.putAscii(" desc");
+        }
+        if (OrderDirection.hasNullOrder(direction)) {
+            sink.putAscii(OrderDirection.isNullsFirst(direction) ? " nulls first" : " nulls last");
         }
     }
 

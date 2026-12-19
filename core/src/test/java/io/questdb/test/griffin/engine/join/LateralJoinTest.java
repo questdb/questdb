@@ -2335,8 +2335,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                     1\t99.0
                     2\t30.0
                     2\t99.0
-                    3\t99.0
                     3\tnull
+                    3\t99.0
                     """;
             final String expectedCountUnion = """
                     id\tc
@@ -2587,8 +2587,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                             id\tm
                             1\t99.0
                             2\t99.0
-                            3\t99.0
                             3\tnull
+                            3\t99.0
                             """);
 
             String countPlusOneSql = "SELECT o.id, l.c2 FROM o CROSS JOIN LATERAL ("
@@ -10212,8 +10212,8 @@ public class LateralJoinTest extends AbstractCairoTest {
                         .expectSize()
                         .returns("""
                                 k\ts\td\tz\tds
-                                1\thi\t2.5\t103.5\t101hi
                                 1\t\tnull\tnull\t101
+                                1\thi\t2.5\t103.5\t101hi
                                 2\tok\tnull\tnull\t201ok
                                 """);
 
@@ -21407,6 +21407,69 @@ public class LateralJoinTest extends AbstractCairoTest {
         });
     }
 
+    // A correlated body with LIMIT moves its ORDER BY into a row_number() window, which cannot move NULLs from where
+    // the type sorts them. A placement that moves them is rejected; one that repeats the default of the type is the
+    // plain order.
+    @Test
+    public void testOrderByNullsWithLimitIsRejected() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (k INT)");
+            execute("INSERT INTO t1 VALUES (1), (2), (3)");
+            execute("CREATE TABLE t2 (k INT)");
+            execute("INSERT INTO t2 VALUES (1), (1), (2), (NULL)");
+
+            final String query = "SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
+                    + "(SELECT t2.k x FROM t2 WHERE t2.k = t1.k ORDER BY x%s LIMIT 1) l ON true ORDER BY t1.k";
+            for (String placement : new String[]{" NULLS LAST", " DESC NULLS FIRST"}) {
+                final String rejected = String.format(query, placement);
+                assertException(
+                        rejected,
+                        rejected.indexOf("ORDER BY x") + 9,
+                        "NULLS FIRST and NULLS LAST are not supported with LIMIT in a correlated lateral sub-query"
+                );
+            }
+            final String secondKey = "SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
+                    + "(SELECT t2.k x, t2.k * 2 y FROM t2 WHERE t2.k = t1.k ORDER BY x, y NULLS LAST LIMIT 1) l ON true";
+            assertException(
+                    secondKey,
+                    secondKey.indexOf("y NULLS"),
+                    "NULLS FIRST and NULLS LAST are not supported with LIMIT in a correlated lateral sub-query"
+            );
+            for (String placement : new String[]{" NULLS FIRST", " DESC NULLS LAST"}) {
+                assertQuery(String.format(query, placement))
+                        .noLeakCheck()
+                        .returns("""
+                                k\tx
+                                1\t1
+                                2\t2
+                                3\tnull
+                                """);
+                assertSqlCursors(String.format(query, placement.replace(" NULLS FIRST", "").replace(" NULLS LAST", "")), String.format(query, placement));
+            }
+            // without LIMIT the order of the body is dropped
+            assertQuery("SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
+                    + "(SELECT t2.k x FROM t2 WHERE t2.k = t1.k ORDER BY x NULLS LAST) l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            1\t1
+                            1\t1
+                            2\t2
+                            3\tnull
+                            """);
+            // an uncorrelated body is not decorrelated: its sort keeps the placement, and the NULL comes last
+            assertQuery("SELECT t1.k, l.x FROM t1 LEFT JOIN LATERAL "
+                    + "(SELECT t2.k x FROM t2 ORDER BY x NULLS LAST LIMIT 1) l ON true ORDER BY t1.k")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tx
+                            1\t1
+                            2\t1
+                            3\t1
+                            """);
+        });
+    }
+
     @Test
     public void testPerSidePushInnerBranch() throws Exception {
         assertMemoryLeak(() -> {
@@ -22677,12 +22740,12 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("""
                             id\tqty\tamount\txv
+                            1\tnull\t5.0\t100
                             1\t10.0\tnull\t100
                             1\t20.0\tnull\t100
-                            1\tnull\t5.0\t100
+                            2\tnull\t5.0\tnull
                             2\t10.0\tnull\tnull
                             2\t20.0\tnull\tnull
-                            2\tnull\t5.0\tnull
                             """);
         });
     }
@@ -22737,9 +22800,9 @@ public class LateralJoinTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("""
                             id\tqty\tamount\txv
+                            1\tnull\t5.0\t100
                             1\t10.0\tnull\t100
                             1\t20.0\tnull\t100
-                            1\tnull\t5.0\t100
                             """);
         });
     }

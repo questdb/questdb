@@ -51,6 +51,7 @@ import io.questdb.griffin.StatementExpressionBinder;
 import io.questdb.griffin.SubqueryCompiler;
 import io.questdb.griffin.TableFunctionSources;
 import io.questdb.griffin.model.ExpressionNode;
+import io.questdb.griffin.model.OrderDirection;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.model.WindowExpression;
@@ -1526,8 +1527,12 @@ public final class SqlBinder implements Mutable {
         return false;
     }
 
+    /**
+     * The direction of a key in the model's {@code modelDirection}, which may also carry a written NULL placement, see
+     * {@link OrderDirection}.
+     */
     static SortDirection sortDirection(int modelDirection) {
-        return modelDirection == QueryModel.ORDER_DIRECTION_DESCENDING ? SortDirection.DESCENDING : SortDirection.ASCENDING;
+        return OrderDirection.isDescending(modelDirection) ? SortDirection.DESCENDING : SortDirection.ASCENDING;
     }
 
     /**

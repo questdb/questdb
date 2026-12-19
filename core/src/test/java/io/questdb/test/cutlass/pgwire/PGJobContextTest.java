@@ -8559,6 +8559,28 @@ nodejs code:
     }
 
     @Test
+    public void testOrderByNullsPreparedTwice() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
+            try (Statement stmt = connection.createStatement()) {
+                stmt.execute("create table t (id int, v int)");
+                stmt.execute("insert into t values (1, 20), (2, null), (3, 10), (4, 30), (5, null)");
+            }
+            try (PreparedStatement ps = connection.prepareStatement("select id from t where id > ? order by v nulls last, id limit 3")) {
+                ps.setInt(1, 0);
+                sink.clear();
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertResultSet("id[INTEGER]\n3\n1\n4\n", sink, rs);
+                }
+                ps.setInt(1, 1);
+                sink.clear();
+                try (ResultSet rs = ps.executeQuery()) {
+                    assertResultSet("id[INTEGER]\n3\n4\n2\n", sink, rs);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testOverflowingConstantIntProjectionKeepsInt4Descriptor() throws Exception {
         // INT arithmetic wraps modulo 2^32, so 1_000_000 * 1_000_000 stays an INT and pgwire
         // describes the column as int4 carrying the wrapped value. IntWidthWrapTest pins the

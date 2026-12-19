@@ -59,6 +59,7 @@ import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.NullKeyMatch;
+import io.questdb.griffin.plan.logical.NullPlacement;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.ParquetPushdown;
@@ -2919,6 +2920,36 @@ public class PlanVerifierTest extends AbstractCairoTest {
         final SortPlan sort = SortPlan.FACTORY.newInstance().of(source, 2);
         sort.getOutput().copyFrom(source.getOutput());
         assertFails(sort, PlanVerifier.SORT_KEYS, "SortPlan");
+    }
+
+    @Test
+    public void testSortNullPlacementAlgorithm() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE placed (x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            assertAlgorithmContradicts("SELECT x FROM placed ORDER BY x NULLS LAST LIMIT 3", SortPlan.class, sort -> {
+                Assert.assertTrue(sort.isEncoded());
+                sort.setAlgorithm(SortPlan.Algorithm.LONG_TOP_K);
+            }, PlanVerifier.SORT_ALGORITHM);
+            assertAlgorithmContradicts("SELECT x FROM placed ORDER BY x NULLS LAST", SortPlan.class,
+                    sort -> sort.setEncoded(false), PlanVerifier.SORT_ALGORITHM);
+        });
+    }
+
+    @Test
+    public void testSortNullPlacements() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE placed (x INT, b BINARY, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final String query = "SELECT x, b FROM placed ORDER BY x NULLS LAST";
+            assertAlgorithmContradicts(query, SortPlan.class, sort -> {
+                Assert.assertEquals(NullPlacement.LAST, sort.getNullPlacement(0));
+                sort.setNullPlacement(1, NullPlacement.FIRST);
+            }, PlanVerifier.SORT_NULL_PLACEMENTS);
+            assertAlgorithmContradicts(query, SortPlan.class, sort -> sort.getKeyPositions().add(0), PlanVerifier.SORT_NULL_PLACEMENTS);
+            assertAlgorithmContradicts(query, SortPlan.class, sort -> {
+                final OutputSchema output = sort.getOutput();
+                sort.getColumnIds().setQuick(0, output.getColumnId(output.getColumnIndexQuiet("b")));
+            }, PlanVerifier.SORT_NULL_PLACEMENTS);
+        });
     }
 
     @Test
