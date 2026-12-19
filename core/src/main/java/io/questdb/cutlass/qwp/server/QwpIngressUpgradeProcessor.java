@@ -239,6 +239,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
     private final StringSink ownedBySink = new StringSink();
     private final Utf8StringSink ownedByUtf8Sink = new Utf8StringSink();
     private final int recvBufferSize;
+    private final int requestHeaderBufferSize;
 
     public QwpIngressUpgradeProcessor(CairoEngine engine, HttpFullFatServerConfiguration httpConfiguration) {
         this.engine = engine;
@@ -250,6 +251,7 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         this.idleWriterReleaseMicros = lineConfiguration.getQwpMinIdleMsBeforeWriterRelease() * 1000L;
         this.isBrowserTlsTerminationEnabled = httpConfiguration.isBrowserTlsTerminationEnabled();
         this.recvBufferSize = httpConfiguration.getRecvBufferSize();
+        this.requestHeaderBufferSize = httpConfiguration.getHttpContextConfiguration().getRequestHeaderBufferSize();
         // Advertise the effective batch cap, not the QWP protocol ceiling. The
         // HTTP recv buffer is the actual binding constraint on inbound
         // WebSocket frame size, and it is checked before the QWP parser ever
@@ -459,149 +461,282 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
         byte[] sessionCookieValueBytes = QwpIngressHttpProcessor.getSessionCookieValueBytes(context);
         byte role = engine.getQwpServerInfoProvider().role();
         byte[] roleBytes = QwpEgressMsgKind.roleNameBytes(role);
-        if (role == QwpEgressMsgKind.ROLE_REPLICA || role == QwpEgressMsgKind.ROLE_PRIMARY_CATCHUP) {
+        HttpRequestHeader requestHeader = context.getRequestHeader();
+        QwpManagedUpgradeValidator managedValidator = engine.getQwpManagedUpgradeValidator();
+
+        if (managedValidator == null && (role == QwpEgressMsgKind.ROLE_REPLICA || role == QwpEgressMsgKind.ROLE_PRIMARY_CATCHUP)) {
             stageRoleReject(context, bufferAddr, bufferSize, role, sessionCookieValueBytes);
             return;
         }
 
-        HttpRequestHeader requestHeader = context.getRequestHeader();
+        QwpManagedUpgradeValidator.ManagedQwpSession managedSession = null;
+        byte[] managedFormatBytes = null;
+        byte[] managedBindingBytes = null;
+        if (managedValidator != null) {
+            if (requestHeaderBufferSize < QwpManagedUpgradeValidator.MIN_HTTP_HEADER_CAPACITY_BYTES
+                    || bufferSize < QwpManagedUpgradeValidator.MIN_HTTP_HEADER_CAPACITY_BYTES) {
+                LOG.error().$("managed QWP upgrade refused: HTTP header buffer capacity below 16 KiB minimum [fd=")
+                        .$(context.getFd())
+                        .$(", requestHeaderBufferSize=").$(requestHeaderBufferSize)
+                        .$(", sendBufferSize=").$(bufferSize).I$();
+                stageManagedReject(
+                        context,
+                        bufferAddr,
+                        bufferSize,
+                        503,
+                        "unsupported_configuration",
+                        "managed QWP requires HTTP header buffer capacity >= 16384 bytes",
+                        sessionCookieValueBytes
+                );
+                return;
+            }
+            if (requestHeader.hasDuplicateHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MANAGED_FORMAT)
+                    || requestHeader.hasDuplicateHeader(QwpIngressHttpProcessor.HEADER_X_QWP_MANAGED_BINDING)
+                    || requestHeader.hasDuplicateHeader(QwpIngressHttpProcessor.HEADER_X_QWP_REQUEST_DURABLE_ACK)) {
+                LOG.error().$("managed QWP upgrade refused: duplicate managed or durable-ack header [fd=")
+                        .$(context.getFd()).I$();
+                stageManagedReject(
+                        context,
+                        bufferAddr,
+                        bufferSize,
+                        400,
+                        "invalid_message",
+                        "duplicate managed QWP upgrade header",
+                        sessionCookieValueBytes
+                );
+                return;
+            }
+            Utf8Sequence managedDurableHdr = requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_X_QWP_REQUEST_DURABLE_ACK);
+            if (managedDurableHdr == null || !Utf8s.equalsAscii("true", managedDurableHdr)) {
+                LOG.error().$("managed QWP upgrade refused: X-QWP-Request-Durable-Ack must be exact 'true' [fd=")
+                        .$(context.getFd()).I$();
+                stageManagedReject(
+                        context,
+                        bufferAddr,
+                        bufferSize,
+                        400,
+                        "invalid_message",
+                        "managed QWP requires X-QWP-Request-Durable-Ack: true",
+                        sessionCookieValueBytes
+                );
+                return;
+            }
+            try {
+                managedSession = managedValidator.validateUpgrade(requestHeader, context.getSecurityContext());
+            } catch (QwpManagedUpgradeValidator.HandshakeRefusedException e) {
+                final int httpStatus = e.httpStatus();
+                final String errorCode = e.errorCode();
+                final String message = e.getMessage() != null ? e.getMessage() : errorCode;
+                LOG.info().$("managed QWP upgrade refused [fd=").$(context.getFd())
+                        .$(", status=").$(httpStatus)
+                        .$(", code=").$(errorCode)
+                        .$(", reason=").$safe(message).I$();
+                stageManagedReject(context, bufferAddr, bufferSize, httpStatus, errorCode, message, sessionCookieValueBytes);
+                return;
+            }
+            String canonicalFormat = managedSession.canonicalFormatHeader();
+            String canonicalBinding = managedSession.canonicalBindingHeader();
+            if (!QwpManagedUpgradeValidator.FORMAT_MC1.equals(canonicalFormat)
+                    || canonicalBinding.isEmpty()
+                    || canonicalBinding.length() > QwpManagedUpgradeValidator.MAX_BINDING_HEADER_BYTES) {
+                closeManagedSessionQuietly(context.getFd(), managedSession);
+                stageManagedReject(
+                        context,
+                        bufferAddr,
+                        bufferSize,
+                        500,
+                        "unsupported_configuration",
+                        "managed validator returned invalid canonical echo headers",
+                        sessionCookieValueBytes
+                );
+                return;
+            }
+            managedFormatBytes = canonicalFormat.getBytes(StandardCharsets.US_ASCII);
+            managedBindingBytes = canonicalBinding.getBytes(StandardCharsets.US_ASCII);
 
-        // Before sizing the 101 response, which echoes the owner. A client that
-        // asked for an owner and got no echo landed on a server that ignored the
-        // request, so it must not count on its tables getting that owner.
-        if (!negotiateOwnedBy(context, requestHeader, bufferAddr, bufferSize, sessionCookieValueBytes)) {
-            return;
-        }
-        final Utf8Sequence ownedByEcho = ownedByEchoSink.size() > 0 ? ownedByEchoSink : null;
-
-        Utf8Sequence wsKey = QwpIngressHttpProcessor.getWebSocketKey(requestHeader);
-
-        // Read QWP version negotiation headers
-        int negotiatedVersion = negotiateQwpVersion(requestHeader, context.getFd());
-
-        byte[] acceptKey = QwpIngressHttpProcessor.computeAcceptKey(wsKey);
-
-        // Resolve durable-ack tier negotiation before sizing the 101 response,
-        // since the X-QWP-Durable-Ack confirmation header affects the response
-        // size. An opted-in client whose requested tier set this server cannot
-        // grant in full (registry disabled, or a tier the registry does not
-        // offer) receives a 101 without the confirmation header, so it can fail
-        // at once instead of waiting for durable-ack frames that never arrive.
-        Utf8Sequence durableAckHeader = requestHeader.getHeader(
-                QwpIngressHttpProcessor.HEADER_X_QWP_REQUEST_DURABLE_ACK);
-        Utf8Sequence selectedWebSocketProtocol = selectBrowserWebSocketProtocol(
-                requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL));
-        boolean durableAckWebSocketProtocolRequested =
-                selectedWebSocketProtocol == QwpIngressHttpProcessor.WEBSOCKET_PROTOCOL_QWP_DURABLE_ACK;
-        boolean isQwpV1WebSocketProtocolSelected = selectedWebSocketProtocol == QwpIngressHttpProcessor.WEBSOCKET_PROTOCOL_QWP_V1;
-        int requestedTiers = DurabilityTier.fromHeaderValue(durableAckHeader);
-        if (durableAckWebSocketProtocolRequested) {
-            // The browser subprotocol token carries no tier parameter, so it
-            // requests what the legacy "true" header requests: REPLICATED,
-            // confirmed with the "enabled" token. A browser cannot ask for the
-            // "local" tier. When both carriers arrive, the requested sets combine.
-            requestedTiers |= DurabilityTier.REPLICATED | DurabilityTier.LEGACY_TRUE;
-        }
-        DurableAckRegistry ackRegistry = engine.getDurableAckRegistry();
-        int grantedTiers;
-        if (requestedTiers == DurabilityTier.NONE || !ackRegistry.isEnabled()) {
-            grantedTiers = DurabilityTier.NONE;
-        } else {
-            // All or nothing: grant the full requested set or nothing, so a
-            // client that asked for "replicated" is never downgraded to a
-            // local-only guarantee. The legacy "true" request means REPLICATED,
-            // so an OSS server denies it, as released servers do.
-            grantedTiers = ackRegistry.isTierSetAvailable(requestedTiers & DurabilityTier.TIERS_MASK)
-                    ? requestedTiers
-                    : DurabilityTier.NONE;
-        }
-        boolean durableAckEnabled = grantedTiers != DurabilityTier.NONE;
-        // Echo the granted set ("local", "replicated" or "local,replicated");
-        // a legacy "true" grant echoes "enabled", the token released clients
-        // expect. Omit the header when nothing is granted.
-        Utf8Sequence durableAckConfirmToken = DurabilityTier.responseToken(grantedTiers);
-        // Echo the subprotocol whenever it was offered, enabled or not. The
-        // token confirms the browser negotiation dialect, NOT the capability:
-        // a browser fails the whole connection when it offered a subprotocol
-        // and the 101 names none, so gating the echo on durableAckEnabled
-        // would destroy the connection the client needs in order to be told
-        // that durable ACK is unavailable. The verdict rides the SERVER_INFO
-        // frame below as SERVER_INFO_CAP_DURABLE_ACK instead. RFC 6455 is
-        // satisfied either way -- we still never name a token the client did
-        // not offer.
-        Utf8Sequence browserHandshake = requestHeader.getUrlParam(
-                QwpIngressHttpProcessor.URL_PARAM_QWP_BROWSER_HANDSHAKE);
-        // Either browser carrier pulls the frame: a client that only wants
-        // durable ACK must not also have to pass qwp_browser_handshake=v1 to
-        // learn whether it got it.
-        boolean browserServerInfoRequested = effectiveMaxBatchSize > 0
-                && ((browserHandshake != null && Utf8s.equalsAscii("v1", browserHandshake))
-                || durableAckWebSocketProtocolRequested);
-        if (durableAckWebSocketProtocolRequested && !durableAckEnabled) {
-            LOG.info().$("QWP durable ACK requested over the browser subprotocol but the registry is disabled [fd=")
-                    .$(context.getFd()).I$();
-        }
-        int requiredHandshakeSize = QwpIngressHttpProcessor.responseSize(
-                acceptKey, negotiatedVersion, null, durableAckConfirmToken, roleBytes,
-                effectiveMaxBatchSizeBytes, sessionCookieValueBytes,
-                durableAckWebSocketProtocolRequested, isQwpV1WebSocketProtocolSelected, ownedByEcho);
-        if (browserServerInfoRequested) {
-            requiredHandshakeSize += BROWSER_SERVER_INFO_WS_FRAME_BYTES;
-        }
-        if (requiredHandshakeSize > bufferSize) {
-            throw responseDoesNotFitSendBuffer(context.getFd(), "101 handshake response", bufferSize, requiredHandshakeSize);
+            if (role == QwpEgressMsgKind.ROLE_REPLICA || role == QwpEgressMsgKind.ROLE_PRIMARY_CATCHUP) {
+                closeManagedSessionQuietly(context.getFd(), managedSession);
+                stageManagedReject(
+                        context,
+                        bufferAddr,
+                        bufferSize,
+                        409,
+                        "superseded",
+                        "node role is not writable primary",
+                        sessionCookieValueBytes
+                );
+                return;
+            }
         }
 
-        // Initialize or get the ILP processor state for this connection only after
-        // confirming the 101 response fits in the raw HTTP send buffer.
-        QwpIngressProcessorState state = LV.get(context);
-        if (state == null) {
-            state = new QwpIngressProcessorState(
-                    recvBufferSize,
-                    maxResponseContentLength,
-                    engine,
-                    httpConfiguration.getLineHttpProcessorConfiguration()
-            );
-            LV.set(context, state);
-        } else {
-            state.clear();
-        }
-        state.of(context.getFd(), context.getSecurityContext());
-        state.setNegotiatedVersion((byte) negotiatedVersion);
-        state.setDurableAckEnabled(durableAckEnabled);
-        state.setDurableAckTiers(grantedTiers);
+        boolean sessionAttached = false;
+        try {
+            // Before sizing the 101 response, which echoes the owner. A client that
+            // asked for an owner and got no echo landed on a server that ignored the
+            // request, so it must not count on its tables getting that owner.
+            if (!negotiateOwnedBy(context, requestHeader, bufferAddr, bufferSize, sessionCookieValueBytes)) {
+                return;
+            }
+            final Utf8Sequence ownedByEcho = ownedByEchoSink.size() > 0 ? ownedByEchoSink : null;
 
-        // Write the 101 Switching Protocols response (reuse the pre-computed accept key)
-        int bytesWritten = QwpIngressHttpProcessor.writeResponse(
-                bufferAddr, acceptKey, negotiatedVersion, null, durableAckConfirmToken, roleBytes,
-                effectiveMaxBatchSizeBytes, sessionCookieValueBytes,
-                durableAckWebSocketProtocolRequested, isQwpV1WebSocketProtocolSelected, ownedByEcho);
-        if (bytesWritten <= 0) {
-            throw responseDoesNotFitSendBuffer(context.getFd(), "101 handshake response", bufferSize, requiredHandshakeSize);
-        }
-        if (browserServerInfoRequested) {
-            int serverInfoBytes = writeBrowserServerInfoFrame(
-                    bufferAddr + bytesWritten,
-                    bufferSize - bytesWritten,
-                    effectiveMaxBatchSize,
-                    durableAckEnabled
-            );
-            if (serverInfoBytes < 0) {
+            Utf8Sequence wsKey = QwpIngressHttpProcessor.getWebSocketKey(requestHeader);
+
+            // Read QWP version negotiation headers
+            int negotiatedVersion = negotiateQwpVersion(requestHeader, context.getFd());
+
+            byte[] acceptKey = QwpIngressHttpProcessor.computeAcceptKey(wsKey);
+
+            // Resolve durable-ack tier negotiation before sizing the 101 response,
+            // since the X-QWP-Durable-Ack confirmation header affects the response
+            // size. An opted-in client whose requested tier set this server cannot
+            // grant in full (registry disabled, or a tier the registry does not
+            // offer) receives a 101 without the confirmation header, so it can fail
+            // at once instead of waiting for durable-ack frames that never arrive.
+            Utf8Sequence durableAckHeader = requestHeader.getHeader(
+                    QwpIngressHttpProcessor.HEADER_X_QWP_REQUEST_DURABLE_ACK);
+            Utf8Sequence selectedWebSocketProtocol = selectBrowserWebSocketProtocol(
+                    requestHeader.getHeader(QwpIngressHttpProcessor.HEADER_SEC_WEBSOCKET_PROTOCOL));
+            boolean durableAckWebSocketProtocolRequested =
+                    selectedWebSocketProtocol == QwpIngressHttpProcessor.WEBSOCKET_PROTOCOL_QWP_DURABLE_ACK;
+            boolean isQwpV1WebSocketProtocolSelected = selectedWebSocketProtocol == QwpIngressHttpProcessor.WEBSOCKET_PROTOCOL_QWP_V1;
+            int requestedTiers = DurabilityTier.fromHeaderValue(durableAckHeader);
+            if (durableAckWebSocketProtocolRequested) {
+                // The browser subprotocol token carries no tier parameter, so it
+                // requests what the legacy "true" header requests: REPLICATED,
+                // confirmed with the "enabled" token. A browser cannot ask for the
+                // "local" tier. When both carriers arrive, the requested sets combine.
+                requestedTiers |= DurabilityTier.REPLICATED | DurabilityTier.LEGACY_TRUE;
+            }
+            DurableAckRegistry ackRegistry = engine.getDurableAckRegistry();
+            int grantedTiers;
+            if (managedSession != null) {
+                // Managed QWP requires replicated STATUS_DURABLE_ACK without silent legacy downgrade.
+                // A managed session may supply Raft-committed watermarks directly via durableUploadedTxn(),
+                // or delegate to an enabled replicated DurableAckRegistry.
+                boolean hasSessionWatermark = managedSession.durableUploadedTxn(null, -1)
+                        != QwpManagedUpgradeValidator.ManagedQwpSession.DELEGATE_TO_REGISTRY;
+                boolean hasReplicatedRegistry = ackRegistry.isEnabled()
+                        && ackRegistry.isTierSetAvailable(DurabilityTier.REPLICATED);
+                if (!hasSessionWatermark && !hasReplicatedRegistry) {
+                    stageManagedReject(
+                            context,
+                            bufferAddr,
+                            bufferSize,
+                            503,
+                            "authority_unavailable",
+                            "managed QWP requires replicated STATUS_DURABLE_ACK support",
+                            sessionCookieValueBytes
+                    );
+                    return;
+                }
+                grantedTiers = DurabilityTier.REPLICATED | DurabilityTier.LEGACY_TRUE;
+            } else if (requestedTiers == DurabilityTier.NONE || !ackRegistry.isEnabled()) {
+                grantedTiers = DurabilityTier.NONE;
+            } else {
+                // All or nothing: grant the full requested set or nothing, so a
+                // client that asked for "replicated" is never downgraded to a
+                // local-only guarantee. The legacy "true" request means REPLICATED,
+                // so an OSS server denies it, as released servers do.
+                grantedTiers = ackRegistry.isTierSetAvailable(requestedTiers & DurabilityTier.TIERS_MASK)
+                        ? requestedTiers
+                        : DurabilityTier.NONE;
+            }
+            boolean durableAckEnabled = grantedTiers != DurabilityTier.NONE;
+            // Echo the granted set ("local", "replicated" or "local,replicated");
+            // a legacy "true" grant echoes "enabled", the token released clients
+            // expect. Omit the header when nothing is granted.
+            Utf8Sequence durableAckConfirmToken = DurabilityTier.responseToken(grantedTiers);
+            // Echo the subprotocol whenever it was offered, enabled or not. The
+            // token confirms the browser negotiation dialect, NOT the capability:
+            // a browser fails the whole connection when it offered a subprotocol
+            // and the 101 names none, so gating the echo on durableAckEnabled
+            // would destroy the connection the client needs in order to be told
+            // that durable ACK is unavailable. The verdict rides the SERVER_INFO
+            // frame below as SERVER_INFO_CAP_DURABLE_ACK instead. RFC 6455 is
+            // satisfied either way -- we still never name a token the client did
+            // not offer.
+            Utf8Sequence browserHandshake = requestHeader.getUrlParam(
+                    QwpIngressHttpProcessor.URL_PARAM_QWP_BROWSER_HANDSHAKE);
+            // Either browser carrier pulls the frame: a client that only wants
+            // durable ACK must not also have to pass qwp_browser_handshake=v1 to
+            // learn whether it got it.
+            boolean browserServerInfoRequested = effectiveMaxBatchSize > 0
+                    && ((browserHandshake != null && Utf8s.equalsAscii("v1", browserHandshake))
+                    || durableAckWebSocketProtocolRequested);
+            if (durableAckWebSocketProtocolRequested && !durableAckEnabled) {
+                LOG.info().$("QWP durable ACK requested over the browser subprotocol but the registry is disabled [fd=")
+                        .$(context.getFd()).I$();
+            }
+            int requiredHandshakeSize = QwpIngressHttpProcessor.responseSize(
+                    acceptKey, negotiatedVersion, null, durableAckConfirmToken, roleBytes,
+                    effectiveMaxBatchSizeBytes, sessionCookieValueBytes,
+                    durableAckWebSocketProtocolRequested, isQwpV1WebSocketProtocolSelected, ownedByEcho,
+                    managedFormatBytes, managedBindingBytes);
+            if (browserServerInfoRequested) {
+                requiredHandshakeSize += BROWSER_SERVER_INFO_WS_FRAME_BYTES;
+            }
+            if (requiredHandshakeSize > bufferSize) {
                 throw responseDoesNotFitSendBuffer(context.getFd(), "101 handshake response", bufferSize, requiredHandshakeSize);
             }
-            bytesWritten += serverInfoBytes;
+
+            // Initialize or get the ILP processor state for this connection only after
+            // confirming the 101 response fits in the raw HTTP send buffer.
+            QwpIngressProcessorState state = LV.get(context);
+            if (state == null) {
+                state = new QwpIngressProcessorState(
+                        recvBufferSize,
+                        maxResponseContentLength,
+                        engine,
+                        httpConfiguration.getLineHttpProcessorConfiguration()
+                );
+                LV.set(context, state);
+            } else {
+                state.clear();
+            }
+            state.of(context.getFd(), context.getSecurityContext());
+            state.setNegotiatedVersion((byte) negotiatedVersion);
+            state.setDurableAckEnabled(durableAckEnabled);
+            state.setDurableAckTiers(grantedTiers);
+            state.setManagedSession(managedSession);
+            sessionAttached = true;
+
+            // Write the 101 Switching Protocols response (reuse the pre-computed accept key)
+            int bytesWritten = QwpIngressHttpProcessor.writeResponse(
+                    bufferAddr, acceptKey, negotiatedVersion, null, durableAckConfirmToken, roleBytes,
+                    effectiveMaxBatchSizeBytes, sessionCookieValueBytes,
+                    durableAckWebSocketProtocolRequested, isQwpV1WebSocketProtocolSelected, ownedByEcho,
+                    managedFormatBytes, managedBindingBytes);
+            if (bytesWritten <= 0) {
+                throw responseDoesNotFitSendBuffer(context.getFd(), "101 handshake response", bufferSize, requiredHandshakeSize);
+            }
+            if (browserServerInfoRequested) {
+                int serverInfoBytes = writeBrowserServerInfoFrame(
+                        bufferAddr + bytesWritten,
+                        bufferSize - bytesWritten,
+                        effectiveMaxBatchSize,
+                        durableAckEnabled
+                );
+                if (serverInfoBytes < 0) {
+                    throw responseDoesNotFitSendBuffer(context.getFd(), "101 handshake response", bufferSize, requiredHandshakeSize);
+                }
+                bytesWritten += serverInfoBytes;
+            }
+            // The HttpRequestProcessor contract forbids PeerIsSlowToReadException
+            // from onHeadersReady, so we defer the raw-socket send to
+            // onRequestComplete where PISR propagates cleanly into the framework's
+            // park-on-write path. State carries the byte count across the two
+            // calls (the framework invokes them back-to-back in handleClientRecv).
+            // Without this deferral a small send-fragmentation cap (e.g.
+            // DEBUG_HTTP_FORCE_SEND_FRAGMENTATION_CHUNK_SIZE=125 with a ~220-byte
+            // response) would partial-send and silently drop the rest, leaving
+            // the client waiting on a handshake that never completes.
+            state.setPendingHandshakeBytes(bytesWritten);
+            state.setHandshakeFlushPending(true);
+        } finally {
+            if (managedSession != null && !sessionAttached) {
+                closeManagedSessionQuietly(context.getFd(), managedSession);
+            }
         }
-        // The HttpRequestProcessor contract forbids PeerIsSlowToReadException
-        // from onHeadersReady, so we defer the raw-socket send to
-        // onRequestComplete where PISR propagates cleanly into the framework's
-        // park-on-write path. State carries the byte count across the two
-        // calls (the framework invokes them back-to-back in handleClientRecv).
-        // Without this deferral a small send-fragmentation cap (e.g.
-        // DEBUG_HTTP_FORCE_SEND_FRAGMENTATION_CHUNK_SIZE=125 with a ~220-byte
-        // response) would partial-send and silently drop the rest, leaving
-        // the client waiting on a handshake that never completes.
-        state.setPendingHandshakeBytes(bytesWritten);
-        state.setHandshakeFlushPending(true);
     }
 
     @Override
@@ -1189,6 +1324,65 @@ public class QwpIngressUpgradeProcessor implements HttpRequestProcessor {
             state.onStagedFrameCopied(count);
             rawSocket.send(count);
         }
+    }
+
+    private static void closeManagedSessionQuietly(long fd, QwpManagedUpgradeValidator.ManagedQwpSession session) {
+        try {
+            session.close();
+        } catch (Throwable th) {
+            LOG.error().$("failed to close managed QWP session [fd=").$(fd).$(", error=").$(th).I$();
+        }
+    }
+
+    private static String managedStatusPhrase(int status) {
+        return switch (status) {
+            case 400 -> "Bad Request";
+            case 401 -> "Unauthorized";
+            case 403 -> "Forbidden";
+            case 409 -> "Conflict";
+            case 413 -> "Payload Too Large";
+            case 421 -> "Misdirected Request";
+            case 422 -> "Unprocessable Entity";
+            case 500 -> "Internal Server Error";
+            case 503 -> "Service Unavailable";
+            default -> "Error";
+        };
+    }
+
+    private static void stageManagedReject(
+            HttpConnectionContext context,
+            long bufferAddr,
+            int bufferSize,
+            int httpStatus,
+            String errorCode,
+            String reason,
+            byte[] sessionCookieValueBytes
+    ) {
+        final String safeCode = errorCode != null && !errorCode.isEmpty() ? errorCode : "invalid_message";
+        final String safeReason = reason != null ? reason : safeCode;
+        final byte[] reasonBytes = safeReason.getBytes(StandardCharsets.UTF_8);
+        final StringBuilder headerBuilder = new StringBuilder(192);
+        headerBuilder.append("HTTP/1.1 ").append(httpStatus).append(' ').append(managedStatusPhrase(httpStatus)).append("\r\n")
+                .append("Connection: close\r\n")
+                .append("Cache-Control: no-store\r\n")
+                .append("Content-Type: text/plain\r\n")
+                .append(QwpManagedUpgradeValidator.HEADER_ERROR_CODE).append(": ").append(safeCode).append("\r\n");
+        if (sessionCookieValueBytes != null) {
+            headerBuilder.append("Set-Cookie: ").append(HttpConstants.SESSION_COOKIE_NAME).append('=');
+            for (byte b : sessionCookieValueBytes) {
+                headerBuilder.append((char) (b & 0xFF));
+            }
+            headerBuilder.append("\r\n");
+        }
+        headerBuilder.append("Content-Length: ").append(reasonBytes.length).append("\r\n\r\n");
+        final byte[] headerBytes = headerBuilder.toString().getBytes(StandardCharsets.US_ASCII);
+        final int requiredSize = headerBytes.length + reasonBytes.length;
+        if (requiredSize > bufferSize) {
+            throw responseDoesNotFitSendBuffer(context.getFd(), "managed upgrade reject response", bufferSize, requiredSize);
+        }
+        Unsafe.copyMemory(headerBytes, Unsafe.BYTE_OFFSET, null, bufferAddr, headerBytes.length);
+        Unsafe.copyMemory(reasonBytes, Unsafe.BYTE_OFFSET, null, bufferAddr + headerBytes.length, reasonBytes.length);
+        stageReject(context, requiredSize);
     }
 
     // Stages a 403 Forbidden upgrade rejection with reason as its body. Allocates, which only a rejected upgrade

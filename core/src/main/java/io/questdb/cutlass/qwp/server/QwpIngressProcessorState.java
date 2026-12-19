@@ -220,6 +220,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     private long lastAckedSequence = -1;
     // Completion time of the last receive pass containing data; handlePing checks the idle threshold.
     private long lastDataPassEndMicros;
+    private QwpManagedUpgradeValidator.ManagedQwpSession managedSession;
     private long messageSequence;
     private byte negotiatedVersion = QwpConstants.VERSION;
     // Bytes that onHeadersReady staged in the raw response buffer waiting to
@@ -484,6 +485,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     @Override
     public void close() {
+        closeManagedSession();
         clearPreparedMessage();
         final var tudCacheToFree = tudCache;
         tudCache = null;
@@ -842,6 +844,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     public void commit() {
+        if (!isLiveWriteAllowed()) {
+            return;
+        }
         try {
             tudCache.commitAll(committedTxnConsumer);
             // commitAll covers every table this connection buffered rows for,
@@ -859,6 +864,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
     }
 
     public void commitIfMaxUncommittedRowsReached() {
+        if (!isLiveWriteAllowed()) {
+            return;
+        }
         try {
             uncommittedDeferredRows = tudCache.commitIfMaxUncommittedRowsReached(committedTxnConsumer);
         } catch (Throwable th) {
@@ -1583,6 +1591,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
 
     @Override
     public void onDisconnected() {
+        closeManagedSession();
         clear();
         streamingDecoder.reset();
         tudCache.reset();
@@ -1957,6 +1966,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         this.durableAckTiers = tiers;
     }
 
+    public void setManagedSession(QwpManagedUpgradeValidator.ManagedQwpSession managedSession) {
+        closeManagedSession();
+        this.managedSession = managedSession;
+    }
+
     public int getDurableAckTiers() {
         return durableAckTiers;
     }
@@ -2116,10 +2130,38 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         return e.isCritical() ? Status.INTERNAL_ERROR : Status.NOT_ACCEPTING_WRITES;
     }
 
-    private static long readFrontier(DurableAckRegistry registry, boolean isReplicatedTier, CharSequence tableDirName) {
-        return isReplicatedTier
-                ? registry.getReplicatedDurableSeqTxn(tableDirName)
-                : registry.getLocalDurableSeqTxn(tableDirName);
+    private long readFrontier(DurableAckRegistry registry, boolean isReplicatedTier, CharSequence tableDirName, int tableId) {
+        if (isReplicatedTier) {
+            final QwpManagedUpgradeValidator.ManagedQwpSession session = managedSession;
+            if (session != null) {
+                final long managedTxn = session.durableUploadedTxn(tableDirName, tableId);
+                if (managedTxn != QwpManagedUpgradeValidator.ManagedQwpSession.DELEGATE_TO_REGISTRY) {
+                    return managedTxn;
+                }
+            }
+            return registry.getReplicatedDurableSeqTxn(tableDirName);
+        }
+        return registry.getLocalDurableSeqTxn(tableDirName);
+    }
+
+    private void closeManagedSession() {
+        final QwpManagedUpgradeValidator.ManagedQwpSession session = managedSession;
+        if (session != null) {
+            managedSession = null;
+            try {
+                session.close();
+            } catch (Throwable th) {
+                LOG.error().$('[').$(fd).$("] failed to close managed QWP session: ").$(th).$();
+            }
+        }
+    }
+
+    private int resolveTableId(CharSequence tableName, CharSequence tableDirName) {
+        final TableToken token = engine.getTableTokenIfExists(tableName);
+        if (token != null && Chars.equals(token.getDirName(), tableDirName)) {
+            return token.getTableId();
+        }
+        return -1;
     }
 
     /**
@@ -2394,6 +2436,9 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         if (engine.isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
         }
+        if (managedSession != null && !managedSession.isWriteAdmitted()) {
+            throw CairoException.readOnlyAccess();
+        }
     }
 
     private boolean hasCommittedMatViewAtOrAfter(int committedCount, long failedFirstSequence) {
@@ -2442,6 +2487,11 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             // endpoint, and retries from SF until a primary is reachable.
             roleChangeClosePending = true;
             reject(Status.NOT_ACCEPTING_WRITES, CairoException.READ_ONLY_ACCESS_MESSAGE, fd);
+            return false;
+        }
+        if (managedSession != null && !managedSession.isWriteAdmitted()) {
+            roleChangeClosePending = true;
+            reject(Status.NOT_ACCEPTING_WRITES, "managed execution gate closed or superseded", fd);
             return false;
         }
         return true;
@@ -2704,7 +2754,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             final TableIncarnation retired = retiredIncarnations.getQuick(i);
             if (Chars.equals(retired.tableName, tableName)) {
                 final long retiredCoveredSeqTxn = toCoveredSeqTxn(
-                        readFrontier(registry, isReplicatedTier, retired.dirName),
+                        readFrontier(registry, isReplicatedTier, retired.dirName, retired.tableId),
                         retired.seqTxnOffset,
                         retired.highestWireSeqTxn
                 );
@@ -2716,7 +2766,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         }
         return Math.max(
                 coveredSeqTxn,
-                toCoveredSeqTxn(readFrontier(registry, isReplicatedTier, current.dirName), current.seqTxnOffset, pendingSeqTxn)
+                toCoveredSeqTxn(readFrontier(registry, isReplicatedTier, current.dirName, current.tableId), current.seqTxnOffset, pendingSeqTxn)
         );
     }
 
@@ -2725,7 +2775,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         final int index = tableIncarnations.keyIndex(tableName);
         final TableIncarnation incarnation;
         if (index > -1) {
-            incarnation = acquireIncarnation().of(null, tableDirName, 0);
+            incarnation = acquireIncarnation().of(null, tableDirName, resolveTableId(tableName, tableDirName), 0);
             tableIncarnations.putAt(index, tableName, incarnation);
         } else {
             incarnation = tableIncarnations.valueAtQuick(index);
@@ -2735,12 +2785,12 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
                 final int pendingIndex = pendingDurableSeqTxns.keyIndex(tableName);
                 if (pendingIndex < 0) {
                     final TableIncarnation retired = acquireIncarnation()
-                            .of(tableName, incarnation.dirName, incarnation.seqTxnOffset);
+                            .of(tableName, incarnation.dirName, incarnation.tableId, incarnation.seqTxnOffset);
                     retired.highestWireSeqTxn = pendingDurableSeqTxns.valueAt(pendingIndex);
                     retiredIncarnations.add(retired);
                 }
                 // Place the new directory's values above every value reported for the name so far.
-                incarnation.of(null, tableDirName, Math.max(0, incarnation.highestWireSeqTxn + 1 - seqTxn));
+                incarnation.of(null, tableDirName, resolveTableId(tableName, tableDirName), Math.max(0, incarnation.highestWireSeqTxn + 1 - seqTxn));
             }
         }
         final long wireSeqTxn = seqTxn + incarnation.seqTxnOffset;
@@ -2797,16 +2847,18 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
         String dirName;
         long highestWireSeqTxn;
         long seqTxnOffset;
+        int tableId;
         // Set only on retired incarnations, which live outside the per-name map.
         CharSequence tableName;
 
         TableIncarnation clear() {
-            return of(null, null, 0);
+            return of(null, null, -1, 0);
         }
 
-        TableIncarnation of(CharSequence tableName, String dirName, long seqTxnOffset) {
+        TableIncarnation of(CharSequence tableName, String dirName, int tableId, long seqTxnOffset) {
             this.tableName = tableName;
             this.dirName = dirName;
+            this.tableId = tableId;
             this.seqTxnOffset = seqTxnOffset;
             this.highestWireSeqTxn = -1;
             return this;

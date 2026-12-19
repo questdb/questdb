@@ -74,6 +74,8 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     // QWP version negotiation headers
     public static final Utf8String HEADER_X_QWP_ACCEPT_ENCODING = new Utf8String("X-QWP-Accept-Encoding");
     public static final Utf8String HEADER_X_QWP_CLIENT_ID = new Utf8String("X-QWP-Client-Id");
+    public static final Utf8String HEADER_X_QWP_MANAGED_BINDING = new Utf8String(QwpManagedUpgradeValidator.HEADER_BINDING);
+    public static final Utf8String HEADER_X_QWP_MANAGED_FORMAT = new Utf8String(QwpManagedUpgradeValidator.HEADER_FORMAT);
     public static final Utf8String HEADER_X_QWP_MAX_BATCH_ROWS = new Utf8String("X-QWP-Max-Batch-Rows");
     public static final Utf8String HEADER_X_QWP_MAX_VERSION = new Utf8String("X-QWP-Max-Version");
     // Names the owner of the tables and columns the connection auto-creates, as percent-encoded UTF-8, see
@@ -154,6 +156,10 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
     // Confirm token of the `boolean durableAckEnabled` overloads, which send
     // "X-QWP-Durable-Ack: enabled".
     static final Utf8String RESPONSE_DURABLE_ACK_TOKEN_ENABLED = new Utf8String("enabled");
+    private static final byte[] RESPONSE_MANAGED_BINDING_PREFIX =
+            ("\r\n" + QwpManagedUpgradeValidator.HEADER_BINDING + ": ").getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] RESPONSE_MANAGED_FORMAT_PREFIX =
+            ("\r\n" + QwpManagedUpgradeValidator.HEADER_FORMAT + ": ").getBytes(StandardCharsets.US_ASCII);
     // Advertises the server's hard cap on QWP message payload bytes so the
     // ingest client can size its batches without trial-and-error. Without this
     // hint a wide-row sender would have to discover the cap by sending an
@@ -623,6 +629,41 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
      * skip it.
      */
     public static int responseSize(byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes, boolean durableAckWebSocketProtocol, boolean isQwpV1WebSocketProtocol, Utf8Sequence ownedBy) {
+        return responseSize(
+                acceptKey,
+                qwpVersion,
+                contentEncodingBytes,
+                durableAckConfirmToken,
+                roleBytes,
+                maxBatchSizeBytes,
+                sessionCookieValueBytes,
+                durableAckWebSocketProtocol,
+                isQwpV1WebSocketProtocol,
+                ownedBy,
+                null,
+                null
+        );
+    }
+
+    /**
+     * Same as {@link #responseSize(byte[], int, byte[], Utf8Sequence, byte[], byte[], byte[], boolean, boolean, Utf8Sequence)}
+     * and also accounts for optional Seam 2 managed echo headers ({@code X-QWP-Managed-Format} and
+     * {@code X-QWP-Managed-Binding}). Pass {@code null} to omit either header.
+     */
+    public static int responseSize(
+            byte[] acceptKey,
+            int qwpVersion,
+            byte[] contentEncodingBytes,
+            Utf8Sequence durableAckConfirmToken,
+            byte[] roleBytes,
+            byte[] maxBatchSizeBytes,
+            byte[] sessionCookieValueBytes,
+            boolean durableAckWebSocketProtocol,
+            boolean isQwpV1WebSocketProtocol,
+            Utf8Sequence ownedBy,
+            byte[] managedFormatBytes,
+            byte[] managedBindingBytes
+    ) {
         int size = RESPONSE_PREFIX.length + acceptKey.length
                 + RESPONSE_AFTER_ACCEPT.length + VERSION_BYTES[qwpVersion].length
                 + RESPONSE_SUFFIX.length;
@@ -648,6 +689,12 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
         }
         if (ownedBy != null) {
             size += RESPONSE_OWNED_BY_PREFIX.length + ownedBy.size();
+        }
+        if (managedFormatBytes != null) {
+            size += RESPONSE_MANAGED_FORMAT_PREFIX.length + managedFormatBytes.length;
+        }
+        if (managedBindingBytes != null) {
+            size += RESPONSE_MANAGED_BINDING_PREFIX.length + managedBindingBytes.length;
         }
         return size;
     }
@@ -851,6 +898,43 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
      * tables and columns get, in the encoding of {@link #encodeOwnedBy}. Pass {@code null} to skip it.
      */
     public static int writeResponse(long buf, byte[] acceptKey, int qwpVersion, byte[] contentEncodingBytes, Utf8Sequence durableAckConfirmToken, byte[] roleBytes, byte[] maxBatchSizeBytes, byte[] sessionCookieValueBytes, boolean durableAckWebSocketProtocol, boolean isQwpV1WebSocketProtocol, Utf8Sequence ownedBy) {
+        return writeResponse(
+                buf,
+                acceptKey,
+                qwpVersion,
+                contentEncodingBytes,
+                durableAckConfirmToken,
+                roleBytes,
+                maxBatchSizeBytes,
+                sessionCookieValueBytes,
+                durableAckWebSocketProtocol,
+                isQwpV1WebSocketProtocol,
+                ownedBy,
+                null,
+                null
+        );
+    }
+
+    /**
+     * Same as {@link #writeResponse(long, byte[], int, byte[], Utf8Sequence, byte[], byte[], byte[], boolean, boolean, Utf8Sequence)}
+     * and also writes optional Seam 2 managed echo headers ({@code X-QWP-Managed-Format} and
+     * {@code X-QWP-Managed-Binding}) verbatim.
+     */
+    public static int writeResponse(
+            long buf,
+            byte[] acceptKey,
+            int qwpVersion,
+            byte[] contentEncodingBytes,
+            Utf8Sequence durableAckConfirmToken,
+            byte[] roleBytes,
+            byte[] maxBatchSizeBytes,
+            byte[] sessionCookieValueBytes,
+            boolean durableAckWebSocketProtocol,
+            boolean isQwpV1WebSocketProtocol,
+            Utf8Sequence ownedBy,
+            byte[] managedFormatBytes,
+            byte[] managedBindingBytes
+    ) {
         int offset = 0;
 
         for (byte b : RESPONSE_PREFIX) {
@@ -936,6 +1020,24 @@ public class QwpIngressHttpProcessor implements HttpRequestHandler {
             final int ownedBySize = ownedBy.size();
             Utf8s.strCpy(ownedBy, ownedBySize, buf + offset);
             offset += ownedBySize;
+        }
+
+        if (managedFormatBytes != null) {
+            for (byte b : RESPONSE_MANAGED_FORMAT_PREFIX) {
+                Unsafe.putByte(buf + offset++, b);
+            }
+            for (byte b : managedFormatBytes) {
+                Unsafe.putByte(buf + offset++, b);
+            }
+        }
+
+        if (managedBindingBytes != null) {
+            for (byte b : RESPONSE_MANAGED_BINDING_PREFIX) {
+                Unsafe.putByte(buf + offset++, b);
+            }
+            for (byte b : managedBindingBytes) {
+                Unsafe.putByte(buf + offset++, b);
+            }
         }
 
         for (byte b : RESPONSE_SUFFIX) {

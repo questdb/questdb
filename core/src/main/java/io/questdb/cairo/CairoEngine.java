@@ -123,6 +123,7 @@ import io.questdb.cairo.wal.seq.TableSequencerAPI;
 import io.questdb.cairo.wal.seq.TableTransactionLogFile;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
+import io.questdb.cutlass.qwp.server.QwpManagedUpgradeValidator;
 import io.questdb.cutlass.text.CopyExportContext;
 import io.questdb.cutlass.text.CopyImportContext;
 import io.questdb.griffin.CompiledQuery;
@@ -408,6 +409,7 @@ public class CairoEngine implements Closeable, WriterSource {
     // volatile: assigned by completeInit() on the orchestrator thread, read by worker threads
     // and hydration threads; volatile ensures safe cross-thread publication after completeInit.
     private volatile MetadataCache metadataCache;
+    private volatile @Nullable QwpManagedUpgradeValidator qwpManagedUpgradeValidator;
     private volatile Runnable recentWriteTrackerHydrationCallback;
     // volatile: see metadataCache comment above.
     private volatile SettingsStore settingsStore;
@@ -2679,6 +2681,10 @@ public class CairoEngine implements Closeable, WriterSource {
         return queryRegistry;
     }
 
+    public @Nullable QwpManagedUpgradeValidator getQwpManagedUpgradeValidator() {
+        return qwpManagedUpgradeValidator;
+    }
+
     public @NotNull QwpServerInfoProvider getQwpServerInfoProvider() {
         return configuration.getQwpServerInfoProvider();
     }
@@ -4357,6 +4363,10 @@ public class CairoEngine implements Closeable, WriterSource {
         this.readerPool.setPoolListener(poolListener);
         this.walWriterPool.setPoolListener(poolListener);
         this.viewWalWriterPool.setPoolListener(poolListener);
+    }
+
+    public void setQwpManagedUpgradeValidator(@Nullable QwpManagedUpgradeValidator qwpManagedUpgradeValidator) {
+        this.qwpManagedUpgradeValidator = qwpManagedUpgradeValidator;
     }
 
     @TestOnly
