@@ -520,6 +520,45 @@ public class MarkoutHorizonCrossJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNestedHorizonOverUnorderedOffsets() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE orders (id INT, order_ts TIMESTAMP) TIMESTAMP(order_ts)");
+            execute("""
+                    INSERT INTO orders VALUES
+                        (1, '1970-01-01T00:00:10.000000Z'),
+                        (2, '1970-01-01T00:00:10.500000Z'),
+                        (3, '1970-01-01T00:00:11.000000Z')
+                    """);
+            execute("CREATE TABLE offs (usec_offs LONG)");
+            execute("INSERT INTO offs VALUES (-1_000_000), (-3_000_000), (-2_000_000)");
+
+            final String sql = """
+                    WITH h AS (
+                        SELECT /*+ markout_horizon(orders offsets) */ id, order_ts + usec_offs AS ts
+                        FROM orders CROSS JOIN (SELECT 1_000_000 * x AS usec_offs FROM long_sequence(3)) offsets
+                        ORDER BY order_ts + usec_offs
+                    )
+                    SELECT /*+ markout_horizon(h offs) */ ts + usec_offs AS ts2
+                    FROM h CROSS JOIN offs
+                    ORDER BY ts + usec_offs
+                    """;
+            assertHintUsedAndResultSameAsWithoutHint(sql);
+            assertHintUsedAndResultSameAsWithoutHint(sql + "LIMIT 4");
+            assertQuery(sql + "LIMIT 4")
+                    .noLeakCheck()
+                    .timestamp("ts2")
+                    .expectSize()
+                    .returns("""
+                            ts2
+                            1970-01-01T00:00:08.000000Z
+                            1970-01-01T00:00:08.500000Z
+                            1970-01-01T00:00:09.000000Z
+                            1970-01-01T00:00:09.000000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testOrderByExpressionInPlainSelect() throws Exception {
         assertMemoryLeak(() -> {
             execute("""

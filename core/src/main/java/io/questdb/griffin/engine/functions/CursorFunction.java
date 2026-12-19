@@ -30,7 +30,6 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
-import io.questdb.griffin.model.IQueryModel;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -39,44 +38,28 @@ import io.questdb.std.Long256;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.Nullable;
 
 public class CursorFunction implements Function {
     private final RecordCursorFactory factory;
-    private final boolean ownsFactory;
-    private final @Nullable IQueryModel queryModel;
-    private boolean isShareableWithWorkers;
+    private final boolean isRuntimeConstant;
 
     public CursorFunction(RecordCursorFactory factory) {
-        this(factory, null, true);
+        this(factory, false);
     }
 
-    public CursorFunction(RecordCursorFactory factory, @Nullable IQueryModel queryModel) {
-        this(factory, queryModel, true);
-    }
-
-    private CursorFunction(RecordCursorFactory factory, @Nullable IQueryModel queryModel, boolean ownsFactory) {
+    public CursorFunction(RecordCursorFactory factory, boolean isRuntimeConstant) {
         this.factory = factory;
-        this.queryModel = queryModel;
-        this.ownsFactory = ownsFactory;
+        this.isRuntimeConstant = isRuntimeConstant;
     }
 
-    /**
-     * Wraps a sub-query factory already owned by the query's owner function so a per-worker clone
-     * can satisfy compile-time metadata and type checks without recompiling the sub-query or
-     * double-closing the factory. Callers must only create borrowed instances for consumers that
-     * transfer evaluated state from the owner via {@link Function#offerStateTo(Function)} before
-     * worker initialization and never execute the factory from worker clones.
-     */
-    public static CursorFunction borrowed(RecordCursorFactory factory, @Nullable IQueryModel queryModel) {
-        return new CursorFunction(factory, queryModel, false);
+    @Override
+    public boolean isRuntimeConstant() {
+        return isRuntimeConstant;
     }
 
     @Override
     public void close() {
-        if (ownsFactory) {
-            factory.close();
-        }
+        factory.close();
     }
 
     @Override
@@ -224,17 +207,9 @@ public class CursorFunction implements Function {
         throw new UnsupportedOperationException();
     }
 
-    public @Nullable IQueryModel getQueryModel() {
-        return queryModel;
-    }
-
     @Override
     public RecordCursorFactory getRecordCursorFactory() {
         return factory;
-    }
-
-    public boolean isShareableWithWorkers() {
-        return isShareableWithWorkers && queryModel != null;
     }
 
     // Deliberately does NOT override isNonDeterministic(). RecordCursorFactory#isNonDeterministic()
@@ -244,13 +219,6 @@ public class CursorFunction implements Function {
     // true up through any enclosing operator, so `n > (SELECT count() FROM t)` gets rejected with
     // "non-deterministic function: >". Consumers that genuinely need the factory's determinism hold
     // their own factory reference (see ScalarSubQueryTimestampFunction) and read it directly.
-
-    // Stability is only ever used to *disable* optimizations, so the fail-safe direction is correct
-    // here and this delegation is safe.
-    @Override
-    public boolean isStableWithinExecution() {
-        return factory.isStableWithinExecution();
-    }
 
     @Override
     public final short getShort(Record rec) {
@@ -305,11 +273,6 @@ public class CursorFunction implements Function {
     @Override
     public final int getVarcharSize(Record rec) {
         throw new UnsupportedOperationException();
-    }
-
-    @Override
-    public void markShareableWithWorkers() {
-        isShareableWithWorkers = true;
     }
 
     @Override

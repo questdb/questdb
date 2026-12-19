@@ -23754,6 +23754,25 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAcceptAnchorExpressionWithKeyedCaseEquality() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
+                    "SELECT ts, x, sum(x) OVER w AS s FROM base " +
+                    "WINDOW w AS (PARTITION BY x ORDER BY ts ANCHOR EXPRESSION switch(x, 1.5, timestamp_floor('1h', ts), timestamp_floor('1d', ts)))");
+            execute("DROP LIVE VIEW lv");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
+                    "SELECT ts, x, sum(x) OVER w AS s FROM base " +
+                    "WINDOW w AS (PARTITION BY x ORDER BY ts ANCHOR EXPRESSION CASE x WHEN 1.5 THEN timestamp_floor('1h', ts) ELSE timestamp_floor('1d', ts) END)");
+            execute("DROP LIVE VIEW lv");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
+                    "SELECT ts, x, sum(x) OVER w AS s FROM base " +
+                    "WINDOW w AS (PARTITION BY x ORDER BY ts ANCHOR EXPRESSION CASE WHEN x = 1 THEN timestamp_floor('1h', ts) ELSE timestamp_floor('1d', ts) END)");
+            execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
     public void testAcceptAnchorDaily() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
@@ -23954,6 +23973,96 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
             } catch (SqlException e) {
                 Assert.assertTrue(e.getMessage(), e.getMessage().contains("must not contain subqueries"));
             }
+        });
+    }
+
+    @Test
+    public void testRejectAnchorWithWindowedSubquery() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (ts TIMESTAMP, sym SYMBOL, x INT, c INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE t2 (ts TIMESTAMP, y INT, z INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String select = "SELECT ts, sym, sum(x) OVER w s FROM t1 "
+                    + "WINDOW w AS (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION ";
+            final String create = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM BEGINNING AS " + select;
+            final String[] anchors = {
+                    "CASE WHEN c = 1 THEN (SELECT sum(y) OVER (ORDER BY z) FROM t2) END",
+                    "'a' || ('b' || (SELECT sum(y) OVER (ORDER BY z) FROM t2))",
+                    "ts::long + (SELECT sum(y) OVER (PARTITION BY z ORDER BY ts) FROM t2)",
+                    "ts::long + (SELECT sum(y) OVER w2 FROM t2 WINDOW w2 AS (PARTITION BY z ORDER BY ts))",
+                    "CASE WHEN c = 1 THEN (SELECT sum(y) OVER "
+                            + "(ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t2) END",
+                    "c + (SELECT max(y) FROM t2 WHERE z = (SELECT sum(y) OVER (ORDER BY z) FROM t2 LIMIT 1))",
+                    "ts::long + (SELECT sum(y) OVER "
+                            + "(PARTITION BY z ORDER BY ts ANCHOR EXPRESSION 'a' || ('b' || z)) FROM t2)"
+            };
+            for (String anchor : anchors) {
+                final String sql = create + anchor + ")";
+                assertExceptionNoLeakCheck(
+                        sql,
+                        sql.indexOf("(SELECT") + 1,
+                        "ANCHOR EXPRESSION must not contain subqueries"
+                );
+            }
+
+            final String inline = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM BEGINNING AS "
+                    + "SELECT ts, sym, sum(x) OVER (PARTITION BY sym ORDER BY ts ANCHOR EXPRESSION "
+                    + "CASE WHEN c = 1 THEN (SELECT sum(y) OVER (ORDER BY z) FROM t2) END) s FROM t1";
+            assertExceptionNoLeakCheck(
+                    inline,
+                    inline.indexOf("ANCHOR"),
+                    "ANCHOR is only supported on named WINDOW clauses"
+            );
+
+            final String deep = create
+                    + "(SELECT sum(y) OVER (PARTITION BY ".repeat(16) + 'z' + ") FROM t2)".repeat(16) + ")";
+            assertExceptionNoLeakCheck(deep, deep.lastIndexOf("(SELECT") + 1, "query is not allowed here");
+            final String unterminatedWindow = create
+                    + "CASE WHEN c = 1 THEN (SELECT sum(y) OVER (ORDER BY z FROM t2) END)";
+            assertExceptionNoLeakCheck(
+                    unterminatedWindow,
+                    unterminatedWindow.indexOf("FROM t2"),
+                    "'rows', 'range', 'groups', 'cumulative' or ')' expected"
+            );
+            final String unbalanced = create + "((SELECT sum(y) OVER (ORDER BY z) FROM t2))";
+            assertExceptionNoLeakCheck(
+                    unbalanced,
+                    unbalanced.length() - 1,
+                    "')' expected to close window specification"
+            );
+
+            final String query = select + "CASE WHEN c = 1 THEN (SELECT sum(y) OVER (ORDER BY z) FROM t2) END)";
+            assertExceptionNoLeakCheck(query, query.indexOf("ANCHOR"), "ANCHOR is only supported in a live view query");
+            final String matView = "CREATE MATERIALIZED VIEW mv AS " + query;
+            assertExceptionNoLeakCheck(
+                    matView,
+                    matView.indexOf("ANCHOR"),
+                    "ANCHOR is only supported in a live view query"
+            );
+            Assert.assertNull(engine.getTableTokenIfExists("lv"));
+            Assert.assertNull(engine.getTableTokenIfExists("mv"));
+
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS " + select + "timestamp_floor('1d', ts))");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                setCurrentMicros(0L);
+                execute("""
+                        INSERT INTO t1 VALUES
+                            ('2024-01-01T00:00:00.000000Z', 'a', 1, 1),
+                            ('2024-01-01T00:30:00.000000Z', 'b', 10, 1),
+                            ('2024-01-01T01:00:00.000000Z', 'a', 2, 1),
+                            ('2024-01-02T00:00:00.000000Z', 'a', 3, 1)
+                        """);
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+                assertQuery("SELECT ts, sym, s FROM lv ORDER BY sym, ts").noLeakCheck().expectSize().returns("""
+                        ts\tsym\ts
+                        2024-01-01T00:00:00.000000Z\ta\t1.0
+                        2024-01-01T01:00:00.000000Z\ta\t3.0
+                        2024-01-02T00:00:00.000000Z\ta\t3.0
+                        2024-01-01T00:30:00.000000Z\tb\t10.0
+                        """);
+            }
+            execute("DROP LIVE VIEW lv");
         });
     }
 
@@ -24449,9 +24558,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
         // date_trunc-of-literal: length('hello') folds to the constant 5
         // before the validator walks it, so the top-level isConstant() check
         // is the surface that fires the reject. Position must land on the
-        // ANCHOR keyword in the user's CREATE SQL - validateAnchorPurity walks
-        // a re-parsed expression tree, so the rootPosition has to come from
-        // the captured LvAnchorSpec rather than the re-parse.
+        // ANCHOR keyword in the user's CREATE SQL.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             final String sql = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
@@ -24473,14 +24580,6 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
     @Test
     public void testAnchorExpressionWithParserRewrittenOperator() throws Exception {
-        // ANCHOR EXPRESSION is the one production position that SqlParser.rewriteKnownStatements
-        // skips, so the anchor node reaches LvAnchorSpec still carrying '||' as an OPERATION node.
-        // SqlParser.captureAnchoredWindow renders it back to SQL with toSink, and both consumers -
-        // the CREATE-time pass-2 validator in CairoEngine and LiveViewRefreshJob.ensureAnchorFunction
-        // - re-parse that text through the rewriting SqlParser.expr(...) overload, where
-        // rewriteConcat finally folds the chain into concat(). A maintainer who deletes that
-        // round-trip hands FunctionParser a '||' node no factory answers to, and this CREATE stops
-        // compiling. See core/src/main/java/io/questdb/griffin/CLAUDE.md.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, s STRING, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
@@ -24597,6 +24696,29 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
                         e.getMessage().contains("must return TIMESTAMP, LONG, or INT")
                 );
             }
+        });
+    }
+
+    @Test
+    public void testDailyAnchorRequiresAnOrderByColumn() throws Exception {
+        // ANCHOR DAILY floors the first ORDER BY column of its window, which the parser reads as it builds the
+        // call the clause stands for. A window without one, or ordered by an expression, fails as the clause
+        // parses, before the rules on the window it sits in, once its time and time zone have parsed.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            final String prefix = "CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS SELECT ts, x, sum(x) OVER ";
+            final String noOrder = "ANCHOR DAILY requires ORDER BY <timestamp column>";
+            String sql = prefix + "w s FROM base WINDOW w AS (PARTITION BY x ANCHOR DAILY '00:00')";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("ANCHOR"), noOrder);
+            sql = prefix + "w s FROM base WINDOW w AS (ANCHOR DAILY '00:00' 'Europe/London')";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("ANCHOR"), noOrder);
+            sql = prefix + "(PARTITION BY x ANCHOR DAILY '00:00') s FROM base";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("ANCHOR"), noOrder);
+            sql = prefix + "w s FROM base WINDOW w AS (PARTITION BY x ORDER BY ts::long ANCHOR DAILY '00:00')";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("::long"), "ANCHOR DAILY requires ORDER BY a base timestamp column");
+            sql = prefix + "w s FROM base WINDOW w AS (PARTITION BY x ANCHOR DAILY '24:00')";
+            assertExceptionNoLeakCheck(sql, sql.indexOf("'24:00'"), "ANCHOR DAILY 'HH:MM' out of range");
+            Assert.assertNull(engine.getTableTokenIfExists("lv"));
         });
     }
 

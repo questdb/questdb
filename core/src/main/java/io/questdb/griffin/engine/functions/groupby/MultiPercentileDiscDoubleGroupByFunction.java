@@ -34,7 +34,6 @@ import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
@@ -81,9 +80,8 @@ public class MultiPercentileDiscDoubleGroupByFunction extends ArrayFunction impl
 
     @Override
     public void close() {
-        Misc.free(arg);
-        Misc.free(percentileFunc);
         Misc.free(out);
+        BinaryFunction.super.close();
     }
 
     @Override
@@ -105,12 +103,6 @@ public class MultiPercentileDiscDoubleGroupByFunction extends ArrayFunction impl
             listA.add(value);
             mapValue.putLong(valueIndex, listA.ptr());
         }
-    }
-
-    @Override
-    public void cursorClosed() {
-        arg.cursorClosed();
-        percentileFunc.cursorClosed();
     }
 
     @Override
@@ -196,13 +188,6 @@ public class MultiPercentileDiscDoubleGroupByFunction extends ArrayFunction impl
     }
 
     @Override
-    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        super.init(symbolTableSource, sqlExecutionContext);
-        arg.init(symbolTableSource, sqlExecutionContext);
-        percentileFunc.init(symbolTableSource, sqlExecutionContext);
-    }
-
-    @Override
     public void initShared(
             GroupByFunction primary,
             SymbolTableSource symbolTableSource,
@@ -285,16 +270,6 @@ public class MultiPercentileDiscDoubleGroupByFunction extends ArrayFunction impl
     @Override
     public boolean supportsParallelism() {
         return BinaryFunction.super.supportsParallelism();
-    }
-
-    @Override
-    public void toPlan(PlanSink sink) {
-        sink.val("percentile_disc(").val(arg).val(',').val(percentileFunc).val(')');
-    }
-
-    @Override
-    public void toTop() {
-        BinaryFunction.super.toTop();
     }
 
     @Override

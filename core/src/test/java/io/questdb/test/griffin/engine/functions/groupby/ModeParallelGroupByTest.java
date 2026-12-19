@@ -47,11 +47,12 @@ import org.junit.Test;
  * </ul>
  * The mode of {@code nulls} is NULL, of {@code some} X, and of {@code vals} A. Column {@code dz} holds
  * -0.0 for X and A, and 1.0 for B, so its mode is 0.0 for both {@code some} and {@code vals}. Column
- * {@code l256} is NULL throughout. BYTE, SHORT and BOOLEAN have no NULL and stay out.
+ * {@code l256} is NULL throughout, and mode() reads it through {@code ::long}, since LONG256 does not
+ * convert to LONG implicitly. BYTE, SHORT and BOOLEAN have no NULL and stay out.
  */
 public class ModeParallelGroupByTest extends AbstractCairoTest {
     private static final String ALL_MODES = """
-            mode(i) i, mode(l) l, mode(dt) dt, mode(t) t, mode(tn) tn, mode(l256) l256, mode(f) f, mode(d) d,
+            mode(i) i, mode(l) l, mode(dt) dt, mode(t) t, mode(tn) tn, mode(l256::long) l256, mode(f) f, mode(d) d,
             mode(dz) dz, mode(ch) ch, mode(s) s, mode(ip) ip, mode(u) u, mode(v) v, mode(sym) sym""";
     private static final String ALL_MODES_HEADER = "i\tl\tdt\tt\ttn\tl256\tf\td\tdz\tch\ts\tip\tu\tv\tsym\n";
     private static final String NULLS_ROW = "null\tnull\tnull\tnull\tnull\tnull\tnull\tnull\tnull\t\t\t\t\t\t\n";

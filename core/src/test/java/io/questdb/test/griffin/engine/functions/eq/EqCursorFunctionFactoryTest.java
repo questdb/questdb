@@ -324,6 +324,37 @@ public class EqCursorFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testErrorNoColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE empty_cols (x INT)");
+            execute("ALTER TABLE empty_cols DROP COLUMN x");
+            execute("CREATE TABLE t AS (SELECT x::INT i, x l, x::DOUBLE d, 'v' || x s, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(3))");
+            assertQuery("SELECT i FROM t WHERE i = (SELECT * FROM empty_cols)")
+                    .fails(27, "select must provide exactly one column");
+            assertQuery("SELECT l FROM t WHERE l = (SELECT * FROM empty_cols)")
+                    .fails(27, "select must provide exactly one column");
+            assertQuery("SELECT d FROM t WHERE d = (SELECT * FROM empty_cols)")
+                    .fails(27, "select must provide exactly one column");
+            assertQuery("SELECT s FROM t WHERE s = (SELECT * FROM empty_cols)")
+                    .fails(27, "select must provide exactly one column");
+            assertQuery("SELECT ts FROM t WHERE ts = (SELECT * FROM empty_cols)")
+                    .fails(29, "select must provide exactly one column");
+            assertQuery("SELECT l FROM t WHERE l > (SELECT * FROM empty_cols)")
+                    .fails(27, "select must provide exactly one column");
+            assertQuery("SELECT l FROM t WHERE (SELECT * FROM empty_cols) < l")
+                    .fails(23, "select must provide exactly one column");
+            assertQuery("SELECT ts FROM t WHERE ts BETWEEN (SELECT * FROM empty_cols) AND (SELECT max(ts) FROM t)")
+                    .fails(35, "select must provide exactly one column");
+            assertQuery("SELECT l FROM t WHERE l IN (SELECT * FROM empty_cols)")
+                    .fails(28, "cannot compare LONG with type CURSOR");
+            assertQuery("SELECT l FROM t WHERE l NOT IN (SELECT * FROM empty_cols)")
+                    .fails(32, "cannot compare LONG with type CURSOR");
+            assertQuery("SELECT l FROM t WHERE l = (SELECT max(l) FROM t)")
+                    .returns("l\n3\n");
+        });
+    }
+
+    @Test
     public void testErrorNonNumericCursorColumn() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table t as (select x::int i, x::long l, x::double d from long_sequence(3))");
@@ -338,15 +369,14 @@ public class EqCursorFunctionFactoryTest extends AbstractCairoTest {
 
     @Test
     public void testErrorUnsupportedLeftOperand() throws Exception {
-        // A VARCHAR/STRING left operand re-routes to =(DC), whose guard rejects a non-DOUBLE/FLOAT
-        // left operand (mirroring the < / > numeric cursor routing). The != form goes through the
-        // same guard.
+        // A VARCHAR/STRING left operand resolves to =(SC), which rejects a non-text scalar sub-query.
+        // The != form goes through the same check.
         assertMemoryLeak(() -> {
             execute("create table t as (select x::varchar v, x::string s from long_sequence(3))");
             assertQuery("select v from t where v = (select 1.0)")
-                    .fails(22, "left operand must be a DOUBLE or FLOAT, found: VARCHAR");
+                    .fails(27, "cannot compare VARCHAR and DOUBLE");
             assertQuery("select s from t where s != (select 1.0)")
-                    .fails(22, "left operand must be a DOUBLE or FLOAT, found: STRING");
+                    .fails(28, "cannot compare STRING and DOUBLE");
         });
     }
 

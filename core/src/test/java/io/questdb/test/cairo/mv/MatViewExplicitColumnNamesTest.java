@@ -263,6 +263,8 @@ public class MatViewExplicitColumnNamesTest extends AbstractCairoTest {
                 setProperty(PropertyKey.CAIRO_SQL_COLUMN_ALIAS_EXPRESSION_ENABLED, mode);
                 assertCreateFails("SELECT ts, sym, price, price FROM base", "price FROM", aliasRequired("price", "price"));
                 assertCreateFails("SELECT b.ts, b.sym, b.price, b.price FROM base b", "b.price FROM", aliasRequired("price", "b.price"));
+                assertCreateFails("SELECT b.ts, b.sym, b.price, \"b\".\"price\" FROM base b", "\"b\".\"price\" FROM", aliasRequired("price", "\"b\".\"price\""));
+                assertCreateFails("SELECT ts, sym, price, \"price\" FROM base", "\"price\" FROM", aliasRequired("price", "\"price\""));
                 assertCreateFails("SELECT ts, price AS sym, sym FROM base", "sym FROM", aliasRequired("sym", "sym"));
                 assertCreateFails(
                         "SELECT ts, sym, avg_price FROM (SELECT ts, sym, sym, avg(price) AS avg_price FROM base SAMPLE BY 1h)",

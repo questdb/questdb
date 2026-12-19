@@ -31,7 +31,6 @@ import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
@@ -40,7 +39,6 @@ import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByLongList;
-import io.questdb.std.Misc;
 import org.jetbrains.annotations.NotNull;
 
 import static io.questdb.std.Numbers.LONG_NULL;
@@ -69,12 +67,6 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements B
     }
 
     @Override
-    public void close() {
-        Misc.free(arg);
-        Misc.free(percentileFunc);
-    }
-
-    @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
         long value = arg.getLong(record);
         if (value != LONG_NULL) {
@@ -93,12 +85,6 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements B
             listA.add(value);
             mapValue.putLong(valueIndex, listA.ptr());
         }
-    }
-
-    @Override
-    public void cursorClosed() {
-        arg.cursorClosed();
-        percentileFunc.cursorClosed();
     }
 
     @Override
@@ -142,13 +128,6 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements B
     @Override
     public int getValueIndex() {
         return valueIndex;
-    }
-
-    @Override
-    public void init(SymbolTableSource symbolTableSource, SqlExecutionContext sqlExecutionContext) throws SqlException {
-        super.init(symbolTableSource, sqlExecutionContext);
-        arg.init(symbolTableSource, sqlExecutionContext);
-        percentileFunc.init(symbolTableSource, sqlExecutionContext);
     }
 
     @Override
@@ -234,16 +213,6 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements B
     @Override
     public boolean supportsParallelism() {
         return BinaryFunction.super.supportsParallelism();
-    }
-
-    @Override
-    public void toPlan(PlanSink sink) {
-        sink.val("percentile_disc(").val(arg).val(',').val(percentileFunc).val(')');
-    }
-
-    @Override
-    public void toTop() {
-        BinaryFunction.super.toTop();
     }
 
     @Override

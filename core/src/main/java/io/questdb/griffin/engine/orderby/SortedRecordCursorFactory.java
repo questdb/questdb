@@ -85,16 +85,21 @@ public class SortedRecordCursorFactory extends AbstractRecordCursorFactory {
             rankMaps = SortKeyEncoder.createRankMaps(metadata, sortColumnFilter);
             this.cursor = new SortedRecordCursor(chain, comparator, rankMaps);
         } catch (Throwable th) {
-            Misc.free(chain);
-            Misc.freeObjList(rankMaps);
-            close();
+            Misc.free(chain, th);
+            Misc.freeObjList(rankMaps, th);
+            Misc.free(this, th);
             throw th;
         }
     }
 
+    /**
+     * Returns the direction of a sort's first key. A first key with a NULL placement reports
+     * {@link RecordCursorFactory#SCAN_DIRECTION_OTHER}: its NULLs are not where a scan in either direction has them.
+     */
     public static int getScanDirection(ListColumnFilter sortColumnFilter) {
         assert sortColumnFilter.size() > 0;
-        return SortedRecordCursorFactory.toOrder(sortColumnFilter.get(0));
+        final int first = sortColumnFilter.get(0);
+        return SortColumn.hasNullOrder(first) ? SCAN_DIRECTION_OTHER : SortedRecordCursorFactory.toOrder(first);
     }
 
     /**
@@ -132,8 +137,8 @@ public class SortedRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
-    public boolean isStableWithinExecution() {
-        return base.isStableWithinExecution();
+    public boolean isLegacyStableWithinExecution() {
+        return base.isLegacyStableWithinExecution();
     }
 
     @Override

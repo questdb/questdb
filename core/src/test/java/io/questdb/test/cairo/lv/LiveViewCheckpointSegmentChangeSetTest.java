@@ -143,109 +143,92 @@ public class LiveViewCheckpointSegmentChangeSetTest {
     }
 
     @Test
-    public void testAZonedOpenBelowStartDeclinesRatherThanFlooringASegmentAtMinValue() throws Exception {
+    public void testASpringForwardDayOpensAClosedSegmentAtTheTransition() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            // The production shape of the same refusal. ANCHOR DAILY '02:30' 'Europe/Berlin'
-            // straddles the hour the spring-forward skips, so on 2024-03-31 the plan refuses the
-            // start and still reports a finite end - one probe, one bound each way, on two days a
-            // year. The end sits well below the active segment's start, so the change set has
-            // nothing to decline on but the start.
+            // ANCHOR DAILY '02:30' 'Europe/Berlin' names a wall time the spring-forward skips on
+            // 2024-03-31: the clocks jump from 02:00 CET to 03:00 CEST at 01:00Z. The day's bucket
+            // starts at the first instant whose wall clock reads 02:30 or later, the transition, so
+            // a row of that day is a closed segment like any other.
             final LiveViewCheckpointAnchorPlan plan = berlinPlan();
             final long inGapDay = ts("2024-03-31T10:00:00.000000Z");
-            Assert.assertEquals(Long.MIN_VALUE, plan.getSegmentStart(inGapDay));
+            final long transition = ts("2024-03-31T01:00:00.000000Z");
+            Assert.assertEquals(transition, plan.getSegmentStart(inGapDay));
             Assert.assertEquals(ts("2024-04-01T00:30:00.000000Z"), plan.getSegmentEndExclusive(inGapDay));
 
             try (LiveViewCheckpointSegmentChangeSet changeSet = new LiveViewCheckpointSegmentChangeSet()) {
                 changeSet.of(ts("2024-06-01T00:30:00.000000Z"));
-                Assert.assertFalse(changeSet.addRow(inGapDay, SymbolTable.VALUE_IS_NULL, plan));
-                Assert.assertTrue(changeSet.isOverflowed());
-                // And so a row three months lower never joins a segment floored at Long.MIN_VALUE,
-                // which is what the containment cache would have handed it.
-                Assert.assertFalse(changeSet.addRow(ts("2024-01-05T08:00:00.000000Z"), SymbolTable.VALUE_IS_NULL, plan));
-                Assert.assertEquals(0, changeSet.getClosedSegmentCount());
+                Assert.assertTrue(changeSet.addRow(inGapDay, SymbolTable.VALUE_IS_NULL, plan));
+                // A row three months lower opens a segment of its own rather than joining this one.
+                final long winterRow = ts("2024-01-05T08:00:00.000000Z");
+                Assert.assertTrue(changeSet.addRow(winterRow, SymbolTable.VALUE_IS_NULL, plan));
+                Assert.assertFalse(changeSet.isOverflowed());
+                Assert.assertEquals(2, changeSet.getClosedSegmentCount());
+                Assert.assertEquals(ts("2024-01-05T01:30:00.000000Z"), changeSet.getSegmentStart(0));
+                Assert.assertEquals(ts("2024-01-06T01:30:00.000000Z"), changeSet.getSegmentEndExclusive(0));
+                Assert.assertEquals(winterRow, changeSet.getSegmentMinTs(0));
+                Assert.assertEquals(transition, changeSet.getSegmentStart(1));
+                Assert.assertEquals(ts("2024-04-01T00:30:00.000000Z"), changeSet.getSegmentEndExclusive(1));
+                Assert.assertEquals(inGapDay, changeSet.getSegmentMinTs(1));
             }
         });
     }
 
     @Test
-    public void testAFallBackSegmentsRepairRangeCoversEveryRowTheEntryHolds() throws Exception {
+    public void testAFallBackPutsTheRepeatedHourInTheTransitionDaysSegment() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            // A zone floor is not monotone through a fall-back, and on 2024-10-27 Europe/Berlin
-            // gives the 02:30 anchor of 26 October TWO intervals: everything up to 00:30Z, and
-            // then 01:00Z..01:30Z again, once the clocks have gone back and local time reads
-            // 02:00..02:29 CET. A probe in the lower interval and a probe in the upper one share
-            // a start and disagree about the end - 24 hours against 25 - and the entry indexOf
-            // keys on the start alone would keep whichever end arrived first while its maxTs
-            // widened past it.
-            //
-            // The plan closes that from its own side: it reports no finite end for the lower
-            // interval, because the end it would name has the upper interval standing above it.
-            // The upper interval keeps a finite end, and the interval it names spans both - wider
-            // than one run, but a wall at each end.
+            // On 2024-10-27 Europe/Berlin's clocks go back from 03:00 CEST to 02:00 CET at 01:00Z,
+            // so 02:30 local happens twice: at 00:30Z and again at 01:30Z. The floor reads the wall
+            // clock's highest reading, so the bucket of the 27th opens at the first 02:30 and the
+            // repeated hour stays in it: a row late on the 26th and a row in the repeated hour are
+            // two segments that meet at 00:30Z.
             final LiveViewCheckpointAnchorPlan plan = berlinPlan();
-            final long segmentStart = ts("2024-10-26T00:30:00.000000Z");
+            final long previousDayStart = ts("2024-10-26T00:30:00.000000Z");
+            final long transitionDayStart = ts("2024-10-27T00:30:00.000000Z");
+            final long transitionDayEnd = ts("2024-10-28T01:30:00.000000Z");
             final long lowRow = ts("2024-10-26T23:00:00.000000Z");
             final long highRow = ts("2024-10-27T01:00:00.000000Z");
-            Assert.assertEquals(segmentStart, plan.getSegmentStart(lowRow));
-            Assert.assertEquals(segmentStart, plan.getSegmentStart(highRow));
-            Assert.assertEquals(Numbers.LONG_NULL, plan.getSegmentEndExclusive(lowRow));
-            Assert.assertEquals(ts("2024-10-27T01:30:00.000000Z"), plan.getSegmentEndExclusive(highRow));
+            Assert.assertEquals(previousDayStart, plan.getSegmentStart(lowRow));
+            Assert.assertEquals(transitionDayStart, plan.getSegmentEndExclusive(lowRow));
+            Assert.assertEquals(transitionDayStart, plan.getSegmentStart(highRow));
+            Assert.assertEquals(transitionDayEnd, plan.getSegmentEndExclusive(highRow));
 
             // The frontier sits a week above the transition, so both rows are below the runtime's
             // own segment and the decomposition may place them.
             final long frontierTs = ts("2024-11-05T12:00:00.000000Z");
             final long activeSegmentStart = plan.getSegmentStart(frontierTs);
+            try (
+                    LiveViewCheckpointSegmentChangeSet changeSet = new LiveViewCheckpointSegmentChangeSet();
+                    LiveViewCheckpointRepairPlan repairPlan = new LiveViewCheckpointRepairPlan()
+            ) {
+                changeSet.of(activeSegmentStart);
+                Assert.assertTrue(changeSet.addRow(highRow, SymbolTable.VALUE_IS_NULL, plan));
+                Assert.assertTrue(changeSet.addRow(lowRow, SymbolTable.VALUE_IS_NULL, plan));
+                Assert.assertEquals(2, changeSet.getClosedSegmentCount());
+                Assert.assertEquals(previousDayStart, changeSet.getSegmentStart(0));
+                Assert.assertEquals(transitionDayStart, changeSet.getSegmentEndExclusive(0));
+                Assert.assertEquals(lowRow, changeSet.getSegmentMinTs(0));
+                Assert.assertEquals(lowRow, changeSet.getSegmentMaxTs(0));
+                Assert.assertEquals(transitionDayStart, changeSet.getSegmentStart(1));
+                Assert.assertEquals(transitionDayEnd, changeSet.getSegmentEndExclusive(1));
+                Assert.assertEquals(highRow, changeSet.getSegmentMinTs(1));
+                Assert.assertEquals(highRow, changeSet.getSegmentMaxTs(1));
 
-            // Reached from below, the refused end declines the row outright and the caller falls
-            // back to the union range rather than repairing a segment that stops mid-value.
-            try (LiveViewCheckpointSegmentChangeSet fromBelow = new LiveViewCheckpointSegmentChangeSet()) {
-                fromBelow.of(activeSegmentStart);
-                Assert.assertFalse(fromBelow.addRow(lowRow, SymbolTable.VALUE_IS_NULL, plan));
-                Assert.assertTrue(fromBelow.isOverflowed());
-                Assert.assertEquals(0, fromBelow.getClosedSegmentCount());
-
-                // Reached from above, the surviving end opens an entry that already spans both rows,
-                // so the second one joins it through the containment cache without a plan call and
-                // the entry's stored end covers everything it holds.
-                try (
-                        LiveViewCheckpointSegmentChangeSet changeSet = new LiveViewCheckpointSegmentChangeSet();
-                        LiveViewCheckpointRepairPlan repairPlan = new LiveViewCheckpointRepairPlan()
-                ) {
-                    changeSet.of(activeSegmentStart);
-                    Assert.assertTrue(changeSet.addRow(highRow, SymbolTable.VALUE_IS_NULL, plan));
-                    Assert.assertTrue(changeSet.addRow(lowRow, SymbolTable.VALUE_IS_NULL, plan));
-                    Assert.assertEquals(1, changeSet.getClosedSegmentCount());
-                    Assert.assertEquals(segmentStart, changeSet.getSegmentStart(0));
-                    Assert.assertEquals(lowRow, changeSet.getSegmentMinTs(0));
-                    Assert.assertEquals(highRow, changeSet.getSegmentMaxTs(0));
-
-                    Assert.assertTrue(
-                            "a closed segment below a quiesced frontier must localize",
-                            repairPlan.ofSegment(
-                                    changeSet.getSegmentMinTs(0),
-                                    changeSet.getSegmentMaxTs(0),
-                                    ts("2024-10-20T00:30:00.000000Z"),
-                                    9,
-                                    9,
-                                    plan,
-                                    frontierTs,
-                                    frontierTs
-                            )
-                    );
-                    // The property to hold on to, whatever the entry stores: a repair may read wider than
-                    // the entry claims, and may never read narrower. The replay reads from the segment's
-                    // own start, and the replacement runs past the highest row the entry holds.
-                    Assert.assertEquals(segmentStart, repairPlan.getReplayLowTs());
-                    Assert.assertEquals(ts("2024-10-27T01:30:00.000000Z"), repairPlan.getHighTsExclusive());
-                    Assert.assertTrue(
-                            "the replacement must not stop below the entry's stored end",
-                            repairPlan.getHighTsExclusive() >= changeSet.getSegmentEndExclusive(0)
-                    );
-                    Assert.assertTrue(
-                            "every row the entry holds must sit inside the replaced range",
-                            repairPlan.getOutputLowTs() <= changeSet.getSegmentMinTs(0)
-                    );
-                }
+                Assert.assertTrue(
+                        "a closed segment below a quiesced frontier must localize",
+                        repairPlan.ofSegment(
+                                changeSet.getSegmentMinTs(1),
+                                changeSet.getSegmentMaxTs(1),
+                                ts("2024-10-20T00:30:00.000000Z"),
+                                9,
+                                9,
+                                plan,
+                                frontierTs,
+                                frontierTs
+                        )
+                );
+                Assert.assertEquals(transitionDayStart, repairPlan.getReplayLowTs());
+                Assert.assertEquals(transitionDayEnd, repairPlan.getHighTsExclusive());
+                Assert.assertTrue(repairPlan.getOutputLowTs() <= highRow);
             }
         });
     }

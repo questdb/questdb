@@ -42,7 +42,6 @@ import io.questdb.std.CharSequenceObjHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
-import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.Misc;
@@ -406,35 +405,6 @@ public class BindVariableServiceImpl implements BindVariableService {
     @Override
     public ReadOnlyObjList<CharSequence> getNamedVariables() {
         return namedVariables.keys();
-    }
-
-    /**
-     * Reverts indexed bind variable definitions made during a discarded speculative
-     * compilation pass: frees and nulls slots beyond {@code prevSize}, shrinks the
-     * indexed list back to {@code prevSize}, and restores previously undefined slots
-     * recorded as {@code (index, isNull)} pairs in {@code savedStates}.
-     */
-    public void rollbackIndexedVariables(int prevSize, IntList savedStates) {
-        final int currentSize = indexedVariables.size();
-        for (int i = prevSize; i < currentSize; i++) {
-            final Function f = indexedVariables.getQuick(i);
-            if (f != null && f.getType() != ColumnType.UNDEFINED) {
-                Misc.free(f);
-            }
-            indexedVariables.setQuick(i, null);
-        }
-        if (prevSize < currentSize) {
-            indexedVariables.setPos(prevSize);
-        }
-        for (int i = 0, n = savedStates.size(); i < n; i += 2) {
-            final int index = savedStates.getQuick(i);
-            final boolean isNull = savedStates.getQuick(i + 1) != 0;
-            final Function f = indexedVariables.getQuick(index);
-            if (f != null && f.getType() != ColumnType.UNDEFINED) {
-                Misc.free(f);
-            }
-            indexedVariables.setQuick(index, isNull ? null : UndefinedFunction.INSTANCE);
-        }
     }
 
     @Override

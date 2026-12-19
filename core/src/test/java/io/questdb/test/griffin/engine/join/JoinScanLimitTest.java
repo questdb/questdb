@@ -37,9 +37,10 @@ import org.junit.Test;
  * that takes it stops its scan at the LIMIT. The first N rows of the scan yield the first N rows of the
  * joins, and its last N rows the last N rows of the joins, only when each join returns at least one row
  * for every row of the scan, in the order of the scan, and no filter after a join drops rows. So the
- * filter of t takes no LIMIT ahead of an INNER join, UNNEST or a filter after a join, see
+ * filter of t takes no positive LIMIT ahead of an INNER join, UNNEST or a filter after a join, see
  * RightFullJoinLimitTest for the RIGHT and FULL joins, and keeps it ahead of LEFT, ASOF, LT and CROSS joins
- * without a filter after them. Ahead of UNNEST, it takes a negative LIMIT as a fan-out limit, which counts
+ * without a filter after them. For a negative LIMIT it returns its last rows first and older ones on demand,
+ * see JoinTailWindowLimitTest. Ahead of UNNEST, it takes a negative LIMIT as a fan-out limit, which counts
  * the rows of UNNEST, see UnnestScanLimitTest.
  * <p>
  * Data: t holds ten rows over three days. Rows 1, 2 and 3 come first and rows 9 and 10 last, and none of
@@ -69,7 +70,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
             for (String sql : new String[]{ASOF_WHERE_Q, LT_WHERE_Q}) {
                 assertWhereLimits(sql, Q_HEADER, ASOF_ROWS);
                 assertNoScanLimit(sql + " LIMIT 2", "filter: 0<q.v");
-                assertNoScanLimit(sql + " LIMIT -2", "filter: 0<q.v");
+                assertLastRowsRead(sql + " LIMIT -2", 2, "filter: 0<q.v");
             }
         });
     }
@@ -190,7 +191,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
             createTables();
             assertWhereLimits(INNER, HEADER, ROWS);
             assertNoScanLimit(INNER + " LIMIT 1", "Hash Join");
-            assertNoScanLimit(INNER + " LIMIT -1", "Hash Join");
+            assertLastRowsRead(INNER + " LIMIT -1", 1, "Hash Join");
         });
     }
 
@@ -202,7 +203,7 @@ public class JoinScanLimitTest extends AbstractCairoTest {
             createTables();
             assertWhereLimits("SELECT t.id, w.k FROM t ASOF JOIN q JOIN w ON t.k = w.k WHERE t.x > 1", HEADER, ROWS);
             assertWhereLimits("SELECT t.id, w.k FROM t LEFT JOIN u ON t.k = u.k JOIN w ON t.k = w.k WHERE t.x > 1", HEADER, ROWS);
-            assertNoScanLimit("SELECT t.id, w.k FROM t ASOF JOIN q JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2", "AsOf Join");
+            assertLastRowsRead("SELECT t.id, w.k FROM t ASOF JOIN q JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2", 2, "AsOf Join");
         });
     }
 
@@ -256,19 +257,27 @@ public class JoinScanLimitTest extends AbstractCairoTest {
 
     @Test
     public void testLeftJoinsWithWhereOnJoinedTable() throws Exception {
-        // the conjunct on w filters after the join, which NULL-extends the rows of t that match nothing; OR
-        // makes the ON clause non-equi, so that join runs as a nested loop, and w.k + 1_000 matches no row
+        // A conjunct on w that a NULL fails makes the join an INNER join, coalesce(w.k, 0) > 0 too; any other
+        // filters after the join, which NULL-extends the rows of t that match nothing: coalesce(w.k, t.k - 100) > 0
+        // may pass such a row, as no t.k exceeds 100 it passes none. OR makes the ON clause non-equi, so the LEFT
+        // join runs as a nested loop, and w.k + 1_000 matches no row.
         assertMemoryLeak(() -> {
             createTables();
-            final String nestedLoop = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k OR t.k = w.k + 1_000 WHERE t.x > 1 AND w.k > 0";
+            final String crossJoin = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k OR t.k = w.k + 1_000 WHERE t.x > 1 AND w.k > 0";
+            final String coalesceCrossJoin = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k OR t.k = w.k + 1_000 WHERE t.x > 1 AND coalesce(w.k, 0) > 0";
+            final String nestedLoop = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k OR t.k = w.k + 1_000 WHERE t.x > 1 AND coalesce(w.k, t.k - 100) > 0";
+            final String hashJoin = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1 AND coalesce(w.k, t.k - 100) > 0";
             final String notNull = "SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1 AND w.k IS NOT NULL";
             final String impliedKey = "SELECT t.id, w.k FROM t LEFT JOIN w ON w.k > 0 WHERE t.x > 1 AND t.k = w.k";
-            for (String sql : new String[]{LEFT_WHERE_W, nestedLoop, notNull, impliedKey}) {
+            for (String sql : new String[]{LEFT_WHERE_W, crossJoin, coalesceCrossJoin, nestedLoop, hashJoin, notNull, impliedKey}) {
                 assertWhereLimits(sql, HEADER, ROWS);
                 assertNoScanLimit(sql + " LIMIT 2", "filter: 1<x");
             }
-            assertNoScanLimit(nestedLoop + " LIMIT -2", "Nested Loop Left Join");
-            assertNoScanLimit(impliedKey + " LIMIT -2", "impliedKey: true");
+            assertLastRowsRead(crossJoin + " LIMIT -2", 2, "Cross Join");
+            assertLastRowsRead(coalesceCrossJoin + " LIMIT -2", 2, "Cross Join");
+            assertLastRowsRead(nestedLoop + " LIMIT -2", 2, "Nested Loop Left Join");
+            assertLastRowsRead(hashJoin + " LIMIT -2", 2, "Hash Left Outer Join Light");
+            assertLastRowsRead(impliedKey + " LIMIT -2", 2, "Left");
         });
     }
 
@@ -373,8 +382,8 @@ public class JoinScanLimitTest extends AbstractCairoTest {
 
     @Test
     public void testSymbolPatternIndex() throws Exception {
-        // A LIKE on an indexed symbol runs through the adaptive symbol pattern factory, which a negative
-        // LIMIT on the filter used to route around, to a backward scan of the table.
+        // A LIKE on an indexed symbol runs through the adaptive symbol pattern factory, except that a negative
+        // LIMIT reads the last rows of the table first, as it does without the join.
         assertMemoryLeak(() -> {
             createTables();
             execute("CREATE TABLE ti (id INT, sym SYMBOL INDEX, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
@@ -385,14 +394,15 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                     .noRandomAccess()
                     .expectSize()
                     .sizeMayVary()
-                    .withPlanContaining("AdaptiveSymbolPattern")
-                    .withPlanNotContaining("limit:")
+                    .withPlanContaining("filter: sym ~ .", "limit: 2\n", "Row backward scan")
                     .returns("id\tsym\n7\tp\n8\tr\n");
             assertQuery(sql + " LIMIT 2")
                     .noLeakCheck()
                     .noRandomAccess()
                     .expectSize()
                     .sizeMayVary()
+                    .withPlanContaining("AdaptiveSymbolPattern")
+                    .withPlanNotContaining("limit:")
                     .returns("id\tsym\n4\tp\n5\tq\n");
         });
     }
@@ -504,9 +514,9 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                         if (isParallel) {
                             final String filter = jitMode == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter";
                             assertNoScanLimit(INNER + " LIMIT 2", filter);
-                            assertNoScanLimit(INNER + " LIMIT -2", filter);
+                            assertLastRowsRead(INNER + " LIMIT -2", 2, filter);
                             assertNoScanLimit(LEFT_WHERE_W + " LIMIT 2", filter);
-                            assertNoScanLimit(ASOF_WHERE_Q + " LIMIT -2", filter);
+                            assertLastRowsRead(ASOF_WHERE_Q + " LIMIT -2", 2, filter);
                             // the LEFT join keeps every row of t, so the filter of t still takes the LIMIT
                             assertQuery("SELECT t.id, w.k FROM t LEFT JOIN w ON t.k = w.k WHERE t.x > 1 LIMIT -2")
                                     .noLeakCheck()
@@ -519,6 +529,13 @@ public class JoinScanLimitTest extends AbstractCairoTest {
                 sqlExecutionContext.setParallelFilterEnabled(callerParallel);
             }
         });
+    }
+
+    // the filter of t returns its last limit rows first, and older ones once the LIMIT needs them
+    private void assertLastRowsRead(String sql, int limit, String planFragment) throws Exception {
+        assertQuery(sql)
+                .noLeakCheck()
+                .assertsPlanContaining(planFragment, "filter: 1<x", "limit: " + limit + "\n", "Row backward scan");
     }
 
     // the plan holds the fragment, and no filter in it takes the LIMIT
