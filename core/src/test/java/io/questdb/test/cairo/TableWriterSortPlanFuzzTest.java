@@ -112,6 +112,66 @@ public class TableWriterSortPlanFuzzTest {
     }
 
     @Test
+    public void testCoalescingGuards() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            // Unordered txn after sorted txns in the same segment must not coalesce into the sorted run
+            Block block = new Block();
+            block.addSortedTxn(0, 1_000, 25, 1);
+            block.addSortedTxn(0, 1_025, 25, 1);
+            block.addSortedTxn(0, 1_050, 25, 1);
+            block.addTxn(0, descending(1_075, 25));
+            block.addSortedTxn(1, 2_000, 25, 1);
+            block.addSortedTxn(1, 2_025, 25, 1);
+            block.addSortedTxn(1, 2_050, 25, 1);
+            PlanResult result = block.assertPlanMatchesRadix();
+            Assert.assertTrue(result.planned);
+            Assert.assertEquals(150, result.copyRows);
+            Assert.assertEquals(3, result.itemCount);
+
+            // Sorted txns after an unordered txn in the same segment must start a new copyable run
+            block = new Block();
+            block.addTxn(0, descending(1_000, 25));
+            block.addSortedTxn(0, 1_025, 25, 1);
+            block.addSortedTxn(0, 1_050, 25, 1);
+            block.addSortedTxn(0, 1_075, 25, 1);
+            block.addSortedTxn(1, 2_000, 25, 1);
+            block.addSortedTxn(1, 2_025, 25, 1);
+            block.addSortedTxn(1, 2_050, 25, 1);
+            result = block.assertPlanMatchesRadix();
+            Assert.assertTrue(result.planned);
+            Assert.assertEquals(150, result.copyRows);
+            Assert.assertEquals(2, result.itemCount);
+
+            // Consecutive sorted txns touching at an equal boundary timestamp coalesce in the same segment
+            block = new Block();
+            block.addSortedTxn(0, 1_000, 25, 1);
+            block.addSortedTxn(0, 1_024, 25, 1);
+            block.addSortedTxn(0, 1_048, 25, 1);
+            block.addSortedTxn(1, 2_000, 25, 1);
+            block.addSortedTxn(1, 2_024, 25, 1);
+            block.addSortedTxn(1, 2_048, 25, 1);
+            result = block.assertPlanMatchesRadix();
+            Assert.assertTrue(result.planned);
+            Assert.assertEquals(150, result.copyRows);
+            Assert.assertEquals(1, result.itemCount);
+
+            // An empty txn starting a coalesced run must take the min timestamp of the first non-empty txn
+            block = new Block();
+            block.addTxn(0, new long[0]);
+            block.addSortedTxn(0, 1_000, 25, 1);
+            block.addSortedTxn(0, 1_025, 25, 1);
+            block.addSortedTxn(0, 1_050, 25, 1);
+            block.addSortedTxn(1, 2_000, 25, 1);
+            block.addSortedTxn(1, 2_025, 25, 1);
+            block.addSortedTxn(1, 2_050, 25, 1);
+            result = block.assertPlanMatchesRadix();
+            Assert.assertTrue(result.planned);
+            Assert.assertEquals(150, result.copyRows);
+            Assert.assertEquals(1, result.itemCount);
+        });
+    }
+
+    @Test
     public void testCoalescingStopsAtSegmentEnd() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             // 9 transactions of 25 rows are short enough to coalesce the transactions of a segment into runs.
@@ -250,21 +310,32 @@ public class TableWriterSortPlanFuzzTest {
             int compared = 0;
             int copied = 0;
             int rejectedBeforeSort = 0;
+            int coalescedCompared = 0;
+            int coalescedPlanned = 0;
             for (int i = 0; i < 300; i++) {
                 Block block = new Block();
                 block.generate(rnd);
+                final boolean isCoalescing = block.txnCount > block.totalRows / 32;
                 PlanResult result = block.assertPlanMatchesRadix();
                 planned += result.planned ? 1 : 0;
                 compared += result.fullItemCount > 0 ? 1 : 0;
                 copied += result.copyRows > 0 ? 1 : 0;
                 rejectedBeforeSort += result.isRejectedBeforeSort ? 1 : 0;
+                if (isCoalescing) {
+                    coalescedCompared += result.fullItemCount > 0 ? 1 : 0;
+                    coalescedPlanned += result.planned ? 1 : 0;
+                }
             }
             LOG.info().$("fuzz coverage [planned=").$(planned).$(", compared=").$(compared).$(", copied=").$(copied)
-                    .$(", rejectedBeforeSort=").$(rejectedBeforeSort).I$();
+                    .$(", rejectedBeforeSort=").$(rejectedBeforeSort)
+                    .$(", coalescedCompared=").$(coalescedCompared)
+                    .$(", coalescedPlanned=").$(coalescedPlanned).I$();
             // the generator must keep exercising the plan
             Assert.assertTrue("compared " + compared, compared > 50);
             Assert.assertTrue("planned " + planned, planned > 20);
             Assert.assertTrue("rejected before sort " + rejectedBeforeSort, rejectedBeforeSort > 0);
+            Assert.assertTrue("coalesced compared " + coalescedCompared, coalescedCompared > 20);
+            Assert.assertTrue("coalesced planned " + coalescedPlanned, coalescedPlanned > 10);
         });
     }
 
@@ -387,13 +458,23 @@ public class TableWriterSortPlanFuzzTest {
     @Test
     public void testShortTxnsAreNotPlanned() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
-            // many 1-row transactions from interleaving writers, sorting is cheaper than planning
+            // many 1-row transactions from interleaving writers, overlapping coalesced runs
             Block block = new Block();
             for (int t = 0; t < 1000; t++) {
                 block.addSortedTxn(t % 4, 1_000 + t, 1, 1);
             }
             PlanResult result = block.assertPlanMatchesRadix();
             Assert.assertFalse(result.planned);
+
+            // descending 1-row transactions cannot coalesce and exceed the maxRunCount limit
+            block = new Block();
+            for (int t = 0; t < 1000; t++) {
+                block.addSortedTxn(t % 4, 2_000 - t, 1, 1);
+            }
+            result = block.assertPlanMatchesRadix();
+            Assert.assertFalse(result.planned);
+            Assert.assertEquals(0, result.itemCount);
+            Assert.assertEquals(0, result.fullItemCount);
         });
     }
 
@@ -588,6 +669,10 @@ public class TableWriterSortPlanFuzzTest {
         }
 
         public void generate(Rnd rnd) {
+            if (rnd.nextInt(3) == 0) {
+                generateCoalesced(rnd);
+                return;
+            }
             final int segmentCount = 1 + rnd.nextInt(5);
             final int txns = 2 + rnd.nextInt(rnd.nextBoolean() ? 10 : 200);
             final long base = rnd.nextBoolean() ? 1_700_000_000_000_000L : -1_000_000_000_000L;
@@ -635,6 +720,86 @@ public class TableWriterSortPlanFuzzTest {
                 }
                 addTxn(rnd.nextInt(segmentCount), ts);
             }
+        }
+
+        // Generates small transactions (< 32 rows on average) with consecutive ascending timestamps per segment
+        // so that coalescing merges them into runs across both copy and sort items.
+        private void generateCoalesced(Rnd rnd) {
+            final int segmentCount = 2 + rnd.nextInt(4);
+            final int runsPerSegment = 1 + rnd.nextInt(3);
+            final int totalRuns = segmentCount * runsPerSegment;
+            final long base = rnd.nextBoolean() ? 1_700_000_000_000_000L : -1_000_000_000_000L;
+            final long runSlotWidth = 10_000 + rnd.nextInt(90_000);
+            final int overlapChance = rnd.nextInt(4) * 10;
+            final int unsortedChance = rnd.nextInt(4) * 5;
+            final int emptyChance = rnd.nextInt(3) * 5;
+            final int touchBoundaryChance = rnd.nextBoolean() ? 50 : 10;
+            final long maxStep = rnd.nextBoolean() ? 1 : 5;
+
+            final LongList runSlots = new LongList();
+            for (int i = 0; i < totalRuns; i++) {
+                runSlots.add(i);
+            }
+            for (int i = totalRuns - 1; i > 0; i--) {
+                int j = rnd.nextInt(i + 1);
+                long tmp = runSlots.getQuick(i);
+                runSlots.setQuick(i, runSlots.getQuick(j));
+                runSlots.setQuick(j, tmp);
+            }
+
+            final int[] segRunIndex = new int[segmentCount];
+            final int[] segTxnsLeft = new int[segmentCount];
+            final long[] segCurTs = new long[segmentCount];
+            int remainingRuns = totalRuns;
+            for (int s = 0; s < segmentCount; s++) {
+                segTxnsLeft[s] = 4 + rnd.nextInt(12);
+                segCurTs[s] = initCoalescedRunTs(rnd, base, runSlots.getQuick(s), runSlotWidth, overlapChance);
+            }
+
+            while (remainingRuns > 0) {
+                final int s = rnd.nextInt(segmentCount);
+                if (segRunIndex[s] >= runsPerSegment) {
+                    continue;
+                }
+                final int rows = rnd.nextInt(100) < emptyChance ? 0 : 1 + rnd.nextInt(28);
+                final long[] ts = new long[rows];
+                long cur = segCurTs[s];
+                for (int i = 0; i < rows; i++) {
+                    ts[i] = cur;
+                    cur += rnd.nextLong(maxStep + 1);
+                }
+                if (rows > 0) {
+                    final long lastTs = ts[rows - 1];
+                    segCurTs[s] = rnd.nextInt(100) < touchBoundaryChance ? lastTs : lastTs + 1 + rnd.nextLong(maxStep + 1);
+                    if (rnd.nextInt(100) < unsortedChance) {
+                        for (int i = rows - 1; i > 0; i--) {
+                            int j = rnd.nextInt(i + 1);
+                            long tmp = ts[i];
+                            ts[i] = ts[j];
+                            ts[j] = tmp;
+                        }
+                    }
+                }
+                addTxn(s, ts);
+
+                if (--segTxnsLeft[s] == 0) {
+                    segRunIndex[s]++;
+                    remainingRuns--;
+                    if (segRunIndex[s] < runsPerSegment) {
+                        segTxnsLeft[s] = 4 + rnd.nextInt(12);
+                        final int slotIdx = segRunIndex[s] * segmentCount + s;
+                        segCurTs[s] = initCoalescedRunTs(rnd, base, runSlots.getQuick(slotIdx), runSlotWidth, overlapChance);
+                    }
+                }
+            }
+        }
+
+        private static long initCoalescedRunTs(Rnd rnd, long base, long slot, long runSlotWidth, int overlapChance) {
+            long lo = base + slot * runSlotWidth;
+            if (rnd.nextInt(100) < overlapChance) {
+                lo -= rnd.nextLong(2 * runSlotWidth);
+            }
+            return lo;
         }
     }
 

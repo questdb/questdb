@@ -71,6 +71,45 @@ public class WalSortPlanTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDedupPlannableBlockSkipsSortPlan() throws Exception {
+        node1.setProperty(PropertyKey.DEBUG_WAL_APPLY_BLOCK_FAILURE_NO_RETRY, true);
+        assertMemoryLeak(() -> {
+            execute("create table x (ts timestamp, i int) timestamp(ts) partition by hour wal dedup upsert keys(ts)");
+            final TableToken x = engine.verifyTableName("x");
+            try (
+                    WalWriter w1 = engine.getWalWriter(x);
+                    WalWriter w2 = engine.getWalWriter(x);
+                    WalWriter w3 = engine.getWalWriter(x)
+            ) {
+                final WalWriter[] walWriters = {w1, w2, w3};
+                // Plannable block: non-overlapping sorted 100-row commits across 3 writers,
+                // each containing duplicate timestamps that dedup must collapse to the last row.
+                final int[] slots = {3, 0, 7, 1, 2, 8, 5, 4, 6, 9, 11, 10};
+                for (int c = 0; c < slots.length; c++) {
+                    final WalWriter writer = walWriters[c % 3];
+                    final long baseTs = START_TS + slots[c] * 100_000L;
+                    for (int r = 0; r < 50; r++) {
+                        final long ts = baseTs + r * 1_000L;
+                        TableWriter.Row row = writer.newRow(ts);
+                        row.putInt(1, 1);
+                        row.append();
+                        row = writer.newRow(ts);
+                        row.putInt(1, 2);
+                        row.append();
+                    }
+                    writer.commit();
+                }
+            }
+            drainWalQueue();
+            Assert.assertFalse(engine.getTableSequencerAPI().isSuspended(x));
+            assertQuery("SELECT count(), sum(i) FROM x")
+                    .expectSize()
+                    .noRandomAccess()
+                    .returns("count\tsum\n600\t1200\n");
+        });
+    }
+
+    @Test
     public void testLargeBlockReleasesSortPlanMemory() throws Exception {
         assertMemoryLeak(() -> {
             execute("create table x (ts timestamp, i int) timestamp(ts) partition by day wal with maxUncommittedRows=400_000");
