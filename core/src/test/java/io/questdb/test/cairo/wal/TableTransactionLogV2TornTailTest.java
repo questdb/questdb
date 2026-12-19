@@ -27,6 +27,7 @@ package io.questdb.test.cairo.wal;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoConfigurationWrapper;
 import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.TableDefinitionExtension;
 import io.questdb.cairo.TableSnapshotRestore;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
@@ -784,7 +785,7 @@ public class TableTransactionLogV2TornTailTest extends AbstractCairoTest {
     // checkpoint holds the sequencer _meta the restore copies first.
     private void restoreMaxTxn(String dir, long newMaxTxn) throws IOException {
         final FilesFacade ff = configuration.getFilesFacade();
-        try (Path srcPath = new Path(); Path dstPath = new Path(); TableSnapshotRestore restore = new TableSnapshotRestore(configuration)) {
+        try (Path srcPath = new Path(); Path dstPath = new Path(); TableSnapshotRestore restore = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())) {
             srcPath.of(root).concat(dir + "Checkpoint");
             Assert.assertEquals(0, ff.mkdirs(srcPath.concat(WalUtils.SEQ_DIR).slash(), configuration.getMkDirMode()));
             Assert.assertTrue(ff.touch(srcPath.concat(TableUtils.META_FILE_NAME).$()));

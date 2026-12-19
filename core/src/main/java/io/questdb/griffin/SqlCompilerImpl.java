@@ -434,6 +434,14 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
     }
 
+    public static boolean isColumnConversionSupported(int fromType, int toType) {
+        final int fromTag = ColumnType.tagOf(fromType);
+        final int toTag = ColumnType.tagOf(toType);
+        return fromTag >= 0 && fromTag < ColumnType.NULL
+                && toTag >= 0 && toTag < ColumnType.NULL
+                && columnConversionSupport[fromTag][toTag];
+    }
+
     @TestOnly
     public static void removeExpiryRowOnlyFunctionForTesting(CharSequence name) {
         ExpiryPolicyBinder.removeRowOnlyFunctionForTesting(name);
@@ -1986,7 +1994,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      * to keep applying after an upgrade; refusing it there would suspend every table still holding
      * one, which is a worse outcome than the divergence this prevents.
      */
-    private static void rejectWalUpdateAcrossTables(QueryModel updateQueryModel, TableToken tableToken) throws SqlException {
+    private static void rejectWalUpdateAcrossTables(
+            QueryModel updateQueryModel,
+            CharSequence targetTableName,
+            boolean rejectReferencedViews
+    ) throws SqlException {
         // UPDATE ... FROM is the other route to a second table and has always been rejected, further
         // down in generateUpdate(). Its message is the more specific of the two, so raise it here
         // rather than let the general one claim the shape first; generateUpdate() keeps its own copy
@@ -1994,7 +2006,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (updateQueryModel.getNestedModel().containsJoin()) {
             throw SqlException.position(0).put(UPDATE_WITH_JOIN_NOT_SUPPORTED);
         }
-        final ExpressionNode foreignSource = findForeignTableSource(updateQueryModel, tableToken.getTableName());
+        if (rejectReferencedViews) {
+            final ObjList<ViewDefinition> referencedViews = updateQueryModel.getNestedModel().getReferencedViews().size() > 0
+                    ? updateQueryModel.getNestedModel().getReferencedViews()
+                    : updateQueryModel.getReferencedViews();
+            if (referencedViews.size() > 0) {
+                throw SqlException.position(0)
+                        .put("UPDATE statements that reference another table are not supported for WAL tables [table=")
+                        .put(referencedViews.getQuick(0).getViewToken().getTableName())
+                        .put("]; the statement is replicated as SQL and re-executed on every node, and the referenced table is not synchronised with this one, so nodes could write different data");
+            }
+        }
+        final ExpressionNode foreignSource = findForeignTableSource(updateQueryModel, targetTableName);
         if (foreignSource != null) {
             throw SqlException.position(0)
                     .put("UPDATE statements that reference another table are not supported for WAL tables [table=")
@@ -2401,6 +2424,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         if (engine.isReadOnlyMode()) {
             throw CairoException.readOnlyAccess();
         }
+        engine.checkTableWritable(matViewToken);
 
         final String matViewSql = query.sql;
         final int matViewSqlPosition = query.sqlPosition;
@@ -5232,8 +5256,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // Before binding, which is what fixes the check to this spot rather than to
                 // generateUpdate() where the WAL join rejection lives: the check reads the
                 // parser's record of which sub-queries the statement contains.
-                if (tableToken.isWal() && !executionContext.isWalApplication()) {
-                    rejectWalUpdateAcrossTables(queryModel, tableToken);
+                final boolean isRemoteSqlValidation = executionContext.isRemoteSqlValidation();
+                if (tableToken.isWal() && (!executionContext.isWalApplication() || isRemoteSqlValidation)) {
+                    rejectWalUpdateAcrossTables(
+                            queryModel,
+                            isRemoteSqlValidation ? queryModel.getTableName() : tableToken.getTableName(),
+                            isRemoteSqlValidation
+                    );
                     // Opens the window generateUpdate() closes. It has to start here rather than
                     // at code generation because binding already instantiates the cursor
                     // function of a FROM source, so by code generation time that one is never
@@ -6013,6 +6042,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                 // writes to a node that is already demoting and loses the write once it settles.
                 throw CairoException.readOnlyAccess();
             }
+            engine.checkTableWritable(matViewToken);
             final MatViewStateStore matViewStateStore = engine.getMatViewStateStore();
             if (isResume) {
                 MatViewResume.resume(engine, executionContext, matViewToken, matViewNamePosition, matViewSqlValidator, isSkipBacklog);
@@ -7403,13 +7433,17 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         tableTokenBucket.clear();
         engine.getTableTokens(tableTokenBucket, false);
         final SecurityContext securityContext = executionContext.getSecurityContext();
+        final CharSequence tempRenamePendingTablePrefix = configuration.getTempRenamePendingTablePrefix();
         TableToken tableToken;
         boolean hasDroppedAny = false;
         for (int i = 0, n = tableTokenBucket.size(); i < n; i++) {
             tableToken = tableTokenBucket.get(i);
             // An object the principal may not see is left alone like one that does not exist: the
             // failure report below names every object the drop could not remove.
-            if (!tableToken.isSystem() && securityContext.isTableVisible(tableToken)) {
+            // Temporary rename/restore build tables are internal and must not be dropped by DROP ALL TABLES.
+            if (!tableToken.isSystem()
+                    && TableUtils.isFinalTableName(tableToken.getTableName(), tempRenamePendingTablePrefix)
+                    && securityContext.isTableVisible(tableToken)) {
                 final String tableName = tableToken.getTableName();
                 try {
                     if (tableToken.isLiveView()) {
@@ -7868,7 +7902,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
     }
 
     private boolean isCompatibleColumnTypeChange(int from, int to) {
-        return columnConversionSupport[ColumnType.tagOf(from)][ColumnType.tagOf(to)];
+        return isColumnConversionSupported(from, to);
     }
 
     // True when the SQL of a materialized view compiles under the explicit column name rules of CREATE
@@ -8086,6 +8120,10 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
             // Only a positive transaction can skip anything, see TableSequencerAPI.resumeTable().
             engine.checkTableResumableFromTxn(tableToken, tableNamePosition);
         }
+        if (!executionContext.isValidationOnly()) {
+            engine.checkTableResumable(tableToken, tableNamePosition);
+        }
+
         alterTableResume(tableNamePosition, tableToken, fromTxn, executionContext);
     }
 
@@ -9239,22 +9277,13 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
         }
 
         final int liveWalProgressPosition = functionResolver.getExecutionRequirements().getLiveWalProgressPosition();
-        if (!executionContext.isWalApplication() && liveWalProgressPosition >= 0) {
+        if ((!executionContext.isWalApplication() || executionContext.isRemoteSqlValidation()) && liveWalProgressPosition >= 0) {
             recordCursorFactory.close();
             throw SqlException.position(liveWalProgressPosition)
                     .put("UPDATE cannot require live WAL progress");
         }
 
-        if (!updateTarget.isSequenced()) {
-            return new UpdateOperation(
-                    updateTableToken,
-                    updateTarget.getTableId(),
-                    updateTarget.getMetadataVersion(),
-                    lexer.getPosition(),
-                    recordCursorFactory,
-                    updateColumnNames
-            );
-        } else {
+        if (updateTarget.isSequenced() || (updateTableToken.isWal() && executionContext.isRemoteSqlValidation())) {
             if (selectQueryModel.containsJoin()) {
                 recordCursorFactory.close();
                 throw SqlException.position(0).put(UPDATE_WITH_JOIN_NOT_SUPPORTED);
@@ -9284,7 +9313,18 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         .put("UPDATE statements that read a cursor function are not supported for WAL tables")
                         .put("; the statement is replicated as SQL and re-executed on every node, and a cursor function reads a table or node-local state that is not synchronised with this one, so nodes could write different data");
             }
+        }
 
+        if (!updateTarget.isSequenced()) {
+            return new UpdateOperation(
+                    updateTableToken,
+                    updateTarget.getTableId(),
+                    updateTarget.getMetadataVersion(),
+                    lexer.getPosition(),
+                    recordCursorFactory,
+                    updateColumnNames
+            );
+        } else {
             return new UpdateOperation(
                     updateTableToken,
                     updateTarget.getTableId(),

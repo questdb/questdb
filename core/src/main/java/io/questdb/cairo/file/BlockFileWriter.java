@@ -120,12 +120,21 @@ public class BlockFileWriter implements Closeable {
         // this barrier makes a durable version word imply durable region bytes.
         if (commitMode != CommitMode.NOSYNC) {
             file.sync(commitMode == CommitMode.ASYNC);
+            if (commitMode != CommitMode.ASYNC) {
+                // msync flushes dirty pages but does not persist inode i_size after a grow; fsync
+                // before publishing the version word (or renaming a newly created block file) so a
+                // power loss never truncates the new region or leaves a 0-byte file.
+                ff.fsync(file.getFd());
+            }
         }
 
         setVersionVolatile(currentVersion);
 
         if (commitMode != CommitMode.NOSYNC) {
             file.sync(commitMode == CommitMode.ASYNC);
+            if (commitMode != CommitMode.ASYNC) {
+                ff.fsync(file.getFd());
+            }
         }
 
         reset();

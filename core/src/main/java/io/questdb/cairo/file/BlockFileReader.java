@@ -57,9 +57,13 @@ public class BlockFileReader implements Closeable {
     private MemoryCR memory;
 
     public BlockFileReader(CairoConfiguration configuration) {
-        this.ff = configuration.getFilesFacade();
-        this.spinLockTimeoutMs = configuration.getSpinLockTimeout();
-        this.clock = configuration.getMillisecondClock();
+        this(configuration.getFilesFacade(), configuration.getMillisecondClock(), configuration.getSpinLockTimeout());
+    }
+
+    public BlockFileReader(FilesFacade ff, @NotNull MillisecondClock clock, long spinLockTimeoutMs) {
+        this.ff = ff;
+        this.clock = clock;
+        this.spinLockTimeoutMs = spinLockTimeoutMs;
     }
 
     @Override
@@ -167,21 +171,26 @@ public class BlockFileReader implements Closeable {
         if (file == null) {
             file = new MemoryCMRImpl();
         }
-        file.of(ff, path, pageSize, ff.length(path), MemoryTag.MMAP_DEFAULT);
-        final long version = getVersionVolatile();
-        if (version == 0) {
-            if (isUncommittedAllowed) {
-                close();
-                return false;
+        file.of(ff, path, pageSize, fileLen, MemoryTag.MMAP_DEFAULT);
+        try {
+            final long version = getVersionVolatile();
+            if (version == 0) {
+                if (isUncommittedAllowed) {
+                    close();
+                    return false;
+                }
+                throw CairoException.critical(0)
+                        .put("cannot read block file, expected at least 1 commited data block [path=")
+                        .put(path)
+                        .put(']');
             }
-            throw CairoException.critical(0)
-                    .put("cannot read block file, expected at least 1 commited data block [path=")
-                    .put(path)
-                    .put(']');
-        }
 
-        if (memory == null) {
-            memory = new MemoryCARWImpl(pageSize, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+            if (memory == null) {
+                memory = new MemoryCARWImpl(pageSize, Integer.MAX_VALUE, MemoryTag.NATIVE_DEFAULT);
+            }
+        } catch (Throwable th) {
+            close();
+            throw th;
         }
         return true;
     }

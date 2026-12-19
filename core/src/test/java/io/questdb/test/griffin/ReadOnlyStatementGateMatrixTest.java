@@ -24,14 +24,15 @@
 
 package io.questdb.test.griffin;
 
-import io.questdb.cairo.CairoConfiguration;
-import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.engine.ops.GenericDropOperation;
 import io.questdb.griffin.engine.ops.Operation;
+import io.questdb.std.Chars;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import java.lang.reflect.Field;
@@ -64,6 +65,8 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
      * type must be allowed. Keyed by the constant name so a reflection mismatch reports which type.
      */
     private static final Set<String> EXPECTED_REFUSED = new HashSet<>();
+    // the one table whose drop the engine below reports as local
+    private static final String LOCAL_DROP_TABLE = "local_copy";
 
     static {
         EXPECTED_REFUSED.add("INSERT");
@@ -83,6 +86,17 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
         EXPECTED_REFUSED.add("DROP");
     }
 
+    @BeforeClass
+    public static void setUpStatic() throws Exception {
+        engineFactory = configuration -> new CairoEngine(configuration) {
+            @Override
+            public boolean isLocalTableDrop(CharSequence tableName) {
+                return Chars.equals(tableName, LOCAL_DROP_TABLE);
+            }
+        };
+        AbstractCairoTest.setUpStatic();
+    }
+
     /**
      * The WAL DROP (DROP TABLE / DROP VIEW / DROP MATERIALIZED VIEW / DROP ALL TABLES) is classified
      * engine-fenced, NOT gate-fenced: the gate the pg-wire and HTTP /exec fences share only sees a DROP on
@@ -98,8 +112,6 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
      */
     @Test
     public void testDropIsEngineFencedNotGateFenced() throws Exception {
-        CairoConfiguration cfg = newConfiguration();
-
         // The four WAL DROP shapes, enumerated individually so the matrix records that all four converge on
         // the one engine entry point (including the multi-table DROP ALL TABLES loop).
         String[] dropShapes = {"DROP TABLE", "DROP VIEW", "DROP MATERIALIZED VIEW", "DROP ALL TABLES"};
@@ -109,12 +121,12 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
                 4, dropShapes.length
         );
 
-        // The single engine entry point all four shapes converge on -- the engine-fence chokepoint the
-        // enterprise override wraps in the role-switch read lock. The QWP egress channel reaches this mint
+        // The single engine entry point all four shapes converge on -- the engine-fence chokepoint an
+        // engine subclass wraps in the role-switch read lock. The QWP egress channel reaches this mint
         // without consulting the gate, so the engine fence here is the only catch-all.
         Assert.assertNotNull(
                 "CairoEngine.dropTableOrViewOrMatView must exist -- the single engine entry point the WAL"
-                        + " DROP shapes converge on, fenced by the enterprise override (the QWP egress DROP"
+                        + " DROP shapes converge on, fenced by an engine subclass (the QWP egress DROP"
                         + " never consults this gate)",
                 io.questdb.cairo.CairoEngine.class.getDeclaredMethod(
                         "dropTableOrViewOrMatView",
@@ -130,7 +142,7 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
             Assert.assertTrue(
                     "the " + dropShape + " shape mints a replicated WAL drop, so the live gate must refuse"
                             + " DROP on the pg-wire / HTTP channel on a read-only node",
-                    ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, null, cfg)
+                    ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, null, engine)
             );
         }
     }
@@ -141,14 +153,13 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
      * while every genuine client DROP (a non-export operation, or a null operation) stays refused.
      */
     @Test
-    public void testExportTempTableDropExemption() throws Exception {
-        CairoConfiguration cfg = newConfiguration();
-        String prefix = cfg.getParquetExportTableNamePrefix().toString();
+    public void testExportTempTableDropExemption() {
+        String prefix = engine.getConfiguration().getParquetExportTableNamePrefix().toString();
 
         // A genuine client DROP (null operation) stays refused.
         Assert.assertTrue(
                 "a genuine client DROP must be refused on a read-only node",
-                ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, null, cfg)
+                ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, null, engine)
         );
 
         // A DROP targeting an ordinary client table (whose name does NOT carry the export prefix)
@@ -160,14 +171,14 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
         Operation nonExportDrop = dropOperation("users_orders");
         Assert.assertTrue(
                 "a DROP of a non-export table must be refused on a read-only node",
-                ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, nonExportDrop, cfg)
+                ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, nonExportDrop, engine)
         );
 
         // A DROP of the parquet-export temp table is the one exempt DROP: allowed on a read-only node.
         Operation exportTempDrop = dropOperation(prefix + "1234");
         Assert.assertFalse(
                 "the parquet-export temp-table DROP is exempt and must be allowed on a read-only node",
-                ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, exportTempDrop, cfg)
+                ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, exportTempDrop, engine)
         );
     }
 
@@ -178,7 +189,6 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
      */
     @Test
     public void testGateRefusesExactlyTheWriteTypes() throws Exception {
-        CairoConfiguration cfg = newConfiguration();
         TreeMap<String, Short> declaredTypes = declaredCompiledQueryTypes();
 
         Assert.assertFalse("reflection must find the CompiledQuery type constants", declaredTypes.isEmpty());
@@ -187,7 +197,7 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
         for (var entry : declaredTypes.entrySet()) {
             String name = entry.getKey();
             short sqlType = entry.getValue();
-            boolean refused = ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, null, cfg);
+            boolean refused = ReadOnlyStatementGate.isRefusedOnReadOnly(sqlType, null, engine);
             boolean expectRefused = EXPECTED_REFUSED.contains(name);
             Assert.assertEquals(
                     "gate verdict mismatch for CompiledQuery." + name + " (=" + sqlType + ")"
@@ -208,6 +218,38 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
                 EXPECTED_REFUSED,
                 seenRefused
         );
+    }
+
+    /**
+     * A DROP TABLE or DROP MATERIALIZED VIEW of a table the engine reports as local (CairoEngine.isLocalTableDrop)
+     * passes the gate on a read-only node; a DROP of any other table, a DROP VIEW, a DROP ALL TABLES, and every
+     * other write type stay refused.
+     */
+    @Test
+    public void testLocalTableDropExemption() throws Exception {
+        assertMemoryLeak(() -> {
+            Assert.assertFalse(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, dropOperation(LOCAL_DROP_TABLE), engine));
+            Assert.assertFalse(ReadOnlyStatementGate.isRefusedOnReadOnly(
+                    CompiledQuery.DROP,
+                    new GenericDropOperation(io.questdb.cairo.OperationCodes.DROP_MAT_VIEW, null, LOCAL_DROP_TABLE, 0, false),
+                    engine
+            ));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, dropOperation("other"), engine));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.DROP, null, engine));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(
+                    CompiledQuery.DROP,
+                    new GenericDropOperation(io.questdb.cairo.OperationCodes.DROP_VIEW, null, LOCAL_DROP_TABLE, 0, false),
+                    engine
+            ));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(
+                    CompiledQuery.DROP,
+                    new GenericDropOperation(io.questdb.cairo.OperationCodes.DROP_ALL, null, LOCAL_DROP_TABLE, 0, false),
+                    engine
+            ));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.TRUNCATE, dropOperation(LOCAL_DROP_TABLE), engine));
+            Assert.assertTrue(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.ALTER, null, engine));
+            Assert.assertFalse(ReadOnlyStatementGate.isRefusedOnReadOnly(CompiledQuery.SELECT, null, engine));
+        });
     }
 
     private static TreeMap<String, Short> declaredCompiledQueryTypes() throws IllegalAccessException {
@@ -234,26 +276,5 @@ public class ReadOnlyStatementGateMatrixTest extends AbstractCairoTest {
                 0,
                 false
         );
-    }
-
-    private static CairoConfiguration newConfiguration() {
-        return new DefaultCairoConfiguration(root);
-    }
-
-    static {
-        EXPECTED_REFUSED.add("INSERT");
-        EXPECTED_REFUSED.add("INSERT_AS_SELECT");
-        EXPECTED_REFUSED.add("UPDATE");
-        EXPECTED_REFUSED.add("ALTER");
-        EXPECTED_REFUSED.add("TRUNCATE");
-        EXPECTED_REFUSED.add("RENAME_TABLE");
-        EXPECTED_REFUSED.add("CREATE_TABLE");
-        EXPECTED_REFUSED.add("CREATE_TABLE_AS_SELECT");
-        EXPECTED_REFUSED.add("CREATE_MAT_VIEW");
-        EXPECTED_REFUSED.add("REFRESH_MAT_VIEW");
-        EXPECTED_REFUSED.add("CREATE_VIEW");
-        EXPECTED_REFUSED.add("ALTER_VIEW");
-        EXPECTED_REFUSED.add("ALTER_STORAGE_POLICY");
-        EXPECTED_REFUSED.add("DROP");
     }
 }

@@ -52,7 +52,6 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
-import java.util.Iterator;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -121,6 +120,45 @@ public class TableSequencerAPI implements QuietCloseable {
             if (!failedCreate) {
                 throw e;
             }
+        }
+    }
+
+    /**
+     * Atomically removes both the table's cached sequencer and its {@link SeqTxnTracker} under the
+     * {@code seqRegistry} bin lock, then closes the evicted sequencer outside the lock. Prevents a
+     * concurrent sequencer open from binding to the old tracker while the old sequencer is closing
+     * and then having that tracker purged underneath it.
+     */
+    public void evictSequencerAndTracker(TableToken tableToken) {
+        final String dirName = tableToken.getDirName();
+        final TableSequencerImpl[] removed = new TableSequencerImpl[1];
+        seqRegistry.compute(dirName, (k, existing) -> {
+            removed[0] = existing;
+            purgeTxnTracker(dirName);
+            return null;
+        });
+        final TableSequencerImpl sequencer = removed[0];
+        if (sequencer != null && !sequencer.isClosed()) {
+            sequencer.checkClose();
+        }
+    }
+
+    /**
+     * Closes the table's cached sequencer and evicts it, so that the next use of the sequencer opens the files the
+     * table's directory holds then: for a caller that has replaced the table's directory in place, under the same
+     * token, while the cached sequencer still maps the files it opened before. Waits for the threads that use the
+     * sequencer now and for any in-flight {@code computeIfAbsent} publishing a sequencer into the registry. Keeps
+     * the table's {@link SeqTxnTracker}.
+     */
+    public void evictSequencer(TableToken tableToken) {
+        // Use unconditional remove() rather than get() + remove(k, v): get() is lock-free and returns null
+        // while a concurrent computeIfAbsent() holds a ReservationNode, missing the in-flight open and
+        // letting it publish a stale sequencer after eviction. remove() synchronizes on the bin head
+        // (including ReservationNode), waits for computeIfAbsent() to finish publishing, and atomically
+        // removes the entry before we close it.
+        final TableSequencerImpl sequencer = seqRegistry.remove(tableToken.getDirName());
+        if (sequencer != null && !sequencer.isClosed()) {
+            sequencer.checkClose();
         }
     }
 
@@ -354,6 +392,11 @@ public class TableSequencerAPI implements QuietCloseable {
         return seqTxnTracker.initTxns(writerTxn, seqTxn, isSuspended(tableToken));
     }
 
+    public int getCachedSeqPartTxnCount(final TableToken tableToken) {
+        final TableSequencerImpl sequencer = seqRegistry.get(tableToken.getDirName());
+        return sequencer != null ? sequencer.getSeqPartTxnCount() : 0;
+    }
+
     public boolean isSuspended(final TableToken tableToken) {
         return getSeqTxnTracker(tableToken).isSuspended();
     }
@@ -517,14 +560,7 @@ public class TableSequencerAPI implements QuietCloseable {
      */
     @TestOnly
     public void resetForReboot(TableToken tableToken) {
-        final String dirName = tableToken.getDirName();
-        final TableSequencerImpl sequencer = seqRegistry.get(dirName);
-        // An entry closed earlier stays registered otherwise, and getTableSequencerEntry() would spin on it: it
-        // retries a closed entry without counting the attempt.
-        if (sequencer != null && (sequencer.checkClose() || sequencer.isClosed())) {
-            seqRegistry.remove(dirName, sequencer);
-        }
-        purgeTxnTracker(dirName);
+        evictSequencerAndTracker(tableToken);
         // A reboot also discards the old epoch reservations and the scoreboard's monotonic reader floor.
         engine.getTxnScoreboardPool().remove(tableToken);
     }
@@ -838,15 +874,13 @@ public class TableSequencerAPI implements QuietCloseable {
             return true;
         }
         boolean removed = false;
-        final Iterator<CharSequence> iterator = seqRegistry.keySet().iterator();
-        while (iterator.hasNext()) {
-            final CharSequence tableDir = iterator.next();
+        for (CharSequence tableDir : seqRegistry.keySet()) {
             final TableSequencerImpl sequencer = seqRegistry.get(tableDir);
             if (sequencer != null && deadline >= sequencer.releaseTime && !sequencer.isClosed()) {
-                // Remove from registry only if this thread closed the instance
+                // Remove from registry only if this thread closed the instance and the entry still points to it.
                 if (sequencer.checkClose()) {
                     LOG.debug().$("releasing idle table sequencer [tableDir=").$safe(tableDir).I$();
-                    iterator.remove();
+                    seqRegistry.remove(tableDir, sequencer);
                     removed = true;
                 }
             }

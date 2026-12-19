@@ -398,7 +398,7 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
 
                 Assert.assertEquals(2, returnThreadCalls.get());
                 Assert.assertFalse(evictedByWorker.get());
-                Assert.assertFalse(pool.isLastReturnPooled());
+                Assert.assertTrue(t.isClosed);
                 Assert.assertEquals(1, t.closeCount.get());
                 Assert.assertNull(entry.getTenant(index));
                 Assert.assertEquals(-1L, entry.getOwnerVolatile(index));
@@ -458,7 +458,7 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
                     }
                     Assert.assertNotNull(borrowed.get());
                     Assert.assertNotSame(declined, borrowed.get());
-                    Assert.assertFalse(pool.isLastReturnPooled());
+                    Assert.assertTrue(declined.isClosed);
                     Assert.assertEquals(1, declined.closeCount.get());
                     Assert.assertNull(entry.getTenant(index));
                     Assert.assertEquals(-1L, entry.getOwnerVolatile(index));
@@ -567,7 +567,6 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
         private final AtomicInteger closesBeforeFailure = new AtomicInteger(-1);
         private final AtomicInteger failureScriptIdx = new AtomicInteger();
         private volatile Throwable[] failureScript;
-        private volatile boolean isLastReturnPooled;
         private volatile Predicate<TestTenant> returnPolicy = tenant -> true;
 
         TestPool(CairoConfiguration configuration) {
@@ -576,10 +575,6 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
 
         void failCloseAfter(int closeCount) {
             closesBeforeFailure.set(closeCount);
-        }
-
-        boolean isLastReturnPooled() {
-            return isLastReturnPooled;
         }
 
         void setCloseFailures(Throwable... failures) {
@@ -617,9 +612,7 @@ public class MultiTenantPoolLockTest extends AbstractCairoTest {
         }
 
         boolean returnTenant(TestTenant tenant) {
-            final boolean isReturned = returnToPool(tenant);
-            isLastReturnPooled = isReturned;
-            return isReturned;
+            return returnToPool(tenant);
         }
 
         void tenantClosing() {

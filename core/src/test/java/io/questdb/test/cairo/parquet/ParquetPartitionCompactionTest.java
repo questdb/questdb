@@ -32,6 +32,7 @@ import io.questdb.cairo.O3PartitionJob;
 import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.PartitionCompactionScanJob;
+import io.questdb.cairo.TableDefinitionExtension;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableSnapshotRestore;
 import io.questdb.cairo.TableToken;
@@ -636,7 +637,7 @@ public class ParquetPartitionCompactionTest extends AbstractCairoTest {
             Assert.assertTrue(valueFile.delete());
             try (
                     Path tablePath = new Path().of(configuration.getDbRoot()).concat(token).slash();
-                    TableSnapshotRestore restore = new TableSnapshotRestore(configuration)
+                    TableSnapshotRestore restore = new TableSnapshotRestore(configuration, TableDefinitionExtension.NONE.getDefinitionFileNames())
             ) {
                 restore.rebuildTableFiles(tablePath, new AtomicInteger(), false);
             }

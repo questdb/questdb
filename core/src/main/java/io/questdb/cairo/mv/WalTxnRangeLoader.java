@@ -31,6 +31,7 @@ import io.questdb.cairo.wal.WalEventCursor;
 import io.questdb.cairo.wal.WalEventReader;
 import io.questdb.cairo.wal.WalTxnDetails;
 import io.questdb.cairo.wal.WalTxnType;
+import io.questdb.cairo.wal.WalTxnTypeHandler;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.griffin.model.IntervalUtils;
 import io.questdb.std.DirectLongList;
@@ -41,6 +42,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.wal.WalUtils.*;
@@ -54,6 +56,7 @@ public class WalTxnRangeLoader implements QuietCloseable {
     private final LongList txnIntervals = new LongList(TXN_INTERVALS_RETAINED_CAPACITY);
     private final WalEventReader walEventReader;
     private boolean hasTruncate;
+    private String matViewInvalidationReason;
     private long maxTimestamp;
     private long minTimestamp;
     private DirectLongList txnDetails = new DirectLongList(10 * 4L, MemoryTag.NATIVE_TABLE_READER);
@@ -65,6 +68,10 @@ public class WalTxnRangeLoader implements QuietCloseable {
     @Override
     public void close() {
         txnDetails = Misc.free(txnDetails);
+    }
+
+    public @Nullable String getMatViewInvalidationReason() {
+        return matViewInvalidationReason;
     }
 
     public long getMaxTimestamp() {
@@ -138,7 +145,7 @@ public class WalTxnRangeLoader implements QuietCloseable {
             // from the transaction log when it's in V2 format.
             tempPath.of(engine.getConfiguration().getDbRoot()).concat(tableToken);
             int rootLen = tempPath.size();
-            return loadTransactionDetailsFromWalE(tempPath, rootLen, transactionLogCursor, intervals, txnLo, txnHi, isRowIntervals);
+            return loadTransactionDetailsFromWalE(tempPath, rootLen, transactionLogCursor, engine.getWalTxnTypeHandler(), intervals, txnLo, txnHi, isRowIntervals);
         }
     }
 
@@ -146,6 +153,7 @@ public class WalTxnRangeLoader implements QuietCloseable {
             Path tempPath,
             int rootLen,
             TransactionLogCursor transactionLogCursor,
+            WalTxnTypeHandler walTxnTypeHandler,
             LongList intervals,
             long txnLo,
             long txnHi,
@@ -156,6 +164,7 @@ public class WalTxnRangeLoader implements QuietCloseable {
         minTimestamp = Long.MAX_VALUE;
         maxTimestamp = Long.MIN_VALUE;
         hasTruncate = false;
+        matViewInvalidationReason = null;
         txnIntervals.clear();
         // WalTxnDetails.loadTxns() sorts the transactions by WAL and segment, so the scan reads them out of their
         // sequencer order, and the TRUNCATE cut compares transaction indexes instead of reading order.
@@ -210,13 +219,17 @@ public class WalTxnRangeLoader implements QuietCloseable {
                                 }
                                 continue;
                             }
-                            // Skip non-inserts for interval computation. A TRUNCATE cuts: the base no longer
-                            // holds the rows of the transactions before it, and recomputing their intervals
-                            // would delete the view's rows there, so the scan drops them. DROP / DETACH
-                            // PARTITION get no cut: the partition clip keeps a refresh out of the removed
-                            // range while it stays removed. ATTACH PARTITION and UPDATE reach the view's cache
-                            // through the range tasks of the WAL apply job instead.
-                            if (txnType == WalTxnType.TRUNCATE) {
+                            // Skip non-inserts for interval computation. A TRUNCATE (or custom truncate event)
+                            // cuts: the base no longer holds the rows of the transactions before it, and
+                            // recomputing their intervals would delete the view's rows there, so the scan drops
+                            // them. DROP / DETACH PARTITION get no cut: the partition clip keeps a refresh out
+                            // of the removed range while it stays removed. ATTACH PARTITION and UPDATE reach the
+                            // view's cache through the range tasks of the WAL apply job instead.
+                            final String invalidationReason = walTxnTypeHandler.getMatViewInvalidationReason(txnType, walEventCursor);
+                            if (invalidationReason != null) {
+                                matViewInvalidationReason = invalidationReason;
+                            }
+                            if (txnType == WalTxnType.TRUNCATE || walTxnTypeHandler.isTruncate(txnType)) {
                                 hasTruncate = true;
                                 lastTruncateTxnIndex = Math.max(lastTruncateTxnIndex, txnIndex);
                             }

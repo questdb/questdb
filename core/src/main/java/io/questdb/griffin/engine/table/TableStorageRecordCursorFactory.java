@@ -181,11 +181,13 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
             securityContext = executionContext.getSecurityContext();
             engine.getTableTokens(tableBucket, false);
             // CREATE and RENAME list a table before its name resolves, see TableNameRegistryRW.registerName()
+            final CharSequence tempRenamePendingTablePrefix = configuration.getTempRenamePendingTablePrefix();
             tables.clear();
             for (int i = 0, n = tableBucket.size(); i < n; i++) {
                 final TableToken token = tableBucket.get(i);
                 if (
                         !token.isSystem()
+                                && TableUtils.isFinalTableName(token.getTableName(), tempRenamePendingTablePrefix)
                                 && securityContext.isTableVisible(token)
                                 && token.equals(engine.getTableTokenIfExists(token.getTableName()))
                 ) {

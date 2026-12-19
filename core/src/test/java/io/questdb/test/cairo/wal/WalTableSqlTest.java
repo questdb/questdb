@@ -2598,6 +2598,44 @@ public class WalTableSqlTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testUpdateNowOnTimestampNsWalTable() throws Exception {
+        assertMemoryLeak(() -> {
+            final long commitMicros = MicrosTimestampDriver.floor("2026-06-15T12:00:00.123456Z");
+            setCurrentMicros(commitMicros);
+
+            execute("CREATE TABLE sensor_ns (id INT, flag INT, u TIMESTAMP_NS, ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO sensor_ns VALUES (1, 0, NULL, '2026-06-10T00:00:00.000000000Z'), (2, 0, NULL, '2026-06-15T00:00:00.000000000Z')");
+            execute("UPDATE sensor_ns SET u = now()");
+            execute("UPDATE sensor_ns SET flag = 1 WHERE ts < dateadd('d', -1, now())");
+            drainWalQueue();
+
+            assertQuery("SELECT id, flag, u, ts FROM sensor_ns ORDER BY id")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tflag\tu\tts
+                            1\t1\t2026-06-15T12:00:00.123456000Z\t2026-06-10T00:00:00.000000000Z
+                            2\t0\t2026-06-15T12:00:00.123456000Z\t2026-06-15T00:00:00.000000000Z
+                            """);
+
+            execute("CREATE TABLE sensor_us (id INT, flag INT, u TIMESTAMP, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO sensor_us VALUES (1, 0, NULL, '2026-06-10T00:00:00.000000Z'), (2, 0, NULL, '2026-06-15T00:00:00.000000Z')");
+            execute("UPDATE sensor_us SET u = now()");
+            execute("UPDATE sensor_us SET flag = 1 WHERE ts < dateadd('d', -1, now())");
+            drainWalQueue();
+
+            assertQuery("SELECT id, flag, u, ts FROM sensor_us ORDER BY id")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            id\tflag\tu\tts
+                            1\t1\t2026-06-15T12:00:00.123456Z\t2026-06-10T00:00:00.000000Z
+                            2\t0\t2026-06-15T12:00:00.123456Z\t2026-06-15T00:00:00.000000Z
+                            """);
+        });
+    }
+
     private void checkTableFilesExist(TableToken sysTableName, String partition, String fileName, boolean value) {
         Path sysPath = Path.PATH.get().of(configuration.getDbRoot()).concat(sysTableName).concat(TXN_FILE_NAME);
         Assert.assertEquals(Utf8s.toString(sysPath), value, Files.exists(sysPath.$()));

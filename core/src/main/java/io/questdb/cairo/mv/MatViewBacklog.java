@@ -258,6 +258,9 @@ public final class MatViewBacklog {
                         .I$();
                 cause = LOST_BASE_TABLE_WAL_MISSING;
             }
+            if (cause == null && txnRangeLoader.getMatViewInvalidationReason() != null) {
+                cause = LOST_BASE_TABLE_REPLACED;
+            }
             if (cause == null) {
                 // The new cache goes into the intervals list; the view's state takes it once it is persisted, so a
                 // failed write leaves the view's state as it was. A caller that persists the state itself handles

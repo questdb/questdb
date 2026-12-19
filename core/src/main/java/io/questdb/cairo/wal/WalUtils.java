@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.CommitMode;
 import io.questdb.cairo.DurableEpochManifest;
+import io.questdb.cairo.TableDefinitionExtension;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TableWriterMetadata;
@@ -53,8 +54,10 @@ import io.questdb.std.FilesFacade;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Os;
+import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 
 import static io.questdb.cairo.wal.WalTxnType.LIVE_VIEW_DATA;
@@ -120,6 +123,7 @@ public class WalUtils {
     public static final short WALE_FORMAT_VERSION = WAL_FORMAT_VERSION;
     public static final short WALE_LIVE_VIEW_FORMAT_VERSION = WALE_FORMAT_VERSION + 3;
     public static final short WALE_MAT_VIEW_FORMAT_VERSION = WALE_FORMAT_VERSION + 1;
+    public static final short WALE_REMOTE_FORMAT_VERSION = WALE_FORMAT_VERSION + 4;
     public static final short WALE_VIEW_FORMAT_VERSION = WALE_MAT_VIEW_FORMAT_VERSION + 1;
     public static final String WAL_INDEX_FILE_NAME = "_wal_index.d";
     public static final String WAL_NAME_BASE = "wal";
@@ -152,6 +156,7 @@ public class WalUtils {
     public static long cloneTableDirForRebase(
             CairoConfiguration configuration,
             WalDirectoryPolicy walDirectoryPolicy,
+            TableDefinitionExtension definitionExtension,
             Path srcDir,
             Path dstDir,
             TableToken newToken,
@@ -164,6 +169,7 @@ public class WalUtils {
         final int dirMode = configuration.getMkDirMode();
         final int srcLen = srcDir.size();
         final int dstLen = dstDir.size();
+        final ReadOnlyObjList<String> definitionFileNames = definitionExtension.getDefinitionFileNames();
         final long pFind = ff.findFirst(srcDir.$());
         if (pFind < 1) {
             throw CairoException.critical(ff.errno()).put("could not list table dir for rebase [path=").put(srcDir).put(']');
@@ -178,7 +184,7 @@ public class WalUtils {
                 nameSink.clear();
                 Utf8s.utf8ToUtf16Z(pName, nameSink);
                 if (type == Files.DT_FILE) {
-                    if (isRebaseClonedRootFile(nameSink)) {
+                    if (isRebaseClonedRootFile(nameSink, definitionFileNames)) {
                         srcDir.trimTo(srcLen).concat(pName);
                         dstDir.trimTo(dstLen).concat(pName);
                         if (ff.copy(srcDir.$(), dstDir.$()) < 0) {
@@ -236,6 +242,13 @@ public class WalUtils {
             }
         }
         dstDir.trimTo(dstLen);
+        try (Path dstSeqDir = new Path()) {
+            dstSeqDir.of(dstDir).concat(SEQ_DIR);
+            definitionExtension.rebaseDefinitionFiles(ff, srcDir, dstDir, dstSeqDir, newToken);
+        } finally {
+            srcDir.trimTo(srcLen);
+            dstDir.trimTo(dstLen);
+        }
 
         // The clone is a new table, with _txn and _meta just reset, so it needs its own epoch anchor;
         // isRebaseClonedRootFile leaves the source's save point out of the copy. Publish generation zero here, in
@@ -248,7 +261,8 @@ public class WalUtils {
                     newToken,
                     dstDir.trimTo(dstLen),
                     timestampType,
-                    partitionBy
+                    partitionBy,
+                    definitionExtension
             );
             dstDir.trimTo(dstLen);
         }
@@ -406,6 +420,43 @@ public class WalUtils {
         } finally {
             tableDirPath.trimTo(len);
         }
+    }
+
+    /**
+     * Validate equivalent of "^\d+$" regex: a WAL segment directory or a sequencer part file.
+     */
+    public static boolean matchesNumberPattern(Utf8Sequence name) {
+        final int n = name.size();
+        if (n == 0) {
+            return false;
+        }
+        for (int i = 0; i < n; i++) {
+            final byte b = name.byteAt(i);
+            if (b < '0' || b > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Validate equivalent of "^wal\d+$" regex: a WAL directory, whose id follows {@link #WAL_NAME_BASE}.
+     */
+    public static boolean matchesWalNamePattern(Utf8Sequence name) {
+        final int len = name.size();
+        if (len < (WAL_NAME_BASE.length() + 1)) {
+            return false;
+        }
+        if (name.byteAt(0) != 'w' || name.byteAt(1) != 'a' || name.byteAt(2) != 'l') {
+            return false;  // Not a "wal" prefix.
+        }
+        for (int i = 3; i < len; ++i) {
+            final byte b = name.byteAt(i);
+            if (b < '0' || b > '9') {
+                return false; // Not a number.
+            }
+        }
+        return true;
     }
 
     /**
@@ -699,9 +750,9 @@ public class WalUtils {
     }
 
     // Whether a top-level file is copied into a rebase clone: every file except the source's work and rebase
-    // files and its save point files, since the clone resets _txn and _meta and needs its own generation-zero
-    // save point (cloneTableDirForRebase), not a copy of the source's.
-    private static boolean isRebaseClonedRootFile(CharSequence name) {
+    // files, its save point files (the clone resets _txn and _meta and needs its own generation-zero save point),
+    // and extension definition files (populated by TableDefinitionExtension.rebaseDefinitionFiles after txn_seq/ exists).
+    private static boolean isRebaseClonedRootFile(CharSequence name, ReadOnlyObjList<String> definitionFileNames) {
         if (Chars.equals(name, TableUtils.TODO_FILE_NAME)
                 || Chars.equals(name, CONVERT_FILE_NAME)
                 || Chars.equals(name, REBASE_NEW_FILE_NAME)
@@ -709,6 +760,11 @@ public class WalUtils {
                 || Chars.equals(name, TableUtils.TXN_SCOREBOARD_FILE_NAME)
                 || Chars.startsWith(name, DurableEpochManifest.FILE_NAME)) {
             return false;
+        }
+        for (int i = 0, n = definitionFileNames.size(); i < n; i++) {
+            if (Chars.equals(name, definitionFileNames.getQuick(i))) {
+                return false;
+            }
         }
         return !Chars.endsWith(name, WAL_PENDING_FS_MARKER);
     }

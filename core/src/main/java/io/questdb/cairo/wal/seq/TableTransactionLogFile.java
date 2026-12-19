@@ -180,6 +180,13 @@ public interface TableTransactionLogFile extends Closeable {
     }
 
     /**
+     * @return number of transactions per sequencer part for V2 logs, or 0 for V1
+     */
+    default int getPartTransactionCount() {
+        return 0;
+    }
+
+    /**
      * @return Returns true if the table is marked as dropped in the sequencer log files
      */
     boolean isDropped();

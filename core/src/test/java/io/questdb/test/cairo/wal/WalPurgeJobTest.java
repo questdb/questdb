@@ -27,8 +27,10 @@ package io.questdb.test.cairo.wal;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.TxnScoreboard;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.wal.DefaultWalDirectoryPolicy;
 import io.questdb.cairo.wal.QdbrWalLocker;
@@ -360,6 +362,35 @@ public class WalPurgeJobTest extends AbstractCairoTest {
             removePendingFile(tableToken);
             drainPurgeJob();
             assertExistence(false, tableToken);
+        });
+    }
+
+    @Test
+    public void testDroppedTablePurgeRemovesTxnScoreboard() throws Exception {
+        assertMemoryLeak(() -> {
+            String tableName = testName.getMethodName();
+            execute("create table " + tableName + " (x long, ts timestamp) timestamp(ts) partition by DAY WAL");
+            execute("insert into " + tableName + " values (1, '2022-02-24T00:00:00.000000Z')");
+            execute("insert into " + tableName + " values (2, '2022-02-24T00:00:01.000000Z')");
+            execute("insert into " + tableName + " values (3, '2022-02-24T00:00:02.000000Z')");
+            drainWalQueue();
+
+            // Populate the pooled scoreboard with max txn >= 3.
+            assertQuery("select count() from " + tableName).noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
+            TableToken tableToken = engine.verifyTableName(tableName);
+
+            execute("drop table " + tableName);
+            drainWalQueue();
+            engine.releaseAllWalWriters();
+            drainPurgeJob();
+            assertExistence(false, tableToken);
+
+            // Re-acquiring the scoreboard for the same dirName without releaseInactive()
+            // must yield a fresh scoreboard that admits txn=1 instead of timing out readers.
+            try (TxnScoreboard scoreboard = engine.getTxnScoreboardPool().getTxnScoreboard(tableToken)) {
+                Assert.assertTrue("dropped WAL table left stale TxnScoreboard in pool", scoreboard.acquireTxn(0, 1, 1));
+                scoreboard.releaseTxn(0, 1);
+            }
         });
     }
 
@@ -1298,6 +1329,278 @@ public class WalPurgeJobTest extends AbstractCairoTest {
             assertWalExistence(false, tableToken, 1);
             assertTableExistence(false, tableToken);
         });
+    }
+
+    @Test
+    public void testPurgedSequencerPartsAreReported() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync"); // mode-independent: adaptive keeps the WAL until a second save point
+        final LongList purgedParts = new LongList();
+        final ObjList<String> purgedPartSeqDirs = new ObjList<>();
+        final AtomicBoolean isPartOnePinned = new AtomicBoolean(true);
+        engine.setWalDirectoryPolicy(
+                new DefaultWalDirectoryPolicy() {
+                    @Override
+                    public boolean isSeqPartInUse(Path seqDirPath, long partId) {
+                        return partId == 1 && isPartOnePinned.get();
+                    }
+
+                    @Override
+                    public void onSequencerPartPurged(Path seqDirPath, long partId) {
+                        purgedParts.add(partId);
+                        purgedPartSeqDirs.add(Utf8s.toString(seqDirPath));
+                    }
+                }
+        );
+        final AtomicBoolean isPartRemovalFailing = new AtomicBoolean(true);
+        final FilesFacade testFf = new TestFilesFacadeImpl() {
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                if (isPartRemovalFailing.get() && Utf8s.containsAscii(name, WalUtils.TXNLOG_PARTS_DIR)) {
+                    return false;
+                }
+                return super.removeQuiet(name);
+            }
+        };
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 10);
+            final String tableName = testName.getMethodName();
+            execute("CREATE TABLE " + tableName + " (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // Parts 0 and 1 hold 10 transactions each, part 2 is the current one.
+            for (int i = 0; i < 25; i++) {
+                execute("INSERT INTO " + tableName + " VALUES (" + i + ", '2022-02-24')");
+            }
+            drainWalQueue();
+            final TableToken tableToken = engine.verifyTableName(tableName);
+
+            // A part the purge failed to delete is still there, so it is not reported.
+            TestUtils.drainPurgeJob(engine, testFf);
+            assertSeqPartExistence(true, tableToken, 0);
+            Assert.assertEquals("[]", purgedParts.toString());
+
+            isPartRemovalFailing.set(false);
+            TestUtils.drainPurgeJob(engine, testFf);
+            assertSeqPartExistence(false, tableToken, 0);
+            assertSeqPartExistence(true, tableToken, 1);
+            Assert.assertEquals("[0]", purgedParts.toString());
+            try (Path seqDir = new Path()) {
+                seqDir.of(engine.getConfiguration().getDbRoot()).concat(tableToken).concat(SEQ_DIR);
+                Assert.assertEquals(Utf8s.toString(seqDir), purgedPartSeqDirs.getQuick(0));
+            }
+
+            isPartOnePinned.set(false);
+            TestUtils.drainPurgeJob(engine, testFf);
+            assertSeqPartExistence(false, tableToken, 1);
+            assertSeqPartExistence(true, tableToken, 2);
+            Assert.assertEquals("[0,1]", purgedParts.toString());
+        });
+    }
+
+    @Test
+    public void testDroppedTableWithChunkedSequencerPartsPurged() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        final LongList purgedParts = new LongList();
+        final AtomicBoolean isPartOnePinned = new AtomicBoolean(true);
+        engine.setWalDirectoryPolicy(
+                new DefaultWalDirectoryPolicy() {
+                    @Override
+                    public boolean isSeqPartInUse(Path seqDirPath, long partId) {
+                        return partId == 1 && isPartOnePinned.get();
+                    }
+
+                    @Override
+                    public void onSequencerPartPurged(Path seqDirPath, long partId) {
+                        purgedParts.add(partId);
+                    }
+                }
+        );
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 2);
+            final String tableName = testName.getMethodName();
+            execute("CREATE TABLE " + tableName + " (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int i = 0; i < 5; i++) {
+                execute("INSERT INTO " + tableName + " VALUES (" + i + ", '2022-02-24')");
+            }
+            drainWalQueue();
+            final TableToken tableToken = engine.verifyTableName(tableName);
+            assertSeqPartExistence(true, tableToken, 0);
+            assertSeqPartExistence(true, tableToken, 1);
+            assertSeqPartExistence(true, tableToken, 2);
+
+            try (TableReader ignored = getReader(tableToken)) {
+                execute("DROP TABLE " + tableName);
+                drainWalQueue();
+                // Table files still exist while a reader is open; sequencer parts must stay intact.
+                drainPurgeJob();
+                assertSeqPartExistence(true, tableToken, 0);
+                assertSeqPartExistence(true, tableToken, 1);
+                assertSeqPartExistence(true, tableToken, 2);
+                assertTableExistence(true, tableToken);
+                Assert.assertEquals("[]", purgedParts.toString());
+            }
+
+            // Once the reader closes and ApplyWal2TableJob removes table files, BackupSeqPartLock
+            // must still protect sequencer parts and the dropped directory.
+            drainWalQueue();
+            engine.getBackupSeqPartLock().onLocked();
+            engine.getBackupSeqPartLock().lock(tableToken, 1);
+            try {
+                drainPurgeJob();
+                assertSeqPartExistence(true, tableToken, 0);
+                assertSeqPartExistence(true, tableToken, 1);
+                assertSeqPartExistence(true, tableToken, 2);
+                assertTableExistence(true, tableToken);
+                Assert.assertTrue(engine.isTableDropped(tableToken));
+                Assert.assertEquals("[]", purgedParts.toString());
+            } finally {
+                engine.getBackupSeqPartLock().clear();
+            }
+
+            // Unpinned parts are deleted while the pinned part retains the dropped table.
+            drainPurgeJob();
+            assertSeqPartExistence(false, tableToken, 0);
+            assertSeqPartExistence(true, tableToken, 1);
+            assertSeqPartExistence(false, tableToken, 2);
+            assertTableExistence(true, tableToken);
+            Assert.assertTrue(engine.isTableDropped(tableToken));
+            purgedParts.sort();
+            Assert.assertEquals("[0,2]", purgedParts.toString());
+
+            // Releasing the last pin purges the remaining sequencer part, directory, and token.
+            isPartOnePinned.set(false);
+            drainPurgeJob();
+            assertTableExistence(false, tableToken);
+            Assert.assertFalse(engine.isTableDropped(tableToken));
+            purgedParts.sort();
+            Assert.assertEquals("[0,1,2]", purgedParts.toString());
+        });
+    }
+
+    @Test
+    public void testDroppedTableWithChunkedSequencerPartsHonorsSequencerInUseAndRemoveFailure() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_COMMIT_MODE, "nosync");
+        final LongList purgedParts = new LongList();
+        final AtomicBoolean isSequencerInUse = new AtomicBoolean(true);
+        // Overrides only isInUse(Path), leaving default isSeqPartInUse == false.
+        engine.setWalDirectoryPolicy(
+                new DefaultWalDirectoryPolicy() {
+                    @Override
+                    public boolean isInUse(Path path) {
+                        return isSequencerInUse.get() && Utf8s.endsWithAscii(path, SEQ_DIR);
+                    }
+
+                    @Override
+                    public void onSequencerPartPurged(Path seqDirPath, long partId) {
+                        purgedParts.add(partId);
+                    }
+                }
+        );
+        final AtomicBoolean failPartRemove = new AtomicBoolean(true);
+        final FilesFacade testFf = new TestFilesFacadeImpl() {
+            @Override
+            public boolean removeQuiet(LPSZ name) {
+                if (failPartRemove.get() && Utf8s.containsAscii(name, WalUtils.TXNLOG_PARTS_DIR)) {
+                    return false;
+                }
+                return super.removeQuiet(name);
+            }
+        };
+        assertMemoryLeak(() -> {
+            node1.setProperty(PropertyKey.CAIRO_DEFAULT_SEQ_PART_TXN_COUNT, 2);
+            final String tableName = testName.getMethodName();
+            execute("CREATE TABLE " + tableName + " (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            for (int i = 0; i < 3; i++) {
+                execute("INSERT INTO " + tableName + " VALUES (" + i + ", '2022-02-24')");
+            }
+            drainWalQueue();
+            final TableToken tableToken = engine.verifyTableName(tableName);
+            execute("DROP TABLE " + tableName);
+            drainWalQueue();
+
+            assertSeqPartExistence(true, tableToken, 0);
+            assertSeqPartExistence(true, tableToken, 1);
+
+            // While isInUse(txn_seq) is true, sequencer parts must not be purged even though
+            // default isSeqPartInUse returns false.
+            TestUtils.drainPurgeJob(engine, testFf);
+            assertSeqPartExistence(true, tableToken, 0);
+            assertSeqPartExistence(true, tableToken, 1);
+            assertTableExistence(true, tableToken);
+            Assert.assertTrue(engine.isTableDropped(tableToken));
+            Assert.assertEquals("[]", purgedParts.toString());
+
+            // Once isInUse(txn_seq) clears, a failing removeQuiet on _txn_parts must defer
+            // directory/token removal instead of rmdir'ing past onSequencerPartPurged.
+            isSequencerInUse.set(false);
+            TestUtils.drainPurgeJob(engine, testFf);
+            assertSeqPartExistence(true, tableToken, 0);
+            assertSeqPartExistence(true, tableToken, 1);
+            assertTableExistence(true, tableToken);
+            Assert.assertTrue(engine.isTableDropped(tableToken));
+            Assert.assertEquals("[]", purgedParts.toString());
+
+            // Once removeQuiet succeeds, parts are reported and the dropped table is fully purged.
+            failPartRemove.set(false);
+            TestUtils.drainPurgeJob(engine, testFf);
+            assertTableExistence(false, tableToken);
+            Assert.assertFalse(engine.isTableDropped(tableToken));
+            purgedParts.sort();
+            Assert.assertEquals("[0,1]", purgedParts.toString());
+        });
+    }
+
+    @Test
+    public void testLogicHasUnpurgedSeqParts() {
+        final AtomicBoolean partOneInUse = new AtomicBoolean(true);
+        final LongList deletedParts = new LongList();
+        final WalPurgeJob.Deleter deleter = new TestDeleter() {
+            @Override
+            public void deleteSequencerPart(long seqPart) {
+                deletedParts.add(seqPart);
+            }
+
+            @Override
+            public boolean isSeqPartInUse(long seqPart) {
+                return seqPart == 1 && partOneInUse.get();
+            }
+        };
+        final WalPurgeJob.Logic logic = new WalPurgeJob.Logic(deleter, 0);
+        final TableToken token = newTestTableToken();
+
+        // Part >= currentSeqPart leaves hasUnpurgedSeqParts true.
+        logic.reset(token);
+        logic.trackSeqPart(0);
+        logic.trackCurrentSeqPart(0);
+        logic.run();
+        Assert.assertTrue(logic.hasUnpurgedSeqParts());
+        Assert.assertEquals("[]", deletedParts.toString());
+
+        // Part == backupLockedPart leaves hasUnpurgedSeqParts true.
+        logic.reset(token);
+        logic.trackSeqPart(0);
+        logic.trackCurrentSeqPart(Long.MAX_VALUE);
+        logic.trackBackupLockedPart(0);
+        logic.run();
+        Assert.assertTrue(logic.hasUnpurgedSeqParts());
+        Assert.assertEquals("[]", deletedParts.toString());
+
+        // Pinned part via isSeqPartInUse leaves hasUnpurgedSeqParts true while unpinned part deletes.
+        logic.reset(token);
+        logic.trackSeqPart(0);
+        logic.trackSeqPart(1);
+        logic.trackCurrentSeqPart(Long.MAX_VALUE);
+        logic.run();
+        Assert.assertTrue(logic.hasUnpurgedSeqParts());
+        Assert.assertEquals("[0]", deletedParts.toString());
+
+        // When all parts are eligible and unpinned, hasUnpurgedSeqParts is false.
+        deletedParts.clear();
+        partOneInUse.set(false);
+        logic.reset(token);
+        logic.trackSeqPart(1);
+        logic.trackCurrentSeqPart(Long.MAX_VALUE);
+        logic.run();
+        Assert.assertFalse(logic.hasUnpurgedSeqParts());
+        Assert.assertEquals("[1]", deletedParts.toString());
     }
 
     @Test

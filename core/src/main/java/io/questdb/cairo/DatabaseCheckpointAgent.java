@@ -64,6 +64,7 @@ import io.questdb.std.ObjHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
+import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.datetime.MicrosecondClock;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
@@ -686,6 +687,27 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                             // restore the path
                                             path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(tableToken);
 
+                                            // The extension's definition files at the data's transaction, before the
+                                            // table's other files: when they are ahead of it by more than the extension
+                                            // can take back, the next round copies the table again, its data at a later
+                                            // transaction.
+                                            final long seqTxn = reader.getSeqTxn();
+                                            final Path srcPath = Path.PATH2.get().of(configuration.getDbRoot()).concat(tableToken);
+                                            if (!engine.getTableDefinitionExtension().checkpointDefinitionFiles(
+                                                    ff,
+                                                    srcPath,
+                                                    srcPath.size(),
+                                                    path,
+                                                    rootLen,
+                                                    tableToken,
+                                                    seqTxn
+                                            )) {
+                                                LOG.info().$("copying the table again, its definition changed past the data's transaction [table=")
+                                                        .$(tableToken).$(", seqTxn=").$(seqTxn).I$();
+                                                circuitBreaker.statefulThrowExceptionIfTrippedNoThrottle();
+                                                continue;
+                                            }
+
                                             // Copy _meta file.
                                             path.trimTo(rootLen).concat(TableUtils.META_FILE_NAME);
                                             mem.smallFile(ff, path.$(), MemoryTag.MMAP_DEFAULT);
@@ -726,7 +748,6 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                             TableUtils.createTableNameFile(mem, tableToken.getTableName());
 
                                             long txn = reader.getTxn();
-                                            long seqTxn = reader.getSeqTxn();
                                             TxnScoreboard scoreboard = engine.getTxnScoreboard(tableToken);
                                             // checkpointCreate() entered checkpoint mode before it opened this reader.
                                             // Checkpoint mode blocks reclamation after this source reader closes.
@@ -771,6 +792,12 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                                                 // the sequencer txn of the snapshot sequencer metadata
                                                 mem.putLong(lastTxn);
                                                 mem.close(true, Vm.TRUNCATE_TO_POINTER);
+
+                                                // The sequencer copies of the extension's definition files travel
+                                                // with the sequencer metadata. Copied here, once the dump above has
+                                                // created the checkpoint's txn_seq dir. They hold the definition the
+                                                // table was created with, which never changes: copied as they are.
+                                                copySequencerDefinitionFiles(tableToken, path, rootLen);
 
                                                 if (tableToken.isLiveView()) {
                                                     // Carry the SEQUENCER-dir _lv marker. It is a distinct file
@@ -955,6 +982,23 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
         }
     }
 
+    // Copies each of the extension's definition files that the table has in its sequencer dir under the db root to
+    // the same place in the checkpoint, the table dir of which dstPath holds up to dstTableLen. Skips the absent
+    // ones: a table need not have any of them.
+    private void copySequencerDefinitionFiles(TableToken tableToken, Path dstPath, int dstTableLen) {
+        final ReadOnlyObjList<String> fileNames = engine.getTableDefinitionExtension().getDefinitionFileNames();
+        final Path srcPath = Path.PATH2.get().of(configuration.getDbRoot()).concat(tableToken).concat(WalUtils.SEQ_DIR);
+        final int srcDirLen = srcPath.size();
+        try {
+            final int dstDirLen = dstPath.trimTo(dstTableLen).concat(WalUtils.SEQ_DIR).size();
+            for (int i = 0, n = fileNames.size(); i < n; i++) {
+                TableDefinitionExtension.copyDefinitionFile(ff, srcPath, srcDirLen, dstPath, dstDirLen, tableToken, fileNames.getQuick(i));
+            }
+        } finally {
+            dstPath.trimTo(dstTableLen);
+        }
+    }
+
     private boolean isMatViewBaseOutOfOrder(MatViewDefinition matViewDefinition, ObjHashSet<TableToken> remainingTables) {
         final TableToken baseTableToken = engine.getTableTokenIfExists(matViewDefinition.getBaseTableName());
         if (baseTableToken == null || engine.isTableDropped(baseTableToken) || !baseTableToken.isWal() || baseTableToken.isView()) {
@@ -1125,6 +1169,35 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                             .$(", error=").$safe(e.getFlyweightMessage())
                             .I$();
                     markCheckpointedBacklogLost(checkpointRoot, matViewToken, matViewStateReader, matViewFileWriter, MatViewBacklog.LOST_BASE_TABLE_WAL_MISSING);
+                    continue;
+                }
+                final String invalidationReason = walTxnRangeLoader.getMatViewInvalidationReason();
+                if (invalidationReason != null) {
+                    if (isBacklog) {
+                        markCheckpointedBacklogLost(checkpointRoot, matViewToken, matViewStateReader, matViewFileWriter, MatViewBacklog.LOST_BASE_TABLE_REPLACED);
+                    } else {
+                        path.of(checkpointRoot).concat(configuration.getDbDirectory()).concat(matViewToken).concat(MatViewState.MAT_VIEW_STATE_FILE_NAME).$();
+                        matViewFileWriter.of(path.$());
+                        MatViewState.append(
+                                matViewStateReader.getLastRefreshTimestampUs(),
+                                matViewStateReader.getLastRefreshBaseTxn(),
+                                true,
+                                invalidationReason,
+                                matViewStateReader.getLastPeriodHi(),
+                                null,
+                                -1,
+                                matViewStateReader.getBackfillFrontier(),
+                                matViewStateReader.getFrozenBoundaryFloor(),
+                                matViewStateReader.getFrozenBoundaryLimitHoursOrMonths(),
+                                matViewStateReader.getBackfillBucketEnd(),
+                                baseTableId,
+                                MatViewBacklog.LOST_BASE_TABLE_REPLACED,
+                                matViewFileWriter
+                        );
+                        LOG.info().$("invalidated materialized view in the checkpoint after base history replacement [view=").$(matViewToken)
+                                .$(", reason=").$safe(invalidationReason)
+                                .I$();
+                    }
                     continue;
                 }
                 // The TRUNCATE cut, as in the refresh: when the gap holds a base TRUNCATE, the loader keeps only
@@ -1307,7 +1380,10 @@ public class DatabaseCheckpointAgent implements DatabaseCheckpointStatus, QuietC
                 Path srcPath = new Path();
                 Path dstPath = new Path();
                 MemoryCMARW memFile = Vm.getCMARWInstance();
-                TableSnapshotRestore recoveryAgent = new TableSnapshotRestore(configuration)
+                TableSnapshotRestore recoveryAgent = new TableSnapshotRestore(
+                        configuration,
+                        engine.getTableDefinitionExtension().getDefinitionFileNames()
+                )
         ) {
             // use current checkpoint root if it exists and don't
             // bother checking that legacy path is there or not

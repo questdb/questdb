@@ -331,6 +331,9 @@ public class SqlParser {
     private QueryModel queryVariablesModel;
     // the principal of the statement being parsed, see isExpandableView()
     private SecurityContext securityContext;
+    // The execution context of the current parse, consulted for target-table token remapping
+    // (e.g. WAL apply / remote SQL validation). Null when parse() was invoked without a context.
+    private SqlExecutionContext sqlExecutionContext;
     // The length of the text the statement came in, with the variables a client declared for it
     // outside that text, see parseQueryVariables(), for its parse budget, see checkParseBudget().
     private int statementTextLength;
@@ -2666,6 +2669,14 @@ public class SqlParser {
         return createTableOperationBuilder.getColumnModel(columnName);
     }
 
+    private @Nullable TableToken getTableTokenIfExists(CharSequence tableName) {
+        return sqlExecutionContext != null
+                && (sqlExecutionContext.isWalApplication() || sqlExecutionContext.isRemoteSqlValidation())
+                && viewsBeingCompiled.size() == 0
+                ? sqlExecutionContext.getTableTokenIfExists(tableName)
+                : cairoEngine.getTableTokenIfExists(tableName);
+    }
+
     private boolean hasAggregateOrWindow(ExpressionNode node) {
         if (node == null) {
             return false;
@@ -3049,6 +3060,7 @@ public class SqlParser {
     }
 
     private ExecutionModel parse0(GenericLexer lexer, SqlExecutionContext executionContext, SqlParserCallback sqlParserCallback) throws SqlException {
+        sqlExecutionContext = executionContext;
         // ANCHOR is a live-view-only clause. A live-view re-compile (the refresh
         // worker, the startup graph build, CREATE's own validating compile of the
         // stored SELECT) parses the view's SELECT as a plain query with this flag
@@ -7952,7 +7964,7 @@ public class SqlParser {
                         fs.shiftLo(dot + 1);
                         position += dot + 1;
                     }
-                    final TableToken tt = cairoEngine.getTableTokenIfExists(unquote(tableName));
+                    final TableToken tt = getTableTokenIfExists(unquote(tableName));
                     if (isExpandableView(tt)) {
                         compileViewQuery(model, tt, position);
                     } else {
@@ -8229,6 +8241,12 @@ public class SqlParser {
         tok = sansPublicSchema(tok, lexer);
         assertNameIsQuotedOrNotAKeyword(tok, lexer.lastTokenPosition());
         CharSequence tableName = GenericLexer.immutableOf(unquote(tok));
+        if (sqlExecutionContext != null) {
+            // Declare the statement target before parsing SET/FROM/WHERE expressions so that
+            // target-table remapping (WAL apply / remote SQL validation) takes precedence over
+            // any local VIEW sharing the same name.
+            sqlExecutionContext.setStatementTargetTableName(tableName);
+        }
         ExpressionNode tableNameExpr = ExpressionNode.FACTORY.newInstance().of(ExpressionNode.LITERAL, tableName, 0, 0);
         updateQueryModel.setTableNameExpr(tableNameExpr);
         fromModel.setTableNameExpr(tableNameExpr);
@@ -8388,9 +8406,13 @@ public class SqlParser {
         // and an INSERT of the rows VALUES lists reads no query, so neither statement, nor its
         // CTEs, reads them, see parse0(). The scan for them runs only when there are variables
         // to skip, from just past WITH, the token the lexer read last.
+        final int afterWithPos = lexer.lastTokenPosition() + "with".length();
+        if (executionContext.isWalApplication() || executionContext.isRemoteSqlValidation()) {
+            setUpdateTargetTableNameAfterWith(lexer.getContent(), afterWithPos, executionContext);
+        }
         final LowerCaseCharSequenceObjHashMap<ExpressionNode> decls =
                 hasQueryVariables(lexer, executionContext)
-                        && !isIgnoringVariablesAfterWith(lexer.getContent(), lexer.lastTokenPosition() + "with".length())
+                        && !isIgnoringVariablesAfterWith(lexer.getContent(), afterWithPos)
                         ? parseQueryVariables(lexer, executionContext, sqlParserCallback)
                         : null;
         parseWithClauses(lexer, topLevelWithModel, sqlParserCallback, decls);
@@ -9192,6 +9214,56 @@ public class SqlParser {
         return tok;
     }
 
+    private void setUpdateTargetTableNameAfterWith(
+            CharSequence content,
+            int from,
+            SqlExecutionContext executionContext
+    ) {
+        final GenericLexer lookahead = borrowLookaheadLexer(content, from);
+        try {
+            CharSequence tok;
+            do {
+                if (SqlUtil.fetchNext(lookahead) == null) {
+                    return;
+                }
+                tok = SqlUtil.fetchNext(lookahead);
+                if (tok == null || !isAsKeyword(tok)) {
+                    return;
+                }
+                tok = SqlUtil.fetchNext(lookahead);
+                if (tok == null || !Chars.equals(tok, '(')) {
+                    return;
+                }
+                int depth = 1;
+                while (depth > 0) {
+                    tok = SqlUtil.fetchNext(lookahead);
+                    if (tok == null) {
+                        return;
+                    }
+                    if (Chars.equals(tok, '(')) {
+                        depth++;
+                    } else if (Chars.equals(tok, ')')) {
+                        depth--;
+                    }
+                }
+                tok = SqlUtil.fetchNext(lookahead);
+            } while (tok != null && Chars.equals(tok, ','));
+            if (tok == null || !isUpdateKeyword(tok)) {
+                return;
+            }
+            tok = SqlUtil.fetchNext(lookahead);
+            if (tok == null) {
+                return;
+            }
+            tok = sansPublicSchema(tok, lookahead);
+            executionContext.setStatementTargetTableName(unquote(tok));
+        } catch (SqlException ignored) {
+            // Let the real parse report syntax errors.
+        } finally {
+            viewLexers.release(lookahead);
+        }
+    }
+
     private CharSequence setModelAliasAndGetOptTok(GenericLexer lexer, QueryModel joinModel) throws SqlException {
         CharSequence tok = optTok(lexer);
         if (tok != null && tableAliasStop.excludes(tok)) {
@@ -9943,6 +10015,7 @@ public class SqlParser {
         pivotAliasMap.clear();
         clearRecordedViews();
         securityContext = null;
+        sqlExecutionContext = null;
         isRecordingColumnExprEnds = false;
     }
 

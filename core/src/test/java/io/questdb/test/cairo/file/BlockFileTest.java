@@ -41,13 +41,17 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.GcUtf8String;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
@@ -57,8 +61,11 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -84,7 +91,8 @@ public class BlockFileTest extends AbstractCairoTest {
         return Arrays.asList(new Object[][]{
                 {CommitMode.NOSYNC},
                 {CommitMode.SYNC},
-                {CommitMode.ASYNC}
+                {CommitMode.ASYNC},
+                {CommitMode.ADAPTIVE}
         });
     }
 
@@ -238,6 +246,43 @@ public class BlockFileTest extends AbstractCairoTest {
                     Assert.fail("expected the uncommitted file to be refused");
                 } catch (CairoException e) {
                     TestUtils.assertContains(e.getMessage(), "cannot read block file, expected at least 1 commited data block");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOfClosesFileOnZeroVersion() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    Path zeroVersionPath = getDefinitionFilePath();
+                    Path validPath = new Path().of(root).concat("valid_def_file")
+            ) {
+                FilesFacade ff = configuration.getFilesFacade();
+                try (MemoryCMARW mem = Vm.getCMARWInstance()) {
+                    mem.of(ff, zeroVersionPath.$(), ff.getPageSize(), ff.getPageSize(), 0);
+                    mem.putInt(0, 0);
+                }
+                try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
+                    writer.of(validPath.$());
+                    commitMsgA1(writer.append(), 1);
+                    writer.commit();
+                }
+
+                try (BlockFileReader reader = new BlockFileReader(configuration)) {
+                    final long mmapBefore = io.questdb.std.Unsafe.getMemUsedByTag(MemoryTag.MMAP_DEFAULT);
+                    try {
+                        reader.of(zeroVersionPath.$());
+                        Assert.fail("Expected exception on zero-version block file");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "expected at least 1 commited data block");
+                    }
+                    // Even before closing the reusable reader, failed of() must have closed and unmapped the file.
+                    Assert.assertEquals(mmapBefore, io.questdb.std.Unsafe.getMemUsedByTag(MemoryTag.MMAP_DEFAULT));
+
+                    // Reusing the same reader on a valid file works cleanly.
+                    reader.of(validPath.$());
+                    Assert.assertTrue(reader.getCursor().hasNext());
                 }
             }
         });
@@ -600,29 +645,194 @@ public class BlockFileTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCommitFsyncAndMsyncBarriers() throws Exception {
+        final BarrierRecordingFilesFacade trackFf = new BarrierRecordingFilesFacade();
+        assertMemoryLeak(trackFf, () -> {
+            try (Path path = getDefinitionFilePath()) {
+                FilesFacade ff = configuration.getFilesFacade();
+                trackFf.watchFile(path.toString());
+
+                final long initialFileSize;
+                final long grownFileSize;
+                try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
+                    writer.of(path.$());
+                    initialFileSize = ff.length(path.$());
+
+                    // Commit 1 (v0 -> v1): initial commit on a newly created block file.
+                    commitMsgA1(writer.append(), 1);
+                    trackFf.startCommitWatch();
+                    writer.commit();
+                    trackFf.stopCommitWatch();
+                    assertCommitBarriers(trackFf, commitMode, 0, 1, initialFileSize);
+
+                    // Commit 2 (v1 -> v2): grow past the initial mapping so mremap runs before the barriers.
+                    final int numLongs = (int) (ff.getPageSize() / Long.BYTES) + 64;
+                    commitLongsMsgAppendAPI(writer.append(), numLongs);
+                    trackFf.startCommitWatch();
+                    writer.commit();
+                    trackFf.stopCommitWatch();
+
+                    grownFileSize = ff.length(path.$());
+                    Assert.assertTrue("commit 2 must grow the block file past its initial mapping", grownFileSize > initialFileSize);
+                    Assert.assertTrue("commit 2 must trigger mremap on the grown block file", trackFf.getRemapCount() > 0);
+                    assertCommitBarriers(trackFf, commitMode, 1, 2, grownFileSize);
+                }
+
+                // Commit 3 (v2 -> v3): reopen the writer and reuse region A at offset 0.
+                try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
+                    writer.of(path.$());
+                    commitMsgA1(writer.append(), 3);
+                    trackFf.startCommitWatch();
+                    writer.commit();
+                    trackFf.stopCommitWatch();
+
+                    Assert.assertEquals(0, writer.getRegionOffset(3));
+                    assertCommitBarriers(trackFf, commitMode, 2, 3, grownFileSize);
+                }
+
+                readAllBlocks(path, 1, 3);
+            }
+        });
+    }
+
+    @Test
+    public void testPrePublishFsyncFailurePreservesPreviousVersion() throws Exception {
+        final BarrierRecordingFilesFacade trackFf = new BarrierRecordingFilesFacade();
+        assertMemoryLeak(trackFf, () -> {
+            try (Path path = getDefinitionFilePath()) {
+                FilesFacade ff = configuration.getFilesFacade();
+                trackFf.watchFile(path.toString());
+
+                try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
+                    writer.of(path.$());
+                    commitMsgA1(writer.append(), 1);
+                    writer.commit();
+
+                    trackFf.setFailNextFsync(true);
+                    commitMsgA2(writer.append(), 2);
+                    if (commitMode == CommitMode.SYNC || commitMode == CommitMode.ADAPTIVE) {
+                        try {
+                            writer.commit();
+                            Assert.fail("Expected injected fsync failure under commitMode=" + CommitMode.toString(commitMode));
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "injected fsync failure");
+                        }
+                        // Pre-publish fsync failed before setVersionVolatile, so version 1 stays active.
+                        Assert.assertEquals(1, writer.getVersionVolatile());
+                    } else {
+                        writer.commit();
+                        Assert.assertEquals(2, writer.getVersionVolatile());
+                    }
+                }
+
+                if (commitMode == CommitMode.SYNC || commitMode == CommitMode.ADAPTIVE) {
+                    readAllBlocks(path, 1, 1);
+
+                    // After fsync recovers, a subsequent commit publishes version 2 cleanly.
+                    trackFf.setFailNextFsync(false);
+                    try (BlockFileWriter writer = new BlockFileWriter(ff, commitMode)) {
+                        writer.of(path.$());
+                        commitMsgA2(writer.append(), 2);
+                        trackFf.startCommitWatch();
+                        writer.commit();
+                        trackFf.stopCommitWatch();
+                        assertCommitBarriers(trackFf, commitMode, 1, 2, ff.length(path.$()));
+                    }
+                    readAllBlocks(path, 1, 2);
+                } else {
+                    readAllBlocks(path, 1, 2);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSetCommitModeGovernsSync() throws Exception {
-        final SyncCountingFilesFacade trackFf = new SyncCountingFilesFacade();
+        final BarrierRecordingFilesFacade trackFf = new BarrierRecordingFilesFacade();
         assertMemoryLeak(trackFf, () -> {
             try (Path path = getDefinitionFilePath()) {
                 FilesFacade ff = configuration.getFilesFacade();
                 Assert.assertTrue(ff.touch(path.$()));
+                trackFf.watchFile(path.toString());
 
                 try (BlockFileWriter writer = new BlockFileWriter(ff, CommitMode.NOSYNC)) {
                     writer.of(path.$());
+                    final long fileSize = ff.length(path.$());
+
                     commitMsgA1(writer.append(), 1);
+                    trackFf.startCommitWatch();
                     writer.commit();
-                    Assert.assertEquals("NOSYNC must not sync the block file", 0, trackFf.getSyncCount());
+                    trackFf.stopCommitWatch();
+                    assertCommitBarriers(trackFf, CommitMode.NOSYNC, 0, 1, fileSize);
+
+                    writer.setCommitMode(CommitMode.ASYNC);
+                    commitMsgA1(writer.append(), 2);
+                    trackFf.startCommitWatch();
+                    writer.commit();
+                    trackFf.stopCommitWatch();
+                    assertCommitBarriers(trackFf, CommitMode.ASYNC, 1, 2, fileSize);
 
                     writer.setCommitMode(CommitMode.SYNC);
-                    commitMsgA1(writer.append(), 2);
+                    commitMsgA1(writer.append(), 3);
+                    trackFf.startCommitWatch();
                     writer.commit();
-                    Assert.assertTrue(
-                            "setCommitMode(SYNC) must make commit() sync the block file",
-                            trackFf.getSyncCount() > 0
-                    );
+                    trackFf.stopCommitWatch();
+                    assertCommitBarriers(trackFf, CommitMode.SYNC, 2, 3, fileSize);
+
+                    writer.setCommitMode(CommitMode.ADAPTIVE);
+                    commitMsgA1(writer.append(), 4);
+                    trackFf.startCommitWatch();
+                    writer.commit();
+                    trackFf.stopCommitWatch();
+                    assertCommitBarriers(trackFf, CommitMode.ADAPTIVE, 3, 4, fileSize);
+
+                    writer.setCommitMode(CommitMode.NOSYNC);
+                    commitMsgA1(writer.append(), 5);
+                    trackFf.startCommitWatch();
+                    writer.commit();
+                    trackFf.stopCommitWatch();
+                    assertCommitBarriers(trackFf, CommitMode.NOSYNC, 4, 5, fileSize);
                 }
             }
         });
+    }
+
+    private static void assertCommitBarriers(
+            BarrierRecordingFilesFacade trackFf,
+            int mode,
+            long prevVersion,
+            long nextVersion,
+            long expectedMinFileSize
+    ) {
+        Assert.assertEquals("unexpected sync on non-target fd or address", 0, trackFf.getUnexpectedSyncCount());
+        if (mode == CommitMode.NOSYNC || mode == CommitMode.ASYNC) {
+            Assert.assertEquals("mode " + CommitMode.toString(mode) + " must not call msync", 0, trackFf.getMsyncCount());
+            Assert.assertEquals("mode " + CommitMode.toString(mode) + " must not call fsync", 0, trackFf.getFsyncCount());
+            Assert.assertEquals(Collections.emptyList(), trackFf.getEvents());
+            return;
+        }
+
+        Assert.assertEquals("mode " + CommitMode.toString(mode) + " must call msync twice per commit", 2, trackFf.getMsyncCount());
+        Assert.assertEquals("mode " + CommitMode.toString(mode) + " must call fsync twice per commit", 2, trackFf.getFsyncCount());
+        Assert.assertEquals(
+                Arrays.asList(
+                        "msync(sync)@v" + prevVersion,
+                        "fsync@v" + prevVersion,
+                        "msync(sync)@v" + nextVersion,
+                        "fsync@v" + nextVersion
+                ),
+                trackFf.getEvents()
+        );
+        final LongList fsyncFileLengths = trackFf.getFsyncFileLengths();
+        Assert.assertEquals(2, fsyncFileLengths.size());
+        Assert.assertTrue(
+                "pre-publish fsync must observe file length >= " + expectedMinFileSize + ", got " + fsyncFileLengths.getQuick(0),
+                fsyncFileLengths.getQuick(0) >= expectedMinFileSize
+        );
+        Assert.assertTrue(
+                "post-publish fsync must observe file length >= " + expectedMinFileSize + ", got " + fsyncFileLengths.getQuick(1),
+                fsyncFileLengths.getQuick(1) >= expectedMinFileSize
+        );
     }
 
     private static void assertRegionOffset(BlockFileWriter writer, long expectedVersion, int expectedRegionLength, long expectedRegionOffset) {
@@ -938,41 +1148,161 @@ public class BlockFileTest extends AbstractCairoTest {
     }
 
     /**
-     * A FilesFacade that counts every {@code msync}/{@code fdatasync} call, used to prove that
-     * {@link BlockFileWriter#setCommitMode(int)} governs {@code commit()}'s observable sync
-     * behavior. The writer under test touches a single block file, so a total count is sufficient.
+     * Records ordered {@code msync} and {@code fsync} barriers on the watched block file, together with the
+     * header version word and file length observed at each barrier. Tracks the header mapping across both
+     * {@code mmap} and {@code mremap} so growing commits keep observing the live header page.
      */
-    private static class SyncCountingFilesFacade extends TestFilesFacadeImpl {
-        private int syncCount;
+    private static class BarrierRecordingFilesFacade extends TestFilesFacadeImpl {
+        private final List<String> events = new ArrayList<>();
+        private final LongList fsyncFileLengths = new LongList();
+        private int fsyncCount;
+        private boolean isFailNextFsync;
+        private boolean isWatching;
+        private long mappedAddr = -1;
+        private int msyncCount;
+        private int remapCount;
+        private long targetFd = -1;
+        private String targetPath;
+        private int unexpectedSyncCount;
 
-        int getSyncCount() {
-            return syncCount;
-        }
-
-        /**
-         * Off Darwin {@code FilesFacadeImpl.barrierFsync} routes through the overridable
-         * {@code fdatasync}, which has already been recorded; on Darwin it calls the static directly, so
-         * a facade that does not override this sees no WAL ordering barrier at all and its assertions
-         * pass having observed nothing.
-         */
         @Override
-        public void barrierFsync(long fd) {
-            super.barrierFsync(fd);
-            if (Os.isOSX()) {
-                syncCount++;
+        public boolean close(long fd) {
+            if (fd == targetFd) {
+                targetFd = -1;
+                mappedAddr = -1;
             }
+            return super.close(fd);
         }
 
         @Override
-        public void fdatasync(long fd) {
-            super.fdatasync(fd);
-            syncCount++;
+        public void fsync(long fd) {
+            if (isFailNextFsync && fd == targetFd) {
+                isFailNextFsync = false;
+                throw CairoException.critical(0).put("injected fsync failure");
+            }
+            if (isWatching) {
+                if (targetFd != -1 && fd == targetFd) {
+                    Assert.assertNotEquals("block file must stay mapped during fsync", -1L, mappedAddr);
+                    fsyncCount++;
+                    final long version = Unsafe.getLongVolatile(mappedAddr + BlockFileUtils.HEADER_VERSION_OFFSET);
+                    events.add("fsync@v" + version);
+                    fsyncFileLengths.add(super.length(fd));
+                } else {
+                    unexpectedSyncCount++;
+                }
+            }
+            super.fsync(fd);
+        }
+
+        public List<String> getEvents() {
+            return new ArrayList<>(events);
+        }
+
+        public int getFsyncCount() {
+            return fsyncCount;
+        }
+
+        public LongList getFsyncFileLengths() {
+            return fsyncFileLengths;
+        }
+
+        public int getMsyncCount() {
+            return msyncCount;
+        }
+
+        public int getRemapCount() {
+            return remapCount;
+        }
+
+        public int getUnexpectedSyncCount() {
+            return unexpectedSyncCount;
+        }
+
+        @Override
+        public long mmap(long fd, long len, long offset, int flags, int memoryTag) {
+            final long addr = super.mmap(fd, len, offset, flags, memoryTag);
+            if (fd == targetFd && offset == 0 && addr != -1) {
+                mappedAddr = addr;
+            }
+            return addr;
+        }
+
+        @Override
+        public long mremap(long fd, long addr, long previousSize, long newSize, long offset, int mode, int memoryTag) {
+            final long newAddr = super.mremap(fd, addr, previousSize, newSize, offset, mode, memoryTag);
+            if (fd == targetFd && offset == 0 && newAddr != -1) {
+                mappedAddr = newAddr;
+                remapCount++;
+            }
+            return newAddr;
         }
 
         @Override
         public void msync(long addr, long len, boolean async) {
+            if (isWatching) {
+                if (targetFd != -1 && addr == mappedAddr) {
+                    msyncCount++;
+                    final long version = Unsafe.getLongVolatile(mappedAddr + BlockFileUtils.HEADER_VERSION_OFFSET);
+                    events.add((async ? "msync(async)@v" : "msync(sync)@v") + version);
+                } else {
+                    unexpectedSyncCount++;
+                }
+            }
             super.msync(addr, len, async);
-            syncCount++;
+        }
+
+        @Override
+        public void munmap(long address, long size, int memoryTag) {
+            if (address == mappedAddr) {
+                mappedAddr = -1;
+            }
+            super.munmap(address, size, memoryTag);
+        }
+
+        @Override
+        public long openCleanRW(LPSZ name, long size) {
+            final long fd = super.openCleanRW(name, size);
+            trackTargetFd(fd, name);
+            return fd;
+        }
+
+        @Override
+        public long openRW(LPSZ name, int opts) {
+            final long fd = super.openRW(name, opts);
+            trackTargetFd(fd, name);
+            return fd;
+        }
+
+        public void setFailNextFsync(boolean isFailNextFsync) {
+            this.isFailNextFsync = isFailNextFsync;
+        }
+
+        public void startCommitWatch() {
+            events.clear();
+            fsyncFileLengths.clear();
+            msyncCount = 0;
+            fsyncCount = 0;
+            remapCount = 0;
+            unexpectedSyncCount = 0;
+            isWatching = true;
+        }
+
+        public void stopCommitWatch() {
+            isWatching = false;
+        }
+
+        public void watchFile(String path) {
+            targetPath = path;
+            targetFd = -1;
+            mappedAddr = -1;
+            isFailNextFsync = false;
+            stopCommitWatch();
+        }
+
+        private void trackTargetFd(long fd, LPSZ name) {
+            if (fd > -1 && targetPath != null && Utf8String.newInstance(name).toString().equals(targetPath)) {
+                targetFd = fd;
+            }
         }
     }
 }
