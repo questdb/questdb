@@ -273,8 +273,10 @@ final class AccessPathPlanning implements Mutable {
         }
         final LongList captured = capturedIntervals.getQuick(captureLevel);
         captured.clear();
-        if (intervals.isStatic()) {
-            captured.add(intervals.getStaticIntervals());
+        final LongList upperBound = intervals.getStaticUpperBoundIntervals();
+        final int limit = intervals.getStaticUpperBoundLimit();
+        if (upperBound != null && limit > 0) {
+            captured.add(upperBound, 0, limit);
         }
         capturedTypes.setQuick(captureLevel, intervals.getTimestampType());
     }

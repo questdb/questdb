@@ -2163,10 +2163,14 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testIntervalUnionOffsetPushdownWithDynamicInnerInRemainsAsFilter() throws Exception {
+    public void testIntervalUnionOffsetPushdownWithDynamicInnerIn() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("INSERT INTO t VALUES ('2024-01-02T01:00:00.000000Z')");
+            execute("""
+                    INSERT INTO t VALUES
+                        ('2024-01-01T01:00:00.000000Z'),
+                        ('2024-01-02T01:00:00.000000Z')
+                    """);
             bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-02T01:00:00.000000Z"));
 
             assertQuery("""
@@ -2180,8 +2184,26 @@ public class TimestampOffsetPushdownTest extends AbstractCairoTest {
                     """)
                     .noLeakCheck()
                     .timestamp("shifted")
-                    .withPlanContaining("filter: ts in")
+                    .withPlanContaining("Interval forward scan on: t\n          intervals: []")
                     .returns("shifted\n");
+
+            bindVariableService.setTimestamp(0, MicrosFormatUtils.parseTimestamp("2024-01-01T01:00:00.000000Z"));
+            assertQuery("""
+                    SELECT shifted
+                    FROM (
+                        SELECT dateadd('h', -1, ts) shifted
+                        FROM t
+                        WHERE ts IN ($1, '2024-01-02T01:00:00.000000Z')
+                    )
+                    WHERE shifted IN ('2024-01-01', '2024-01-03')
+                    """)
+                    .noLeakCheck()
+                    .timestamp("shifted")
+                    .withPlanContaining("Interval forward scan on: t")
+                    .returns("""
+                            shifted
+                            2024-01-01T00:00:00.000000Z
+                            """);
         });
     }
 

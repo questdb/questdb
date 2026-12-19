@@ -257,6 +257,151 @@ public class IntervalUtilsTest {
     }
 
     @Test
+    public void testIntersectInPlaceScopedPreservesPrefix() {
+        // Basic overlap with non-zero prefix
+        LongList intervals = new LongList();
+        add(intervals, -100, -50);
+        add(intervals, -10, -5);
+        int startIndex = intervals.size();
+        // A
+        add(intervals, 0, 10);
+        add(intervals, 20, 30);
+        int divider = intervals.size();
+        // B
+        add(intervals, 5, 25);
+        IntervalUtils.intersectInPlace(intervals, startIndex, divider);
+        TestUtils.assertEquals("[-100,-50], [-10,-5], [5,10], [20,25]", toIntervalString(intervals, 0));
+
+        // Empty A
+        intervals.clear();
+        add(intervals, -100, -50);
+        startIndex = intervals.size();
+        add(intervals, 1, 5);
+        IntervalUtils.intersectInPlace(intervals, startIndex, startIndex);
+        TestUtils.assertEquals("[-100,-50]", toIntervalString(intervals, 0));
+
+        // Empty B
+        intervals.clear();
+        add(intervals, -100, -50);
+        startIndex = intervals.size();
+        add(intervals, 1, 5);
+        IntervalUtils.intersectInPlace(intervals, startIndex, intervals.size());
+        TestUtils.assertEquals("[-100,-50]", toIntervalString(intervals, 0));
+
+        // Adjacent intervals with Long.MIN_VALUE and Long.MAX_VALUE boundaries (no +1 overflow)
+        intervals.clear();
+        add(intervals, 7, 8);
+        startIndex = intervals.size();
+        add(intervals, Long.MIN_VALUE, 10);
+        add(intervals, 11, Long.MAX_VALUE);
+        divider = intervals.size();
+        add(intervals, Long.MIN_VALUE, Long.MAX_VALUE);
+        IntervalUtils.intersectInPlace(intervals, startIndex, divider);
+        TestUtils.assertEquals("[7,8], [null,9223372036854775807]", toIntervalString(intervals, 0));
+
+        // Prefix ending at Long.MAX_VALUE must NOT merge with scoped result starting at Long.MIN_VALUE
+        intervals.clear();
+        add(intervals, 0, Long.MAX_VALUE);
+        startIndex = intervals.size();
+        add(intervals, Long.MIN_VALUE, 5);
+        divider = intervals.size();
+        add(intervals, Long.MIN_VALUE, 10);
+        IntervalUtils.intersectInPlace(intervals, startIndex, divider);
+        TestUtils.assertEquals("[0,9223372036854775807], [null,5]", toIntervalString(intervals, 0));
+
+        // Randomized equivalence between scoped and unscoped intersectInPlace
+        Random rnd = new Random(0x5EED1234L);
+        for (int iter = 0; iter < 500; iter++) {
+            LongList prefix = randomMergedRegion(rnd, 4);
+            LongList regionA = randomMergedRegion(rnd, 6);
+            LongList regionB = randomMergedRegion(rnd, 6);
+
+            LongList expected = new LongList();
+            expected.add(regionA);
+            int expectedDivider = expected.size();
+            expected.add(regionB);
+            IntervalUtils.intersectInPlace(expected, expectedDivider);
+
+            LongList scoped = new LongList();
+            scoped.add(prefix);
+            int scopeStart = scoped.size();
+            scoped.add(regionA);
+            int scopeDivider = scoped.size();
+            scoped.add(regionB);
+            IntervalUtils.intersectInPlace(scoped, scopeStart, scopeDivider);
+
+            LongList expectedWithPrefix = new LongList();
+            expectedWithPrefix.add(prefix);
+            expectedWithPrefix.add(expected);
+            Assert.assertEquals(
+                    "iteration " + iter,
+                    toIntervalString(expectedWithPrefix, 0),
+                    toIntervalString(scoped, 0)
+            );
+        }
+    }
+
+    @Test
+    public void testIsFullDomain() {
+        LongList intervals = new LongList();
+        // Empty
+        Assert.assertFalse(IntervalUtils.isFullDomain(intervals, 0));
+
+        // Single [MIN, MAX]
+        add(intervals, Long.MIN_VALUE, Long.MAX_VALUE);
+        Assert.assertTrue(IntervalUtils.isFullDomain(intervals, 0));
+
+        // Missing MIN or MAX
+        intervals.clear();
+        add(intervals, Long.MIN_VALUE + 1, Long.MAX_VALUE);
+        Assert.assertFalse(IntervalUtils.isFullDomain(intervals, 0));
+
+        intervals.clear();
+        add(intervals, Long.MIN_VALUE, Long.MAX_VALUE - 1);
+        Assert.assertFalse(IntervalUtils.isFullDomain(intervals, 0));
+
+        // Contiguous split: ts < t OR ts >= t -> [MIN, t - 1], [t, MAX]
+        intervals.clear();
+        add(intervals, Long.MIN_VALUE, 99);
+        add(intervals, 100, Long.MAX_VALUE);
+        Assert.assertTrue(IntervalUtils.isFullDomain(intervals, 0));
+
+        // Multiple contiguous segments
+        intervals.clear();
+        add(intervals, Long.MIN_VALUE, -1);
+        add(intervals, 0, 0);
+        add(intervals, 1, Long.MAX_VALUE);
+        Assert.assertTrue(IntervalUtils.isFullDomain(intervals, 0));
+
+        // Gap of 1: ts < t OR ts > t -> [MIN, t - 1], [t + 1, MAX]
+        intervals.clear();
+        add(intervals, Long.MIN_VALUE, 99);
+        add(intervals, 101, Long.MAX_VALUE);
+        Assert.assertFalse(IntervalUtils.isFullDomain(intervals, 0));
+
+        // Boundary extremes: split right at MIN and right at MAX
+        intervals.clear();
+        add(intervals, Long.MIN_VALUE, Long.MIN_VALUE);
+        add(intervals, Long.MIN_VALUE + 1, Long.MAX_VALUE);
+        Assert.assertTrue(IntervalUtils.isFullDomain(intervals, 0));
+
+        intervals.clear();
+        add(intervals, Long.MIN_VALUE, Long.MAX_VALUE - 1);
+        add(intervals, Long.MAX_VALUE, Long.MAX_VALUE);
+        Assert.assertTrue(IntervalUtils.isFullDomain(intervals, 0));
+
+        // Non-zero startIndex ignores prefix
+        intervals.clear();
+        add(intervals, 50, 60);
+        int startIndex = intervals.size();
+        Assert.assertFalse(IntervalUtils.isFullDomain(intervals, startIndex));
+        add(intervals, Long.MIN_VALUE, 49);
+        add(intervals, 50, Long.MAX_VALUE);
+        Assert.assertTrue(IntervalUtils.isFullDomain(intervals, startIndex));
+        Assert.assertFalse(IntervalUtils.isFullDomain(intervals, 0));
+    }
+
+    @Test
     public void testIsInEmptyIntervalList() {
         LongList intervals = new LongList();
         Assert.assertFalse(IntervalUtils.isInIntervals(intervals, 123));
@@ -478,6 +623,38 @@ public class IntervalUtilsTest {
     }
 
     @Test
+    public void testSubtractScopedPreservesPrefix() {
+        LongList intervals = new LongList();
+        add(intervals, 1, 2);
+        int startIndex = intervals.size();
+        // A
+        add(intervals, 10, 50);
+        int divider = intervals.size();
+        // B
+        add(intervals, 20, 30);
+        IntervalUtils.subtract(intervals, startIndex, divider);
+        TestUtils.assertEquals("[1,2], [10,19], [31,50]", toIntervalString(intervals, 0));
+
+        // Subtracting empty leaves A intact
+        intervals.clear();
+        add(intervals, 1, 2);
+        startIndex = intervals.size();
+        add(intervals, 10, 50);
+        IntervalUtils.subtract(intervals, startIndex, intervals.size());
+        TestUtils.assertEquals("[1,2], [10,50]", toIntervalString(intervals, 0));
+
+        // Subtracting full domain yields empty (prefix preserved)
+        intervals.clear();
+        add(intervals, 1, 2);
+        startIndex = intervals.size();
+        add(intervals, 10, 50);
+        divider = intervals.size();
+        add(intervals, Long.MIN_VALUE, Long.MAX_VALUE);
+        IntervalUtils.subtract(intervals, startIndex, divider);
+        TestUtils.assertEquals("[1,2]", toIntervalString(intervals, 0));
+    }
+
+    @Test
     public void testUnionAllAfterB() {
         LongList intervals = new LongList();
         // A
@@ -637,6 +814,74 @@ public class IntervalUtilsTest {
                     "iteration " + iter,
                     toIntervalString(expected, 0),
                     toIntervalString(combined, 0)
+            );
+        }
+    }
+
+    @Test
+    public void testUnionInPlaceScopedPreservesPrefix() {
+        // Basic merge with non-zero prefix
+        LongList intervals = new LongList();
+        add(intervals, 1000, 2000);
+        int startIndex = intervals.size();
+        // A
+        add(intervals, 10, 20);
+        add(intervals, 40, 50);
+        int divider = intervals.size();
+        // B
+        add(intervals, 15, 45);
+        IntervalUtils.unionInPlace(intervals, startIndex, divider);
+        TestUtils.assertEquals("[1000,2000], [10,50]", toIntervalString(intervals, 0));
+
+        // Prefix touching scoped result must NOT coalesce across startIndex
+        intervals.clear();
+        add(intervals, 0, 10);
+        startIndex = intervals.size();
+        add(intervals, 10, 20);
+        divider = intervals.size();
+        add(intervals, 5, 15);
+        IntervalUtils.unionInPlace(intervals, startIndex, divider);
+        TestUtils.assertEquals("[0,10], [5,20]", toIntervalString(intervals, 0));
+
+        // Empty A or empty B
+        intervals.clear();
+        add(intervals, 99, 100);
+        startIndex = intervals.size();
+        add(intervals, 1, 5);
+        IntervalUtils.unionInPlace(intervals, startIndex, startIndex);
+        TestUtils.assertEquals("[99,100], [1,5]", toIntervalString(intervals, 0));
+
+        IntervalUtils.unionInPlace(intervals, startIndex, intervals.size());
+        TestUtils.assertEquals("[99,100], [1,5]", toIntervalString(intervals, 0));
+
+        // Randomized equivalence between scoped and unscoped unionInPlace
+        Random rnd = new Random(0x5EED5678L);
+        for (int iter = 0; iter < 500; iter++) {
+            LongList prefix = randomMergedRegion(rnd, 4);
+            LongList regionA = randomMergedRegion(rnd, 6);
+            LongList regionB = randomMergedRegion(rnd, 6);
+
+            LongList expected = new LongList();
+            expected.add(regionA);
+            int expectedDivider = expected.size();
+            expected.add(regionB);
+            IntervalUtils.unionInPlace(expected, expectedDivider);
+
+            LongList scoped = new LongList();
+            scoped.add(prefix);
+            int scopeStart = scoped.size();
+            scoped.add(regionA);
+            int scopeDivider = scoped.size();
+            scoped.add(regionB);
+            IntervalUtils.unionInPlace(scoped, scopeStart, scopeDivider);
+
+            LongList expectedWithPrefix = new LongList();
+            expectedWithPrefix.add(prefix);
+            expectedWithPrefix.add(expected);
+            Assert.assertEquals(
+                    "iteration " + iter,
+                    toIntervalString(expectedWithPrefix, 0),
+                    toIntervalString(scoped, 0)
             );
         }
     }

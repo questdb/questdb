@@ -51,7 +51,12 @@ public class IntervalExtractionOwnershipTest extends AbstractCairoTest {
             "ts = owned_long($1) OR ts = owned_long($2)",
             "ts IN (owned_long($1), owned_long($2)) OR ts = '2020-01-03'",
             "ts IN '2020-01-01T00:00:00.0000001Z' OR ts = owned_long($1)",
-            "dateadd('d', 1, ts) > owned_long($1)"
+            "dateadd('d', 1, ts) > owned_long($1)",
+            "ts >= owned_long($1) OR ts <= owned_long($2)",
+            "(ts >= owned_long($1) OR ts <= owned_long($2)) AND (ts = owned_long($1) OR ts = owned_long($2))",
+            "(ts >= owned_long($1) AND id = 1) OR (ts <= owned_long($2) AND id = 2)",
+            "ts NOT BETWEEN owned_long($1) AND owned_long($2) OR ts = owned_long($1)",
+            "dateadd('d', 1, ts) >= owned_long($1) OR ts = owned_long($2)"
     };
 
     @Test
@@ -130,6 +135,74 @@ public class IntervalExtractionOwnershipTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrRollbackClosesDiscardedBoundsOnce() throws Exception {
+        final String[] rolledBack = {
+                "ts >= owned_long($1) OR id = 1",
+                "(ts >= owned_long($1) AND id = 1) OR (ts = ts + id)",
+                "(ts BETWEEN owned_long($1) AND owned_long($2) AND id = 1) OR id = 2",
+                "(ts >= owned_long($1) AND id = 1) OR ts >= '1970-01-01' OR ts < '1970-01-01'",
+        };
+        assertPredicates(rolledBack, (fixture, compiler, sql) -> {
+            fixture.reset();
+            try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                assertPlanContaining(factory, "Frame forward scan");
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    TestUtils.drainCursor(cursor);
+                }
+            }
+            fixture.assertAllClosedOnce();
+            fixture.assertLongInstantiationFaultSweep(compiler, sqlExecutionContext, sql);
+            final RuntimeException closeFailure = new RuntimeException("owned_long close");
+            fixture.failLongClose(closeFailure);
+            Assert.assertSame(closeFailure, runAndClose(fixture, compiler, sql));
+            fixture.assertAllClosedOnce();
+            fixture.assertLongInstantiationFaultSweep(compiler, sqlExecutionContext, sql);
+        });
+    }
+
+    @Test
+    public void testSharedScalarBoundOrRollbackAndUnshareClosesOnce() throws Exception {
+        final String[] predicates = {
+                "(ts >= (SELECT t FROM owned_table(0)) AND id = 1) OR (ts IN '2020-01-01' AND id = 2)",
+                "(ts >= (SELECT t FROM owned_table(0)) AND id = 1) OR id = owned_long($1)",
+                "(ts <= (SELECT t FROM owned_table(0)) AND id = owned_long($1)) OR ts >= '1970-01-01' OR ts < '1970-01-01'",
+                "ts >= '2020-01-05' AND ((ts <= (SELECT t FROM owned_table(0)) AND id = 1) OR (ts = (SELECT t FROM owned_table(0)) AND id = owned_long($1))) AND ts < '2020-01-02'",
+                "dateadd('h', 1, ts) >= (SELECT t FROM owned_table(0)) AND ts >= '2020-01-05' AND ts < '2020-01-02'",
+        };
+        final String[] expectedPlans = {
+                "Interval forward scan",
+                "Frame forward scan",
+                "Frame forward scan",
+                "Interval forward scan",
+                "Empty table",
+        };
+        final boolean[] runMetadataSweep = {true, false, false, false, true};
+        final int[] index = {0};
+        assertPredicates(predicates, (fixture, compiler, sql) -> {
+            final int i = index[0]++;
+            final String expectedPlan = expectedPlans[i];
+            final OwnershipFixture.TableSpec spec = fixture.table("t", ColumnType.TIMESTAMP);
+            fixture.reset();
+            try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
+                assertPlanContaining(factory, expectedPlan);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    TestUtils.drainCursor(cursor);
+                }
+            }
+            fixture.assertAllClosedOnce();
+            if (runMetadataSweep[i]) {
+                fixture.assertMetadataFaultSweep(compiler, sqlExecutionContext, sql);
+            } else {
+                fixture.assertLongInstantiationFaultSweep(compiler, sqlExecutionContext, sql);
+            }
+            final RuntimeException closeFailure = new RuntimeException("owned_table close");
+            spec.closeFailure = closeFailure;
+            Assert.assertSame(closeFailure, runAndClose(fixture, compiler, sql));
+            fixture.assertAllClosedOnce();
+        });
+    }
+
+    @Test
     public void testSubqueryBoundFailuresCloseOnce() throws Exception {
         assertPredicates(new String[]{"ts = (SELECT t FROM owned_table(0))", "ts > (SELECT t FROM owned_table(0))"},
                 (fixture, compiler, sql) -> {
@@ -151,9 +224,13 @@ public class IntervalExtractionOwnershipTest extends AbstractCairoTest {
     }
 
     private static void assertIntervalScan(RecordCursorFactory factory) {
+        assertPlanContaining(factory, "Interval forward scan");
+    }
+
+    private static void assertPlanContaining(RecordCursorFactory factory, String expected) {
         final TextPlanSink plan = new TextPlanSink();
         plan.of(factory, sqlExecutionContext);
-        TestUtils.assertContains(plan.getSink(), "Interval forward scan");
+        TestUtils.assertContains(plan.getSink(), expected);
     }
 
     /**

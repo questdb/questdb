@@ -24,7 +24,12 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.std.Numbers;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -187,6 +192,85 @@ public class ScalarSubqueryBoundEmptyIntervalCollapseTest extends AbstractCairoT
                     .timestamp("ts")
                     .withPlanContaining("Interval forward scan on: t")
                     .returns("ts\tv\n2020-06-02T00:00:00.000000Z\t2\n");
+        });
+    }
+
+    // Flat dynamic interval model: an earlier dynamic bound that evaluates to NULL, overflows
+    // Long.MAX_VALUE on '>', or fails interval string parsing returns early with an empty interval
+    // list. It must still publish any later shared scalar-subquery bound holders so retained
+    // residual filters do not trip the assertion under -ea.
+    @Test
+    public void testNullAndEmptyDynamicBoundsBeforeMonotonicScalarBound() throws Exception {
+        assertMemoryLeak(() -> {
+            createFixture();
+
+            final long validTs = MicrosFormatUtils.parseTimestamp("2020-06-01T00:00:00.000000Z");
+
+            // 1. ts >= $1 with $1 = NULL (written last so reversed AND traversal evaluates it first)
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+            final String nullGeSql = """
+                    SELECT ts, v FROM t
+                    WHERE dateadd('h', 1, ts) >= (SELECT max(b) FROM bounds)
+                      AND ts >= $1
+                    """;
+            assertQuery(nullGeSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("ts\tv\n");
+            assertQuery(nullGeSql)
+                    .noLeakCheck()
+                    .assertsPlanContaining("Interval forward scan on: t");
+
+            // Reuse the same compiled factory across NULL -> valid -> NULL transitions
+            try (RecordCursorFactory factory = select(nullGeSql)) {
+                bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                bindVariableService.setTimestamp(0, validTs);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(2, cursor.getRecord().getInt(1));
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                bindVariableService.setTimestamp(0, Numbers.LONG_NULL);
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertFalse(cursor.hasNext());
+                }
+            }
+
+            // 2. ts > $1 with $1 = Long.MAX_VALUE
+            bindVariableService.clear();
+            bindVariableService.setTimestamp(0, Long.MAX_VALUE);
+            assertQuery("""
+                    SELECT ts, v FROM t
+                    WHERE dateadd('h', 1, ts) >= (SELECT max(b) FROM bounds)
+                      AND ts > $1
+                    """)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("ts\tv\n");
+
+            // 3. ts IN $1 with $1 = NULL / empty-range interval string / invalid interval string
+            bindVariableService.clear();
+            bindVariableService.setStr(0, null);
+            final String strInSql = """
+                    SELECT ts, v FROM t
+                    WHERE dateadd('h', 1, ts) >= (SELECT max(b) FROM bounds)
+                      AND ts IN $1
+                    """;
+            assertQuery(strInSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("ts\tv\n");
+            bindVariableService.setStr(0, "2024-01-06#workday");
+            assertQuery(strInSql)
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .returns("ts\tv\n");
+            bindVariableService.setStr(0, "not-a-date");
+            assertExceptionNoLeakCheck(strInSql, strInSql.indexOf("$1"), "Invalid date: not-a-date");
         });
     }
 

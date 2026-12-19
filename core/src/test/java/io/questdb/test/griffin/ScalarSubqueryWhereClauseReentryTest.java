@@ -88,6 +88,27 @@ public class ScalarSubqueryWhereClauseReentryTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testScalarSubqueryWithInnerOrInsideOuterOrPreservesIndexedKey() throws Exception {
+        assertMemoryLeak(() -> {
+            createData();
+            assertQuery("""
+                    SELECT ts, sym, value
+                    FROM events
+                    WHERE sym = 'a'
+                      AND (
+                          ts >= (SELECT lo FROM bounds WHERE selector = 1 AND (lo = '2024-01-02' OR lo = '2024-01-03'))
+                          OR ts = '2024-01-03'
+                      )
+                    ORDER BY ts
+                    """)
+                    .withPlanContaining("Index forward scan on: sym", "Interval forward scan on: events")
+                    .withPlanNotContaining("Async Filter", "Async JIT Filter")
+                    .timestamp("ts")
+                    .returns(EXPECTED);
+        });
+    }
+
     private void createData() throws Exception {
         execute("CREATE TABLE events (ts TIMESTAMP, sym SYMBOL INDEX, value INT) TIMESTAMP(ts) PARTITION BY DAY");
         execute("""

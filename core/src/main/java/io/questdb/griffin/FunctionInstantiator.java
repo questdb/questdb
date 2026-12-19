@@ -956,14 +956,34 @@ public final class FunctionInstantiator implements Mutable {
     /**
      * Later consumers of the cursor over the output of the scan {@code scope} read the value its pruning bound
      * publishes once per execution, until the generation that built the scan releases the bound, see
-     * {@link #releaseSharedBounds}.
+     * {@link #releaseSharedBounds}. Returns any previous holder replaced for the same cursor and scope.
      */
-    void shareScalarBound(CursorExpression cursor, OutputSchema scope, ScalarTimestampBoundHolder holder) {
+    @Nullable ScalarTimestampBoundHolder shareScalarBound(CursorExpression cursor, OutputSchema scope, ScalarTimestampBoundHolder holder) {
         final int index = sharedBounds.indexOf(cursor, scope);
         if (index < 0) {
             sharedBounds.add(cursor, scope, holder);
-        } else {
-            sharedBounds.set(index, holder);
+            return null;
+        }
+        return sharedBounds.set(index, holder);
+    }
+
+    /**
+     * Reverts a {@link #shareScalarBound} publication if {@code holder} is still the active holder for
+     * {@code (cursor, scope)}, restoring {@code previous} or removing the entry when {@code previous} is null.
+     */
+    void unshareScalarBound(
+            CursorExpression cursor,
+            OutputSchema scope,
+            ScalarTimestampBoundHolder holder,
+            @Nullable ScalarTimestampBoundHolder previous
+    ) {
+        final int index = sharedBounds.indexOf(cursor, scope);
+        if (index >= 0 && sharedBounds.valueAt(index) == holder) {
+            if (previous != null) {
+                sharedBounds.set(index, previous);
+            } else {
+                sharedBounds.remove(index);
+            }
         }
     }
 
