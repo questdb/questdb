@@ -313,7 +313,7 @@ public class CairoEngine implements Closeable, WriterSource {
     private final DatabaseCheckpointAgent checkpointAgent;
     private final CopyExportContext copyExportContext;
     private final CopyImportContext copyImportContext;
-    private final ConcurrentHashMap<TableToken> createTableLock = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<TableToken> createTableLock = new ConcurrentHashMap<>(false);
     private final DataID dataID;
     private final DependentViewGraph dependentViewGraph;
     private final AtomicReference<DurabilityFailure> durabilityFailure = new AtomicReference<>();
@@ -2368,23 +2368,36 @@ public class CairoEngine implements Closeable, WriterSource {
             CharSequence lockedReason = lockAllAfterViewCompiles(tableToken, "removeTable");
             if (lockedReason == null) {
                 try {
-                    path.of(configuration.getDbRoot()).concat(tableToken).$();
-                    if (!configuration.getFilesFacade().unlinkOrRemove(path, LOG)) {
-                        throw CairoException.critical(configuration.getFilesFacade().errno())
-                                .put("could not remove table [table=").put(tableToken).put(", thread=").put(Thread.currentThread().threadId()).put(']');
+                    verifyTableToken(tableToken);
+                    while (!lockTableCreate(tableToken)) {
+                        Os.pause();
                     }
-
-                    tableNameRegistry.dropTable(tableToken);
-                    // Remove the scoreboard after dropping the table from the registry
-                    // Otherwise someone (like Column Purge Job) can create pooled instances of the scoreboard
-                    // it from the registry without knowing that the table is being dropped.
-                    // Then it can push the scoreboard max txn value into incorrect state.
-                    scoreboardPool.remove(tableToken);
-                    notifyViewStoresAboutDrop(tableToken);
-                    invalidateLiveViewsForBaseTable(tableToken, "base table drop");
-                    recentWriteTracker.removeTable(tableToken);
-                } finally {
+                } catch (Throwable th) {
                     unlockTableUnsafe(tableToken, null, false);
+                    throw th;
+                }
+                try {
+                    try {
+                        path.of(configuration.getDbRoot()).concat(tableToken).$();
+                        if (!configuration.getFilesFacade().unlinkOrRemove(path, LOG)) {
+                            throw CairoException.critical(configuration.getFilesFacade().errno())
+                                    .put("could not remove table [table=").put(tableToken).put(", thread=").put(Thread.currentThread().threadId()).put(']');
+                        }
+
+                        tableNameRegistry.dropTable(tableToken);
+                        // Remove the scoreboard after dropping the table from the registry
+                        // Otherwise someone (like Column Purge Job) can create pooled instances of the scoreboard
+                        // it from the registry without knowing that the table is being dropped.
+                        // Then it can push the scoreboard max txn value into incorrect state.
+                        scoreboardPool.remove(tableToken);
+                        notifyViewStoresAboutDrop(tableToken);
+                        invalidateLiveViewsForBaseTable(tableToken, "base table drop");
+                        recentWriteTracker.removeTable(tableToken);
+                    } finally {
+                        unlockTableUnsafe(tableToken, null, false);
+                    }
+                } finally {
+                    unlockTableCreate(tableToken);
                 }
                 return;
             }
@@ -4209,20 +4222,33 @@ public class CairoEngine implements Closeable, WriterSource {
                 String lockedReason = lockAllAfterViewCompiles(fromTableToken, "renameTable");
                 if (lockedReason == null) {
                     try {
-                        // No readers exist for the table, no checkpoint
-                        // it is ok to remove the scoreboard in case it's in memory implementation
-                        scoreboardPool.remove(fromTableToken);
-                        toTableToken = rename0(fromPath, fromTableToken, toPath, toTableName);
-                        TableUtils.overwriteTableNameFile(
-                                fromPath.of(configuration.getDbRoot()).concat(toTableToken),
-                                memory,
-                                configuration.getFilesFacade(),
-                                toTableToken.getTableName()
-                        );
-                    } finally {
-                        unlock(securityContext, fromTableToken, null, false);
+                        verifyTableToken(fromTableToken);
+                        while (!lockTableCreate(fromTableToken)) {
+                            Os.pause();
+                        }
+                    } catch (Throwable th) {
+                        unlockTableUnsafe(fromTableToken, null, false);
+                        throw th;
                     }
-                    tableNameRegistry.dropTable(fromTableToken);
+                    try {
+                        try {
+                            // No readers exist for the table, no checkpoint
+                            // it is ok to remove the scoreboard in case it's in memory implementation
+                            scoreboardPool.remove(fromTableToken);
+                            toTableToken = rename0(fromPath, fromTableToken, toPath, toTableName);
+                            TableUtils.overwriteTableNameFile(
+                                    fromPath.of(configuration.getDbRoot()).concat(toTableToken),
+                                    memory,
+                                    configuration.getFilesFacade(),
+                                    toTableToken.getTableName()
+                            );
+                            tableNameRegistry.dropTable(fromTableToken);
+                        } finally {
+                            unlockTableUnsafe(fromTableToken, null, false);
+                        }
+                    } finally {
+                        unlockTableCreate(fromTableToken);
+                    }
                 } else {
                     LOG.error()
                             .$("could not lock and rename [from=").$safe(fromTableName)
