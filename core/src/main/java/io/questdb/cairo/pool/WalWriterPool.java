@@ -201,6 +201,31 @@ public class WalWriterPool extends AbstractMultiTenantPool<WalWriterPool.WalWrit
 
         @Override
         public void updateTableToken(TableToken tableToken) {
+            final TableToken metaToken = getMetadata().getTableToken();
+            if (!metaToken.getTableName().equals(tableToken.getTableName())) {
+                // Reconcile the two rename paths:
+                // 1) SQL RENAME TABLE updates sequencer/metadata and registers metaToken via addTableAlias
+                //    before TableNameRegistry drops the old name, so a live metaToken is newer than a
+                //    stale pre-rename caller token.
+                // 2) CairoEngine.applyTableRename updates TableNameRegistry and sequencer.notifyRename
+                //    without bumping structureVersion, leaving metaToken on the old name while the
+                //    registry holds tableToken (or a later renamed token for the same dirName).
+                if (metaToken.equals(engine.getTableTokenIfExists(metaToken.getTableName()))) {
+                    super.updateTableToken(metaToken);
+                    return;
+                }
+                if (tableToken.equals(engine.getTableTokenIfExists(tableToken.getTableName()))) {
+                    notifyTableRenamed(tableToken);
+                    return;
+                }
+                final TableToken current = engine.getTableTokenByDirName(tableToken.getDirName());
+                if (current != null && !current.getTableName().equals(metaToken.getTableName())) {
+                    notifyTableRenamed(current);
+                    return;
+                }
+                super.updateTableToken(metaToken);
+                return;
+            }
             super.updateTableToken(tableToken);
         }
 

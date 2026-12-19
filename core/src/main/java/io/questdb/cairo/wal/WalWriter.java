@@ -3656,6 +3656,14 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
         }
     }
 
+    protected void notifyTableRenamed(TableToken tableToken) {
+        this.tableToken = tableToken;
+        if (metadata != null) {
+            metadata.notifyRenameTable(tableToken);
+        }
+        onTableTokenChanged();
+    }
+
     protected void onTableTokenChanged() {
     }
 
@@ -3664,13 +3672,7 @@ public class WalWriter extends WalWriterBase implements TableWriterAPI {
     }
 
     protected void updateTableToken(TableToken tableToken) {
-        // Sequencer metadata synced in ctor/goActive() is never behind TableNameRegistry; ignore a stale
-        // pre-rename caller token passed by AbstractMultiTenantPool after a concurrent rename.
-        if (metadata != null && !metadata.getTableToken().getTableName().equals(tableToken.getTableName())) {
-            this.tableToken = metadata.getTableToken();
-        } else {
-            this.tableToken = tableToken;
-        }
+        this.tableToken = tableToken;
         onTableTokenChanged();
     }
 

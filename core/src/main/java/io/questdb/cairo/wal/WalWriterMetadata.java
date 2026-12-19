@@ -243,6 +243,11 @@ public class WalWriterMetadata extends AbstractRecordMetadata implements TableRe
         }
     }
 
+    public void notifyRenameTable(TableToken toTableToken) {
+        assert toTableToken != null;
+        tableToken = toTableToken;
+    }
+
     public void removeColumn(CharSequence columnName) {
         TableUtils.removeColumnFromMetadata(columnName, columnNameIndexMap, columnMetadata);
         structureVersion++;
