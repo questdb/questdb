@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.str;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
@@ -34,6 +35,11 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class RTrimStrFunctionFactory implements FunctionFactory {
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
+
     @Override
     public String getSignature() {
         return "rtrim(S)";

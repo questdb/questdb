@@ -25,9 +25,13 @@
 package io.questdb.griffin.engine.functions.window;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.window.WindowContext;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
@@ -42,8 +46,37 @@ public class CadenceSeedFunctionFactory extends AbstractWindowFunctionFactory {
     private static final String SIGNATURE = CadenceFunctionFactory.NAME + "(LL)";
 
     @Override
+    public int bindWindow(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            WindowContext windowContext,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        return CadenceFunctionFactory.bindWindow0(
+                position,
+                args,
+                argPositions,
+                windowContext,
+                true,
+                supportNullsDesc()
+        );
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.BOOLEAN;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
+    }
+
+    @Override
+    public boolean isRowSelecting() {
+        return true;
     }
 
     @Override

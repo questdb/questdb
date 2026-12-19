@@ -27,6 +27,8 @@ package io.questdb.griffin.engine.functions.conditional;
 import io.questdb.std.Hash;
 import io.questdb.std.LongList;
 
+import java.util.Arrays;
+
 /**
  * Finds the key with the bits of a value in constant time, for keys and values of up to four
  * longs that pass the longs they do not use as 0. switch() uses it for an operand type whose
@@ -73,6 +75,14 @@ public final class WideKeyIndex {
             slots[slot] = keyCount;
         }
         return -1;
+    }
+
+    /**
+     * Removes every key, keeping the slots allocated.
+     */
+    public void clear() {
+        keys.clear();
+        Arrays.fill(slots, 0);
     }
 
     /**

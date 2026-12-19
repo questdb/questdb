@@ -29,6 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
@@ -37,6 +38,8 @@ import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.ConstantFunction;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -44,9 +47,35 @@ import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateFormat;
 import io.questdb.std.datetime.DateLocale;
+import org.jetbrains.annotations.Nullable;
 
 public class ToTimestampVCFunctionFactory implements FunctionFactory {
     private static final String NAME = "to_timestamp";
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        validateBoundPattern(args, argPositions, ColumnType.TIMESTAMP_MICRO);
+        return null;
+    }
+
+    static void validateBoundPattern(ObjList<BoundExpression> args, IntList argPositions, int timestampType) throws SqlException {
+        final CharSequence pattern = ((ConstantExpression) args.getQuick(1)).getStr();
+        if (pattern == null) {
+            throw SqlException.$(argPositions.getQuick(1), "pattern is required");
+        }
+        ColumnType.getTimestampDriver(timestampType).getTimestampDateFormatFactory().get(pattern);
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.TIMESTAMP_MICRO;
+    }
 
     @Override
     public String getSignature() {
@@ -62,10 +91,7 @@ public class ToTimestampVCFunctionFactory implements FunctionFactory {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         final Function arg = args.getQuick(0);
-        final CharSequence pattern = args.getQuick(1).getStrA(null);
-        if (pattern == null) {
-            throw SqlException.$(argPositions.getQuick(1), "pattern is required");
-        }
+        final CharSequence pattern = pattern(args.getQuick(1), argPositions);
         if (arg.isConstant()) {
             final Function result = evaluateConstant(arg, pattern, configuration.getDefaultDateLocale(), ColumnType.TIMESTAMP_MICRO);
             Misc.freeObjList(args);
@@ -88,6 +114,17 @@ public class ToTimestampVCFunctionFactory implements FunctionFactory {
         }
 
         return driver.getTimestampConstantNull();
+    }
+
+    /**
+     * The pattern a constant pattern argument spells; raises the error for a NULL pattern.
+     */
+    static CharSequence pattern(Function patternFunc, IntList argPositions) throws SqlException {
+        final CharSequence pattern = patternFunc.getStrA(null);
+        if (pattern == null) {
+            throw SqlException.$(argPositions.getQuick(1), "pattern is required");
+        }
+        return pattern;
     }
 
     protected static final class Func extends TimestampFunction implements UnaryFunction {

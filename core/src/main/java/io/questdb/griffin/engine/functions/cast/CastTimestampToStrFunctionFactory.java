@@ -32,7 +32,6 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
-import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -42,6 +41,11 @@ import org.jetbrains.annotations.Nullable;
 
 public class CastTimestampToStrFunctionFactory implements FunctionFactory {
     @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.STRING;
+    }
+
+    @Override
     public String getSignature() {
         return "cast(Ns)";
     }
@@ -50,14 +54,21 @@ public class CastTimestampToStrFunctionFactory implements FunctionFactory {
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Function func = args.getQuick(0);
         if (func.isConstant()) {
-            StringSink sink = Misc.getThreadLocalSink();
-            ColumnType.getTimestampDriver(func.getType()).append(sink, func.getTimestamp(null));
-            final Function result = new StrConstant(Chars.toString(sink));
+            final Function result = StrConstant.fromValue(toStr(ColumnType.getTimestampDriver(func.getType()), func.getTimestamp(null), Misc.getThreadLocalSink()));
             Misc.freeObjList(args);
             return result;
         }
         Misc.free(args.getQuick(1));
         return new Func(args.getQuick(0));
+    }
+
+    public static @Nullable CharSequence toStr(TimestampDriver driver, long value, StringSink sink) {
+        if (value == Numbers.LONG_NULL) {
+            return null;
+        }
+        sink.clear();
+        driver.append(sink, value);
+        return sink;
     }
 
     public static class Func extends AbstractCastToStrFunction {
@@ -72,22 +83,12 @@ public class CastTimestampToStrFunctionFactory implements FunctionFactory {
 
         @Override
         public CharSequence getStrA(Record rec) {
-            return toSink(sinkA, rec);
+            return toStr(timestampDriver, arg.getTimestamp(rec), sinkA);
         }
 
         @Override
         public CharSequence getStrB(Record rec) {
-            return toSink(sinkB, rec);
-        }
-
-        private @Nullable StringSink toSink(StringSink sink, Record rec) {
-            sink.clear();
-            final long value = arg.getTimestamp(rec);
-            if (value == Numbers.LONG_NULL) {
-                return null;
-            }
-            timestampDriver.append(sink, value);
-            return sink;
+            return toStr(timestampDriver, arg.getTimestamp(rec), sinkB);
         }
     }
 }

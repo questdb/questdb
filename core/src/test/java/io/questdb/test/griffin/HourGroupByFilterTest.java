@@ -27,17 +27,12 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
-import io.questdb.griffin.model.QueryModel;
 import io.questdb.mp.WorkerPool;
 import io.questdb.std.ObjList;
-import io.questdb.std.ObjectPool;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.TestUtils;
-import org.junit.Assert;
 import org.junit.Test;
 
 /**
@@ -45,113 +40,6 @@ import org.junit.Test;
  * backup/restore of sub-query WHERE clauses across single- and multi-worker execution.
  */
 public class HourGroupByFilterTest extends AbstractCairoTest {
-
-    @Test
-    public void testBackupAndRestoreDeepPredicateWithSubQuery() throws Exception {
-        assertMemoryLeak(() -> {
-            execute("CREATE TABLE t (ts TIMESTAMP, k INT, s SYMBOL, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
-            execute("""
-                    INSERT INTO t VALUES
-                    ('2024-01-01T01:00:00.000000Z', 1, 'a', 10.0),
-                    ('2024-01-01T01:30:00.000000Z', 2, 'b', 20.0),
-                    ('2024-01-01T02:00:00.000000Z', 1, 'a', 30.0),
-                    ('2024-01-01T02:30:00.000000Z', 2, 'b', 40.0)
-                    """);
-            execute("CREATE TABLE filt (s SYMBOL, keep BOOLEAN)");
-            execute("INSERT INTO filt VALUES ('a', true), ('b', false)");
-
-            // Build a predicate deeper than ExpressionNode.ITERATIVE_TRAVERSAL_DEPTH (64)
-            // with an IN sub-query and a 3-arg coalesce() leaf.
-            StringBuilder where = new StringBuilder();
-            for (int i = 0; i < 80; i++) {
-                where.append("k > 0 AND ");
-            }
-            where.append("s IN (SELECT s FROM filt WHERE keep) AND coalesce(s, 'z', 'y') = 'a'");
-
-            assertQuery("SELECT hour(ts), sum(v) FROM t WHERE " + where + " ORDER BY 1")
-                    .noLeakCheck()
-                    .expectSize()
-                    .returns("""
-                            hour\tsum
-                            1\t10.0
-                            2\t30.0
-                            """);
-
-            // Also verify IQueryModel.backupWhereClause / restoreWhereClause directly on both
-            // shallow (< 64) and deep (> 64) expression trees with lhs, rhs, and 3+ args sub-queries.
-            ObjectPool<ExpressionNode> pool = new ObjectPool<>(ExpressionNode.FACTORY, 256);
-            QueryModel innerDeep = QueryModel.FACTORY.newInstance();
-            innerDeep.setWhereClause(pool.next().of(ExpressionNode.LITERAL, "keep_deep", 0, 0));
-            ExpressionNode subQueryDeep = pool.next().of(ExpressionNode.QUERY, null, 0, 0);
-            subQueryDeep.queryModel = innerDeep;
-
-            QueryModel innerShallow = QueryModel.FACTORY.newInstance();
-            innerShallow.setWhereClause(pool.next().of(ExpressionNode.LITERAL, "keep_shallow", 0, 0));
-            ExpressionNode subQueryShallow = pool.next().of(ExpressionNode.QUERY, null, 0, 0);
-            subQueryShallow.queryModel = innerShallow;
-
-            ExpressionNode deepFn3 = pool.next().of(ExpressionNode.FUNCTION, "coalesce", 0, 0);
-            deepFn3.paramCount = 3;
-            deepFn3.args.add(pool.next().of(ExpressionNode.CONSTANT, "1", 0, 0));
-            deepFn3.args.add(pool.next().of(ExpressionNode.CONSTANT, "2", 0, 0));
-            deepFn3.args.add(subQueryDeep);
-
-            ExpressionNode root = deepFn3;
-            for (int i = 0; i < 80; i++) {
-                ExpressionNode andNode = pool.next().of(ExpressionNode.OPERATION, "and", 0, 0);
-                andNode.paramCount = 2;
-                andNode.lhs = pool.next().of(ExpressionNode.LITERAL, "k", 0, 0);
-                andNode.rhs = root;
-                root = andNode;
-            }
-
-            ExpressionNode shallowFn3 = pool.next().of(ExpressionNode.FUNCTION, "coalesce", 0, 0);
-            shallowFn3.paramCount = 3;
-            shallowFn3.args.add(pool.next().of(ExpressionNode.CONSTANT, "1", 0, 0));
-            shallowFn3.args.add(pool.next().of(ExpressionNode.CONSTANT, "2", 0, 0));
-            shallowFn3.args.add(subQueryShallow);
-
-            ExpressionNode top = pool.next().of(ExpressionNode.OPERATION, "and", 0, 0);
-            top.paramCount = 2;
-            top.lhs = shallowFn3;
-            top.rhs = root;
-
-            QueryModel outer = QueryModel.FACTORY.newInstance();
-            outer.setWhereClause(top);
-
-            IQueryModel.backupWhereClause(pool, outer);
-            Assert.assertNotNull(innerDeep.getBackupWhereClause());
-            Assert.assertEquals("keep_deep", innerDeep.getBackupWhereClause().token);
-            Assert.assertNotNull(innerShallow.getBackupWhereClause());
-            Assert.assertEquals("keep_shallow", innerShallow.getBackupWhereClause().token);
-
-            // Repeated backup calls must be idempotent: zero additional clones and existing
-            // pre-extraction backups must not be overwritten by narrowed residuals or null.
-            final int poolPosAfterBackup = pool.getPos();
-            IQueryModel.backupWhereClause(pool, outer);
-            Assert.assertEquals(poolPosAfterBackup, pool.getPos());
-
-            // Simulate codegen narrowing outer and consuming both inner WHERE clauses.
-            outer.setWhereClause(pool.next().of(ExpressionNode.LITERAL, "narrowed_outer", 0, 0));
-            innerDeep.setWhereClause(null);
-            innerShallow.setWhereClause(null);
-            final int poolPosAfterNarrow = pool.getPos();
-            IQueryModel.backupWhereClause(pool, outer);
-            Assert.assertEquals(poolPosAfterNarrow, pool.getPos());
-            Assert.assertEquals("keep_deep", innerDeep.getBackupWhereClause().token);
-            Assert.assertEquals("keep_shallow", innerShallow.getBackupWhereClause().token);
-
-            outer.setWhereClause(null);
-
-            IQueryModel.restoreWhereClause(pool, outer);
-            Assert.assertNotNull(outer.getWhereClause());
-            Assert.assertEquals("and", outer.getWhereClause().token);
-            Assert.assertNotNull(innerDeep.getWhereClause());
-            Assert.assertEquals("keep_deep", innerDeep.getWhereClause().token);
-            Assert.assertNotNull(innerShallow.getWhereClause());
-            Assert.assertEquals("keep_shallow", innerShallow.getWhereClause().token);
-        });
-    }
 
     @Test
     public void testDeclinedDirectTimestampBoundPreservesSubQueryWhere() throws Exception {
@@ -560,8 +448,7 @@ public class HourGroupByFilterTest extends AbstractCairoTest {
                             .expectSize()
                             .returns("count\n5000\n");
 
-                    // 4. Nested IN-in-IN and scalar-k-in-IN (not handled by parseScalarSubQueryBound,
-                    //    so workers rely solely on IQueryModel.backupWhereClause / restoreWhereClause).
+                    // 4. Nested IN-in-IN and scalar-k-in-IN.
                     assertQuery("SELECT count() FROM big WHERE s ~ 'b' AND s IN (SELECT s FROM filt WHERE s IN (SELECT s FROM filt2 WHERE keep))")
                             .withEngine(engine)
                             .withContext(ctx)

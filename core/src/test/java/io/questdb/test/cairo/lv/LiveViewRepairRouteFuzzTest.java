@@ -73,9 +73,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Differential fuzz for the out-of-order repair routes of anchored live views.
  * <p>
  * The view is {@code PARTITION BY sym ORDER BY ts} under a random anchor, and the oracle is the
- * same window over {@code PARTITION BY sym, <bucket>} recomputed from the base, or, for a zoned
- * anchor, over each key's runs of equal anchor values, which also holds where a DST fall-back
- * winds the anchor back (see {@link LiveViewFuzzAnchor}). What this class adds over
+ * same window over {@code PARTITION BY sym, <bucket>} recomputed from the base (see
+ * {@link LiveViewFuzzAnchor}). What this class adds over
  * {@code LiveViewFuzzTest} is the input the repair routes are sensitive to and the plain fuzz
  * never generates:
  * <ul>
@@ -114,14 +113,14 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
     // A pass that skips its repair's inline apply rather than injecting a fault.
     private static final int APPLY_SKIP = 11;
     // The anchor dstFrontierEpisode runs under: daily at a wall time the Berlin fall-back repeats
-    // and the spring-forward skips, so a segment around either transition has no start of its own.
+    // and the spring-forward skips.
     private static final String BERLIN_REPEATED_ANCHOR_CLAUSE = "ANCHOR DAILY '02:30' 'Europe/Berlin'";
     private static final long DAY_MICROS = 86_400_000_000L;
     // Where dstFrontierEpisode puts the view's frontier once its departure leaves it: in the half
-    // hour before the fall-back, whose segment has no start of its own; in the repeated half hour
-    // after it, whose rows carry the previous day's anchor value; or on the spring-forward day,
-    // whose segment has no start of its own either.
-    private static final int DST_FRONTIER_IN_OPEN_RUN = 0;
+    // hour before the fall-back, on the segment the day's first 02:30 opened; in the repeated half
+    // hour after it, which stays on that segment; or on the spring-forward day, whose segment
+    // opens at the transition.
+    private static final int DST_FRONTIER_BEFORE_FALL_BACK = 0;
     private static final int DST_FRONTIER_IN_REPEATED_HALF_HOUR = 1;
     private static final int DST_FRONTIER_ON_SPRING_FORWARD_DAY = 2;
     // Salt the draws of dstFrontierEpisode apart from the run's sequence, so a run that reaches it
@@ -280,30 +279,29 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testClosedSegmentStartAboveSkipsTheSegmentsBesideBerlinTransitions() throws Exception {
-        // The segments a step of sparsePublicationEpisode must not take, under the anchor of the arm's
-        // Berlin runs (LiveViewCheckpointAnchorPlan). Away from a transition the search takes the first
-        // segment start at or above its floor, 02:30 CET. The 2026 spring-forward skips 02:30 on
-        // 2026-03-29, so the segment from 2026-03-28 has no exact end and the next one starts half an
-        // hour below its own anchor value: the search lands on 02:30 CEST on 2026-03-30. The 2026
-        // fall-back gives the segment from 2026-10-24 a second part, 01:00Z to 01:30Z on 2026-10-25,
-        // which reads 02:00 to 02:29 CET again, so that segment has no exact end, and those rows sit
-        // above the segment starting at 02:30 CEST that day, which has no start of its own: the
-        // search lands on the day's second 02:30, in CET.
+    public void testClosedSegmentStartAboveTakesTheSegmentsBesideBerlinTransitions() throws Exception {
+        // The segments a step of sparsePublicationEpisode takes, under the anchor of the arm's Berlin
+        // runs (LiveViewCheckpointAnchorPlan): the first segment start at or above the search's floor.
+        // Away from a transition that is 02:30 CET. The 2026 spring-forward skips 02:30 on 2026-03-29,
+        // so that day's segment starts at the transition, 01:00Z. The 2026 fall-back repeats 02:30 on
+        // 2026-10-25, and the day's segment starts at the first of them, 02:30 CEST.
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, i LONG, x DOUBLE) TIMESTAMP(ts) PARTITION BY DAY WAL");
             execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS SELECT " + viewProjection(0)
                     + " FROM base WINDOW w AS (PARTITION BY sym ORDER BY ts " + BERLIN_REPEATED_ANCHOR_CLAUSE + ")");
             job = newJob();
             try {
-                // The view builds its anchor on its first refresh.
                 insertKeyBatch(ts("2026-01-01T12:00:00.000000Z"), 0, 1);
                 drainWalQueue();
                 driveRefreshToQuiescence(job);
                 final LiveViewCheckpointAnchorPlan anchorPlan = viewInstance().getAnchorWindow().getCheckpointAnchorPlan();
                 Assert.assertEquals(ts("2026-01-10T01:30:00.000000Z"), closedSegmentStartAbove(anchorPlan, ts("2026-01-10T00:00:00.000000Z")));
-                Assert.assertEquals(ts("2026-03-30T00:30:00.000000Z"), closedSegmentStartAbove(anchorPlan, ts("2026-03-28T00:00:00.000000Z")));
-                Assert.assertEquals(ts("2026-10-25T01:30:00.000000Z"), closedSegmentStartAbove(anchorPlan, ts("2026-10-24T00:30:00.000000Z")));
+                Assert.assertEquals(ts("2026-03-28T01:30:00.000000Z"), closedSegmentStartAbove(anchorPlan, ts("2026-03-28T00:00:00.000000Z")));
+                Assert.assertEquals(ts("2026-03-29T01:00:00.000000Z"), closedSegmentStartAbove(anchorPlan, ts("2026-03-28T02:00:00.000000Z")));
+                Assert.assertEquals(ts("2026-03-30T00:30:00.000000Z"), closedSegmentStartAbove(anchorPlan, ts("2026-03-29T02:00:00.000000Z")));
+                Assert.assertEquals(ts("2026-10-24T00:30:00.000000Z"), closedSegmentStartAbove(anchorPlan, ts("2026-10-24T00:30:00.000000Z")));
+                Assert.assertEquals(ts("2026-10-25T00:30:00.000000Z"), closedSegmentStartAbove(anchorPlan, ts("2026-10-24T01:00:00.000000Z")));
+                Assert.assertEquals(ts("2026-10-26T01:30:00.000000Z"), closedSegmentStartAbove(anchorPlan, ts("2026-10-25T01:00:00.000000Z")));
             } finally {
                 job = Misc.free(job);
             }
@@ -446,8 +444,11 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
         Assert.assertEquals(12, coverage.get(LiveViewRefreshStats.SPARSE_PUBLICATION_FALLBACK_COUNT));
         // Each of the ten steered steps prices one keyed read and repairs once on the keyed
         // closed-segment route, and sparsePublicationEpisode counts them. assertCoverage takes them off
-        // the batch's totals, which leaves the drawn runs the 7 repairs and 31 prices the batch made
-        // before any run was steered.
+        // the batch's totals, which leaves the drawn runs the 7 repairs the batch made before any run
+        // was steered, and 53 prices: the 31 of runs 5, 6 and 9, and 22 of run 7, which anchors
+        // ANCHOR DAILY '02:30' 'Europe/Berlin' over the night of its fall-back. The zone floor keeps
+        // the repeated hour in its day's segment, so every segment of that night is a closed one the
+        // keyed route prices, though none of them repairs on it.
         Assert.assertEquals("keyed closed-segment repairs of the steered steps", 10, sparseEpisodeKeyedRepairs);
         Assert.assertEquals("keyed prices of the steered steps", 10, sparseEpisodeKeyedPrices);
         Assert.assertEquals(
@@ -457,7 +458,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
         );
         Assert.assertEquals(
                 "keyed prices of the drawn runs",
-                31,
+                53,
                 coverage.get(LiveViewRefreshStats.KEYED_SCAN_PRICED_COUNT) - sparseEpisodeKeyedPrices
         );
         Assert.assertEquals(4_959_227_367_749_357_659L, rnd.getSeed0());
@@ -504,7 +505,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
     }
 
     // The start of the first anchor segment at or above fromTs whose start is its own and whose end
-    // is exact, probing hour by hour: a segment beside a zone transition may have neither. A segment
+    // is exact, probing hour by hour: a segment below a non-zero origin may have neither. A segment
     // with no start of its own reads Long.MIN_VALUE, below every fromTs. No anchor the arms draw
     // goes 40 days without one.
     private static long closedSegmentStartAbove(LiveViewCheckpointAnchorPlan anchorPlan, long fromTs) {
@@ -1169,26 +1170,30 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
      * the departed rows, so a localized end-of-table head-miss rebuild emits no row and derives
      * the state at the new frontier F instead of retiring the timeline:
      * <ul>
-     *     <li>{@link #DST_FRONTIER_IN_OPEN_RUN}: kept rows at 00:05Z to 00:25Z, on the previous
-     *     day's segment, and at 00:35Z to 00:55Z, in the half hour before the fall-back at 01:00Z,
-     *     whose anchor value no other instant carries, so its segment has no start of its own;
-     *     the departed rows at 01:35Z to 01:50Z. F's floor is the view's start: the rebuild
-     *     restores the newest root below F when it counts every row of the view at or below it,
-     *     and folds every base row up to F otherwise;</li>
+     *     <li>{@link #DST_FRONTIER_BEFORE_FALL_BACK}: kept rows at 00:05Z to 00:25Z, on the
+     *     previous day's segment, and at 00:35Z to 00:55Z, in the half hour before the fall-back
+     *     at 01:00Z, on the segment the first 02:30 opened at 00:30Z; the departed rows at 01:35Z
+     *     to 01:50Z, which read 02:35 to 02:50 CET and stay on that segment;</li>
      *     <li>{@link #DST_FRONTIER_IN_REPEATED_HALF_HOUR}: also kept rows at 01:05Z to 01:25Z, in
-     *     the half hour after the fall-back, which reads 02:05 to 02:25 again and carries the
-     *     previous day's anchor value. F's floor is that day's segment start, above every root
-     *     of the run, so the rebuild folds the base rows from there;</li>
+     *     the half hour after the fall-back, which reads 02:05 to 02:25 again and stays on the
+     *     segment from 00:30Z;</li>
      *     <li>{@link #DST_FRONTIER_ON_SPRING_FORWARD_DAY}: kept rows on the day below, then from
-     *     01:00Z, when 02:30 is skipped, to 12:00Z, whose segment starts half an hour below its
-     *     own anchor value, so it has no start of its own; the departed rows on the next day's
-     *     segment. F's floor is the view's start, as in the first shape.</li>
+     *     01:00Z, the transition, where the day's segment opens because its 02:30 never happens,
+     *     to 12:00Z; the departed rows on the next day's segment.</li>
      * </ul>
+     * F's floor is the start of its own segment, 00:30Z on the fall-back day and the transition
+     * on the spring-forward one. In the two fall-back shapes the departed rows sit on that same
+     * segment, so the replay already folded every row the state at F holds and the rebuild seals F
+     * without a read. On the spring-forward day they sit on the next day's segment, above F's
+     * floor, and no root of the run sits at or above that floor, so the rebuild folds the base rows
+     * from there.
+     * <p>
      * Pins the cadence, so no root seals the episode's rows, and the routes that would take the
      * correction elsewhere, for the episode. The run's oracle, then a restart that restores from
      * the root at F, then rows committed in order at exactly F and above it - in the first shape,
      * one of a key whose newest kept row is on the previous day's segment, in the repeated half
-     * hour, where its run continues - then the oracle and another restart that restores.
+     * hour, where its run on the fall-back day's segment starts - then the oracle and another
+     * restart that restores.
      */
     private void dstFrontierEpisode(Rnd rnd, LiveViewFuzzKnobs knobs, PassShape shape, int symCount) throws Exception {
         final Rnd episodeRnd = new Rnd(rnd.getSeed0() ^ DST_FRONTIER_SALT0, rnd.getSeed1() ^ DST_FRONTIER_SALT1);
@@ -1210,7 +1215,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
             // The kept rows' offsets from the transition, in minutes, ascending, then the departed
             // rows'.
             final int[] keptMinutes = switch (dstShape) {
-                case DST_FRONTIER_IN_OPEN_RUN -> new int[]{-55, -50, -45, -40, -35, -25, -20, -15, -10, -5};
+                case DST_FRONTIER_BEFORE_FALL_BACK -> new int[]{-55, -50, -45, -40, -35, -25, -20, -15, -10, -5};
                 case DST_FRONTIER_IN_REPEATED_HALF_HOUR ->
                         new int[]{-55, -50, -45, -40, -35, -25, -20, -15, -10, -5, 5, 10, 15, 20, 25};
                 default -> new int[]{-12 * 60, -30, 0, 5, 10, 15, 20, 11 * 60};
@@ -1220,12 +1225,12 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
                     : new int[]{35, 40, 45, 50};
             // A key whose newest kept row is on the previous day's segment, 00:20Z, and which has
             // no row in the half hour before the fall-back, in the first shape.
-            final int continuingKeyMinute = -40;
+            final int previousDayKeyMinute = -40;
             final ObjList<String> keptKeys = new ObjList<>();
             syntheticSink.clear();
             syntheticSink.put("INSERT INTO base (ts, sym, i, x) VALUES ");
             for (int k = 0; k < keptMinutes.length; k++) {
-                final String key = dstShape == DST_FRONTIER_IN_OPEN_RUN && keptMinutes[k] == continuingKeyMinute
+                final String key = dstShape == DST_FRONTIER_BEFORE_FALL_BACK && keptMinutes[k] == previousDayKeyMinute
                         ? SYNTHETIC_TIE_KEY
                         : SYMBOLS[episodeRnd.nextInt(symCount)];
                 keptKeys.add(key);
@@ -1243,20 +1248,31 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
             drainWalQueue();
             driveRefreshToQuiescence(job);
 
-            // The rule's route: the frontier's floor in the repeated half hour is the previous
-            // day's segment start, above every root of the run, so the rebuild folds from there.
-            // In the other two shapes it is the view's start, and the newest root at or below the
-            // frontier serves when it counts every row of the view at or below it.
+            // The rule's route: the frontier's floor Lf is the start of its own segment, and the
+            // replay's L the start of the departed rows' segment. When Lf is at or above L the
+            // replay already folded the state at F. Otherwise the newest root at or below the
+            // frontier serves when it sits at or above Lf and counts every row of the view at or
+            // below it, and the rebuild folds the base rows from Lf when none does.
+            final LiveViewCheckpointAnchorPlan anchorPlan = instance.getAnchorWindow().getCheckpointAnchorPlan();
+            final long floorTs = dstShape == DST_FRONTIER_ON_SPRING_FORWARD_DAY
+                    ? transitionTs
+                    : transitionTs - 30 * MINUTE_MICROS;
+            final long scanFloorTs = dstShape == DST_FRONTIER_ON_SPRING_FORWARD_DAY
+                    ? transitionTs + (23 * 60 + 30) * MINUTE_MICROS
+                    : floorTs;
+            Assert.assertEquals("the frontier's segment start", floorTs, anchorPlan.getSegmentStart(frontierTs));
+            Assert.assertEquals("the departed rows' segment start", scanFloorTs, anchorPlan.getSegmentStart(departedLowTs));
+            final boolean isSkipExpected = floorTs >= scanFloorTs;
             boolean isRestoreExpected = false;
             long rootTs = Numbers.LONG_NULL;
-            if (dstShape != DST_FRONTIER_IN_REPEATED_HALF_HOUR) {
-                final LongList ladder = snapshotCheckpointLadder(instance);
-                for (int k = ladder.size() - 2; k >= 0; k -= 2) {
-                    if (ladder.getQuick(k) <= frontierTs) {
-                        rootTs = ladder.getQuick(k);
-                        isRestoreExpected = ladder.getQuick(k + 1) == queryLong("SELECT count() FROM lv WHERE ts <= " + rootTs);
-                        break;
-                    }
+            final LongList rootLadder = snapshotCheckpointLadder(instance);
+            for (int k = rootLadder.size() - 2; k >= 0; k -= 2) {
+                if (rootLadder.getQuick(k) <= frontierTs) {
+                    rootTs = rootLadder.getQuick(k);
+                    isRestoreExpected = !isSkipExpected
+                            && rootTs >= floorTs
+                            && rootLadder.getQuick(k + 1) == queryLong("SELECT count() FROM lv WHERE ts <= " + rootTs);
+                    break;
                 }
             }
             LOG.info().$("LV route fuzz: DST frontier [shape=").$(dstShape)
@@ -1264,6 +1280,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
                     .$(", frontier=").$ts(frontierTs)
                     .$(", departedLowTs=").$ts(departedLowTs)
                     .$(", rootTs=").$ts(rootTs)
+                    .$(", skip=").$(isSkipExpected)
                     .$(", restore=").$(isRestoreExpected).I$();
             final LiveViewRefreshStats stats = job.getStatsForTest();
             final long headMissRepairsBefore = countHeadMissRepairs(job);
@@ -1283,7 +1300,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
             );
             Assert.assertEquals(
                     "a warm-up derives the frontier's state",
-                    warmUpsBefore + (isRestoreExpected ? 0 : 1),
+                    warmUpsBefore + (isSkipExpected || isRestoreExpected ? 0 : 1),
                     stats.get(LiveViewRefreshStats.HEAD_MISS_FRONTIER_STATE_WARM_UP_COUNT)
             );
             Assert.assertEquals("nothing retires", retiresBefore, stats.get(LiveViewRefreshStats.HEAD_MISS_SPLICE_ZERO_ROW_RETIRE_COUNT));
@@ -1302,13 +1319,13 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
             syntheticSink.put("INSERT INTO base (ts, sym, i, x) VALUES ");
             appendEpisodeRow(false, frontierTs, frontierKey);
             final long aboveTs = switch (dstShape) {
-                // The continuing key's row in the repeated half hour, which carries the anchor
-                // value of its 00:20Z row again.
-                case DST_FRONTIER_IN_OPEN_RUN -> transitionTs + 10 * MINUTE_MICROS;
+                // The previous-day key's row in the repeated half hour, which starts its run on the
+                // fall-back day's segment.
+                case DST_FRONTIER_BEFORE_FALL_BACK -> transitionTs + 10 * MINUTE_MICROS;
                 case DST_FRONTIER_IN_REPEATED_HALF_HOUR -> transitionTs + 28 * MINUTE_MICROS;
                 default -> transitionTs + 12 * 60 * MINUTE_MICROS;
             };
-            appendEpisodeRow(true, aboveTs, dstShape == DST_FRONTIER_IN_OPEN_RUN ? SYNTHETIC_TIE_KEY : SYMBOLS[episodeRnd.nextInt(symCount)]);
+            appendEpisodeRow(true, aboveTs, dstShape == DST_FRONTIER_BEFORE_FALL_BACK ? SYNTHETIC_TIE_KEY : SYMBOLS[episodeRnd.nextInt(symCount)]);
             execute(syntheticSink);
             drainWalQueue();
             driveRefreshToQuiescence(job);
@@ -2501,9 +2518,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
         int dayJumpEvery = isKeyedShape ? 60 : stepMode == 0 ? 20 : 12;
         knobs.apply(AbstractLiveViewTest::setProperty);
 
-        // A tie run's episode needs the closed-segment route, which declines the segments of
-        // Berlin's repeated hour. Without the run oracle, the draw anchors where no hour repeats.
-        final LiveViewFuzzAnchor anchor = LiveViewFuzzAnchor.draw(rnd, anchorMode, !isTieRun);
+        final LiveViewFuzzAnchor anchor = LiveViewFuzzAnchor.draw(rnd, anchorMode, true);
         if (anchor.denseStepMaxMicros > 0) {
             // The shape's own data: dense, with no day jumps, so it covers its night.
             stepMax = anchor.denseStepMaxMicros;
@@ -2527,7 +2542,7 @@ public class LiveViewRepairRouteFuzzTest extends AbstractLiveViewTest {
         final String where = isFiltered ? " WHERE i > 0" : "";
         final String viewSql = "SELECT " + viewProjection(variant) + " FROM base" + where
                 + " WINDOW w AS (PARTITION BY sym ORDER BY ts " + anchor.clause + ")";
-        final String oracleSql = "SELECT " + oracleProjection(variant, anchor.oraclePartition()) + " FROM " + anchor.oracleFrom("base", where);
+        final String oracleSql = "SELECT " + oracleProjection(variant, anchor.bucket) + " FROM base" + where;
         final String orderBy = orderByAll(variant);
         final StringSink knobLog = new StringSink();
         knobs.toSink(knobLog);

@@ -27,8 +27,10 @@ package io.questdb.griffin.engine.orderby;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.VarcharTypeDriver;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.PageFrameMemory;
 import io.questdb.cairo.sql.PageFrameMemoryRecord;
 import io.questdb.cairo.sql.PartitionFormat;
@@ -42,7 +44,6 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.engine.LimitOverflowException;
 import io.questdb.griffin.engine.RecordComparator;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -70,6 +71,22 @@ import io.questdb.std.str.Utf8Sequence;
  * variable-length keys are written to a key heap, with the entry holding a
  * 16-byte prefix, the key length, the heap offset and the rowId. After
  * encoding, keys compare with unsigned long/byte comparison.
+ * <p>
+ * A written NULLS FIRST or NULLS LAST changes nothing when the direction already
+ * puts NULL at that end, see {@link #isDefaultNullOrder(int, boolean, boolean)}.
+ * Any other placement moves NULL to the opposite end of the column's own key
+ * range, and the values keep their order:
+ * <ul>
+ * <li>fixed width: NULL has the lowest key, all zeros, or, descending, the
+ * highest. The encoder subtracts 1 from every key of the column, or adds 1 when
+ * descending, and only the key of NULL wraps around;</li>
+ * <li>GEOHASH: the key of NULL lies next to the values, in the other half of the
+ * range, so the encoder flips the top bit;</li>
+ * <li>variable width: a NULL writes a marker byte of 2 in place of 0, and a value
+ * has a marker of 1.</li>
+ * </ul>
+ * The key keeps its width, so a placement takes the same fast paths and batch
+ * loops as the plain sort, except for LONG128, which has no batch loop for it.
  */
 public class SortKeyEncoder implements QuietCloseable {
     public static final int KEY_PREFIX_BYTES = 16;
@@ -80,16 +97,24 @@ public class SortKeyEncoder implements QuietCloseable {
     private final Decimal128 decimal128Sink;
     private final Decimal256 decimal256Sink;
     private final boolean hasBorrowedRankMaps;
+    private final boolean hasMovedNull;
+    private final boolean[] hasNullOrder;
     private final boolean[] isDesc;
+    // A placement moves the NULL of the column to the other end of its key range.
+    private final boolean[] isNullMoved;
     private final boolean[] isStaticSymbol;
     // Encode fast-path selector; keyType is the entry layout (the two are not redundant).
     private final KeyShape keyShape;
+    // What a NULL writes in a variable-width column; a value starts with 1, or ~1 when descending.
+    private final byte[] nullMarkers;
     private final int[] offsets;
     private final int[] rankMapSizes;
     private final ObjList<DirectIntList> rankMaps;
     private final DirectString stringView;
     private MemoryCARW keyHeap;
     private SortKeyType keyType;
+    // Added to the key word of KeyShape.FIXED8 to move its NULL; 0 when NULL stays.
+    private long nullShift;
     private long padMask;
 
     public SortKeyEncoder(RecordMetadata metadata, IntList sortColumnFilter) {
@@ -109,21 +134,29 @@ public class SortKeyEncoder implements QuietCloseable {
         this.columnIndices = new int[n];
         this.columnTypes = new int[n];
         this.isDesc = new boolean[n];
+        this.hasNullOrder = new boolean[n];
+        this.isNullMoved = new boolean[n];
         this.isStaticSymbol = new boolean[n];
+        this.nullMarkers = new byte[n];
         this.offsets = new int[n];
         this.columnByteWidths = new int[n];
         this.rankMapSizes = new int[n];
         boolean hasDecimal128 = false;
         boolean hasDecimal256 = false;
+        boolean hasMovedNull = false;
         this.hasBorrowedRankMaps = rankMapOwner != null;
         this.rankMaps = hasBorrowedRankMaps ? rankMapOwner.rankMaps : new ObjList<>(n);
 
         try {
             for (int i = 0; i < n; i++) {
-                int encoded = sortColumnFilter.getQuick(i);
-                isDesc[i] = encoded < 0;
-                columnIndices[i] = (encoded > 0 ? encoded : -encoded) - 1;
+                final int encoded = sortColumnFilter.getQuick(i);
+                isDesc[i] = SortColumn.isDesc(encoded);
+                hasNullOrder[i] = SortColumn.hasNullOrder(encoded);
+                columnIndices[i] = SortColumn.columnIndex(encoded);
                 columnTypes[i] = ColumnType.tagOf(metadata.getColumnType(columnIndices[i]));
+                isNullMoved[i] = hasNullOrder[i] && isNullMovedBy(columnTypes[i], isDesc[i], SortColumn.isNullsFirst(encoded));
+                hasMovedNull |= isNullMoved[i];
+                nullMarkers[i] = (byte) ((isNullMoved[i] ? 2 : 0) ^ (isDesc[i] ? 0xFF : 0));
                 hasDecimal128 |= columnTypes[i] == ColumnType.DECIMAL128;
                 hasDecimal256 |= columnTypes[i] == ColumnType.DECIMAL256;
                 if (ColumnType.isSymbol(columnTypes[i]) && metadata.isSymbolTableStatic(columnIndices[i])) {
@@ -145,6 +178,7 @@ public class SortKeyEncoder implements QuietCloseable {
             }
             throw th;
         }
+        this.hasMovedNull = hasMovedNull;
         // A static SYMBOL has columnByteWidths[0] == 4 and lands in FIXED8; only a
         // non-static SYMBOL reaches KeyShape.SYMBOL.
         if (n != 1) {
@@ -222,6 +256,12 @@ public class SortKeyEncoder implements QuietCloseable {
         buildRankMap(getStaticSymbolTable(symbolTable), rankMap);
     }
 
+    /**
+     * Fills the rank map with the rank of each symbol key by the value of its symbol, from 1 for the lowest value, see
+     * {@link #rank(Object, int)}. The symbol map reader of a table column owns the order of its symbols, which it keeps
+     * across queries, see {@link SymbolMapReader#copySortedKeysTo(DirectIntList)}; any other symbol table is sorted
+     * here.
+     */
     public static void buildRankMap(StaticSymbolTable sst, DirectIntList rankMap) {
         int symbolCount = sst.getSymbolCount();
         if (symbolCount == 0) {
@@ -229,12 +269,22 @@ public class SortKeyEncoder implements QuietCloseable {
             return;
         }
         rankMap.setCapacity(symbolCount);
-        rankMap.setPos(symbolCount);
-        for (int k = 0; k < symbolCount; k++) {
-            rankMap.set(k, k);
+        // Unwrap NullIncludingSymbolTable only; SymbolTableView views must stay on the local sort path
+        // because copySortedKeysTo() mutates per-reader state on the reader's owning thread.
+        StaticSymbolTable unwrapped = sst;
+        while (unwrapped instanceof NullIncludingSymbolTable wrapped) {
+            unwrapped = wrapped.getDelegate();
         }
-
-        quickSortRankMap(rankMap, sst, 0, symbolCount - 1);
+        if (unwrapped instanceof SymbolMapReader reader) {
+            rankMap.clear();
+            reader.copySortedKeysTo(rankMap);
+        } else {
+            rankMap.setPos(symbolCount);
+            for (int k = 0; k < symbolCount; k++) {
+                rankMap.set(k, k);
+            }
+            quickSortRankMap(rankMap, sst, 0, symbolCount - 1);
+        }
 
         for (int i = 0; i < symbolCount; i++) {
             int j = rankMap.get(i);
@@ -271,8 +321,7 @@ public class SortKeyEncoder implements QuietCloseable {
         ObjList<DirectIntList> rankMaps = null;
         try {
             for (int i = 0, n = sortColumnFilter.size(); i < n; i++) {
-                int encoded = sortColumnFilter.getQuick(i);
-                int colIdx = (encoded > 0 ? encoded : -encoded) - 1;
+                int colIdx = SortColumn.columnIndex(sortColumnFilter.getQuick(i));
                 if (ColumnType.isSymbol(ColumnType.tagOf(metadata.getColumnType(colIdx)))
                         && metadata.isSymbolTableStatic(colIdx)) {
                     if (rankMaps == null) {
@@ -292,10 +341,35 @@ public class SortKeyEncoder implements QuietCloseable {
     public static IntHashSet extractSortKeyColumnIndexes(IntList sortColumnFilter) {
         final IntHashSet indexes = new IntHashSet(sortColumnFilter.size());
         for (int i = 0, n = sortColumnFilter.size(); i < n; i++) {
-            final int encoded = sortColumnFilter.getQuick(i);
-            indexes.add((encoded > 0 ? encoded : -encoded) - 1);
+            indexes.add(SortColumn.columnIndex(sortColumnFilter.getQuick(i)));
         }
         return indexes;
+    }
+
+    /**
+     * Returns whether a written NULLS FIRST or NULLS LAST on a column of the given type
+     * gives the order that the plain direction already gives. A placement has no effect
+     * on a type that holds no NULL (BOOLEAN, BYTE, SHORT) or only NULL (the NULL type).
+     * In the other types NULL sorts as the lowest value, so ASC NULLS FIRST and DESC
+     * NULLS LAST are the default, with one exception: the NULL of LONG128 is not its
+     * lowest value.
+     */
+    public static boolean isDefaultNullOrder(int columnType, boolean isDesc, boolean isNullsFirst) {
+        return switch (ColumnType.tagOf(columnType)) {
+            case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.NULL -> true;
+            case ColumnType.LONG128 -> false;
+            default -> isNullsFirst != isDesc;
+        };
+    }
+
+    /**
+     * Whether a sort key column of the type tag encodes into an encoded sort key.
+     */
+    public static boolean isEncodable(int columnType) {
+        return switch (columnType) {
+            case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> true;
+            default -> fixedColumnByteWidth(columnType) >= 0;
+        };
     }
 
     /**
@@ -304,8 +378,7 @@ public class SortKeyEncoder implements QuietCloseable {
      */
     public static boolean isSupported(RecordMetadata metadata, IntList sortColumnFilter) {
         for (int i = 0, n = sortColumnFilter.size(); i < n; i++) {
-            int encoded = sortColumnFilter.getQuick(i);
-            int columnIndex = (encoded > 0 ? encoded : -encoded) - 1;
+            int columnIndex = SortColumn.columnIndex(sortColumnFilter.getQuick(i));
             if (!isEncodable(ColumnType.tagOf(metadata.getColumnType(columnIndex)))) {
                 return false;
             }
@@ -459,6 +532,8 @@ public class SortKeyEncoder implements QuietCloseable {
             }
         }
 
+        // the shift depends on the width of a SYMBOL rank, which the loop above sets
+        nullShift = keyShape == KeyShape.FIXED8 && isNullMoved[0] ? computeNullShift() : 0;
         keyType = hasVarLength ? SortKeyType.VARIABLE : SortKeyType.fromKeyLength(totalBytes);
         if (!keyType.isVariable()) {
             int padBytes = keyType.keyLength() - totalBytes;
@@ -480,6 +555,7 @@ public class SortKeyEncoder implements QuietCloseable {
             rankMapSizes[i] = owner.rankMapSizes[i];
         }
         keyType = owner.keyType;
+        nullShift = owner.nullShift;
         padMask = owner.padMask;
         return keyType;
     }
@@ -537,6 +613,34 @@ public class SortKeyEncoder implements QuietCloseable {
         topK.endAppend();
     }
 
+    private static void appendLong256RowNullMoved(EncodedTopKBuffer topK, long colAddr, long rowIdBase, int rowIdOffset, long r, boolean desc) {
+        final long base = colAddr + (r << 5);
+        long l0 = Unsafe.getLong(base);
+        long l1 = Unsafe.getLong(base + 8);
+        long l2 = Unsafe.getLong(base + 16);
+        long l3 = Unsafe.getLong(base + 24);
+        if (Long256Impl.isNull(l0, l1, l2, l3)) {
+            l0 = l1 = l2 = l3 = 0;
+        } else if (isBelowLong256Null(l0, l1, l2, l3) && ++l0 == 0 && ++l1 == 0 && ++l2 == 0) {
+            l3++;
+        }
+        // NULL is all zeros and wraps to the highest key; every other value moves down by one
+        if (l0-- == 0 && l1-- == 0 && l2-- == 0) {
+            l3--;
+        }
+        final long k1 = unsignedKey(l3, desc);
+        if (topK.fastRejectsKey(k1)) {
+            return;
+        }
+        final long addr = topK.beginAppend();
+        Unsafe.putLong(addr, k1);
+        Unsafe.putLong(addr + 8, unsignedKey(l2, desc));
+        Unsafe.putLong(addr + 16, unsignedKey(l1, desc));
+        Unsafe.putLong(addr + 24, unsignedKey(l0, desc));
+        Unsafe.putLong(addr + rowIdOffset, rowIdBase + r);
+        topK.endAppend();
+    }
+
     private static void appendUuidRow(EncodedTopKBuffer topK, long colAddr, long rowIdBase, int rowIdOffset, long r, boolean desc) {
         final long base = colAddr + (r << 4);
         long hi = Unsafe.getLong(base + 8);
@@ -546,6 +650,31 @@ public class SortKeyEncoder implements QuietCloseable {
             lo = 0;
         } else if (isUuidBelowNull(hi, lo) && ++lo == 0) {
             hi++;
+        }
+        final long k1 = unsignedKey(hi, desc);
+        if (topK.fastRejectsKey(k1)) {
+            return;
+        }
+        final long addr = topK.beginAppend();
+        Unsafe.putLong(addr, k1);
+        Unsafe.putLong(addr + 8, unsignedKey(lo, desc));
+        Unsafe.putLong(addr + rowIdOffset, rowIdBase + r);
+        topK.endAppend();
+    }
+
+    private static void appendUuidRowNullMoved(EncodedTopKBuffer topK, long colAddr, long rowIdBase, int rowIdOffset, long r, boolean desc) {
+        final long base = colAddr + (r << 4);
+        long hi = Unsafe.getLong(base + 8);
+        long lo = Unsafe.getLong(base);
+        if (Uuid.isNull(lo, hi)) {
+            hi = 0;
+            lo = 0;
+        } else if (isUuidBelowNull(hi, lo) && ++lo == 0) {
+            hi++;
+        }
+        // NULL is all zeros and wraps to the highest key; every other value moves down by one
+        if (lo-- == 0) {
+            hi--;
         }
         final long k1 = unsignedKey(hi, desc);
         if (topK.fastRejectsKey(k1)) {
@@ -571,6 +700,19 @@ public class SortKeyEncoder implements QuietCloseable {
         }
     }
 
+    private static void batchDoubleNullMoved(EncodedTopKBuffer topK, long colAddr, long rowIdBase, DirectLongList rows, long rowCount, boolean desc, long nullShift) {
+        if (rows == null) {
+            for (long r = 0; r < rowCount; r++) {
+                appendEntry(topK, doubleKey(Unsafe.getDouble(colAddr + (r << 3)), desc) + nullShift, rowIdBase + r);
+            }
+        } else {
+            for (long p = 0; p < rowCount; p++) {
+                final long r = rows.get(p);
+                appendEntry(topK, doubleKey(Unsafe.getDouble(colAddr + (r << 3)), desc) + nullShift, rowIdBase + r);
+            }
+        }
+    }
+
     private static void batchFloat(EncodedTopKBuffer topK, long colAddr, long rowIdBase, DirectLongList rows, long rowCount, boolean desc) {
         if (rows == null) {
             for (long r = 0; r < rowCount; r++) {
@@ -580,6 +722,19 @@ public class SortKeyEncoder implements QuietCloseable {
             for (long p = 0; p < rowCount; p++) {
                 final long r = rows.get(p);
                 appendEntry(topK, floatKey(Unsafe.getFloat(colAddr + (r << 2)), desc), rowIdBase + r);
+            }
+        }
+    }
+
+    private static void batchFloatNullMoved(EncodedTopKBuffer topK, long colAddr, long rowIdBase, DirectLongList rows, long rowCount, boolean desc, long nullShift) {
+        if (rows == null) {
+            for (long r = 0; r < rowCount; r++) {
+                appendEntry(topK, floatKey(Unsafe.getFloat(colAddr + (r << 2)), desc) + nullShift, rowIdBase + r);
+            }
+        } else {
+            for (long p = 0; p < rowCount; p++) {
+                final long r = rows.get(p);
+                appendEntry(topK, floatKey(Unsafe.getFloat(colAddr + (r << 2)), desc) + nullShift, rowIdBase + r);
             }
         }
     }
@@ -597,6 +752,19 @@ public class SortKeyEncoder implements QuietCloseable {
         }
     }
 
+    private static void batchIntegral1NullMoved(EncodedTopKBuffer topK, long colAddr, long rowIdBase, DirectLongList rows, long rowCount, long xorMask, long nullShift) {
+        if (rows == null) {
+            for (long r = 0; r < rowCount; r++) {
+                appendEntry(topK, (((Unsafe.getByte(colAddr + r) & 0xFFL) ^ xorMask) << 56) + nullShift, rowIdBase + r);
+            }
+        } else {
+            for (long p = 0; p < rowCount; p++) {
+                final long r = rows.get(p);
+                appendEntry(topK, (((Unsafe.getByte(colAddr + r) & 0xFFL) ^ xorMask) << 56) + nullShift, rowIdBase + r);
+            }
+        }
+    }
+
     private static void batchIntegral2(EncodedTopKBuffer topK, long colAddr, long rowIdBase, DirectLongList rows, long rowCount, long xorMask) {
         if (rows == null) {
             for (long r = 0; r < rowCount; r++) {
@@ -606,6 +774,19 @@ public class SortKeyEncoder implements QuietCloseable {
             for (long p = 0; p < rowCount; p++) {
                 final long r = rows.get(p);
                 appendEntry(topK, ((Unsafe.getShort(colAddr + (r << 1)) & 0xFFFFL) ^ xorMask) << 48, rowIdBase + r);
+            }
+        }
+    }
+
+    private static void batchIntegral2NullMoved(EncodedTopKBuffer topK, long colAddr, long rowIdBase, DirectLongList rows, long rowCount, long xorMask, long nullShift) {
+        if (rows == null) {
+            for (long r = 0; r < rowCount; r++) {
+                appendEntry(topK, (((Unsafe.getShort(colAddr + (r << 1)) & 0xFFFFL) ^ xorMask) << 48) + nullShift, rowIdBase + r);
+            }
+        } else {
+            for (long p = 0; p < rowCount; p++) {
+                final long r = rows.get(p);
+                appendEntry(topK, (((Unsafe.getShort(colAddr + (r << 1)) & 0xFFFFL) ^ xorMask) << 48) + nullShift, rowIdBase + r);
             }
         }
     }
@@ -623,6 +804,19 @@ public class SortKeyEncoder implements QuietCloseable {
         }
     }
 
+    private static void batchIntegral4NullMoved(EncodedTopKBuffer topK, long colAddr, long rowIdBase, DirectLongList rows, long rowCount, long xorMask, long nullShift) {
+        if (rows == null) {
+            for (long r = 0; r < rowCount; r++) {
+                appendEntry(topK, (((Unsafe.getInt(colAddr + (r << 2)) & 0xFFFFFFFFL) ^ xorMask) << 32) + nullShift, rowIdBase + r);
+            }
+        } else {
+            for (long p = 0; p < rowCount; p++) {
+                final long r = rows.get(p);
+                appendEntry(topK, (((Unsafe.getInt(colAddr + (r << 2)) & 0xFFFFFFFFL) ^ xorMask) << 32) + nullShift, rowIdBase + r);
+            }
+        }
+    }
+
     private static void batchIntegral8(EncodedTopKBuffer topK, long colAddr, long rowIdBase, DirectLongList rows, long rowCount, long xorMask) {
         if (rows == null) {
             for (long r = 0; r < rowCount; r++) {
@@ -632,6 +826,19 @@ public class SortKeyEncoder implements QuietCloseable {
             for (long p = 0; p < rowCount; p++) {
                 final long r = rows.get(p);
                 appendEntry(topK, Unsafe.getLong(colAddr + (r << 3)) ^ xorMask, rowIdBase + r);
+            }
+        }
+    }
+
+    private static void batchIntegral8NullMoved(EncodedTopKBuffer topK, long colAddr, long rowIdBase, DirectLongList rows, long rowCount, long xorMask, long nullShift) {
+        if (rows == null) {
+            for (long r = 0; r < rowCount; r++) {
+                appendEntry(topK, (Unsafe.getLong(colAddr + (r << 3)) ^ xorMask) + nullShift, rowIdBase + r);
+            }
+        } else {
+            for (long p = 0; p < rowCount; p++) {
+                final long r = rows.get(p);
+                appendEntry(topK, (Unsafe.getLong(colAddr + (r << 3)) ^ xorMask) + nullShift, rowIdBase + r);
             }
         }
     }
@@ -660,6 +867,18 @@ public class SortKeyEncoder implements QuietCloseable {
         }
     }
 
+    private static void batchLong256NullMoved(EncodedTopKBuffer topK, long colAddr, long rowIdBase, int rowIdOffset, DirectLongList rows, long rowCount, boolean desc) {
+        if (rows == null) {
+            for (long r = 0; r < rowCount; r++) {
+                appendLong256RowNullMoved(topK, colAddr, rowIdBase, rowIdOffset, r, desc);
+            }
+        } else {
+            for (long p = 0; p < rowCount; p++) {
+                appendLong256RowNullMoved(topK, colAddr, rowIdBase, rowIdOffset, rows.get(p), desc);
+            }
+        }
+    }
+
     private static void batchUuid(EncodedTopKBuffer topK, long colAddr, long rowIdBase, int rowIdOffset, DirectLongList rows, long rowCount, boolean desc) {
         if (rows == null) {
             for (long r = 0; r < rowCount; r++) {
@@ -672,12 +891,23 @@ public class SortKeyEncoder implements QuietCloseable {
         }
     }
 
-    private static long doubleKey(double value, boolean desc) {
-        final long bits = Double.doubleToLongBits(value);
-        if (desc) {
-            return bits >= 0 ? bits ^ Long.MAX_VALUE : bits;
+    private static void batchUuidNullMoved(EncodedTopKBuffer topK, long colAddr, long rowIdBase, int rowIdOffset, DirectLongList rows, long rowCount, boolean desc) {
+        if (rows == null) {
+            for (long r = 0; r < rowCount; r++) {
+                appendUuidRowNullMoved(topK, colAddr, rowIdBase, rowIdOffset, r, desc);
+            }
+        } else {
+            for (long p = 0; p < rowCount; p++) {
+                appendUuidRowNullMoved(topK, colAddr, rowIdBase, rowIdOffset, rows.get(p), desc);
+            }
         }
-        return bits >= 0 ? bits ^ Long.MIN_VALUE : ~bits;
+    }
+
+    // Natural (compareUnsigned-comparable) key word. NaN and both infinities are NULL in QuestDB: they share one
+    // key, below every finite value. DESC is the bitwise complement, so the two directions mirror each other.
+    private static long doubleKey(double value, boolean desc) {
+        final long bits = Double.doubleToRawLongBits(value);
+        return unsignedKey(Numbers.isNull(value) ? 0 : bits ^ (bits >> 63 | Long.MIN_VALUE), desc);
     }
 
     private static void encodeBoolean(long addr, boolean value, boolean desc) {
@@ -695,23 +925,11 @@ public class SortKeyEncoder implements QuietCloseable {
     }
 
     private static void encodeDouble(long addr, double value, boolean desc) {
-        long bits = Double.doubleToLongBits(value);
-        if (desc) {
-            bits = bits >= 0 ? bits ^ Long.MAX_VALUE : bits;
-        } else {
-            bits = bits >= 0 ? bits ^ Long.MIN_VALUE : ~bits;
-        }
-        Unsafe.putLong(addr, Long.reverseBytes(bits));
+        Unsafe.putLong(addr, Long.reverseBytes(doubleKey(value, desc)));
     }
 
     private static void encodeFloat(long addr, float value, boolean desc) {
-        int bits = Float.floatToIntBits(value);
-        if (desc) {
-            bits = bits >= 0 ? bits ^ Integer.MAX_VALUE : bits;
-        } else {
-            bits = bits >= 0 ? bits ^ Integer.MIN_VALUE : ~bits;
-        }
-        Unsafe.putInt(addr, Integer.reverseBytes(bits));
+        Unsafe.putInt(addr, Integer.reverseBytes(floatKeyBits(value, desc)));
     }
 
     private static void encodeInt(long addr, int value, boolean desc) {
@@ -784,21 +1002,20 @@ public class SortKeyEncoder implements QuietCloseable {
     }
 
     private static long floatKey(float value, boolean desc) {
-        int bits = Float.floatToIntBits(value);
-        if (desc) {
-            bits = bits >= 0 ? bits ^ Integer.MAX_VALUE : bits;
-        } else {
-            bits = bits >= 0 ? bits ^ Integer.MIN_VALUE : ~bits;
-        }
-        return Integer.toUnsignedLong(bits) << 32;
+        return Integer.toUnsignedLong(floatKeyBits(value, desc)) << 32;
+    }
+
+    // The FLOAT counterpart of doubleKey().
+    private static int floatKeyBits(float value, boolean desc) {
+        final int bits = Float.floatToRawIntBits(value);
+        final int key = Numbers.isNull(value) ? 0 : bits ^ (bits >> 31 | Integer.MIN_VALUE);
+        return desc ? ~key : key;
     }
 
     private static StaticSymbolTable getStaticSymbolTable(SymbolTable symbolTable) {
-        if (symbolTable instanceof StaticSymbolTable sst) {
+        final StaticSymbolTable sst = symbolTable != null ? symbolTable.getStaticSymbolTable() : null;
+        if (sst != null) {
             return sst;
-        }
-        if (symbolTable instanceof SymbolFunction sf) {
-            return sf.getStaticSymbolTable();
         }
         throw new AssertionError("Failed to get static symbol table from " + symbolTable);
     }
@@ -841,11 +1058,19 @@ public class SortKeyEncoder implements QuietCloseable {
         return Long.compareUnsigned(l0, Numbers.LONG_NULL) < 0;
     }
 
-    private static boolean isEncodable(int columnType) {
+    private static boolean isGeoHash(int columnType) {
         return switch (columnType) {
-            case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> true;
-            default -> fixedColumnByteWidth(columnType) >= 0;
+            case ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT, ColumnType.GEOLONG -> true;
+            default -> false;
         };
+    }
+
+    // No placement is the default of a LONG128, because its plain sort has values below NULL. Under a placement
+    // encodeFixedColumn() gives its NULL the lowest key, and the rule of the other types applies.
+    private static boolean isNullMovedBy(int columnType, boolean isDesc, boolean isNullsFirst) {
+        return columnType == ColumnType.LONG128
+                ? isNullsFirst == isDesc
+                : !isDefaultNullOrder(columnType, isDesc, isNullsFirst);
     }
 
     private static boolean isUuidBelowNull(long hi, long lo) {
@@ -893,16 +1118,20 @@ public class SortKeyEncoder implements QuietCloseable {
         return value ^ (desc ? Long.MAX_VALUE : Long.MIN_VALUE);
     }
 
+    private static CairoException unexpectedVariableType(int columnType) {
+        return CairoException.nonCritical().put("unexpected type in encodeVariable: ").put(ColumnType.nameOf(columnType));
+    }
+
     private static long unsignedKey(long value, boolean desc) {
         return desc ? ~value : value;
     }
 
     // The length is only compared as len <= 8 (whole key fits the leading word) vs len > 8, plus
     // a tie-break for equal short keys, so the single scan stops once the word fills and len > 8.
-    private static boolean utf16Rejects(CharSequence value, boolean desc, long rowId, EncodedTopKBuffer topK) {
+    private static boolean utf16Rejects(CharSequence value, boolean desc, byte nullMarker, long rowId, EncodedTopKBuffer topK) {
         final long byteMask = desc ? 0xFFL : 0L;
         if (value == null) {
-            return topK.fastRejectsVarEntry(byteMask << 56, 1, rowId);
+            return topK.fastRejectsVarEntry((long) nullMarker << 56, 1, rowId);
         }
         long word = (1L ^ byteMask) << 56; // marker
         int shift = 48;
@@ -949,16 +1178,16 @@ public class SortKeyEncoder implements QuietCloseable {
     /**
      * The leading 8-byte comparison word of a single VARCHAR key, computed straight
      * from the value - bit-identical to the {@code k1} word that
-     * {@link #appendVarchar(Utf8Sequence, boolean, long)} writes (marker, then up to
+     * {@link #appendVarchar(Utf8Sequence, boolean, byte, long)} writes (marker, then up to
      * seven {@code +1}-normalized value bytes, then terminator and zero padding for a
      * shorter value), but with no key-heap write or rollback. Rejects a 0xFF byte in
      * the leading word, matching the full encode's invalid-UTF-8 guard; bytes past
      * the leading word are checked by appendVarchar on the rows that survive.
      */
-    private static long varcharLeadingWord(Utf8Sequence value, boolean desc) {
+    private static long varcharLeadingWord(Utf8Sequence value, boolean desc, byte nullMarker) {
         final long byteMask = desc ? 0xFFL : 0L;
         if (value == null) {
-            return byteMask << 56;
+            return (long) nullMarker << 56;
         }
         final int size = value.size();
         if (size >= Long.BYTES) {
@@ -987,7 +1216,7 @@ public class SortKeyEncoder implements QuietCloseable {
     /**
      * Leading word of a VARCHAR key read straight from {@code size} value bytes at a
      * native address - the no-view-materialization counterpart of
-     * {@link #varcharLeadingWord(Utf8Sequence, boolean)}, used by the batched page-frame
+     * {@link #varcharLeadingWord(Utf8Sequence, boolean, byte)}, used by the batched page-frame
      * path. The address must back at least {@code min(size, 8)} bytes (the aux inline
      * bytes, the data vector, or the Parquet slice all satisfy this).
      */
@@ -1035,6 +1264,26 @@ public class SortKeyEncoder implements QuietCloseable {
         return ((1L ^ byteMask) << 56) | (Long.reverseBytes(normalized) >>> 8);
     }
 
+    private void appendColumn(Record record, int i, long maxBytes) {
+        if (columnByteWidths[i] >= 0) {
+            final long addr = keyHeap.appendAddressFor(columnByteWidths[i]);
+            encodeFixedColumn(record, i, addr);
+            if (isNullMoved[i]) {
+                moveNull(i, addr);
+            }
+            return;
+        }
+        switch (columnTypes[i]) {
+            case ColumnType.VARCHAR ->
+                    appendVarchar(record.getVarcharA(columnIndices[i]), isDesc[i], nullMarkers[i], maxBytes);
+            case ColumnType.STRING ->
+                    appendUtf16(record.getStrA(columnIndices[i]), isDesc[i], nullMarkers[i], maxBytes);
+            case ColumnType.SYMBOL ->
+                    appendUtf16(record.getSymA(columnIndices[i]), isDesc[i], nullMarkers[i], maxBytes);
+            default -> throw unexpectedVariableType(columnTypes[i]);
+        }
+    }
+
     /**
      * Appends the variable-length key's normalized bytes to the key heap, one
      * sort column after another, and returns the byte length written. A
@@ -1049,30 +1298,19 @@ public class SortKeyEncoder implements QuietCloseable {
         final MemoryCARW heap = keyHeap;
         final long start = heap.getAppendOffset();
         for (int i = 0; i < columnIndices.length; i++) {
-            if (heap.getAppendOffset() - start >= budget) {
+            final long written = heap.getAppendOffset() - start;
+            if (written >= budget) {
                 break;
             }
-            if (columnByteWidths[i] >= 0) {
-                encodeFixedColumn(record, i, heap.appendAddressFor(columnByteWidths[i]));
-            } else {
-                final long remaining = budget - (heap.getAppendOffset() - start);
-                switch (columnTypes[i]) {
-                    case ColumnType.VARCHAR ->
-                            appendVarchar(record.getVarcharA(columnIndices[i]), isDesc[i], remaining);
-                    case ColumnType.STRING -> appendUtf16(record.getStrA(columnIndices[i]), isDesc[i], remaining);
-                    case ColumnType.SYMBOL -> appendUtf16(record.getSymA(columnIndices[i]), isDesc[i], remaining);
-                    default ->
-                            throw CairoException.nonCritical().put("unexpected type in encodeVariable: ").put(ColumnType.nameOf(columnTypes[i]));
-                }
-            }
+            appendColumn(record, i, budget - written);
         }
         return heap.getAppendOffset() - start;
     }
 
-    private void appendUtf16(CharSequence value, boolean desc, long maxBytes) {
+    private void appendUtf16(CharSequence value, boolean desc, byte nullMarker, long maxBytes) {
         final byte mask = desc ? (byte) 0xFF : 0;
         if (value == null) {
-            Unsafe.putByte(keyHeap.appendAddressFor(1), mask);
+            Unsafe.putByte(keyHeap.appendAddressFor(1), nullMarker);
             return;
         }
         final int n = value.length();
@@ -1103,10 +1341,10 @@ public class SortKeyEncoder implements QuietCloseable {
         keyHeap.jumpTo(offset + (p - base));
     }
 
-    private void appendVarchar(Utf8Sequence value, boolean desc, long maxBytes) {
+    private void appendVarchar(Utf8Sequence value, boolean desc, byte nullMarker, long maxBytes) {
         final byte mask = desc ? (byte) 0xFF : 0;
         if (value == null) {
-            Unsafe.putByte(keyHeap.appendAddressFor(1), mask);
+            Unsafe.putByte(keyHeap.appendAddressFor(1), nullMarker);
             return;
         }
         final int size = value.size();
@@ -1160,6 +1398,36 @@ public class SortKeyEncoder implements QuietCloseable {
         }
     }
 
+    private void batchSymbolNullMoved(EncodedTopKBuffer topK, long colAddr, long rowIdBase, DirectLongList rows, long rowCount, boolean desc) {
+        final DirectIntList rankMap = rankMaps.getQuick(0);
+        final int rankMapSize = rankMapSizes[0];
+        final int shift = (8 - columnByteWidths[0]) * 8;
+        if (rows == null) {
+            for (long r = 0; r < rowCount; r++) {
+                final int symKey = Unsafe.getInt(colAddr + (r << 2));
+                final int rank = (symKey < 0 || symKey >= rankMapSize) ? 0 : rankMap.get(symKey);
+                appendEntry(topK, (Integer.toUnsignedLong(desc ? ~rank : rank) << shift) + nullShift, rowIdBase + r);
+            }
+        } else {
+            for (long p = 0; p < rowCount; p++) {
+                final long r = rows.get(p);
+                final int symKey = Unsafe.getInt(colAddr + (r << 2));
+                final int rank = (symKey < 0 || symKey >= rankMapSize) ? 0 : rankMap.get(symKey);
+                appendEntry(topK, (Integer.toUnsignedLong(desc ? ~rank : rank) << shift) + nullShift, rowIdBase + r);
+            }
+        }
+    }
+
+    // One step of the column's key in the key word, which holds the key in its leading bytes. For a GEOHASH, the
+    // top bit: adding it flips it.
+    private long computeNullShift() {
+        if (isGeoHash(columnTypes[0])) {
+            return Long.MIN_VALUE;
+        }
+        final long step = 1L << ((8 - columnByteWidths[0]) * 8);
+        return isDesc[0] ? step : -step;
+    }
+
     private void encodeFixed8(Record record, long destAddr, long rowId) {
         int colIdx = columnIndices[0];
         int colType = columnTypes[0];
@@ -1170,7 +1438,7 @@ public class SortKeyEncoder implements QuietCloseable {
             int symKey = record.getInt(colIdx);
             int rank = (symKey < 0 || symKey >= rankMapSizes[0]) ? 0 : rankMaps.getQuick(0).get(symKey);
             key = Integer.toUnsignedLong(desc ? ~rank : rank) << shift;
-            Unsafe.putLong(destAddr, key);
+            Unsafe.putLong(destAddr, key + nullShift);
             Unsafe.putLong(destAddr + 8, rowId);
             return;
         }
@@ -1192,31 +1460,16 @@ public class SortKeyEncoder implements QuietCloseable {
             case ColumnType.DECIMAL32 ->
                     Integer.toUnsignedLong(record.getDecimal32(colIdx) ^ (desc ? 0x7FFFFFFF : 0x80000000));
             case ColumnType.IPv4 -> Integer.toUnsignedLong(desc ? ~record.getIPv4(colIdx) : record.getIPv4(colIdx));
-            case ColumnType.FLOAT -> {
-                int bits = Float.floatToIntBits(record.getFloat(colIdx));
-                if (desc) {
-                    bits = bits >= 0 ? bits ^ Integer.MAX_VALUE : bits;
-                } else {
-                    bits = bits >= 0 ? bits ^ Integer.MIN_VALUE : ~bits;
-                }
-                yield Integer.toUnsignedLong(bits);
-            }
+            case ColumnType.FLOAT -> Integer.toUnsignedLong(floatKeyBits(record.getFloat(colIdx), desc));
             case ColumnType.LONG -> record.getLong(colIdx) ^ (desc ? Long.MAX_VALUE : Long.MIN_VALUE);
             case ColumnType.GEOLONG -> record.getGeoLong(colIdx) ^ (desc ? Long.MAX_VALUE : Long.MIN_VALUE);
             case ColumnType.TIMESTAMP -> record.getTimestamp(colIdx) ^ (desc ? Long.MAX_VALUE : Long.MIN_VALUE);
             case ColumnType.DATE -> record.getDate(colIdx) ^ (desc ? Long.MAX_VALUE : Long.MIN_VALUE);
             case ColumnType.DECIMAL64 -> record.getDecimal64(colIdx) ^ (desc ? Long.MAX_VALUE : Long.MIN_VALUE);
-            case ColumnType.DOUBLE -> {
-                long bits = Double.doubleToLongBits(record.getDouble(colIdx));
-                if (desc) {
-                    yield bits >= 0 ? bits ^ Long.MAX_VALUE : bits;
-                } else {
-                    yield bits >= 0 ? bits ^ Long.MIN_VALUE : ~bits;
-                }
-            }
+            case ColumnType.DOUBLE -> doubleKey(record.getDouble(colIdx), desc);
             default -> throw new AssertionError("unexpected FIXED_8 type: " + ColumnType.nameOf(colType));
         } << shift;
-        Unsafe.putLong(destAddr, key);
+        Unsafe.putLong(destAddr, key + nullShift);
         Unsafe.putLong(destAddr + 8, rowId);
     }
 
@@ -1234,6 +1487,32 @@ public class SortKeyEncoder implements QuietCloseable {
         }
         final long rowIdBase = Rows.toRowID(frameIndex, 0);
         final boolean desc = isDesc[0];
+        if (isNullMoved[0]) {
+            // The dispatch for a moved NULL stays in this method. A method of its own is too large for HotSpot to
+            // inline here, and it then compiles the loops below into code that scans about 2.5 times slower.
+            // A BOOLEAN, BYTE or SHORT holds no NULL to move.
+            switch (columnTypes[0]) {
+                case ColumnType.SYMBOL -> batchSymbolNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc);
+                case ColumnType.FLOAT -> batchFloatNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc, nullShift);
+                case ColumnType.DOUBLE ->
+                        batchDoubleNullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc, nullShift);
+                case ColumnType.GEOBYTE, ColumnType.DECIMAL8 ->
+                        batchIntegral1NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0x7FL : 0x80L, nullShift);
+                case ColumnType.GEOSHORT, ColumnType.DECIMAL16 ->
+                        batchIntegral2NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0x7FFFL : 0x8000L, nullShift);
+                case ColumnType.CHAR ->
+                        batchIntegral2NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0xFFFFL : 0L, nullShift);
+                case ColumnType.INT, ColumnType.GEOINT, ColumnType.DECIMAL32 ->
+                        batchIntegral4NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0x7FFFFFFFL : 0x80000000L, nullShift);
+                case ColumnType.IPv4 ->
+                        batchIntegral4NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? 0xFFFFFFFFL : 0L, nullShift);
+                case ColumnType.LONG, ColumnType.GEOLONG, ColumnType.TIMESTAMP, ColumnType.DATE, ColumnType.DECIMAL64 ->
+                        batchIntegral8NullMoved(topK, colAddr, rowIdBase, rows, rowCount, desc ? Long.MAX_VALUE : Long.MIN_VALUE, nullShift);
+                default ->
+                        throw new AssertionError("unexpected FIXED_8 type with a moved NULL: " + ColumnType.nameOf(columnTypes[0]));
+            }
+            return true;
+        }
         switch (columnTypes[0]) {
             case ColumnType.SYMBOL -> batchSymbol(topK, colAddr, rowIdBase, rows, rowCount, desc);
             case ColumnType.FLOAT -> batchFloat(topK, colAddr, rowIdBase, rows, rowCount, desc);
@@ -1287,8 +1566,19 @@ public class SortKeyEncoder implements QuietCloseable {
             case ColumnType.FLOAT -> encodeFloat(addr, record.getFloat(colIdx), desc);
             case ColumnType.DOUBLE -> encodeDouble(addr, record.getDouble(colIdx), desc);
             case ColumnType.LONG128 -> {
-                encodeLong(addr, record.getLong128Hi(colIdx), desc);
-                encodeUnsignedLong(addr + 8, record.getLong128Lo(colIdx), desc);
+                final long hi = record.getLong128Hi(colIdx);
+                long lo = record.getLong128Lo(colIdx);
+                // Values with the high word of NULL and a smaller low word sort below NULL. Under a placement
+                // they move up by one, and NULL takes the lowest key.
+                if (hasNullOrder[i] && hi == Numbers.LONG_NULL) {
+                    if (lo == Numbers.LONG_NULL) {
+                        lo = 0;
+                    } else if (lo >= 0) {
+                        lo++;
+                    }
+                }
+                encodeLong(addr, hi, desc);
+                encodeUnsignedLong(addr + 8, lo, desc);
             }
             case ColumnType.UUID -> encodeUuid(addr, record.getLong128Hi(colIdx), record.getLong128Lo(colIdx), desc);
             case ColumnType.LONG256 -> encodeLong256(addr, record.getLong256A(colIdx), desc);
@@ -1313,9 +1603,14 @@ public class SortKeyEncoder implements QuietCloseable {
      * Batched single wide-fixed top-K path (UUID/LONG128/LONG256) over a page frame: reads
      * each row's value straight from the column page, normalizes it with the shared encode
      * helpers, and threshold-rejects on the leading 16 bytes. Returns false - so the caller
-     * falls back to per-row {@link #encodeTopK} - for a column-top frame.
+     * falls back to per-row {@link #encodeTopK} - for a column-top frame and for a LONG128
+     * with a NULL placement.
      */
     private boolean encodeFixedWideBatch(PageFrameMemory frameMemory, int frameIndex, DirectLongList rows, long rowCount, EncodedTopKBuffer topK) {
+        if (columnTypes[0] == ColumnType.LONG128 && hasNullOrder[0]) {
+            // No batch loop gives the NULL of LONG128 the lowest key; encodeFixedColumn() does.
+            return false;
+        }
         if (frameMemory.getSourceColumnType(columnIndices[0]) != -1) {
             // Lazily type-cast parquet column (ALTER COLUMN TYPE): the page holds the
             // source type's raw bytes (e.g. a VARCHAR_SLICE for a STRING->UUID cast),
@@ -1330,6 +1625,16 @@ public class SortKeyEncoder implements QuietCloseable {
         final long rowIdBase = Rows.toRowID(frameIndex, 0);
         final int rowIdOffset = columnByteWidths[0];
         final boolean desc = isDesc[0];
+        if (isNullMoved[0]) {
+            switch (columnTypes[0]) {
+                case ColumnType.UUID -> batchUuidNullMoved(topK, colAddr, rowIdBase, rowIdOffset, rows, rowCount, desc);
+                case ColumnType.LONG256 ->
+                        batchLong256NullMoved(topK, colAddr, rowIdBase, rowIdOffset, rows, rowCount, desc);
+                default ->
+                        throw new AssertionError("unexpected FIXED_WIDE type with a moved NULL: " + ColumnType.nameOf(columnTypes[0]));
+            }
+            return true;
+        }
         switch (columnTypes[0]) {
             case ColumnType.UUID -> batchUuid(topK, colAddr, rowIdBase, rowIdOffset, rows, rowCount, desc);
             case ColumnType.LONG128 -> batchLong128(topK, colAddr, rowIdBase, rowIdOffset, rows, rowCount, desc);
@@ -1342,6 +1647,13 @@ public class SortKeyEncoder implements QuietCloseable {
     private void encodeGeneric(Record record, long destAddr) {
         for (int i = 0; i < columnIndices.length; i++) {
             encodeFixedColumn(record, i, destAddr + offsets[i]);
+        }
+        if (hasMovedNull) {
+            for (int i = 0; i < columnIndices.length; i++) {
+                if (isNullMoved[i]) {
+                    moveNull(i, destAddr + offsets[i]);
+                }
+            }
         }
 
         // Reverse each 8-byte word from big-endian to native byte order.
@@ -1390,7 +1702,7 @@ public class SortKeyEncoder implements QuietCloseable {
         final CharSequence value = len == TableUtils.NULL_LEN ? null : stringView.of(valueAddr + Vm.STRING_LENGTH_BYTES, len);
         final boolean desc = isDesc[0];
         final long rowId = rowIdBase + r;
-        if (utf16Rejects(value, desc, rowId, topK)) {
+        if (utf16Rejects(value, desc, nullMarkers[0], rowId, topK)) {
             return;
         }
         record.setRowIndex(r);
@@ -1425,7 +1737,7 @@ public class SortKeyEncoder implements QuietCloseable {
         final long rowId = rowIdBase + r;
         final boolean isRejected;
         if (VarcharTypeDriver.hasNullFlag(header)) {
-            final long k1 = desc ? (0xFFL << 56) : 0L; // matches varcharLeadingWord(null)
+            final long k1 = (long) nullMarkers[0] << 56; // matches varcharLeadingWord(null)
             isRejected = topK.fastRejectsVarEntry(k1, 1, rowId);
         } else if (isParquet) {
             final int size = VarcharTypeDriver.getSliceSize(header);
@@ -1466,6 +1778,37 @@ public class SortKeyEncoder implements QuietCloseable {
         heap.jumpTo(len <= KEY_PREFIX_BYTES ? start : start + len);
     }
 
+    /**
+     * Moves the NULL of the fixed-width column {@code i} to the other end of the key
+     * range. Works on the big-endian key that {@link #encodeFixedColumn(Record, int, long)}
+     * wrote at {@code addr}, not on the value, because a computed column evaluates again
+     * on every read.
+     */
+    private void moveNull(int i, long addr) {
+        if (isGeoHash(columnTypes[i])) {
+            Unsafe.putByte(addr, (byte) (Unsafe.getByte(addr) ^ 0x80));
+            return;
+        }
+        final int step = isDesc[i] ? 1 : -1;
+        switch (columnByteWidths[i]) {
+            case 1 -> Unsafe.putByte(addr, (byte) (Unsafe.getByte(addr) + step));
+            case 2 ->
+                    Unsafe.putShort(addr, Short.reverseBytes((short) (Short.reverseBytes(Unsafe.getShort(addr)) + step)));
+            case 4 -> Unsafe.putInt(addr, Integer.reverseBytes(Integer.reverseBytes(Unsafe.getInt(addr)) + step));
+            default -> {
+                // from the lowest word up; a word that wraps around carries into the next one
+                final long wrapped = isDesc[i] ? 0 : -1;
+                long p = addr + columnByteWidths[i];
+                long word;
+                do {
+                    p -= Long.BYTES;
+                    word = Long.reverseBytes(Unsafe.getLong(p)) + step;
+                    Unsafe.putLong(p, Long.reverseBytes(word));
+                } while (word == wrapped && p > addr);
+            }
+        }
+    }
+
     private boolean variableRowRejected(Record record, long rowId, EncodedTopKBuffer topK) {
         // Single-column hot path: the leading word and length come straight from the
         // value with a few ALU ops - no key-heap write and no rollback.
@@ -1473,16 +1816,16 @@ public class SortKeyEncoder implements QuietCloseable {
             case VARCHAR: {
                 final Utf8Sequence value = record.getVarcharA(columnIndices[0]);
                 final long len = value == null ? 1 : value.size() + 2L;
-                return topK.fastRejectsVarEntry(varcharLeadingWord(value, isDesc[0]), len, rowId);
+                return topK.fastRejectsVarEntry(varcharLeadingWord(value, isDesc[0], nullMarkers[0]), len, rowId);
             }
             // STRING and non-static SYMBOL (resolved through the symbol table) share the UTF-16 word.
             case STRING: {
                 final CharSequence value = record.getStrA(columnIndices[0]);
-                return utf16Rejects(value, isDesc[0], rowId, topK);
+                return utf16Rejects(value, isDesc[0], nullMarkers[0], rowId, topK);
             }
             case SYMBOL: {
                 final CharSequence value = record.getSymA(columnIndices[0]);
-                return utf16Rejects(value, isDesc[0], rowId, topK);
+                return utf16Rejects(value, isDesc[0], nullMarkers[0], rowId, topK);
             }
             default:
                 break;

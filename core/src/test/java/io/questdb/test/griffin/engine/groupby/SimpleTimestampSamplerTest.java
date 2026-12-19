@@ -26,6 +26,7 @@ package io.questdb.test.griffin.engine.groupby;
 
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.griffin.engine.groupby.SimpleTimestampSampler;
+import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.datetime.nanotime.Nanos;
 import io.questdb.std.str.StringSink;
@@ -183,6 +184,23 @@ public class SimpleTimestampSamplerTest {
     }
 
     @Test
+    public void testRoundFloorsToGridAnchoredAtStart() {
+        final TimestampDriver timestampDriver = timestampType.getDriver();
+        final long hour = timestampDriver.fromHours(1);
+        final long day = timestampDriver.fromDays(1);
+        final SimpleTimestampSampler sampler = new SimpleTimestampSampler(day, timestampType.getTimestampType());
+        sampler.setStart(hour);
+        Assert.assertEquals(hour, sampler.round(hour));
+        Assert.assertEquals(hour, sampler.round(hour + day - 1));
+        Assert.assertEquals(hour + day, sampler.round(hour + day));
+        Assert.assertEquals(hour - day, sampler.round(0));
+        Assert.assertEquals(hour - day, sampler.round(hour - day));
+        Assert.assertEquals(hour - 2 * day, sampler.round(hour - day - 1));
+        Assert.assertEquals(hour - 2 * day, sampler.round(-day));
+        Assert.assertEquals(hour - 3 * day, sampler.round(-2 * day));
+    }
+
+    @Test
     public void testRoundMatchesFloor() throws NumericException {
         final TimestampDriver timestampDriver = timestampType.getDriver();
         final String[] src = new String[]{
@@ -200,13 +218,13 @@ public class SimpleTimestampSamplerTest {
 
         final TimestampDriver.TimestampFloorMethod floorMethod = timestampDriver.getTimestampFloorMethod("day");
         final TimestampDriver.TimestampFloorWithStrideMethod floorWithStrideMethod = timestampDriver.getTimestampFloorWithStrideMethod("day");
-        final TimestampDriver.TimestampFloorWithOffsetMethod floorWithOffsetMethod = timestampDriver.getTimestampFloorWithOffsetMethod('d');
+        final TimestampDriver.TimestampFloorWithOriginMethod floorWithOffsetMethod = timestampDriver.getTimestampFloorWithOriginMethod('d');
         for (int i = 0; i < src.length; i++) {
             final long ts = timestampDriver.parseFloorLiteral(src[i]);
             final long roundedTs = sampler.round(ts);
             Assert.assertEquals(floorMethod.floor(ts), roundedTs);
             Assert.assertEquals(floorWithStrideMethod.floor(ts, 1), roundedTs);
-            Assert.assertEquals(floorWithOffsetMethod.floor(ts, 1, 0), roundedTs);
+            Assert.assertEquals(floorWithOffsetMethod.floor(ts, 1, Numbers.LONG_NULL), roundedTs);
         }
     }
 

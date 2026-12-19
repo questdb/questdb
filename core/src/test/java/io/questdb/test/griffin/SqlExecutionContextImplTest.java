@@ -25,16 +25,90 @@
 package io.questdb.test.griffin;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.lv.LiveViewRefreshSqlExecutionContext;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.DenyAllSecurityContext;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.LiveViewCompileMode;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.cutlass.text.SqlExecutionContextStub;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class SqlExecutionContextImplTest extends AbstractCairoTest {
+
+    @Test
+    public void testLiveViewCompileModeFollowsTheContextKind() throws Exception {
+        // Only the refresh context runs a REFRESH compile, and it runs no other kind, so the kind of the compile and
+        // the kind of the context never disagree. A rejected kind leaves the context's kind of compile as it was.
+        assertMemoryLeak(() -> {
+            final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
+            Assert.assertFalse(context.isLiveViewRefresh());
+            assertCompileModeRejected(context, LiveViewCompileMode.REFRESH, LiveViewCompileMode.NONE, false);
+            context.setLiveViewCompileMode(LiveViewCompileMode.CREATE);
+            assertCompileModeRejected(context, LiveViewCompileMode.REFRESH, LiveViewCompileMode.CREATE, false);
+            context.setLiveViewCompileMode(LiveViewCompileMode.NONE);
+            try (LiveViewRefreshSqlExecutionContext refreshContext = new LiveViewRefreshSqlExecutionContext(engine, 0)) {
+                Assert.assertTrue(refreshContext.isLiveViewRefresh());
+                assertCompileModeRejected(refreshContext, LiveViewCompileMode.CREATE, LiveViewCompileMode.NONE, true);
+                refreshContext.setLiveViewCompileMode(LiveViewCompileMode.REFRESH);
+                assertCompileModeRejected(refreshContext, LiveViewCompileMode.CREATE, LiveViewCompileMode.REFRESH, true);
+                assertCompileModeRejected(refreshContext, LiveViewCompileMode.EXPLAIN, LiveViewCompileMode.REFRESH, true);
+                refreshContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
+                Assert.assertEquals(LiveViewCompileMode.NONE, refreshContext.getLiveViewCompileMode());
+            }
+        });
+    }
+
+    @Test
+    public void testLiveViewCompileModeIgnoresTheDeterminismGuard() throws Exception {
+        // Binding lifts the determinism guard and restores it, around a live view's ANCHOR expression for one, while
+        // the compile of the SELECT stays the kind of live view compile its starter set: a refresh on the refresh
+        // context, any other kind on another context.
+        assertMemoryLeak(() -> {
+            final SqlExecutionContextImpl context = (SqlExecutionContextImpl) sqlExecutionContext;
+            try (LiveViewRefreshSqlExecutionContext refreshContext = new LiveViewRefreshSqlExecutionContext(engine, 0)) {
+                Assert.assertEquals(LiveViewCompileMode.NONE, context.getLiveViewCompileMode());
+                Assert.assertEquals(LiveViewCompileMode.NONE, refreshContext.getLiveViewCompileMode());
+                for (LiveViewCompileMode mode : LiveViewCompileMode.values()) {
+                    final SqlExecutionContextImpl compileContext = mode == LiveViewCompileMode.REFRESH ? refreshContext : context;
+                    compileContext.setLiveViewCompileMode(mode);
+                    for (boolean isAllowed : new boolean[]{false, true}) {
+                        compileContext.setAllowNonDeterministicFunction(isAllowed);
+                        Assert.assertEquals(mode, compileContext.getLiveViewCompileMode());
+                        Assert.assertEquals(mode != LiveViewCompileMode.NONE, compileContext.isLiveViewCompile());
+                        Assert.assertEquals(mode != LiveViewCompileMode.NONE, compileContext.getWindowContext().isLiveView());
+                        Assert.assertEquals(
+                                mode == LiveViewCompileMode.CREATE || mode == LiveViewCompileMode.EXPLAIN,
+                                compileContext.isLiveViewDefinitionCompile()
+                        );
+                        Assert.assertEquals(mode == LiveViewCompileMode.CREATE, compileContext.isLiveViewCreateCompile());
+                    }
+                }
+                refreshContext.reset();
+                Assert.assertEquals(LiveViewCompileMode.NONE, refreshContext.getLiveViewCompileMode());
+                Assert.assertFalse(refreshContext.getWindowContext().isLiveView());
+            }
+            context.reset();
+            Assert.assertEquals(LiveViewCompileMode.NONE, context.getLiveViewCompileMode());
+            Assert.assertFalse(context.getWindowContext().isLiveView());
+            Assert.assertTrue(context.allowNonDeterministicFunctions());
+        });
+    }
+
+    @Test
+    public void testLiveViewCompileModeOfAContextWithoutTheImpl() {
+        // A context that implements the interface without SqlExecutionContextImpl runs no live view compile.
+        final SqlExecutionContext context = new SqlExecutionContextStub(engine);
+        Assert.assertEquals(LiveViewCompileMode.NONE, context.getLiveViewCompileMode());
+        Assert.assertFalse(context.isLiveViewCompile());
+        Assert.assertFalse(context.isLiveViewCreateCompile());
+        Assert.assertFalse(context.isLiveViewDefinitionCompile());
+        Assert.assertFalse(context.isLiveViewRefresh());
+    }
 
     @Test
     public void testRejectedWithDoesNotPartiallyMutateMountedContext() throws Exception {
@@ -143,5 +217,20 @@ public class SqlExecutionContextImplTest extends AbstractCairoTest {
             }
             context.reset();
         });
+    }
+
+    private static void assertCompileModeRejected(
+            SqlExecutionContextImpl context,
+            LiveViewCompileMode mode,
+            LiveViewCompileMode currentMode,
+            boolean isLiveViewRefresh
+    ) {
+        final IllegalArgumentException exception = Assert.assertThrows(IllegalArgumentException.class, () -> context.setLiveViewCompileMode(mode));
+        Assert.assertEquals(
+                "live view compile mode " + mode + " contradicts the context [isLiveViewRefresh=" + isLiveViewRefresh + ']',
+                exception.getMessage()
+        );
+        Assert.assertEquals(currentMode, context.getLiveViewCompileMode());
+        Assert.assertEquals(currentMode != LiveViewCompileMode.NONE, context.getWindowContext().isLiveView());
     }
 }

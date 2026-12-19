@@ -25,8 +25,11 @@
 package io.questdb.griffin.engine.functions.str;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
@@ -34,6 +37,8 @@ import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -44,6 +49,25 @@ import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.Nullable;
 
 public class LeftVarcharFunctionFactory implements FunctionFactory {
+
+    @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) {
+        if (args.getQuick(1) instanceof ConstantExpression c && c.getInt() == Numbers.INT_NULL) {
+            return bindContext.nullConstant(ColumnType.VARCHAR, position);
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.VARCHAR;
+    }
 
     @Override
     public String getSignature() {
@@ -60,21 +84,27 @@ public class LeftVarcharFunctionFactory implements FunctionFactory {
     ) {
         final Function varcharFunc = args.getQuick(0);
         final Function countFunc = args.getQuick(1);
+        if (isNullCount(countFunc)) {
+            CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, args));
+            return VarcharConstant.NULL;
+        }
         if (countFunc.isConstant()) {
-            int count = countFunc.getInt(null);
-            if (count != Numbers.INT_NULL) {
-                Misc.free(countFunc);
-                return new ConstCountFunc(varcharFunc, count);
-            } else {
-                Misc.freeObjList(args);
-                return VarcharConstant.NULL;
-            }
+            final int count = countFunc.getInt(null);
+            Misc.free(countFunc);
+            return new ConstCountFunc(varcharFunc, count);
         }
         return new Func(varcharFunc, countFunc);
     }
 
     private static int getCharPos(int len, int count) {
         return count > -1 ? Math.max(0, Math.min(len, count)) : Math.max(0, len + count);
+    }
+
+    /**
+     * Whether the count is a constant NULL, which makes the call a NULL constant.
+     */
+    private static boolean isNullCount(Function countFunc) {
+        return countFunc.isConstant() && countFunc.getInt(null) == Numbers.INT_NULL;
     }
 
     private static class ConstCountFunc extends VarcharFunction implements UnaryFunction {

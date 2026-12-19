@@ -37,7 +37,6 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpGorillaEncoder;
 import io.questdb.cutlass.qwp.protocol.QwpVarint;
-import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.Decimals;
 import io.questdb.std.IntIntHashMap;
 import io.questdb.std.Long256;
@@ -519,14 +518,14 @@ public class QwpResultBatchBuffer implements QuietCloseable {
                     // underlying static table before deciding whether the native-key path is
                     // safe. Efficient translating tables (such as an all-SYMBOL UNION) also
                     // opt into this path without claiming that their dictionary is static.
-                    if (st instanceof SymbolFunction symbolFunction) {
-                        final StaticSymbolTable staticSymbolTable = symbolFunction.getStaticSymbolTable();
+                    if (st != null) {
+                        final StaticSymbolTable staticSymbolTable = st.getStaticSymbolTable();
                         if (staticSymbolTable != null) {
                             st = staticSymbolTable;
                         }
-                    }
-                    if (st == null || !st.supportsKeyValueAccess()) {
-                        st = null;
+                        if (!st.supportsKeyValueAccess()) {
+                            st = null;
+                        }
                     }
                 } catch (UnsupportedOperationException ignored) {
                     // Cursor doesn't expose symbol tables (rare) - fall back to getSymA.

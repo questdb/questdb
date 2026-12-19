@@ -35,16 +35,20 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 public class LongSequenceFunctionFactory implements FunctionFactory {
     private static final RecordMetadata METADATA;
@@ -54,8 +58,45 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            @Transient ObjList<BoundExpression> args,
+            @Transient IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        if (args != null) {
+            final int argCount = args.size();
+            final BoundExpression countExpr = args.getQuick(0);
+            final int countType = countExpr.getDataType();
+
+            if (argCount == 1 && ColumnType.isConvertibleFrom(countType, ColumnType.LONG)) {
+                if (countExpr instanceof ConstantExpression constant) {
+                    SharedRandom.validateConvertibleToLong(constant, position);
+                }
+                return null;
+            }
+
+            if (
+                    argCount > 2
+                            && ColumnType.isSameOrBuiltInWideningCast(countType, ColumnType.LONG)
+                            && ColumnType.isSameOrBuiltInWideningCast(args.getQuick(1).getDataType(), ColumnType.LONG)
+                            && ColumnType.isSameOrBuiltInWideningCast(args.getQuick(2).getDataType(), ColumnType.LONG)
+            ) {
+                return null;
+            }
+        }
+        throw SqlException.position(position).put("invalid arguments");
+    }
+
+    @Override
     public String getSignature() {
         return "long_sequence(v)";
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.CURSOR;
     }
 
     @Override
@@ -66,61 +107,69 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        Function countFunc;
-        final Function seedLoFunc;
-        final Function seedHiFunc;
         if (args != null) {
             final int argCount = args.size();
-            countFunc = args.getQuick(0);
+            final Function countFunc = args.getQuick(0);
 
             if (argCount == 1 && ColumnType.isConvertibleFrom(countFunc.getType(), ColumnType.LONG)) {
                 try {
-                    final long count = countFunc.getLong(null);
-                    // The result keeps only the value. The argument, such as a cast to SYMBOL,
-                    // may hold native memory from the evaluation.
-                    Misc.freeObjList(args);
-                    return new CursorFunction(new LongSequenceCursorFactory(METADATA, count));
+                    return new CursorFunction(new LongSequenceCursorFactory(METADATA, countFunc));
                 } catch (UnsupportedOperationException ex) {
                     throw SqlException.position(position).put("argument type ")
                             .put(ColumnType.nameOf(countFunc.getType())).put(" is not supported");
                 }
             }
 
+            final Function seedLoFunc;
+            final Function seedHiFunc;
             if (
                     argCount > 2
-                            && ColumnType.isSameOrBuiltInWideningCast((countFunc = args.getQuick(0)).getType(), ColumnType.LONG)
+                            && ColumnType.isSameOrBuiltInWideningCast(countFunc.getType(), ColumnType.LONG)
                             && ColumnType.isSameOrBuiltInWideningCast((seedLoFunc = args.getQuick(1)).getType(), ColumnType.LONG)
                             && ColumnType.isSameOrBuiltInWideningCast((seedHiFunc = args.getQuick(2)).getType(), ColumnType.LONG)
             ) {
-                final long count = countFunc.getLong(null);
-                final long seedLo = seedLoFunc.getLong(null);
-                final long seedHi = seedHiFunc.getLong(null);
-                Misc.freeObjList(args);
-                return new CursorFunction(new SeedingLongSequenceCursorFactory(METADATA, count, seedLo, seedHi));
+                final Function function = new CursorFunction(
+                        new SeedingLongSequenceCursorFactory(METADATA, countFunc, seedLoFunc, seedHiFunc)
+                );
+                for (int i = 3; i < argCount; i++) {
+                    Misc.free(args.getQuick(i));
+                }
+                return function;
             }
         }
         throw SqlException.position(position).put("invalid arguments");
     }
 
     private static class LongSequenceCursorFactory extends AbstractRecordCursorFactory {
-        private final LongSequenceRecordCursor cursor;
+        private final Function countFunc;
+        private final LongSequenceRecordCursor cursor = new LongSequenceRecordCursor();
 
-        public LongSequenceCursorFactory(RecordMetadata metadata, long recordCount) {
+        public LongSequenceCursorFactory(RecordMetadata metadata, Function countFunc) {
             super(metadata);
-            this.cursor = new LongSequenceRecordCursor(Math.max(0L, recordCount));
+            this.countFunc = countFunc;
+            if (countFunc.isConstant()) {
+                cursor.of(countFunc.getLong(null));
+            }
+        }
+
+        @Override
+        public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+            countFunc.init(null, executionContext);
+            cursor.of(countFunc.getLong(null));
+            cursor.circuitBreaker = executionContext.getCircuitBreaker();
+            cursor.toTop();
+            return cursor;
+        }
+
+        @Override
+        public int getOrderedColumnIndex() {
+            return 0;
         }
 
         // The produced relation is always 1..N; deterministic by construction.
         @Override
         public boolean isNonDeterministic() {
             return false;
-        }
-
-        @Override
-        public RecordCursor getCursor(SqlExecutionContext executionContext) {
-            cursor.circuitBreaker = executionContext.getCircuitBreaker();
-            cursor.toTop();
-            return cursor;
         }
 
         @Override
@@ -131,7 +180,18 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
         @Override
         public void toPlan(PlanSink sink) {
             sink.type("long_sequence");
-            sink.meta("count").val(cursor.recordCount);
+            sink.meta("count");
+            // a runtime-constant count, such as a scalar sub-query, takes its value when the cursor opens
+            if (countFunc.isConstant()) {
+                sink.val(cursor.recordCount);
+            } else {
+                sink.val(countFunc);
+            }
+        }
+
+        @Override
+        protected void _close() {
+            Misc.free(countFunc);
         }
     }
 
@@ -165,13 +225,8 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
 
         private final LongSequenceRecord recordA = new LongSequenceRecord();
         private final LongSequenceRecord recordB = new LongSequenceRecord();
-        private final long recordCount;
         private SqlExecutionCircuitBreaker circuitBreaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
-
-        public LongSequenceRecordCursor(long recordCount) {
-            this.recordCount = recordCount;
-            this.recordA.of(0);
-        }
+        private long recordCount;
 
         @Override
         public void close() {
@@ -216,47 +271,71 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
         public void toTop() {
             recordA.of(0);
         }
+
+        void of(long recordCount) {
+            this.recordCount = Math.max(0L, recordCount);
+        }
     }
 
-    private static class SeedingLongSequenceCursorFactory extends AbstractRecordCursorFactory {
-        private final LongSequenceRecordCursor cursor;
-        private final Rnd rnd;
-        private final long seedHi;
-        private final long seedLo;
+    private static class SeedingLongSequenceCursorFactory extends LongSequenceCursorFactory {
+        private final Rnd rnd = new Rnd();
+        private final Function seedHiFunc;
+        private final Function seedLoFunc;
+        // a constant seed, read when the call binds, as a constant count is
+        private long seedHi;
+        private long seedLo;
 
-        public SeedingLongSequenceCursorFactory(RecordMetadata metadata, long recordCount, long seedLo, long seedHi) {
-            super(metadata);
-            this.cursor = new LongSequenceRecordCursor(Math.max(0L, recordCount));
-            this.rnd = new Rnd(this.seedLo = seedLo, this.seedHi = seedHi);
+        public SeedingLongSequenceCursorFactory(RecordMetadata metadata, Function countFunc, Function seedLoFunc, Function seedHiFunc) {
+            super(metadata, countFunc);
+            this.seedLoFunc = seedLoFunc;
+            this.seedHiFunc = seedHiFunc;
+            if (seedLoFunc.isConstant()) {
+                seedLo = seedLoFunc.getLong(null);
+            }
+            if (seedHiFunc.isConstant()) {
+                seedHi = seedHiFunc.getLong(null);
+            }
         }
 
-        // The produced relation is always 1..N and the rnd seeds are fixed constructor arguments
-        // reset on every open, so even downstream seeded rnd_* draws are reproducible.
+        // The rnd seeds are reset on every open, so even downstream seeded rnd_* draws are reproducible.
         @Override
-        public boolean isNonDeterministic() {
-            return false;
-        }
-
-        @Override
-        public RecordCursor getCursor(SqlExecutionContext executionContext) {
-            rnd.reset(this.seedLo, this.seedHi);
+        public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+            final RecordCursor cursor = super.getCursor(executionContext);
+            rnd.reset(seed(seedLoFunc, seedLo, executionContext), seed(seedHiFunc, seedHi, executionContext));
             executionContext.setRandom(rnd);
-            cursor.circuitBreaker = executionContext.getCircuitBreaker();
-            cursor.toTop();
             return cursor;
         }
 
         @Override
-        public boolean recordCursorSupportsRandomAccess() {
-            return true;
+        public void toPlan(PlanSink sink) {
+            super.toPlan(sink);
+            sink.meta("seedLo");
+            seedToPlan(sink, seedLoFunc, seedLo);
+            sink.meta("seedHi");
+            seedToPlan(sink, seedHiFunc, seedHi);
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.type("long_sequence");
-            sink.meta("count").val(cursor.recordCount);
-            sink.meta("seedLo").val(seedLo);
-            sink.meta("seedHi").val(seedHi);
+        protected void _close() {
+            super._close();
+            Misc.free(seedLoFunc);
+            Misc.free(seedHiFunc);
+        }
+
+        private static long seed(Function seedFunc, long constantSeed, SqlExecutionContext executionContext) throws SqlException {
+            if (seedFunc.isConstant()) {
+                return constantSeed;
+            }
+            seedFunc.init(null, executionContext);
+            return seedFunc.getLong(null);
+        }
+
+        private static void seedToPlan(PlanSink sink, Function seedFunc, long constantSeed) {
+            if (seedFunc.isConstant()) {
+                sink.val(constantSeed);
+            } else {
+                sink.val(seedFunc);
+            }
         }
     }
 

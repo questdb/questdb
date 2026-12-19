@@ -183,8 +183,8 @@ public class LateralJoinSharedOwnershipTest extends AbstractCairoTest {
 
     @Test
     public void testConstantFalseJoinPlan() throws Exception {
-        // The join that holds the shared sub-query sits in the dropped side of the RIGHT join, so the copy in its kept
-        // side reads the cursor of the sub-query itself, and the plan shows no shared cursor.
+        // The join that holds the shared sub-query sits in the dropped side of the RIGHT join, so the read in its kept
+        // side builds the sub-query and is the only one left of the shared cursor.
         assertMemoryLeak(() -> {
             createTables();
             final String body = "SELECT a.id aid, b.id bid, d.id did FROM a RIGHT JOIN b ON a.x = b.x AND b.x = {K} RIGHT JOIN d ON d.x = b.x AND d.x = {K} AND 1 = 0";
@@ -192,14 +192,18 @@ public class LateralJoinSharedOwnershipTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .sizeMayVary()
                     .withPlanContaining(
-                            "Empty table\n"
-                                    + "                        Hash\n"
-                                    + "                            SelectedRecord\n"
-                                    + "                                Cross Join\n"
-                                    + "                                    SelectedRecord\n"
-                                    + "                                        GroupBy vectorized:"
+                            """
+                                    Empty table
+                                                            Hash
+                                                                Cross Join
+                                                                    PageFrame
+                                                                        Row forward scan
+                                                                        Frame forward scan on: d
+                                                                    SelectedRecord
+                                                                        (Shared)
+                                                                            GroupBy vectorized:\
+                                    """
                     )
-                    .withPlanNotContaining("(Shared)")
                     .returns(expectedRows(OUTER_ROWS, "JOIN", body));
         });
     }

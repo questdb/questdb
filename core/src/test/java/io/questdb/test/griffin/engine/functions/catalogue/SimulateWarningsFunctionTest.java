@@ -31,6 +31,38 @@ import org.junit.Test;
 public class SimulateWarningsFunctionTest extends AbstractCairoTest {
 
     @Test
+    public void testSimulateWarningsRejectsNonConstantArguments() throws Exception {
+        for (String devMode : new String[]{"false", "true"}) {
+            for (String legacy : new String[]{"false", "true"}) {
+                setProperty(PropertyKey.DEV_MODE_ENABLED, devMode);
+                setProperty(PropertyKey.CAIRO_SQL_LEGACY_PLANNER_ENABLED, legacy);
+                assertMemoryLeak(() -> {
+                    execute("CREATE TABLE t (s STRING)");
+                    execute("INSERT INTO t VALUES ('tag')");
+                    assertExceptionNoLeakCheck(
+                            "SELECT simulate_warnings(s, 'w') FROM t",
+                            25,
+                            "expression type mismatch, expected: STRING constant, actual: STRING"
+                    );
+                    assertExceptionNoLeakCheck(
+                            "SELECT simulate_warnings('tag', s) FROM t",
+                            32,
+                            "expression type mismatch, expected: STRING constant, actual: STRING"
+                    );
+                    bindVariableService.clear();
+                    bindVariableService.setStr("s", "tag");
+                    assertExceptionNoLeakCheck(
+                            "SELECT simulate_warnings(:s, 'w') FROM t",
+                            25,
+                            "expression type mismatch, expected: STRING constant, actual: STRING"
+                    );
+                    execute("DROP TABLE t");
+                });
+            }
+        }
+    }
+
+    @Test
     public void testSimulateWarningsDisabled() throws Exception {
         assertMemoryLeak(() -> assertQuery("select simulate_warnings('', '')")
                 .noLeakCheck()
