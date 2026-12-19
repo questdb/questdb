@@ -61,7 +61,6 @@ import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import io.questdb.std.Rows;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -224,7 +223,7 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
 
     private static void aggregateRecord(
             MultiHorizonJoinRecord horizonJoinRecord,
-            long masterRowId,
+            long outputRowId,
             GroupByMapFragment fragment,
             RecordSink groupByKeyCopier,
             GroupByFunctionsUpdater functionUpdater
@@ -234,15 +233,15 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
         key.put(horizonJoinRecord, groupByKeyCopier);
         MapValue value = key.createValue();
         if (value.isNew()) {
-            functionUpdater.updateNew(value, horizonJoinRecord, masterRowId);
+            functionUpdater.updateNew(value, horizonJoinRecord, outputRowId);
         } else {
-            functionUpdater.updateExisting(value, horizonJoinRecord, masterRowId);
+            functionUpdater.updateExisting(value, horizonJoinRecord, outputRowId);
         }
     }
 
     private static void aggregateRecordSharded(
             MultiHorizonJoinRecord horizonJoinRecord,
-            long masterRowId,
+            long outputRowId,
             GroupByMapFragment fragment,
             RecordSink groupByKeyCopier,
             GroupByFunctionsUpdater functionUpdater
@@ -264,9 +263,9 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
 
         MapValue shardValue = shardKey.createValue(hashCode);
         if (shardValue.isNew()) {
-            functionUpdater.updateNew(shardValue, horizonJoinRecord, masterRowId);
+            functionUpdater.updateNew(shardValue, horizonJoinRecord, outputRowId);
         } else {
-            functionUpdater.updateExisting(shardValue, horizonJoinRecord, masterRowId);
+            functionUpdater.updateExisting(shardValue, horizonJoinRecord, outputRowId);
         }
     }
 
@@ -342,7 +341,7 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
 
             // Get horizon timestamp iterator and initialize for filtered rows
             final AsyncHorizonTimestampIterator horizonIterator = atom.getHorizonIterator(slotId);
-            long baseRowId = Rows.toRowID(frameIndex, 0);
+            long baseRowId = frameSequence.getFrameRowOffset(frameIndex);
             horizonIterator.ofFiltered(frameMemory.getPageAddress(masterTimestampColumnIndex), rows);
 
             processHorizonTimestamps(
@@ -433,7 +432,7 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
             final long offset = atom.getOffset(offsetIdx);
 
             masterRecord.setFilteredRowIndex(masterRowIdx, horizonIterator.getMasterRowCompactIndex());
-            final long masterRowId = baseRowId + masterRowIdx;
+            final long outputRowId = HorizonTimestampIterator.outputRowId(baseRowId + masterRowIdx, atom.getOffsetCount(), offsetIdx);
 
             for (int s = 0; s < slaveCount; s++) {
                 final HorizonJoinTimeFrameHelper helper = atom.getSlaveTimeFrameHelper(slotId, s);
@@ -467,9 +466,9 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
 
             horizonJoinRecord.of(masterRecord, offset, horizonTs, matchedSlaveRecords);
             if (sharded) {
-                aggregateRecordSharded(horizonJoinRecord, masterRowId, groupByMapFragment, groupByMapSink, functionUpdater);
+                aggregateRecordSharded(horizonJoinRecord, outputRowId, groupByMapFragment, groupByMapSink, functionUpdater);
             } else {
-                aggregateRecord(horizonJoinRecord, masterRowId, groupByMapFragment, groupByMapSink, functionUpdater);
+                aggregateRecord(horizonJoinRecord, outputRowId, groupByMapFragment, groupByMapSink, functionUpdater);
             }
         }
 
@@ -523,7 +522,7 @@ public class AsyncMultiHorizonJoinRecordCursorFactory extends AbstractRecordCurs
 
             // Get horizon timestamp iterator and initialize for this frame
             final AsyncHorizonTimestampIterator horizonIterator = atom.getHorizonIterator(slotId);
-            long baseRowId = Rows.toRowID(frameIndex, 0);
+            long baseRowId = frameSequence.getFrameRowOffset(frameIndex);
             horizonIterator.of(frameMemory.getPageAddress(masterTimestampColumnIndex), 0, frameRowCount);
 
             processHorizonTimestamps(

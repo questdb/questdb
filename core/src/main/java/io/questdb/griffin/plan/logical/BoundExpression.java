@@ -79,6 +79,8 @@ public abstract sealed class BoundExpression implements Mutable
      * function does not report it.
      */
     public static final int ORDERED_INPUT = 8192;
+    public static final int ORDER_SENSITIVE_ACCUMULATION = 4194304;
+    public static final int ORDER_SENSITIVE_MERGE = 1048576;
     /**
      * The function, or a function under it, returns random values.
      */
@@ -94,6 +96,7 @@ public abstract sealed class BoundExpression implements Mutable
      * whole.
      */
     public static final int SCALAR_STATE = 32768;
+    public static final int SCALAR_SUBQUERY = 2097152;
     /**
      * The aggregate function of the call keeps all of a group's state in the group's map value, so a stream GROUP BY
      * may copy and merge that state and release it at once.
@@ -145,6 +148,10 @@ public abstract sealed class BoundExpression implements Mutable
         return deepest + 1;
     }
 
+    public static boolean isVolatile(int flags) {
+        return (flags & (NON_DETERMINISTIC | STABLE_WITHIN_EXECUTION)) == NON_DETERMINISTIC;
+    }
+
     public void addFoldedSubquery(Subquery subquery) {
         if (foldedSubqueries == null) {
             foldedSubqueries = new ObjList<>(1);
@@ -193,12 +200,12 @@ public abstract sealed class BoundExpression implements Mutable
         return functionFlags;
     }
 
-    public boolean hasFoldedSubqueries() {
-        return foldedSubqueries != null && foldedSubqueries.size() > 0;
-    }
-
     public int getPosition() {
         return position;
+    }
+
+    public boolean hasFoldedSubqueries() {
+        return foldedSubqueries != null && foldedSubqueries.size() > 0;
     }
 
     public boolean isConstant() {
@@ -211,6 +218,10 @@ public abstract sealed class BoundExpression implements Mutable
 
     public boolean isRuntimeConstant() {
         return (functionFlags & RUNTIME_CONSTANT) != 0;
+    }
+
+    public boolean isVolatile() {
+        return isVolatile(functionFlags);
     }
 
     /**

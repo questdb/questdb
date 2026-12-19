@@ -24,14 +24,20 @@
 
 package io.questdb.griffin.engine.lv;
 
+import io.questdb.cairo.AbstractPartitionFrameCursorFactory;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.lv.LiveViewInMemoryBuffer;
+import io.questdb.cairo.lv.LiveViewInMemoryTier;
+import io.questdb.cairo.lv.LiveViewInstance;
+import io.questdb.cairo.lv.LiveViewSymbolCache;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import org.jetbrains.annotations.Nullable;
 
@@ -54,9 +60,110 @@ import org.jetbrains.annotations.Nullable;
  *   <li>the slot holds rows stamped with that same seqTxn ({@link #isFenced}).</li>
  * </ul>
  */
-final class LiveViewRouting {
+public final class LiveViewRouting {
+    public static final int MAX_STALE_DISK_RETRIES = 8;
 
     private LiveViewRouting() {
+    }
+
+    /**
+     * Static, refresh-timing-independent eligibility for lead routing: every column of the
+     * read is a type the tier can store. A {@code false} result is reliable - the read is
+     * always disk-only; a {@code true} one is a capability, since the runtime fence and the
+     * scan shape still decide each read.
+     */
+    public static boolean isInMemRoutable(RecordMetadata metadata) {
+        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+            if (!LiveViewInMemoryBuffer.isColumnTypeSupported(metadata.getColumnType(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Takes ownership of the disk cursor. A null result requests a fresh disk snapshot after both
+     * the stale cursor and its slot pin have been released.
+     */
+    public static @Nullable PageFrameCursor routeFrames(
+            SqlExecutionContext executionContext,
+            PageFrameCursor diskCursor,
+            boolean isDescending,
+            LiveViewInstance instance,
+            RecordMetadata metadata,
+            boolean isLastAttempt
+    ) {
+        return routeFrames(executionContext, diskCursor, isDescending, instance, metadata, isLastAttempt, null);
+    }
+
+    private static @Nullable PageFrameCursor routeFrames(
+            SqlExecutionContext executionContext,
+            PageFrameCursor diskCursor,
+            boolean isDescending,
+            @Nullable LiveViewInstance instance,
+            RecordMetadata metadata,
+            boolean isLastAttempt,
+            @Nullable Snapshot snapshot
+    ) {
+        LiveViewInMemoryTier tier = null;
+        int slotIdx = -1;
+        LiveViewPageFrameCursor cursor = null;
+        try {
+            if (snapshot == null) {
+                LiveViewRecordCursorFactory.runDiskCursorOpenedHook();
+            }
+            if (!(diskCursor instanceof TablePageFrameCursor tableDiskCursor)) {
+                return diskCursor;
+            }
+            tier = snapshot != null ? snapshot.tier : instance.getInMemoryTier();
+            if (tier == null) {
+                return diskCursor;
+            }
+            final int pin = snapshot != null ? snapshot.slotIdx : (slotIdx = tier.acquireRead());
+            if (pin < 0) {
+                return diskCursor;
+            }
+            if (slotIdx >= 0) {
+                LiveViewRecordCursorFactory.runSlotPinnedHook();
+            }
+            final LiveViewInMemoryBuffer slot = tier.getSlot(pin);
+            final long diskSeqTxn = diskReaderSeqTxn(tableDiskCursor);
+            final IntList tierColumns = new IntList();
+            boolean retry = false;
+            if (diskSeqTxn != Numbers.LONG_NULL && buildTierColumnMapping(tableDiskCursor, metadata, slot, tierColumns)) {
+                retry = !isLastAttempt && isSlotNewerThanDisk(slot, diskSeqTxn);
+                if (isFenced(slot, diskSeqTxn)) {
+                    final LiveViewSymbolCache symbols = tier.getSymbolCache();
+                    cursor = new LiveViewPageFrameCursor();
+                    // of() adopts the disk cursor and slot pin before its first fallible operation.
+                    cursor.of(executionContext, tableDiskCursor, isDescending, tier, slotIdx, slot, symbols, tierColumns);
+                    return cursor;
+                }
+            }
+            if (slotIdx >= 0) {
+                slotIdx = -1;
+                tier.releaseRead(pin);
+            }
+            if (!retry) {
+                return diskCursor;
+            }
+        } catch (Throwable th) {
+            if (cursor != null) {
+                Misc.free(cursor, th);
+            } else {
+                if (slotIdx >= 0) {
+                    try {
+                        tier.releaseRead(slotIdx);
+                    } catch (Throwable cleanup) {
+                        Misc.foldCleanupFailure(th, cleanup);
+                    }
+                }
+                Misc.free(diskCursor, th);
+            }
+            throw th;
+        }
+        Misc.free(diskCursor);
+        return null;
     }
 
     /**
@@ -178,4 +285,57 @@ final class LiveViewRouting {
         final long slotSeqTxn = slot.lvSeqTxn();
         return slotSeqTxn != Numbers.LONG_NULL && slotSeqTxn > diskSeqTxn;
     }
+    /** The table reader and its fenced lead slot stay pinned until every alias closes. */
+    public static final class Snapshot extends AbstractPartitionFrameCursorFactory.Snapshot {
+        private boolean isBound;
+        private int slotIdx = -1;
+        private LiveViewInMemoryTier tier;
+
+        @Override
+        public void close() {
+            try {
+                releasePin();
+            } finally {
+                isBound = false;
+                super.close();
+            }
+        }
+
+        public PageFrameCursor routeFrames(SqlExecutionContext context, TablePageFrameCursor disk, boolean isDescending, RecordMetadata metadata) {
+            assert isBound;
+            return LiveViewRouting.routeFrames(context, disk, isDescending, null, metadata, true, this);
+        }
+
+        @Override
+        protected boolean bind(SqlExecutionContext context, TableReader reader, int attempt) {
+            LiveViewRecordCursorFactory.runDiskCursorOpenedHook();
+            if (!isBound) {
+                final LiveViewInstance instance = context.getCairoEngine().getLiveViewRegistry().getViewInstance(reader.getTableToken().getTableName());
+                tier = instance != null && reader.getTableToken().equals(instance.getLiveViewToken()) ? instance.getInMemoryTier() : null;
+                if (tier != null && (slotIdx = tier.acquireRead()) >= 0) {
+                    LiveViewRecordCursorFactory.runSlotPinnedHook();
+                    final LiveViewInMemoryBuffer slot = tier.getSlot(slotIdx);
+                    final long diskSeqTxn = reader.getSeqTxn();
+                    if (attempt < MAX_STALE_DISK_RETRIES && isSlotNewerThanDisk(slot, diskSeqTxn)) {
+                        return false;
+                    }
+                    if (!isFenced(slot, diskSeqTxn)) {
+                        releasePin();
+                    }
+                }
+                isBound = true;
+            }
+            return true;
+        }
+
+        private void releasePin() {
+            final int pin = slotIdx;
+            slotIdx = -1;
+            if (pin >= 0) {
+                tier.releaseRead(pin);
+            }
+            tier = null;
+        }
+    }
+
 }

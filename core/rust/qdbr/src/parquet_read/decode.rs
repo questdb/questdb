@@ -3704,6 +3704,7 @@ mod tests {
                         column_index,
                         col_info,
                         false,
+                        None,
                     )
                     .unwrap();
 
@@ -3765,6 +3766,7 @@ mod tests {
                                 column_index,
                                 col_info,
                                 false,
+                                None,
                             )
                             .unwrap();
 
@@ -3829,6 +3831,7 @@ mod tests {
                                 id: None,
                             },
                             false,
+                            None,
                         )
                         .unwrap();
 
@@ -4070,6 +4073,7 @@ mod tests {
                             id: None,
                         },
                         false,
+                        None,
                     )
                     .unwrap();
 

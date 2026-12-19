@@ -460,9 +460,15 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
                 for (String width : new String[]{"9_223_372_036_854_775_807", "9_223_372_036_854_775_806"}) {
                     for (String exclusion : new String[]{"", " EXCLUDE CURRENT ROW"}) {
                         final String sql = "SELECT ts, sum(j) OVER (ORDER BY ts " + frame + width + " FOLLOWING" + exclusion + ") FROM tab";
-                        assertQuery(sql)
-                                .noLeakCheck()
-                                .fails(sql.indexOf("FOLLOWING"), "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                        if (frame.startsWith("ROWS ") && exclusion.isEmpty()) {
+                            assertQuery(sql)
+                                    .noLeakCheck()
+                                    .fails(sql.indexOf("9_223"), "frame end exceeds maximum supported size [rows=" + width.replace("_", "") + ", max=2147483646]");
+                        } else {
+                            assertQuery(sql)
+                                    .noLeakCheck()
+                                    .fails(sql.indexOf("FOLLOWING"), "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                        }
                     }
                 }
             }
@@ -486,26 +492,14 @@ public class WindowRangeFrameOverflowTest extends AbstractCairoTest {
             execute("CREATE TABLE tab (ts TIMESTAMP, j LONG) TIMESTAMP(ts) PARTITION BY YEAR");
             execute(THREE_ROWS);
 
-            // Ring-buffered ROWS functions narrow bounds to int sizes, so widths above
-            // Integer.MAX_VALUE fail at compile time before allocating a ring.
-            assertQuery("SELECT ts, avg(j) OVER (ORDER BY ts" + WIDEST_LAGGING_END_ROWS + " FROM tab")
-                    .noLeakCheck()
-                    .fails(73, "frame end exceeds maximum supported size of 2147483647");
-
-            // count(*) reaches the same bound without a ring buffer at all, so it answers the
-            // empty frame the way SQL requires - and must keep doing so.
-            assertQuery("SELECT ts, count(*) OVER (ORDER BY ts" + WIDEST_LAGGING_END_ROWS + " FROM tab")
-                    .noLeakCheck()
-                    .timestamp("ts")
-                    .noRandomAccess()
-                    .expectSize()
-                    .returns("""
-                            ts\tcount
-                            1970-01-01T00:00:00.000000Z\t0
-                            1970-01-01T00:00:01.000000Z\t0
-                            1970-01-01T00:00:02.000000Z\t0
-                            """);
-
+            // The window context rejects a ROWS bound wider than WindowContext.MAX_ROWS_FRAME_BOUND at the bound's
+            // own literal, before any function sizes a ring, for count(*) as for every other function.
+            for (String function : new String[]{"avg(j)", "count(*)"}) {
+                final String sql = "SELECT ts, " + function + " OVER (ORDER BY ts" + WIDEST_LAGGING_END_ROWS + " FROM tab";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .fails(sql.indexOf("9_223"), "frame end exceeds maximum supported size [rows=9223372036854775807, max=2147483646]");
+            }
             // A finite frame start sorts above the folded end, which trips the empty-frame
             // shortcut before any buffer is sized. This is the shape a live view can carry, and
             // it answers correctly today.

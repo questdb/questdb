@@ -33,7 +33,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
-import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 
 public class CastSymbolToFloatFunctionFactory implements FunctionFactory {
@@ -61,11 +60,7 @@ public class CastSymbolToFloatFunctionFactory implements FunctionFactory {
         @Override
         public float getFloat(Record rec) {
             final CharSequence value = arg.getSymbol(rec);
-            try {
-                return value == null ? Float.NaN : Numbers.parseFloat(value);
-            } catch (NumericException e) {
-                return Float.NaN;
-            }
+            return Numbers.parseFloatQuiet(value);
         }
     }
 }

@@ -63,6 +63,63 @@ public class DoubleMatrixMultiplyFunctionFactory implements FallibleFunctionFact
         return null;
     }
 
+    public static ArrayView multiply(ArrayView left, ArrayView right, DirectArray arrayOut, DerivedArrayView leftDerived, DerivedArrayView rightDerived, int leftArgPos, int type) {
+        return multiply(left, right, arrayOut, leftDerived, rightDerived, leftArgPos, leftArgPos, type);
+    }
+
+    public static ArrayView multiply(ArrayView left, ArrayView right, DirectArray arrayOut, DerivedArrayView leftDerived, DerivedArrayView rightDerived, int leftArgPos, int rightArgPos, int type) {
+        if (left.isNull() || right.isNull()) {
+            arrayOut.ofNull();
+            return arrayOut;
+        }
+        if (left.getDimCount() == 1) {
+            leftDerived.of(left);
+            leftDerived.prependDimensions(1);
+            left = leftDerived;
+        } else if (left.getDimCount() != 2) {
+            throw CairoException.nonCritical().position(leftArgPos).put("left array is not one or two-dimensional");
+        }
+        if (right.getDimCount() == 1) {
+            rightDerived.of(right);
+            rightDerived.appendDimensions(1);
+            right = rightDerived;
+        } else if (right.getDimCount() != 2) {
+            throw CairoException.nonCritical().position(rightArgPos).put("right array is not one or two-dimensional");
+        }
+        int commonDimLen = left.getDimLen(1);
+        if (right.getDimLen(0) != commonDimLen) {
+            throw CairoException.nonCritical().position(leftArgPos)
+                    .put("left array row length doesn't match right array column length ")
+                    .put("[leftRowLen=").put(commonDimLen)
+                    .put(", rightColLen=").put(right.getDimLen(0))
+                    .put(']');
+        }
+        int outRowCount = left.getDimLen(0);
+        int outColCount = right.getDimLen(1);
+        int leftStride0 = left.getStride(0);
+        int leftStride1 = left.getStride(1);
+        int rightStride0 = right.getStride(0);
+        int rightStride1 = right.getStride(1);
+
+        arrayOut.setType(type);
+        arrayOut.setDimLen(0, outRowCount);
+        arrayOut.setDimLen(1, outColCount);
+        arrayOut.applyShape(leftArgPos);
+        MemoryA memOut = arrayOut.startMemoryA();
+        for (int rowOut = 0; rowOut < outRowCount; rowOut++) {
+            for (int colOut = 0; colOut < outColCount; colOut++) {
+                double sum = 0;
+                for (int commonDim = 0; commonDim < commonDimLen; commonDim++) {
+                    int leftFlatIndex = leftStride0 * rowOut + leftStride1 * commonDim;
+                    int rightFlatIndex = rightStride0 * commonDim + rightStride1 * colOut;
+                    sum += left.getDouble(leftFlatIndex) * right.getDouble(rightFlatIndex);
+                }
+                memOut.putDouble(sum);
+            }
+        }
+        return arrayOut;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.encodeArrayType(ColumnType.DOUBLE, 2);
@@ -85,17 +142,13 @@ public class DoubleMatrixMultiplyFunctionFactory implements FallibleFunctionFact
         final Function rightArg = args.getQuick(1);
         final int leftArgPos = argPositions.getQuick(0);
         final int rightArgPos = argPositions.getQuick(1);
-        validateDimensionality(leftArg, leftArgPos, "left");
-        validateDimensionality(rightArg, rightArgPos, "right");
+        validateDimensionality(leftArg.getType(), leftArgPos, "left");
+        validateDimensionality(rightArg.getType(), rightArgPos, "right");
         return new Func(configuration, leftArg, rightArg, leftArgPos, rightArgPos);
     }
 
     // A bind variable, or a column that carries one, has no known dimensionality; getArray() checks each row's array.
-    private static void validateDimensionality(Function arg, int argPos, String side) throws SqlException {
-        validateDimensionality(arg.getType(), argPos, side);
-    }
-
-    private static void validateDimensionality(int type, int argPos, String side) throws SqlException {
+    public static void validateDimensionality(int type, int argPos, String side) throws SqlException {
         if (ColumnType.decodeKnownArrayDimensionality(type) > 2) {
             throw SqlException.position(argPos).put(side).put(" array is not one or two-dimensional");
         }
@@ -138,58 +191,7 @@ public class DoubleMatrixMultiplyFunctionFactory implements FallibleFunctionFact
 
         @Override
         public ArrayView getArray(Record rec) {
-            ArrayView left = leftArg.getArray(rec);
-            ArrayView right = rightArg.getArray(rec);
-            if (left.isNull() || right.isNull()) {
-                arrayOut.ofNull();
-                return arrayOut;
-            }
-            if (left.getDimCount() == 1) {
-                leftDerived.of(left);
-                leftDerived.prependDimensions(1);
-                left = leftDerived;
-            } else if (left.getDimCount() != 2) {
-                throw CairoException.nonCritical().position(leftArgPos).put("left array is not one or two-dimensional");
-            }
-            if (right.getDimCount() == 1) {
-                rightDerived.of(right);
-                rightDerived.appendDimensions(1);
-                right = rightDerived;
-            } else if (right.getDimCount() != 2) {
-                throw CairoException.nonCritical().position(rightArgPos).put("right array is not one or two-dimensional");
-            }
-            int commonDimLen = left.getDimLen(1);
-            if (right.getDimLen(0) != commonDimLen) {
-                throw CairoException.nonCritical().position(leftArgPos)
-                        .put("left array row length doesn't match right array column length ")
-                        .put("[leftRowLen=").put(commonDimLen)
-                        .put(", rightColLen=").put(right.getDimLen(0))
-                        .put(']');
-            }
-            int outRowCount = left.getDimLen(0);
-            int outColCount = right.getDimLen(1);
-            int leftStride0 = left.getStride(0);
-            int leftStride1 = left.getStride(1);
-            int rightStride0 = right.getStride(0);
-            int rightStride1 = right.getStride(1);
-
-            arrayOut.setType(type);
-            arrayOut.setDimLen(0, outRowCount);
-            arrayOut.setDimLen(1, outColCount);
-            arrayOut.applyShape(leftArgPos);
-            MemoryA memOut = arrayOut.startMemoryA();
-            for (int rowOut = 0; rowOut < outRowCount; rowOut++) {
-                for (int colOut = 0; colOut < outColCount; colOut++) {
-                    double sum = 0;
-                    for (int commonDim = 0; commonDim < commonDimLen; commonDim++) {
-                        int leftFlatIndex = leftStride0 * rowOut + leftStride1 * commonDim;
-                        int rightFlatIndex = rightStride0 * commonDim + rightStride1 * colOut;
-                        sum += left.getDouble(leftFlatIndex) * right.getDouble(rightFlatIndex);
-                    }
-                    memOut.putDouble(sum);
-                }
-            }
-            return arrayOut;
+            return multiply(leftArg.getArray(rec), rightArg.getArray(rec), arrayOut, leftDerived, rightDerived, leftArgPos, rightArgPos, type);
         }
 
         @Override
@@ -215,8 +217,8 @@ public class DoubleMatrixMultiplyFunctionFactory implements FallibleFunctionFact
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             BinaryFunction.super.init(symbolTableSource, executionContext);
-            validateDimensionality(leftArg, leftArgPos, "left");
-            validateDimensionality(rightArg, rightArgPos, "right");
+            validateDimensionality(leftArg.getType(), leftArgPos, "left");
+            validateDimensionality(rightArg.getType(), rightArgPos, "right");
         }
 
         @Override

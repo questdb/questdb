@@ -35,6 +35,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cutlass.SelectCache;
 import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.cutlass.http.HttpChunkedResponse;
 import io.questdb.cutlass.http.HttpConnectionContext;
@@ -46,6 +47,7 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
+import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -130,6 +132,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     private long count;
     private boolean countRows = false;
     private RecordCursor cursor;
+    private ResultBatch resultBatch;
     private boolean cursorHasRows;
     private int errorPosition;
     private long executeStartNanos;
@@ -138,6 +141,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     // Operation is stored here to be retried
     private Operation operation;
     private OperationFuture operationFuture;
+    QueryHandoff handoff;
     private boolean pausedQuery = false;
     private boolean queryCacheable = false;
     private boolean queryJitCompiled = false;
@@ -191,6 +195,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             columnTypesAndFlags.clear();
             columnNames.clear();
             queryTimestampIndex = -1;
+            resultBatch = null;
             cursor = Misc.free(cursor);
             record = null;
             // End the owner before the factory goes back to the select cache. Ending it releases the
@@ -202,17 +207,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             } catch (Throwable th) {
                 ownerEndFailure = th;
             }
-            if (recordCursorFactory != null) {
-                if (queryCacheable && ownerEndFailure == null) {
-                    httpConnectionContext.getSelectCache().put(
-                            httpConnectionContext.getSelectCacheReturnKey(selectCacheKey, query, queryVariables.getText()),
-                            recordCursorFactory
-                    );
-                } else {
-                    recordCursorFactory.close();
-                }
-                recordCursorFactory = null;
-            }
+            releaseFactory(queryCacheable && ownerEndFailure == null);
             selectCacheKey.clear();
             query.clear();
             queryVariables.clear();
@@ -226,6 +221,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
             noMeta = false;
             timings = false;
             pausedQuery = false;
+            handoff = null;
             quoteLargeNum = false;
             queryJitCompiled = false;
             operationFuture = Misc.free(operationFuture);
@@ -244,17 +240,21 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         }
     }
 
+    /** Drops the factory of a query whose cursor did not open: it does not return to the cache. */
     public void clearFactory() {
         columnSkewList.clear();
         columnTypesAndFlags.clear();
-        recordCursorFactory = Misc.free(recordCursorFactory);
+        releaseFactory(false);
     }
 
     @Override
     public void close() {
         try {
+            resultBatch = null;
             cursor = Misc.free(cursor);
-            clearFactory();
+            columnSkewList.clear();
+            columnTypesAndFlags.clear();
+            recordCursorFactory = Misc.free(recordCursorFactory);
             freeAsyncOperation();
         } finally {
             sqlExecutionOwner.end();
@@ -377,6 +377,10 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         return pausedQuery;
     }
 
+    boolean hasActiveSqlExecutionWork() {
+        return cursor != null && queryState != QUERY_ERROR;
+    }
+
     public boolean isSqlExecutionOwnerStarted() {
         return sqlExecutionOwner.isStarted();
     }
@@ -453,7 +457,12 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     public void parkSqlExecutionOwner() {
         try {
-            suspendExecutionTimer();
+            if (!pausedQuery) {
+                suspendExecutionTimer();
+            }
+            if (resultBatch != null) {
+                cursor.setDeliveryBlocked(true);
+            }
         } finally {
             // Releasing admission must not depend on timer instrumentation
             // succeeding. The ordering is still timer first, owner second.
@@ -484,8 +493,11 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         // A cursor means resumeSend can still pull/serialize query results. Confirmation and error
         // responses have no query work left, so flushing them must not re-admit an already-completed
         // CTAS/INSERT AS SELECT (or an unmanaged control statement).
-        if (cursor != null && queryState != QUERY_ERROR) {
+        if (hasActiveSqlExecutionWork()) {
             mountSqlExecutionOwner();
+            if (resultBatch != null) {
+                cursor.setDeliveryBlocked(false);
+            }
         }
     }
 
@@ -499,6 +511,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     public void setCursor(RecordCursor cursor) {
         this.cursor = cursor;
+        resultBatch = ResultBatch.ofNetworkCursor(cursor);
     }
 
     @TestOnly
@@ -586,6 +599,19 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
 
     public void unmountSqlExecutionOwner() {
         sqlExecutionOwner.unmount();
+    }
+
+    private void releaseFactory(boolean isCacheable) {
+        final RecordCursorFactory factory = recordCursorFactory;
+        if (factory != null) {
+            recordCursorFactory = null;
+            SelectCache.release(
+                    httpConnectionContext.getSelectCache(),
+                    httpConnectionContext.getSelectCacheReturnKey(selectCacheKey, query, queryVariables.getText()),
+                    factory,
+                    isCacheable
+            );
+        }
     }
 
     private static byte parseApiVersion(HttpRequestHeader header) {
@@ -902,7 +928,25 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     }
 
     private boolean doQueryNextRecord() {
-        if (cursor.hasNext()) {
+        if (resultBatch != null && count >= stop) {
+            if (countRows) {
+                final long nanos = nanosecondClock.getTicks();
+                final long size = cursor.size();
+                if (size < 0) {
+                    while (resultBatch.ensureRows()) {
+                        final int rows = resultBatch.remaining();
+                        resultBatch.skip(rows);
+                        count += rows;
+                        httpConnectionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+                    }
+                } else {
+                    count = size;
+                }
+                recordCountNanos = nanosecondClock.getTicks() - nanos;
+            }
+            return false;
+        }
+        if (resultBatch != null ? resultBatch.advanceRow() : cursor.hasNext()) {
             if (count < stop) {
                 return true;
             } else {
@@ -1277,6 +1321,7 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
         // we no longer need cursor when we reached query suffix
         // closing cursor here guarantees that by the time an http client finished reading response, the table
         // is released
+        resultBatch = null;
         cursor = Misc.free(cursor);
         NetworkSqlExecutionCircuitBreaker cb = httpConnectionContext.getCircuitBreaker();
         if (cb != null) {
@@ -1333,29 +1378,26 @@ public class JsonQueryProcessorState implements Mutable, Closeable {
     }
 
     private void setupFirstRecord() {
-        if (skip > 0) {
-            final RecordCursor cursor = this.cursor;
-            long target = skip + 1;
-            while (target > 0 && cursor.hasNext()) {
-                target--;
+        if (resultBatch != null) {
+            while (counter.get() < skip && resultBatch.ensureRows()) {
+                final int rows = (int) Math.min(skip - counter.get(), resultBatch.remaining());
+                resultBatch.skip(rows);
+                counter.add(rows);
             }
-            if (target > 0) {
-                cursorHasRows = false;
-                return;
-            }
-            count = skip;
-            counter.set(skip);
+            cursorHasRows = resultBatch.advanceRow();
         } else {
-            if (!cursor.hasNext()) {
-                cursorHasRows = false;
-                return;
+            while (counter.get() < skip && cursor.hasNext()) {
+                counter.inc();
             }
+            cursorHasRows = cursor.hasNext();
         }
-
+        if (!cursorHasRows) {
+            return;
+        }
+        count = counter.get();
         columnIndex = 0;
         columnValueFullySent = true;
         record = cursor.getRecord();
-        cursorHasRows = true;
     }
 
     boolean of(RecordCursorFactory factory, boolean queryCacheable)

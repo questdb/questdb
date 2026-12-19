@@ -59,6 +59,8 @@ open module io.questdb {
     exports io.questdb.cutlass.text.types;
 
     exports io.questdb.griffin;
+    exports io.questdb.griffin.batch;
+    exports io.questdb.griffin.batch.kernel to io.questdb.test;
     exports io.questdb.griffin.bind;
     exports io.questdb.griffin.codegen;
     exports io.questdb.griffin.optimiser;
@@ -141,6 +143,7 @@ open module io.questdb {
     exports io.questdb.cairo.view;
     exports io.questdb.cairo.idx;
     exports io.questdb.mp.continuation;
+    exports io.questdb.cairo.read;
     // Enterprise extends the legacy compiler, optimiser and operation builders with its access control
     exports io.questdb.legacy.griffin;
     exports io.questdb.legacy.griffin.engine.ops;

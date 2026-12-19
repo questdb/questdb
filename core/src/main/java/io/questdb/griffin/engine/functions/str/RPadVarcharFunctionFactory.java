@@ -68,6 +68,31 @@ public class RPadVarcharFunctionFactory implements FallibleFunctionFactory {
         return new RPadFunc(strFunc, lenFunc, maxLength);
     }
 
+    @Nullable
+    public static Utf8StringSink pad(Utf8Sequence str, int len, Utf8StringSink sink, int maxLength) {
+        if (str != null && len >= 0) {
+            if (len > maxLength) {
+                throw CairoException.nonCritical()
+                        .put("breached memory limit set for ").put(SIGNATURE)
+                        .put(" [maxLength=").put(maxLength)
+                        .put(", requiredLength=").put(len).put(']');
+            }
+            sink.clear();
+
+            final int length = Utf8s.validateUtf8(str);
+            if (len > length) {
+                sink.put(str);
+                for (int i = 0; i < (len - length); i++) {
+                    sink.put(' ');
+                }
+            } else {
+                Utf8s.strCpy(str, length - len, length, sink);
+            }
+            return sink;
+        }
+        return null;
+    }
+
     public static class RPadFunc extends VarcharFunction implements BinaryFunction {
         private final Function lenFunc;
         private final int maxLength;
@@ -103,42 +128,17 @@ public class RPadVarcharFunctionFactory implements FallibleFunctionFactory {
 
         @Override
         public Utf8Sequence getVarcharA(final Record rec) {
-            return rPad(strFunc.getVarcharA(rec), lenFunc.getInt(rec), sinkA);
+            return pad(strFunc.getVarcharA(rec), lenFunc.getInt(rec), sinkA, maxLength);
         }
 
         @Override
         public Utf8Sequence getVarcharB(final Record rec) {
-            return rPad(strFunc.getVarcharB(rec), lenFunc.getInt(rec), sinkB);
+            return pad(strFunc.getVarcharB(rec), lenFunc.getInt(rec), sinkB, maxLength);
         }
 
         @Override
         public boolean isThreadSafe() {
             return false;
-        }
-
-        @Nullable
-        private Utf8StringSink rPad(Utf8Sequence str, int len, Utf8StringSink sink) {
-            if (str != null && len >= 0) {
-                if (len > maxLength) {
-                    throw CairoException.nonCritical()
-                            .put("breached memory limit set for ").put(SIGNATURE)
-                            .put(" [maxLength=").put(maxLength)
-                            .put(", requiredLength=").put(len).put(']');
-                }
-                sink.clear();
-
-                final int length = Utf8s.validateUtf8(str);
-                if (len > length) {
-                    sink.put(str);
-                    for (int i = 0; i < (len - length); i++) {
-                        sink.put(' ');
-                    }
-                } else {
-                    Utf8s.strCpy(str, length - len, length, sink);
-                }
-                return sink;
-            }
-            return null;
         }
     }
 }

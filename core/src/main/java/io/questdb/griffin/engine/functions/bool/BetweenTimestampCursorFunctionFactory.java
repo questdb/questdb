@@ -272,10 +272,46 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
      * up and down to the left operand's precision. An empty sub-query yields
      * {@link Numbers#LONG_NULL}, which makes the predicate false.
      */
-    private static class CursorBound {
+    public static class CursorBound {
         private final ComparedInstant instant = new ComparedInstant();
         private long ceil = Numbers.LONG_NULL;
         private long floor = Numbers.LONG_NULL;
+
+        public long getCeil() {
+            return ceil;
+        }
+
+        public long getFloor() {
+            return floor;
+        }
+
+        public void readValue(Record record, int columnType, TimestampDriver driver, int position) throws SqlException {
+            if (record == null) {
+                ceil = floor = Numbers.LONG_NULL;
+                return;
+            }
+            switch (ColumnType.tagOf(columnType)) {
+                case ColumnType.STRING -> {
+                    final CharSequence str = record.getStrA(0);
+                    try {
+                        instant.ofText(driver, str);
+                    } catch (NumericException e) {
+                        throw SqlException.$(position, "the cursor selected invalid timestamp value: ").put(str);
+                    }
+                }
+                case ColumnType.VARCHAR -> {
+                    final Utf8Sequence str = record.getVarcharA(0);
+                    try {
+                        instant.ofText(driver, str);
+                    } catch (NumericException e) {
+                        throw SqlException.$(position, "the cursor selected invalid timestamp value: ").put(str);
+                    }
+                }
+                default -> instant.of(record.getTimestamp(0), ColumnType.getTimestampType(columnType));
+            }
+            ceil = instant.getCeil(driver);
+            floor = instant.getFloor(driver);
+        }
 
         private void copyFrom(CursorBound that) {
             ceil = that.ceil;
@@ -290,33 +326,11 @@ public class BetweenTimestampCursorFunctionFactory implements FunctionFactory {
                 int position
         ) throws SqlException {
             try (RecordCursor cursor = factory.getCursor(executionContext)) {
-                if (!cursor.hasNext()) {
-                    ceil = floor = Numbers.LONG_NULL;
-                    return;
+                final boolean hasRow = cursor.hasNext();
+                readValue(hasRow ? cursor.getRecord() : null, columnType, driver, position);
+                if (hasRow) {
+                    ScalarSubQueryUtils.assertNoMoreRows(cursor, position);
                 }
-                final Record record = cursor.getRecord();
-                switch (ColumnType.tagOf(columnType)) {
-                    case ColumnType.STRING -> {
-                        final CharSequence str = record.getStrA(0);
-                        try {
-                            instant.ofText(driver, str);
-                        } catch (NumericException e) {
-                            throw SqlException.$(position, "the cursor selected invalid timestamp value: ").put(str);
-                        }
-                    }
-                    case ColumnType.VARCHAR -> {
-                        final Utf8Sequence str = record.getVarcharA(0);
-                        try {
-                            instant.ofText(driver, str);
-                        } catch (NumericException e) {
-                            throw SqlException.$(position, "the cursor selected invalid timestamp value: ").put(str);
-                        }
-                    }
-                    default -> instant.of(record.getTimestamp(0), ColumnType.getTimestampType(columnType));
-                }
-                ceil = instant.getCeil(driver);
-                floor = instant.getFloor(driver);
-                ScalarSubQueryUtils.assertNoMoreRows(cursor, position);
             }
         }
     }

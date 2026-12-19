@@ -40,10 +40,14 @@ import org.jetbrains.annotations.Nullable;
  * {@link Values} {@link #init} resolves from them. Owns the functions.
  */
 public final class LimitBounds implements QuietCloseable {
+    // reading the functions can wait for WAL progress
+    private final boolean isWaiting;
     private final int position;
     private final Values values = new Values();
     private long hiArg;
     private @Nullable Function hiFunction;
+    // initFunctions initialized the functions, which evaluate has not released yet
+    private boolean isInitialized;
     private long loArg;
     private Function loFunction;
 
@@ -51,9 +55,18 @@ public final class LimitBounds implements QuietCloseable {
      * {@code position}: the position of the LIMIT in the query text, which {@link #init} reports its error at.
      */
     public LimitBounds(Function loFunction, @Nullable Function hiFunction, int position) {
+        this(loFunction, hiFunction, position, false);
+    }
+
+    /**
+     * {@code isWaiting}: reading the functions can wait for WAL progress, so a batch open reads them in a step that
+     * can suspend, see {@link #evaluate}.
+     */
+    public LimitBounds(Function loFunction, @Nullable Function hiFunction, int position, boolean isWaiting) {
         this.loFunction = loFunction;
         this.hiFunction = hiFunction;
         this.position = position;
+        this.isWaiting = isWaiting;
     }
 
     /**
@@ -110,6 +123,18 @@ public final class LimitBounds implements QuietCloseable {
         return hiFunction != loFunction ? Misc.freeBestEffort(cleanupFailure, hiFunction) : cleanupFailure;
     }
 
+    /**
+     * Resolves {@link #getValues} from the functions {@link #initFunctions} initialized, see {@link Values#of}, and
+     * releases them, for a consumer that only retains the copied values. A read that waits leaves the functions
+     * initialized, to be read again.
+     */
+    public void evaluate() throws SqlException {
+        assert isInitialized;
+        readArgs();
+        values.of(loArg, hiArg, hiFunction != null, position);
+        CairoException.rethrowCleanupFailure(release(null));
+    }
+
     public long getHiArg() {
         return hiArg;
     }
@@ -138,22 +163,15 @@ public final class LimitBounds implements QuietCloseable {
      * see {@link Values#of}.
      */
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+        initFunctions(symbolTableSource, executionContext);
         Throwable primary = null;
         try {
-            loFunction.init(symbolTableSource, executionContext);
-            if (hiFunction != null) {
-                hiFunction.init(symbolTableSource, executionContext);
-            }
-            loArg = loFunction.getLong(null);
-            hiArg = hiFunction != null ? hiFunction.getLong(null) : 0;
+            readArgs();
         } catch (Throwable th) {
             primary = th;
             throw th;
         } finally {
-            Throwable cleanup = Function.cursorClosedBestEffort(primary, loFunction);
-            if (hiFunction != loFunction) {
-                cleanup = Function.cursorClosedBestEffort(cleanup, hiFunction);
-            }
+            final Throwable cleanup = release(primary);
             if (primary == null) {
                 CairoException.rethrowCleanupFailure(cleanup);
             }
@@ -161,8 +179,43 @@ public final class LimitBounds implements QuietCloseable {
         values.of(loArg, hiArg, hiFunction != null, position);
     }
 
+    /**
+     * Initializes the functions over {@code symbolTableSource} for {@link #evaluate}, which reads them; on failure
+     * releases those it initialized.
+     */
+    public void initFunctions(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+        Function startedHi = null;
+        try {
+            loFunction.init(symbolTableSource, executionContext);
+            if (hiFunction != null) {
+                startedHi = hiFunction;
+                hiFunction.init(symbolTableSource, executionContext);
+            }
+        } catch (Throwable th) {
+            releaseStarted(th, startedHi);
+            throw th;
+        }
+        isInitialized = true;
+    }
+
     public boolean isNonDeterministic() {
         return loFunction.isNonDeterministic() || hiFunction != null && hiFunction.isNonDeterministic();
+    }
+
+    public boolean isWaiting() {
+        return isWaiting;
+    }
+
+    /**
+     * Releases the functions {@link #initFunctions} initialized and {@link #evaluate} has not released, folding each
+     * failure into {@code failure}, which it returns.
+     */
+    public @Nullable Throwable release(@Nullable Throwable failure) {
+        if (isInitialized) {
+            isInitialized = false;
+            return releaseStarted(failure, hiFunction);
+        }
+        return failure;
     }
 
     /**
@@ -181,6 +234,16 @@ public final class LimitBounds implements QuietCloseable {
         if (hiFunction != null) {
             sink.meta("hi").val(hiFunction);
         }
+    }
+
+    private void readArgs() {
+        loArg = loFunction.getLong(null);
+        hiArg = hiFunction != null ? hiFunction.getLong(null) : 0;
+    }
+
+    private Throwable releaseStarted(@Nullable Throwable failure, @Nullable Function startedHi) {
+        failure = Function.cursorClosed(failure, loFunction);
+        return startedHi == loFunction ? failure : Function.cursorClosed(failure, startedHi);
     }
 
     /**

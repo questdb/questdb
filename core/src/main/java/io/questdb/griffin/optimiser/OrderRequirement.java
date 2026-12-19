@@ -34,6 +34,7 @@ import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.RowOrder;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
@@ -211,6 +212,16 @@ final class OrderRequirement implements Mutable {
      */
     boolean isScanRowIdRead() {
         return isRandomAccessRequired && !isRowIdSorted;
+    }
+
+    /**
+     * The requirement as the fact a plan records, see {@link LogicalPlan#getRowOrder()}.
+     */
+    RowOrder rowOrder() {
+        if (isRowOrderRequired) {
+            return RowOrder.REQUIRED;
+        }
+        return isSingleGroupInput ? RowOrder.ANY_SINGLE_GROUP : RowOrder.ANY;
     }
 
     /**

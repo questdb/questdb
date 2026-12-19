@@ -91,8 +91,7 @@ public abstract class SymbolFunction implements Function, SymbolTable {
      */
     @Override
     public char getChar(Record rec) {
-        final CharSequence value = getSymbol(rec);
-        return value == null || value.isEmpty() ? 0 : value.charAt(0);
+        return SqlUtil.implicitCastSymbolAsChar(getSymbol(rec));
     }
 
     @Override

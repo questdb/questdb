@@ -105,7 +105,7 @@ public class SplitPartFunctionFactory implements FunctionFactory {
         return new SplitPartFunction(strFunc, delimiterFunc, indexFunc, indexPosition);
     }
 
-    private static void splitToSink(Utf16Sink sink, int index, CharSequence str, CharSequence delimiter) {
+    public static void splitToSink(Utf16Sink sink, int index, CharSequence str, CharSequence delimiter) {
         if (index == 0) {
             return;
         }

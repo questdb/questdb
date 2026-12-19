@@ -66,8 +66,8 @@ public class ArgMinVarcharTimestampGroupByFunction extends VarcharFunction imple
             mapValue.putLong(valueIndex + 1, 0);
             mapValue.putBool(valueIndex + 2, true);
         } else {
-            mapValue.putLong(valueIndex, key);
             final Utf8Sequence val = valueArg.getVarcharA(record);
+            mapValue.putLong(valueIndex, key);
             if (val == null) {
                 mapValue.putLong(valueIndex + 1, 0);
                 mapValue.putBool(valueIndex + 2, true);
@@ -87,8 +87,8 @@ public class ArgMinVarcharTimestampGroupByFunction extends VarcharFunction imple
         }
         long minKey = mapValue.getLong(valueIndex);
         if (minKey == Numbers.LONG_NULL || nextKey < minKey) {
-            mapValue.putLong(valueIndex, nextKey);
             final Utf8Sequence val = valueArg.getVarcharA(record);
+            mapValue.putLong(valueIndex, nextKey);
             if (val == null) {
                 mapValue.putLong(valueIndex + 1, 0);
                 mapValue.putBool(valueIndex + 2, true);
@@ -151,6 +151,11 @@ public class ArgMinVarcharTimestampGroupByFunction extends VarcharFunction imple
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

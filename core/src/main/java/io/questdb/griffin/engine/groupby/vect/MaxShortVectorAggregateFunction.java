@@ -60,8 +60,10 @@ public class MaxShortVectorAggregateFunction extends IntFunction implements Vect
     @Override
     public void aggregate(long address, long frameRowCount, int workerId) {
         if (address == 0) {
-            // a SHORT column top reads as 0
-            accumulator.accumulate(0);
+            if (frameRowCount > 0) {
+                // a SHORT column top reads as 0
+                accumulator.accumulate(0);
+            }
         } else {
             final long value = Vect.maxShort(address, frameRowCount);
             if (value != Numbers.INT_NULL) {

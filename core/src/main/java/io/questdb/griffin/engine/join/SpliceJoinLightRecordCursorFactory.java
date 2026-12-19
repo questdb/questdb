@@ -143,11 +143,11 @@ public class SpliceJoinLightRecordCursorFactory extends AbstractJoinRecordCursor
             cursor.of(masterCursor, slaveCursor, executionContext);
             return cursor;
         } catch (Throwable e) {
-            Misc.free(slaveCursor);
-            Misc.free(masterCursor);
+            Misc.free(slaveCursor, e);
+            Misc.free(masterCursor, e);
             // of() binds the per-query tracker and reopens the join map before it can throw;
             // close() frees it under that tracker and resets isOpen so the factory is reusable.
-            Misc.free(cursor);
+            Misc.free(cursor, e);
             throw e;
         }
     }

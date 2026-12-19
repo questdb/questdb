@@ -35,6 +35,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.DeferredScalarBooleanFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import org.jetbrains.annotations.Nullable;
@@ -45,8 +46,7 @@ import org.jetbrains.annotations.Nullable;
  * Follows the scalar-cursor lifecycle established by
  * {@link io.questdb.griffin.engine.functions.lt.AbstractScalarCursorFunction}:
  * <ul>
- *     <li>the sub-query executes once per query execution - not per row - in {@link #init},
- *     and its single value is cached;</li>
+ *     <li>the sub-query caches one value per execution;</li>
  *     <li>single-row cardinality is enforced
  *     ({@link ScalarSubQueryUtils#assertNoMoreRows});</li>
  *     <li>an empty sub-query yields NULL, which QuestDB's two-valued BOOLEAN represents as
@@ -55,7 +55,7 @@ import org.jetbrains.annotations.Nullable;
  *     sub-query never re-executes per worker.</li>
  * </ul>
  */
-public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFunction {
+public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFunction, DeferredScalarBooleanFunction.Scalar {
     private final Function cursorFunc;
     private final RecordCursorFactory factory;
     private final int position;
@@ -115,28 +115,31 @@ public class BooleanSubQueryFunction extends BooleanFunction implements UnaryFun
 
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+        DeferredScalarBooleanFunction.Scalar.super.init(symbolTableSource, executionContext);
+    }
+
+    @Override
+    public @Nullable RecordCursor openScalar(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         UnaryFunction.super.init(symbolTableSource, executionContext);
         if (stateInherited) {
-            return;
+            return null;
         }
-        this.stateShared = false;
-        try (RecordCursor cursor = factory.getCursor(executionContext)) {
-            if (cursor.hasNext()) {
-                value = cursor.getRecord().getBool(0);
-                ScalarSubQueryUtils.assertNoMoreRows(cursor, position);
-            } else {
-                // empty scalar sub-query yields NULL; two-valued BOOLEAN renders it as false
-                value = false;
-            }
-        }
+        stateShared = false;
+        return factory.getCursor(executionContext);
+    }
+
+    @Override
+    public int getScalarPosition() {
+        return position;
+    }
+
+    @Override
+    public void readScalarValue(@Nullable Record record) {
+        value = record != null && record.getBool(0);
     }
 
     @Override
     public boolean isRuntimeConstant() {
-        // The sub-query executes once per query execution in init() and its single value is
-        // cached, so the predicate is constant across every row of one execution - yet its
-        // value is unknown at compile time (it may differ between executions), so it is a
-        // runtime constant, not a compile-time constant.
         return true;
     }
 

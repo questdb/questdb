@@ -87,6 +87,16 @@ constexpr jdouble D_NAN = std::numeric_limits<jdouble>::quiet_NaN();
 // VarcharTypeDriver.DATA_LENGTH_MASK: the aux header stores a non-inlined varchar length in 28 bits
 constexpr int64_t VARCHAR_DATA_LENGTH_MASK = (1LL << 28) - 1;
 
+// The smaller of two doubles that are not NaN; -0.0 is smaller than 0.0, as Java's Math.min has it.
+inline jdouble min_ordered(jdouble a, jdouble b) {
+    return a < b ? a : b < a ? b : std::signbit(a) ? a : b;
+}
+
+// The larger of two doubles that are not NaN; 0.0 is larger than -0.0, as Java's Math.max has it.
+inline jdouble max_ordered(jdouble a, jdouble b) {
+    return a > b ? a : b > a ? b : std::signbit(a) ? b : a;
+}
+
 inline uint32_t ceil_pow_2(uint32_t v) {
     v--;
     v |= v >> 1u;

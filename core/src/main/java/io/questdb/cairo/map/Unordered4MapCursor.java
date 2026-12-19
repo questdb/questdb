@@ -28,6 +28,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.std.DirectLongLongSortedList;
+import io.questdb.std.Unsafe;
 
 public final class Unordered4MapCursor implements MapRecordCursor {
     private final long entrySize;
@@ -59,6 +60,33 @@ public final class Unordered4MapCursor implements MapRecordCursor {
     @Override
     public void close() {
         // no-op
+    }
+
+    /** Copies the next raw INT keys and their first LONG values into two fixed-width output columns. */
+    public void copyIntLong(long keys, long values, int rows) {
+        assert rows > 0 && rows <= remaining && entrySize >= Integer.BYTES + Long.BYTES;
+        final boolean endWithZero = rows == remaining && zeroKeyAddress != 0;
+        final int nonzero = endWithZero ? rows - 1 : rows;
+        long src = address;
+        for (int row = 0; row < nonzero; ) {
+            final int key = Unsafe.getInt(src);
+            // An empty bucket can write the next destination. The next occupied bucket will replace it.
+            Unsafe.putInt(keys + ((long) row << 2), key);
+            Unsafe.putLong(values + ((long) row << 3), Unsafe.getLong(src + Unordered4Map.KEY_SIZE));
+            row += key != 0 ? 1 : 0;
+            src += entrySize;
+        }
+        if (endWithZero) {
+            Unsafe.putInt(keys + ((long) nonzero << 2), 0);
+            Unsafe.putLong(values + ((long) nonzero << 3), Unsafe.getLong(zeroKeyAddress + Unordered4Map.KEY_SIZE));
+        }
+        // The cursor's record remains positioned on the last emitted entry, as after hasNext().
+        recordA.of(endWithZero ? zeroKeyAddress : src - entrySize);
+        while (src < memLimit && map.isZeroKey(src)) {
+            src += entrySize;
+        }
+        address = src;
+        remaining -= rows;
     }
 
     @Override

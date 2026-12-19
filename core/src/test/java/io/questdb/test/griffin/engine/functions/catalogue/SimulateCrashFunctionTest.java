@@ -27,6 +27,8 @@ package io.questdb.test.griffin.engine.functions.catalogue;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoError;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.test.AbstractCairoTest;
 import org.junit.Assert;
 import org.junit.Test;
@@ -59,6 +61,33 @@ public class SimulateCrashFunctionTest extends AbstractCairoTest {
                     .expectSize()
                     .returns("simulate_crash\n" +
                             "false\n");
+        });
+    }
+
+    @Test
+    public void testCountedErrorIsLocalToEachExecution() throws Exception {
+        node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
+        assertMemoryLeak(() -> {
+            final QueryEngine original = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(mode);
+                    final String sql = "select simulate_crash('1') from long_sequence(1)";
+                    try (var a = select(sql); var b = select(sql)) {
+                        for (int run = 0; run < 2; run++) {
+                            try (var left = a.getCursor(sqlExecutionContext); var right = b.getCursor(sqlExecutionContext)) {
+                                for (var cursor : new RecordCursor[]{left, right}) {
+                                    Assert.assertTrue(cursor.hasNext());
+                                    Assert.assertTrue(cursor.getRecord().getBool(0));
+                                    Assert.assertFalse(cursor.hasNext());
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(original);
+            }
         });
     }
 

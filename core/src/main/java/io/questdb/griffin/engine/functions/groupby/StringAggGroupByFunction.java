@@ -34,22 +34,22 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
-import io.questdb.std.Misc;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
+import io.questdb.griffin.engine.groupby.GroupByCharSink;
 import io.questdb.std.ObjList;
-import io.questdb.std.str.DirectUtf16Sink;
 
 class StringAggGroupByFunction extends StrFunction implements UnaryFunction, GroupByFunction {
-    // Cleared function retains up to INITIAL_SINK_CAPACITY * LIST_CLEAR_THRESHOLD bytes.
-    private static final int INITIAL_SINK_CAPACITY = 512;
+    // A cleared function keeps up to this many sinks for the next execution.
     private static final int LIST_CLEAR_THRESHOLD = 64;
     private final Function arg;
     private final char delimiter;
     private final int functionPosition;
     private final int maxBytes;
-    private ObjList<DirectUtf16Sink> sinks = new ObjList<>();
+    private ObjList<GroupByCharSink> sinks = new ObjList<>();
+    private GroupByAllocator allocator;
     private boolean isShared;
     private int sinkIndex = 0;
-    private int touchedMemorySize;
+    private long touchedMemorySize;
     private int valueIndex;
 
     public StringAggGroupByFunction(Function arg, int functionPosition, char delimiter, int maxBytes) {
@@ -61,39 +61,23 @@ class StringAggGroupByFunction extends StrFunction implements UnaryFunction, Gro
 
     @Override
     public void clear() {
-        if (isShared) {
-            return;
-        }
-        // Free extra sinks.
-        touchedMemorySize = 0;
-        if (sinks.size() > LIST_CLEAR_THRESHOLD) {
-            for (int i = sinks.size() - 1; i > LIST_CLEAR_THRESHOLD - 1; i--) {
-                Misc.free(sinks.getQuick(i));
-                sinks.remove(i);
+        if (!isShared) {
+            sinks.setPos(Math.min(sinks.size(), LIST_CLEAR_THRESHOLD));
+            for (int i = 0, n = sinks.size(); i < n; i++) {
+                sinks.getQuick(i).of(0);
             }
+            sinkIndex = 0;
+            touchedMemorySize = 0;
         }
-        // Reset capacity on the remaining ones.
-        for (int i = 0, n = sinks.size(); i < n; i++) {
-            DirectUtf16Sink sink = sinks.getQuick(i);
-            if (sink != null) {
-                sink.resetCapacity();
-                touchedMemorySize += sink.size();
-            }
-        }
-        sinkIndex = 0;
-    }
-
-    @Override
-    public void close() {
-        Misc.freeObjListAndClear(sinks);
-        UnaryFunction.super.close();
     }
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        final DirectUtf16Sink sink;
+        final GroupByCharSink sink;
         if (sinks.size() <= sinkIndex) {
-            sinks.extendAndSet(sinkIndex, sink = new DirectUtf16Sink(INITIAL_SINK_CAPACITY));
+            sink = new GroupByCharSink();
+            sink.setAllocator(allocator);
+            sinks.extendAndSet(sinkIndex, sink);
         } else {
             sink = sinks.getQuick(sinkIndex);
             sink.clear();
@@ -107,23 +91,23 @@ class StringAggGroupByFunction extends StrFunction implements UnaryFunction, Gro
             mapValue.putBool(valueIndex + 1, true);
         }
         mapValue.putInt(valueIndex, sinkIndex++);
-        touchedMemorySize += sink.size();
+        touchedMemorySize += (long) sink.length() * Character.BYTES;
         assertTouchedMemoryCompliance();
     }
 
     @Override
     public void computeNext(MapValue mapValue, Record record, long rowId) {
-        final DirectUtf16Sink sink = sinks.getQuick(mapValue.getInt(valueIndex));
+        final GroupByCharSink sink = sinks.getQuick(mapValue.getInt(valueIndex));
         final CharSequence str = arg.getStrA(record);
         if (str != null) {
-            final int hi = sink.size();
+            final int length = sink.length();
             final boolean nullValue = mapValue.getBool(valueIndex + 1);
             if (!nullValue) {
                 sink.putAscii(delimiter);
             }
             sink.put(str);
             mapValue.putBool(valueIndex + 1, false);
-            touchedMemorySize += sink.size() - hi;
+            touchedMemorySize += (long) (sink.length() - length) * Character.BYTES;
             assertTouchedMemoryCompliance();
         }
     }
@@ -184,6 +168,11 @@ class StringAggGroupByFunction extends StrFunction implements UnaryFunction, Gro
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isScalar() {
         return false;
     }
@@ -198,6 +187,19 @@ class StringAggGroupByFunction extends StrFunction implements UnaryFunction, Gro
         sinks.getQuick(index).clear();
         mapValue.putBool(valueIndex + 1, true);
         computeNext(mapValue, record, rowId);
+    }
+
+    @Override
+    public void reusePoolFrom(int slot) {
+        sinkIndex = slot;
+    }
+
+    @Override
+    public void setAllocator(GroupByAllocator allocator) {
+        this.allocator = allocator;
+        for (int i = 0, n = sinks.size(); i < n; i++) {
+            sinks.getQuick(i).setAllocator(allocator);
+        }
     }
 
     @Override
@@ -219,12 +221,6 @@ class StringAggGroupByFunction extends StrFunction implements UnaryFunction, Gro
     @Override
     public void toTop() {
         UnaryFunction.super.toTop();
-        sinkIndex = 0;
-    }
-
-    @Override
-    public void toTopAtPoolSlot(int slot) {
-        toTop();
-        sinkIndex = slot;
+        reusePoolFrom(0);
     }
 }

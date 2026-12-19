@@ -204,10 +204,8 @@ public class LiveViewRefreshSqlExecutionContextTest extends AbstractCairoTest {
             };
             Assert.assertFalse(sqlExecutionContext.isPartitionFormatChangeTolerated());
             Assert.assertTrue(ctx.isPartitionFormatChangeTolerated());
-            ctx.setLiveViewCompileMode(LiveViewCompileMode.REFRESH);
             try (SqlCompiler compiler = engine.getSqlCompiler();
                  RecordCursorFactory factory = compiler.compile("SELECT ts, i FROM base WHERE i > 0", ctx).getRecordCursorFactory()) {
-                ctx.setLiveViewCompileMode(LiveViewCompileMode.NONE);
                 readerBorrowCount.set(0);
                 execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
                 drainWalQueue();
@@ -220,8 +218,6 @@ public class LiveViewRefreshSqlExecutionContextTest extends AbstractCairoTest {
                     Assert.assertEquals(2, rowCount);
                 }
                 Assert.assertEquals("format tolerance must reuse the borrowed reader", 1, readerBorrowCount.get());
-            } finally {
-                ctx.setLiveViewCompileMode(LiveViewCompileMode.NONE);
             }
         });
     }

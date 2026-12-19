@@ -31,6 +31,7 @@ import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.mp.WorkerPool;
@@ -518,6 +519,8 @@ public class LiveViewPercentileTest extends AbstractLiveViewTest {
             WorkerPoolUtils.setupQueryJobs(pool, engine, true);
             pool.start(LOG);
             try (SqlExecutionContext parallelContext = TestUtils.createSqlExecutionCtx(engine, bindVariableService, 4)) {
+                // This assertion exercises the legacy Async Group By implementation on both tiers.
+                parallelContext.setQueryEngine(QueryEngine.LEGACY);
                 assertQuery("""
                         SELECT percentile_disc(v, 0.5) pd, percentile_cont(v, 0.5) pc, percentile_disc(l, 0.5) pl,
                             percentile_disc(v, ARRAY[0.25, 0.75]) pda, percentile_cont(v, ARRAY[0.25, 0.75]) pca

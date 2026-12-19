@@ -26,6 +26,7 @@ package io.questdb.test.cairo.fuzz;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.read.FileReadPool;
 import io.questdb.log.Log;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
@@ -50,12 +51,23 @@ public class FailureFileFacade implements FilesFacade {
     // Three arming modes, selected by armedThread / queryWorkerNamePrefix:
     //   1. Global (both null): any thread counts and fires (WAL/recovery harness).
     //   2. Single-thread (armedThread != null): only the arming thread (serial
-    //      query fuzzer, so a background job cannot trip the fault).
+    //      query fuzzer, so a background job cannot trip the fault). The fault
+    //      fails the Nth op of that thread, which a seed replays. The column reads
+    //      of the batch engine's explicit-read scans count only when they run on
+    //      that thread, on a FileReadPool without workers: a worker would count
+    //      down concurrently with it, and which op fails would depend on
+    //      scheduling. A worker's op is ignored and recorded in
+    //      contaminatingThreadName.
     //   3. Query-execution scope (queryWorkerNamePrefix != null): the arming
     //      thread and the query pool's workers count and fire; any other thread is
     //      ignored and recorded in contaminatingThreadName (parallel query fuzzer:
     //      a FILE fault may fire on a reduce worker, and a background op leaking
     //      into the quiesced query phase is reported, not silently absorbed).
+    // In mode 3 the workers of the engine's FileReadPool count and fire as well:
+    // they run nothing but the column reads, partition opens and timestamp
+    // searches the query's own threads submit, and a scan waits for or takes back
+    // every one it submitted before its cursor closes, so their ops belong to the
+    // query in scope. See isScopedRead.
     private volatile Thread armedThread;
     // Mode 3: the arming (test) thread, always admitted alongside the query pool.
     private volatile Thread armingThread;
@@ -74,6 +86,8 @@ public class FailureFileFacade implements FilesFacade {
     // the names of the files that openRW() opened, by fd, for allocateFileName
     private final ConcurrentHashMap<Long, String> openRWFileNames = new ConcurrentHashMap<>();
     private final AtomicInteger osCallsCount = new AtomicInteger(0);
+    // The failures of failureGenerated that fired on a worker of a FileReadPool.
+    private final AtomicInteger readFailureGenerated = new AtomicInteger();
     // The tables whose partition files the facade follows, for armTableFailure(), by table name
     private final ConcurrentHashMap<String, WatchedTable> watchedTables = new ConcurrentHashMap<>();
     // Mode 3: name prefix of the query pool's worker threads, or null otherwise.
@@ -133,6 +147,7 @@ public class FailureFileFacade implements FilesFacade {
     public void clearFailures() {
         osCallsCount.set(0);
         failureGenerated.set(0);
+        readFailureGenerated.set(0);
         failureStack = null;
         isAllocateOnly = false;
         allocateFileName = null;
@@ -169,7 +184,8 @@ public class FailureFileFacade implements FilesFacade {
     /**
      * In query-execution scope (mode 3), the name of an unexpected thread that
      * touched the armed facade -- i.e. a background job that leaked into the
-     * quiesced query phase -- or null if none did. The parallel query fuzzer
+     * quiesced query phase -- or null if none did. In single-thread scope (mode 2),
+     * the name of a file read pool worker that touched it. The query fuzzer
      * asserts this stays null after a FILE fault.
      */
     public String contaminatingThreadName() {
@@ -571,6 +587,14 @@ public class FailureFileFacade implements FilesFacade {
     }
 
     @Override
+    public long openRODirect(LPSZ name) {
+        if (checkForFailure()) {
+            return -1;
+        }
+        return ff.openRODirect(name);
+    }
+
+    @Override
     public long openRONoCache(LPSZ path) {
         if (checkForFailure()) {
             return -1;
@@ -624,6 +648,14 @@ public class FailureFileFacade implements FilesFacade {
             return -1;
         }
         return ff.read(fd, buf, size, offset);
+    }
+
+    /**
+     * The failures {@link #failureGenerated()} counts that fired on a worker of a {@link FileReadPool}, on a read, an
+     * open or a search a query submitted.
+     */
+    public int readFailureGenerated() {
+        return readFailureGenerated.get();
     }
 
     @Override
@@ -753,22 +785,26 @@ public class FailureFileFacade implements FilesFacade {
 
     /**
      * Arms the fault scoped to the calling thread: only file ops issued by this
-     * thread count down and fire. See {@link #armedThread} for why the query
-     * fuzzer needs this over the unscoped {@link #setToFailAfter(int)}.
+     * thread count down and fire, so a trigger fails the same op on every run of
+     * a query. The column reads it submits to a file read pool count when the pool
+     * has no workers and runs them on this thread; an op of a worker is recorded
+     * in {@link #contaminatingThreadName()}. See {@link #armedThread} for why the
+     * query fuzzer needs this over the unscoped {@link #setToFailAfter(int)}.
      */
     public void setToFailAfterOnCurrentThread(int ioFailureCallCount) {
-        // Only the arming thread counts down and fires (see checkForFailure), so
-        // the same thread both writes and reads osCallsCount and no CAS guard is
-        // needed against concurrent decrements.
+        // Only the arming thread counts down and fires (see checkForFailure), and
+        // it does not run an op while it arms, so no CAS guard is needed against
+        // concurrent decrements.
+        contaminatingThreadName = null;
         osCallsCount.set(ioFailureCallCount);
         armedThread = Thread.currentThread();
     }
 
     /**
      * Arms the fault scoped to the query execution (mode 3): ops from the arming
-     * thread and from query-pool workers (name starts with {@code queryWorkerNamePrefix})
-     * count down and fire; any other thread is ignored and recorded in
-     * {@link #contaminatingThreadName()}.
+     * thread, from query-pool workers (name starts with {@code queryWorkerNamePrefix})
+     * and from file read pool workers count down and fire; any other thread is
+     * ignored and recorded in {@link #contaminatingThreadName()}.
      */
     public void setToFailAfterOnQueryThreads(int ioFailureCallCount, String queryWorkerNamePrefix) {
         armedThread = null;
@@ -851,6 +887,15 @@ public class FailureFileFacade implements FilesFacade {
         return ff.write(fd, address, len, offset);
     }
 
+    /**
+     * Whether {@code thread} is a worker of a {@link FileReadPool}, which reads column files for the query threads
+     * that submit the reads. In query-execution scope, ignoring it as a background thread would keep every FILE fault
+     * off the reads of the batch engine's explicit-read scans, and report each such read as contamination.
+     */
+    private static boolean isScopedRead(Thread thread) {
+        return thread.getName().startsWith(FileReadPool.WORKER_NAME_PREFIX);
+    }
+
     private boolean checkForAllocateFailure(long fd) {
         final String fileName = allocateFileName;
         if (isAllocateOnly && fileName != null && !fileName.equals(openRWFileNames.get(fd))) {
@@ -858,24 +903,28 @@ public class FailureFileFacade implements FilesFacade {
         }
         return checkForFailure0();
     }
-
     private boolean checkForFailure() {
         return !isAllocateOnly && checkForFailure0();
     }
 
     private boolean checkForFailure0() {
         final Thread current = Thread.currentThread();
+        final boolean isScopedRead = isScopedRead(current);
         // Mode 2: single-thread scope. Ignore ops on every other thread so the
-        // fault stays on the query under test and off engine background jobs.
+        // fault stays on the query under test and off engine background jobs, and
+        // report a read worker, which would make the failing op depend on scheduling.
         final Thread armed = armedThread;
         if (armed != null && current != armed) {
+            if (isScopedRead) {
+                contaminatingThreadName = current.getName();
+            }
             return false;
         }
         // Mode 3: query-execution scope. Admit the arming thread and the query
         // pool's workers; ignore any other thread and record it as contamination
         // so it neither consumes a count nor fires. Mode 1 (both null) admits all.
         final String prefix = queryWorkerNamePrefix;
-        if (prefix != null && current != armingThread && !current.getName().startsWith(prefix)) {
+        if (prefix != null && current != armingThread && !isScopedRead && !current.getName().startsWith(prefix)) {
             contaminatingThreadName = current.getName();
             return false;
         }
@@ -883,6 +932,9 @@ public class FailureFileFacade implements FilesFacade {
         if (fail) {
             failureStack = current.getStackTrace();
             failureGenerated.incrementAndGet();
+            if (isScopedRead) {
+                readFailureGenerated.incrementAndGet();
+            }
         }
         return fail;
     }

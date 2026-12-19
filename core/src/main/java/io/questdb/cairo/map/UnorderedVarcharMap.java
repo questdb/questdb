@@ -309,6 +309,11 @@ public class UnorderedVarcharMap implements Map, Reopenable {
     }
 
     @Override
+    public long getKeyMemorySize() {
+        return allocator.allocated();
+    }
+
+    @Override
     public MapRecord getRecord() {
         return record;
     }

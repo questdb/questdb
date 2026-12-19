@@ -152,6 +152,68 @@ public class ReplaceStrFunctionFactory implements FallibleFunctionFactory {
         return new Func(value, term, withWhat, maxLength);
     }
 
+    public static Utf16Sink replace(@NotNull CharSequence value, CharSequence term, CharSequence withWhat, Utf16Sink sink, int maxLength) throws CairoException {
+        int valueLen = value.length();
+        if (valueLen < 1) {
+            return sink;
+        }
+        if (term == null || withWhat == null) {
+            return null;
+        }
+
+        checkLengthLimit(valueLen, maxLength);
+
+        final int termLen = term.length();
+        if (termLen < 1) {
+            sink.put(value);
+            return sink;
+        }
+
+        final int replLen = withWhat.length();
+
+        OUTER:
+        for (int i = 0, curLen = 0; i < valueLen; i++) {
+            final char c = value.charAt(i);
+            if (c == term.charAt(0)) {
+                if (valueLen - i < termLen) {
+                    curLen++;
+                    checkLengthLimit(curLen, maxLength);
+                    sink.put(value, i, valueLen);
+                    break;
+                }
+
+                for (int k = 1; k < termLen; k++) {
+                    if (value.charAt(i + k) != term.charAt(k)) {
+                        curLen++;
+                        checkLengthLimit(curLen, maxLength);
+                        sink.put(c);
+                        continue OUTER;
+                    }
+                }
+
+                curLen += replLen;
+                checkLengthLimit(curLen, maxLength);
+                sink.put(withWhat);
+                i += termLen - 1;
+            } else {
+                curLen++;
+                checkLengthLimit(curLen, maxLength);
+                sink.put(c);
+            }
+        }
+
+        return sink;
+    }
+
+    private static void checkLengthLimit(int length, int maxLength) {
+        if (length > maxLength) {
+            throw CairoException.nonCritical()
+                    .put("breached memory limit set for ").put(SIGNATURE)
+                    .put(" [maxLength=").put(maxLength)
+                    .put(", requiredLength=").put(length).put(']');
+        }
+    }
+
     private static class Func extends StrFunction implements TernaryFunction {
         private final int maxLength;
         private final Function newSubStr;
@@ -192,7 +254,7 @@ public class ReplaceStrFunctionFactory implements FallibleFunctionFactory {
             final CharSequence value = this.value.getStrA(rec);
             if (value != null) {
                 sinkA.clear();
-                return (CharSequence) replace(value, oldSubStr.getStrA(rec), newSubStr.getStrA(rec), sinkA);
+                return (CharSequence) replace(value, oldSubStr.getStrA(rec), newSubStr.getStrA(rec), sinkA, maxLength);
             }
             return null;
         }
@@ -202,7 +264,7 @@ public class ReplaceStrFunctionFactory implements FallibleFunctionFactory {
             final CharSequence value = this.value.getStrB(rec);
             if (value != null) {
                 sinkB.clear();
-                return (CharSequence) replace(value, oldSubStr.getStrB(rec), newSubStr.getStrB(rec), sinkB);
+                return (CharSequence) replace(value, oldSubStr.getStrB(rec), newSubStr.getStrB(rec), sinkB, maxLength);
             }
             return null;
         }
@@ -215,69 +277,6 @@ public class ReplaceStrFunctionFactory implements FallibleFunctionFactory {
         @Override
         public void toPlan(PlanSink sink) {
             sink.val("replace(").val(value).val(',').val(oldSubStr).val(',').val(newSubStr).val(')');
-        }
-
-        private void checkLengthLimit(int length) {
-            if (length > maxLength) {
-                throw CairoException.nonCritical()
-                        .put("breached memory limit set for ").put(SIGNATURE)
-                        .put(" [maxLength=").put(maxLength)
-                        .put(", requiredLength=").put(length).put(']');
-            }
-        }
-
-        // if result is null then return null; otherwise return sink
-        private Utf16Sink replace(@NotNull CharSequence value, CharSequence term, CharSequence withWhat, Utf16Sink sink) throws CairoException {
-            int valueLen = value.length();
-            if (valueLen < 1) {
-                return sink;
-            }
-            if (term == null || withWhat == null) {
-                return null;
-            }
-
-            checkLengthLimit(valueLen);
-
-            final int termLen = term.length();
-            if (termLen < 1) {
-                sink.put(value);
-                return sink;
-            }
-
-            final int replLen = withWhat.length();
-
-            OUTER:
-            for (int i = 0, curLen = 0; i < valueLen; i++) {
-                final char c = value.charAt(i);
-                if (c == term.charAt(0)) {
-                    if (valueLen - i < termLen) {
-                        curLen++;
-                        checkLengthLimit(curLen);
-                        sink.put(value, i, valueLen);
-                        break;
-                    }
-
-                    for (int k = 1; k < termLen; k++) {
-                        if (value.charAt(i + k) != term.charAt(k)) {
-                            curLen++;
-                            checkLengthLimit(curLen);
-                            sink.put(c);
-                            continue OUTER;
-                        }
-                    }
-
-                    curLen += replLen;
-                    checkLengthLimit(curLen);
-                    sink.put(withWhat);
-                    i += termLen - 1;
-                } else {
-                    curLen++;
-                    checkLengthLimit(curLen);
-                    sink.put(c);
-                }
-            }
-
-            return sink;
         }
     }
 }

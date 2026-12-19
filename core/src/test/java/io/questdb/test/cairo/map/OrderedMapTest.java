@@ -62,6 +62,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.DirectLongLongAscList;
 import io.questdb.std.DirectLongLongSortedList;
+import io.questdb.std.Hash;
 import io.questdb.std.Interval;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
@@ -2053,6 +2054,66 @@ public class OrderedMapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCompactIntIndexKeepsRoomWhenRestoringHash() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final SingleColumnType keyTypes = new SingleColumnType(ColumnType.INT);
+            final SingleColumnType valueTypes = new SingleColumnType(ColumnType.LONG);
+            final double loadFactor = 0.7;
+            try (OrderedMap map = new OrderedMap(1024, keyTypes, valueTypes, 64, loadFactor, 32)) {
+                final int slots = 131_072;
+                final int threshold = (int) (slots * loadFactor);
+                fillCompactIntMap(map, threshold);
+                map.createNumericValue(Numbers.INT_NULL, Hash.hashLong64(Numbers.INT_NULL), 0, 0).putLong(0, 42);
+                // With a full insertion allowance, the next distinct key must grow the ordinary hash.
+                Assert.assertTrue(map.getKeyCapacity() > slots);
+                for (int i = 1; i <= 90_000; i++) {
+                    map.createNumericValue(-i, Hash.hashLong64(-i), 0, 0).putLong(0, -i);
+                }
+                Assert.assertEquals(threshold + 90_001, map.size());
+                MapKey key = map.withKey();
+                key.putInt(Numbers.INT_NULL);
+                Assert.assertEquals(42, key.findValue().getLong(0));
+                key = map.withKey();
+                key.putInt(131_070);
+                Assert.assertEquals(131_070, key.findValue().getLong(0));
+            }
+        });
+    }
+
+    @Test
+    public void testMergeLeavesCompactIntSourceReadable() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final SingleColumnType keyTypes = new SingleColumnType(ColumnType.INT);
+            final SingleColumnType valueTypes = new SingleColumnType(ColumnType.LONG);
+            try (
+                    OrderedMap source = new OrderedMap(1024, keyTypes, valueTypes, 64, 0.7, 32);
+                    OrderedMap target = new OrderedMap(1024, keyTypes, valueTypes, 64, 0.7, 32);
+                    OrderedMap.ProbeView probe = new OrderedMap.ProbeView()
+            ) {
+                fillCompactIntMap(source, 131_072);
+                for (int k = 0; k < 4096; k++) {
+                    MapKey key = target.withKey();
+                    key.putInt(k);
+                    key.createValue().putLong(0, 17);
+                }
+                probe.of(source);
+                final int slots = source.getKeyCapacity();
+                target.merge(source, new TestMapValueMergeFunction());
+                // The probe retains the frozen source's addresses across the destination merge.
+                Assert.assertEquals(slots, source.getKeyCapacity());
+                Assert.assertEquals(131_072, target.size());
+                for (int k = 0; k < 131_072; k++) {
+                    probe.withKey().putInt(k);
+                    Assert.assertEquals(k, probe.findValue().getLong(0));
+                    MapKey key = target.withKey();
+                    key.putInt(k);
+                    Assert.assertEquals(k + (k < 4096 ? 17 : 0), key.findValue().getLong(0));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testNullKeyMergeFixedSizeKey() throws Exception {
         // An all-NULL key is zero bytes wide. A merge copies the entry into a map that lacks it
         // and merges the values into the entry of a map that has it, as parallel GROUP BY does.
@@ -3547,6 +3608,20 @@ public class OrderedMapTest extends AbstractCairoTest {
                 Assert.assertEquals(7, value.getLong(0));
             }
         });
+    }
+
+    private static void fillCompactIntMap(OrderedMap map, int groupCount) {
+        // Even keys establish the full range before the missing odd keys are registered.
+        for (int i = 0; i < 65_536; i++) {
+            MapKey key = map.withKey();
+            key.putInt(2 * i);
+            key.createValue().putLong(0, 2L * i);
+        }
+        map.tryCompactNumericKeys();
+        for (int i = 0; i < groupCount - 65_536; i++) {
+            int key = 2 * i + 1;
+            map.createNumericValue(key, Hash.hashLong64(key), 0, 0).putLong(0, key);
+        }
     }
 
     private static void fillLongKeys(OrderedMap map, int count) {

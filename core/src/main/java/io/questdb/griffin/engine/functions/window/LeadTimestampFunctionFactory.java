@@ -46,7 +46,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 
-public class LeadTimestampFunctionFactory extends AbstractWindowFunctionFactory {
+public class LeadTimestampFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     private static final String SIGNATURE = LeadLagWindowFunctionFactoryHelper.LEAD_NAME + "(NV)";
 

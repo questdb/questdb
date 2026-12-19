@@ -36,6 +36,7 @@ import io.questdb.test.griffin.fuzz.PredicateGenerator;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
+import io.questdb.test.griffin.fuzz.types.SymbolType;
 
 /**
  * {@code SELECT [* | expr AS e0, ...] FROM t [WHERE p]
@@ -57,8 +58,9 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  * the engine accepts as latest-by keys (see {@link ColumnKind#isLatestByKey()}) other than the
  * timestamp; DECIMAL and ARRAY are excluded because the code generator rejects them. When the table
  * exposes no accepted key column the timestamp itself is used - a valid if degenerate single-row-per-
- * partition key. The latest-by cursors filter serially, so a fault fired from the woven {@code WHERE}
- * always surfaces rather than being discarded on a worker.
+ * partition key. Over SYMBOL keys alone the query reads the table newest first and stops once every key has a row;
+ * the batch engine evaluates the woven {@code WHERE} over whole batches and raises a row's error only where the row is
+ * read, so the query states that it may stop early, and a fault fired past the stop stays unread.
  * <p>
  * As with the other clauses, every main-{@code rnd} draw is independent of the {@link BindContext}, so
  * the literal and bind passes build the same tree shape; only the constant leaves differ.
@@ -81,7 +83,7 @@ public final class LatestOnClause {
         PredicateGenerator.appendWhere(sql, rnd, table.getColumns(), null, 2, ctx, injectFaultFn);
 
         sql.put(" LATEST ON ").put(FuzzNames.column(rnd, table.getTsColumnName()));
-        appendPartitionBy(sql, rnd, table);
+        final boolean hasSymbolKeysOnly = appendPartitionBy(sql, rnd, table);
 
         if (rnd.nextBoolean()) {
             appendOrderBy(sql, rnd, table, numAliases);
@@ -94,7 +96,8 @@ public final class LatestOnClause {
         if (hasLimit) {
             sql.put(" LIMIT ").put(1 + rnd.nextInt(50));
         }
-        return new GeneratedQuery(sql.toString(), !hasLimit);
+        final GeneratedQuery query = new GeneratedQuery(sql.toString(), !hasLimit);
+        return hasSymbolKeysOnly ? query.withEarlyStop() : query;
     }
 
     private static void appendOrderBy(StringSink sink, Rnd rnd, FuzzTable table, int numAliases) {
@@ -124,20 +127,24 @@ public final class LatestOnClause {
         sink.put(rnd.nextBoolean() ? " ASC" : " DESC");
     }
 
-    private static void appendPartitionBy(StringSink sink, Rnd rnd, FuzzTable table) {
+    /**
+     * @return whether every key is a SYMBOL column
+     */
+    private static boolean appendPartitionBy(StringSink sink, Rnd rnd, FuzzTable table) {
         ObjList<FuzzColumn> candidates = partitionCandidates(table);
         sink.put(" PARTITION BY ");
         if (candidates.size() == 0) {
             // Table exposes only the designated timestamp and arrays; the
             // timestamp is itself a valid (every-row-its-own-partition) key.
             sink.put(FuzzNames.column(rnd, table.getTsColumnName()));
-            return;
+            return false;
         }
         int size = candidates.size();
         int nKeys = 1 + rnd.nextInt(Math.min(3, size));
         // Partial Fisher-Yates over the candidate indices so the keys are
         // distinct: never repeat a column in one PARTITION BY list.
         int[] order = new int[size];
+        boolean hasSymbolKeysOnly = true;
         for (int i = 0; i < size; i++) {
             order[i] = i;
         }
@@ -149,8 +156,11 @@ public final class LatestOnClause {
             if (i > 0) {
                 sink.put(", ");
             }
-            sink.put(FuzzNames.column(rnd, candidates.getQuick(order[i]).getName()));
+            final FuzzColumn key = candidates.getQuick(order[i]);
+            sink.put(FuzzNames.column(rnd, key.getName()));
+            hasSymbolKeysOnly &= key.getType() == SymbolType.INSTANCE;
         }
+        return hasSymbolKeysOnly;
     }
 
     /**

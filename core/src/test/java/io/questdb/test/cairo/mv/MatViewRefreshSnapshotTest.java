@@ -27,7 +27,12 @@ package io.questdb.test.cairo.mv;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableReader;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.metrics.MetricSnapshotVisitor;
+import io.questdb.metrics.MetricType;
+import io.questdb.std.Chars;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -75,10 +80,15 @@ public class MatViewRefreshSnapshotTest extends AbstractCairoTest {
             execute("CREATE MATERIALIZED VIEW mv REFRESH MANUAL DEFERRED AS SELECT ts, sum(v) s FROM base SAMPLE BY 1h");
             drainWalAndMatViewQueues();
 
+            final long[] before = refreshCounts();
             isCommitOnPinArmed.set(true);
             execute("REFRESH MATERIALIZED VIEW mv FULL");
             drainWalAndMatViewQueues();
 
+            final int selected = engine.getConfiguration().getSqlQueryEngine() == QueryEngine.BATCH ? 1 : 0;
+            final long[] after = refreshCounts();
+            Assert.assertEquals(before[selected] + 1, after[selected]);
+            Assert.assertEquals(before[1 - selected], after[1 - selected]);
             assertQuery("SELECT * FROM mv")
                     .noLeakCheck()
                     .timestamp("ts")
@@ -108,4 +118,17 @@ public class MatViewRefreshSnapshotTest extends AbstractCairoTest {
                             """);
         });
     }
+    private static long[] refreshCounts() {
+        final long[] counts = new long[2];
+        engine.getMetrics().getRegistry().snapshot(new MetricSnapshotVisitor() {
+            @Override
+            public void visitLong(CharSequence name, MetricType type, CharSequence label, long value) {
+                if (Chars.equals(name, "mat_view_refreshes")) {
+                    counts[Chars.equals(label, "batch") ? 1 : 0] = value;
+                }
+            }
+        });
+        return counts;
+    }
+
 }

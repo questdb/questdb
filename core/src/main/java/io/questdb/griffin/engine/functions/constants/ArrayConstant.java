@@ -45,6 +45,10 @@ public final class ArrayConstant extends ArrayFunction implements ConstantFuncti
     private final DirectArray array = new DirectArray();
 
     public ArrayConstant(FunctionArray arrayIn) {
+        this((ArrayView) arrayIn);
+    }
+
+    public ArrayConstant(ArrayView arrayIn) {
         try {
             this.type = arrayIn.getType();
             if (ColumnType.isNull(type)) {
@@ -52,7 +56,7 @@ public final class ArrayConstant extends ArrayFunction implements ConstantFuncti
                 return;
             }
             MemoryA mem = array.copyShapeAndStartMemoryA(arrayIn);
-            arrayIn.appendToMemFlat(mem, 0, arrayIn.getFlatViewLength());
+            arrayIn.appendDataToMem(mem);
         } catch (Throwable th) {
             close();
             throw th;
@@ -121,7 +125,10 @@ public final class ArrayConstant extends ArrayFunction implements ConstantFuncti
     @Override
     public void assignType(int type, BindVariableService bindVariableService) throws SqlException {
         this.type = type;
+        // setType() leaves every dimension of the type at length zero and clears the strides; applyShape() gives
+        // each dimension its stride, which a view derived from the array, a slice or a broadcast reads
         array.setType(type);
+        array.applyShape();
     }
 
     @Override

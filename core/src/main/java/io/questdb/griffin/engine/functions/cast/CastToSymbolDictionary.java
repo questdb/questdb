@@ -83,6 +83,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
     private int chunkCount;
     private long chunkSizeHint;
     private long chunksAddress;
+    private long chunksAllocatedBytes;
     private long currentChunkAddress;
     private long currentChunkSize;
     private long currentChunkUsed;
@@ -126,6 +127,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         chunkCapacity = 0;
         chunkCount = 0;
         chunkSizeHint = 0;
+        chunksAllocatedBytes = 0;
         currentChunkAddress = 0;
         currentChunkSize = 0;
         currentChunkUsed = 0;
@@ -135,6 +137,13 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         hashThreshold = 0;
         next = 1;
         memoryTracker = null;
+    }
+
+    public long getAllocatedSize() {
+        return (long) hashCapacity * Integer.BYTES
+                + (long) descriptorsCapacity * descriptorEntrySize
+                + (long) chunkCapacity * CHUNK_ENTRY_SIZE
+                + chunksAllocatedBytes;
     }
 
     public void init(SqlExecutionContext executionContext) {
@@ -235,6 +244,74 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
 
     public int size() {
         return next - 1;
+    }
+
+    /**
+     * Discards keys {@code >= count}, leaving keys {@code 0 .. count - 1} and their text intact,
+     * without allocating.
+     */
+    public void truncate(int count) {
+        final int currentSize = next - 1;
+        assert count >= 0 && count <= currentSize;
+        if (count == currentSize) {
+            return;
+        }
+        if (count == 0) {
+            final MemoryTracker tracker = memoryTracker;
+            clear();
+            memoryTracker = tracker;
+            return;
+        }
+        final int discarded = currentSize - count;
+        if (discarded <= count) {
+            for (int key = currentSize - 1; key >= count; key--) {
+                removeKeyFromHash(key);
+            }
+        } else {
+            Unsafe.setMemory(hashAddress, (long) hashCapacity * Integer.BYTES, (byte) 0);
+            for (int key = 0; key < count; key++) {
+                final int hash = Unsafe.getInt(descriptorsAddress + (long) key * descriptorEntrySize + DESCRIPTOR_HASH_OFFSET);
+                int slot = Hash.spread(hash) & hashMask;
+                while (Unsafe.getInt(hashAddress + ((long) slot << 2)) != 0) {
+                    slot = (slot + 1) & hashMask;
+                }
+                Unsafe.putInt(hashAddress + ((long) slot << 2), key + 1);
+            }
+        }
+        next = count + 1;
+        rewindTextChunks(count - 1);
+    }
+
+    private void rewindTextChunks(int lastKeptKey) {
+        if (chunkCount == 0) {
+            return;
+        }
+        final long descriptor = descriptorsAddress + (long) lastKeptKey * descriptorEntrySize;
+        final long textAddress = Unsafe.getLong(descriptor);
+        final int len = Unsafe.getInt(descriptor + DESCRIPTOR_LENGTH_OFFSET);
+        final long textEnd = textAddress + alignedEntrySize((long) len << 1);
+        int targetChunk = chunkCount - 1;
+        while (targetChunk >= 0) {
+            final long slot = chunksAddress + (long) targetChunk * CHUNK_ENTRY_SIZE;
+            final long base = Unsafe.getLong(slot);
+            final long size = Unsafe.getLong(slot + Long.BYTES);
+            final boolean inChunk = len > 0
+                    ? textAddress >= base && textAddress < base + size
+                    : targetChunk == 0 ? textAddress >= base && textAddress <= base + size
+                    : textAddress > base && textAddress <= base + size;
+            if (inChunk) {
+                currentChunkAddress = base;
+                currentChunkSize = size;
+                currentChunkUsed = textEnd - base;
+                break;
+            }
+            Unsafe.free(base, size, MEMORY_TAG, memoryTracker);
+            chunksAllocatedBytes -= size;
+            targetChunk--;
+        }
+        assert targetChunk >= 0;
+        chunkCount = targetChunk + 1;
+        chunkSizeHint = Math.min(INITIAL_TEXT_CHUNK_SIZE << Math.min(chunkCount, 12), MAX_TEXT_CHUNK_SIZE);
     }
 
     /**
@@ -461,6 +538,7 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         Unsafe.putLong(slot, base);
         Unsafe.putLong(slot + Long.BYTES, size);
         chunkCount++;
+        chunksAllocatedBytes += size;
         currentChunkAddress = base;
         currentChunkSize = size;
         currentChunkUsed = 0;
@@ -488,5 +566,37 @@ public final class CastToSymbolDictionary extends SqlExecutionResource {
         hashCapacity = newCapacity;
         hashMask = newMask;
         hashThreshold = newCapacity / 2;
+    }
+
+    private void removeKeyFromHash(int key) {
+        final int targetStoredKey = key + 1;
+        final int hash = Unsafe.getInt(descriptorsAddress + (long) key * descriptorEntrySize + DESCRIPTOR_HASH_OFFSET);
+        int slot = Hash.spread(hash) & hashMask;
+        while (true) {
+            final int storedKey = Unsafe.getInt(hashAddress + ((long) slot << 2));
+            if (storedKey == targetStoredKey) {
+                break;
+            }
+            assert storedKey != 0;
+            slot = (slot + 1) & hashMask;
+        }
+        int hole = slot;
+        int curr = (hole + 1) & hashMask;
+        while (true) {
+            final int currStoredKey = Unsafe.getInt(hashAddress + ((long) curr << 2));
+            if (currStoredKey == 0) {
+                break;
+            }
+            final int currHash = Unsafe.getInt(
+                    descriptorsAddress + (long) (currStoredKey - 1) * descriptorEntrySize + DESCRIPTOR_HASH_OFFSET
+            );
+            final int naturalSlot = Hash.spread(currHash) & hashMask;
+            if (((hole - naturalSlot) & hashMask) < ((curr - naturalSlot) & hashMask)) {
+                Unsafe.putInt(hashAddress + ((long) hole << 2), currStoredKey);
+                hole = curr;
+            }
+            curr = (curr + 1) & hashMask;
+        }
+        Unsafe.putInt(hashAddress + ((long) hole << 2), 0);
     }
 }

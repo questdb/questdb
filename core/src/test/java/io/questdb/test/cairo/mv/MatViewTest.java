@@ -65,6 +65,7 @@ import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.griffin.RecordToRowCopierUtils;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.catalogue.MatViewsFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
@@ -464,6 +465,40 @@ public class MatViewTest extends AbstractCairoTest {
             drainWalQueue();
 
             assertQuery("SHOW CREATE MATERIALIZED VIEW price_1h").noLeakCheck().noRandomAccess().returns(expectedDdl);
+        });
+    }
+
+    @Test
+    public void testRefreshFailingMidCopyCommitsNothing() throws Exception {
+        // The refresh copies through TableWriterSink and closes the query cursor before it commits. A row that
+        // fails midway rolls the view's WAL writer back: the view keeps its earlier content, is invalid, and a full
+        // refresh recovers it.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, v LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base SELECT dateadd('m', x::INT, '2024-01-01'), x FROM long_sequence(100)");
+            execute("CREATE MATERIALIZED VIEW mv AS (SELECT ts, sum(v) s, count() c FROM base WHERE test_fault() SAMPLE BY 1h)");
+            drainWalAndMatViewQueues();
+            final String expected = "s\tc\n5050\t100\n";
+            assertQuery("SELECT sum(s) s, sum(c) c FROM mv").noLeakCheck().expectSize().noRandomAccess().returns(expected);
+
+            execute("INSERT INTO base SELECT dateadd('m', x::INT, '2024-01-02'), x FROM long_sequence(3_000)");
+            TestFaultFunctionFactory.armToFailAfter(1_000);
+            try {
+                drainWalAndMatViewQueues();
+            } finally {
+                TestFaultFunctionFactory.disarm();
+            }
+            Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+            assertQuery("select view_status from materialized_views").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary()
+                    .returns("view_status\ninvalid\n");
+            assertQuery("SELECT sum(s) s, sum(c) c FROM mv").noLeakCheck().expectSize().noRandomAccess().returns(expected);
+
+            execute("REFRESH MATERIALIZED VIEW mv FULL");
+            drainWalAndMatViewQueues();
+            assertQuery("select view_status from materialized_views").noLeakCheck().inferRandomAccess().inferTimestamp().sizeMayVary()
+                    .returns("view_status\nvalid\n");
+            assertQuery("SELECT sum(s) s, sum(c) c FROM mv").noLeakCheck().expectSize().noRandomAccess().returns("s\tc\n4506550\t3100\n");
         });
     }
 
@@ -13009,76 +13044,15 @@ public class MatViewTest extends AbstractCairoTest {
 
     @Test
     public void testSimpleCancelRefresh() throws Exception {
-        assertMemoryLeak(() -> {
-            final SOCountDownLatch started = new SOCountDownLatch(1);
-            final SOCountDownLatch stopped = new SOCountDownLatch(1);
-            final AtomicBoolean refreshed = new AtomicBoolean(true);
+        assertRefreshCancels();
+    }
 
-            executeWithRewriteTimestamp(
-                    "create table base_price (" +
-                            "sym varchar, price double, ts #TIMESTAMP" +
-                            ") timestamp(ts) partition by DAY WAL"
-            );
-
-            String viewSql = "select sym, last(price) as price, ts from base_price where sleep(120000) sample by 1h";
-            createMatView(viewSql);
-            drainQueues();
-
-            execute(
-                    "insert into base_price values('gbpusd', 1.320, '2024-09-10T12:01')" +
-                            ",('gbpusd', 1.323, '2024-09-10T12:02')" +
-                            ",('jpyusd', 103.21, '2024-09-10T12:02')" +
-                            ",('gbpusd', 1.321, '2024-09-10T13:02')"
-            );
-            drainWalQueue();
-
-            new Thread(
-                    () -> {
-                        started.countDown();
-                        try {
-                            try (MatViewRefreshJob job = new MatViewRefreshJob(0, engine, 0)) {
-                                refreshed.set(job.run());
-                            }
-                        } finally {
-                            Path.clearThreadLocals();
-                            stopped.countDown();
-                        }
-                    }, "mat_view_refresh_thread"
-            ).start();
-
-            started.await();
-
-            long queryId = -1;
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                String activityQuery = "select query_id, query from query_activity() where query ='" + viewSql + "'";
-                try (final RecordCursorFactory factory = CairoEngine.select(compiler, activityQuery, sqlExecutionContext)) {
-                    while (stopped.getCount() != 0) {
-                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                            if (cursor.hasNext()) {
-                                queryId = cursor.getRecord().getLong(0);
-                                break;
-                            }
-                        }
-                    }
-                } catch (SqlException e) {
-                    Assert.fail(e.getMessage());
-                }
-            }
-
-            Assert.assertTrue(queryId > 0);
-            execute("cancel query " + queryId);
-            stopped.await();
-            Assert.assertFalse(refreshed.get());
-
-            drainWalQueue();
-            assertQuery("select view_name, view_status from materialized_views")
-                    .noRandomAccess()
-                    .noLeakCheck()
-                    .returns("""
-                            view_name\tview_status
-                            price_1h\tinvalid
-                            """);
-        });
+    @Test
+    public void testSimpleCancelRefreshUnderBatchEngine() throws Exception {
+        // the refresh executes on the server default engine, whose execution observes the refresh context's
+        // cancellation
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
+        assertRefreshCancels();
     }
 
     @Test
@@ -15935,6 +15909,79 @@ public class MatViewTest extends AbstractCairoTest {
                     .expectSize()
                     .noLeakCheck()
                     .returns(expected);
+        });
+    }
+
+    private void assertRefreshCancels() throws Exception {
+        assertMemoryLeak(() -> {
+            final SOCountDownLatch started = new SOCountDownLatch(1);
+            final SOCountDownLatch stopped = new SOCountDownLatch(1);
+            final AtomicBoolean refreshed = new AtomicBoolean(true);
+
+            executeWithRewriteTimestamp(
+                    "create table base_price (" +
+                            "sym varchar, price double, ts #TIMESTAMP" +
+                            ") timestamp(ts) partition by DAY WAL"
+            );
+
+            String viewSql = "select sym, last(price) as price, ts from base_price where sleep(120000) sample by 1h";
+            createMatView(viewSql);
+            drainQueues();
+
+            execute(
+                    "insert into base_price values('gbpusd', 1.320, '2024-09-10T12:01')" +
+                            ",('gbpusd', 1.323, '2024-09-10T12:02')" +
+                            ",('jpyusd', 103.21, '2024-09-10T12:02')" +
+                            ",('gbpusd', 1.321, '2024-09-10T13:02')"
+            );
+            drainWalQueue();
+
+            new Thread(
+                    () -> {
+                        started.countDown();
+                        try {
+                            try (MatViewRefreshJob job = new MatViewRefreshJob(0, engine, 0)) {
+                                refreshed.set(job.run());
+                            }
+                        } finally {
+                            Path.clearThreadLocals();
+                            stopped.countDown();
+                        }
+                    }, "mat_view_refresh_thread"
+            ).start();
+
+            started.await();
+
+            long queryId = -1;
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                String activityQuery = "select query_id, query from query_activity() where query ='" + viewSql + "'";
+                try (final RecordCursorFactory factory = CairoEngine.select(compiler, activityQuery, sqlExecutionContext)) {
+                    while (stopped.getCount() != 0) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            if (cursor.hasNext()) {
+                                queryId = cursor.getRecord().getLong(0);
+                                break;
+                            }
+                        }
+                    }
+                } catch (SqlException e) {
+                    Assert.fail(e.getMessage());
+                }
+            }
+
+            Assert.assertTrue(queryId > 0);
+            execute("cancel query " + queryId);
+            stopped.await();
+            Assert.assertFalse(refreshed.get());
+
+            drainWalQueue();
+            assertQuery("select view_name, view_status from materialized_views")
+                    .noRandomAccess()
+                    .noLeakCheck()
+                    .returns("""
+                            view_name\tview_status
+                            price_1h\tinvalid
+                            """);
         });
     }
 

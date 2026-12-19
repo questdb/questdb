@@ -69,7 +69,7 @@ import org.jetbrains.annotations.Nullable;
  * result type matches the percentile_disc(LD) aggregate. DOUBLE and FLOAT input resolves to
  * {@link PercentileDiscDoubleWindowFunctionFactory}.
  */
-public class PercentileDiscLongWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class PercentileDiscLongWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     private static final ArrayColumnTypes COLUMN_TYPES = new ArrayColumnTypes();
     private static final String NAME = "percentile_disc";

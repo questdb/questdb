@@ -34,6 +34,8 @@ import io.questdb.std.ObjectFactory;
 import io.questdb.std.ObjectPool;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.function.Consumer;
+
 /**
  * The pools the binder, at every nesting depth, and the optimiser draw plan nodes, sub-queries and bound expressions from. A
  * node lives until the compiler rebuilds the statement's plan, so the nodes of a sub-query stay valid while the query
@@ -157,6 +159,57 @@ public final class PlanNodePools implements Mutable {
      */
     public static int minRetainedJoinNodes(CairoConfiguration configuration) {
         return configuration.getSqlJoinContextPoolCapacity();
+    }
+
+    public void detachPlan() {
+        detach(aggregates, AggregatePlan::ownNames);
+        columns.detachUsed();
+        detach(constants, ConstantExpression::ownNames);
+        cursors.detachUsed();
+        detach(distincts, DistinctPlan::ownNames);
+        detach(domainReads, DomainReadPlan::ownNames);
+        detach(fills, FillPlan::ownNames);
+        detach(filters, FilterPlan::ownNames);
+        detach(functionSources, FunctionSourcePlan::ownNames);
+        functions.detachUsed();
+        groupingSets.detachUsed();
+        detach(guardedReads, GuardedReadPlan::ownNames);
+        detach(hashJoinAggregations, HashJoinAggregation::ownNames);
+        detach(horizonJoinPlans, HorizonJoinPlan::ownNames);
+        detach(horizonJoinSlaves, HorizonJoinSlave::ownNames);
+        joinDependencies.detachUsed();
+        detach(joinEqualities, JoinEquality::ownNames);
+        joinGraphs.detachUsed();
+        detach(joinInputs, JoinInput::ownNames);
+        detach(joins, JoinPlan::ownNames);
+        detach(latestByPlans, LatestByPlan::ownNames);
+        detach(limits, LimitPlan::ownNames);
+        outerColumns.detachUsed();
+        detach(parameters, BindVariableExpression::ownNames);
+        detach(projects, ProjectPlan::ownNames);
+        detach(sampleByPlans, SampleByPlan::ownNames);
+        detach(scans, ScanPlan::ownNames);
+        detach(setOperations, SetOperationPlan::ownNames);
+        detach(sorts, SortPlan::ownNames);
+        detach(sourceReads, SourceReadPlan::ownNames);
+        detach(subqueries, PlanNodePools::ownSubqueryNames);
+        types.detachUsed();
+        detach(unnestSpecs, UnnestSpec::ownNames);
+        detach(windowJoinPlans, WindowJoinPlan::ownNames);
+        detach(windowJoinSteps, WindowJoinStep::ownNames);
+        detach(windowPlans, WindowPlan::ownNames);
+        detach(windowSpecs, WindowSpec::ownNames);
+    }
+
+    private static void ownSubqueryNames(Subquery subquery) {
+        subquery.getBoundOutput().ownNames();
+    }
+
+    private static <T extends Mutable> void detach(ObjectPool<T> pool, Consumer<T> prepare) {
+        for (int i = 0, n = pool.getPos(); i < n; i++) {
+            prepare.accept(pool.peekQuick(i));
+        }
+        pool.detachUsed();
     }
 
     @Override

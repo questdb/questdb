@@ -36,31 +36,47 @@ import io.questdb.client.cutlass.http.client.HttpClient;
 import io.questdb.client.cutlass.http.client.HttpClientException;
 import io.questdb.client.cutlass.http.client.HttpClientFactory;
 import io.questdb.client.cutlass.http.client.Response;
+import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
+import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
+import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.cutlass.SqlConnectionFiberTask;
+import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.Chars;
+import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
+import io.questdb.test.mp.QueryDispatchGate;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+import org.postgresql.PGStatement;
 import org.postgresql.util.PSQLException;
 
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -98,6 +114,651 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
                 PropertyKey.GRIFFIN_QUERY_CONTINUATION_WAKE_INTERVAL + "=100"
         ));
         dbPath.parent().$();
+    }
+
+    @Test
+    public void testHashBuildDependencyReleasesOnlyPgSlot() throws Exception {
+        assertBuildDependency("SELECT count(*) FROM (SELECT a.x, b.x FROM (SELECT x, x % 1024 k FROM long_sequence(8192)) a "
+                + "LEFT JOIN (SELECT x, x % 1024 k FROM long_sequence(4096)) b ON a.k = b.k)", 32_768);
+    }
+
+    @Test
+    public void testJoinChainSerialBuildSeesCancellationWhenItsOwnerResumes() throws Exception {
+        // the random ON condition keeps the join step on one driver, whose build the connection's owner inserts
+        // through a partition task: the owner returns with saved state until the held task completes, and a cancel
+        // reaches it when it resumes
+        assertBuildDependency("SELECT count(*) FROM (SELECT a.x, b.x FROM (SELECT x, x % 1024 k FROM long_sequence(8192)) a "
+                + "LEFT JOIN (SELECT x, x % 1024 k FROM long_sequence(4096)) b ON a.k = b.k AND a.x >= rnd_long(0, 1, 0))", 32_768);
+    }
+
+    @Test
+    public void testSetBuildDependencyReleasesOnlyPgSlot() throws Exception {
+        // FIRST needs the left input order, so this EXCEPT ALL must await its right-side partition build.
+        assertBuildDependency("SELECT count(*), first(k) FROM (SELECT x % 2048 k FROM long_sequence(8192) "
+                + "EXCEPT ALL SELECT x % 1024 k FROM long_sequence(4096))", 4_096, 1_024);
+    }
+
+    private void assertBuildDependency(String sql, int... expected) throws Exception {
+        assertMemoryLeak(() -> {
+            try (ServerMain server = ServerMain.create(root, new HashMap<>() {{
+                put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), "batch");
+                put(PropertyKey.PG_WORKER_FIBER_MAX_LIVE.getEnvVarName(), "1");
+                put(PropertyKey.PG_WORKER_FIBER_MAX_RETAINED.getEnvVarName(), "1");
+                put(PropertyKey.SHARED_QUERY_WORKER_COUNT.getEnvVarName(), "2");
+                put(PropertyKey.SHARED_QUERY_WORKER_FIBER_MAX_LIVE.getEnvVarName(), "8");
+                put(PropertyKey.SHARED_QUERY_WORKER_FIBER_MAX_RETAINED.getEnvVarName(), "8");
+            }})) {
+                Assert.assertEquals(1, server.getConfiguration().getPGWireConfiguration().getWorkerCount());
+                Assert.assertEquals(1, server.getConfiguration().getPGWireConfiguration().getFiberMaxLiveCount());
+                final AtomicBoolean holdBuild = new AtomicBoolean();
+                final Set<SqlConnectionFiberTask<?>> owners = ConcurrentHashMap.newKeySet();
+                final QueryDispatchGate partitions = QueryDispatchGate.install(server, request -> {
+                    if (request.getTask() instanceof SqlConnectionFiberTask<?> owner) {
+                        owners.add(owner);
+                        return false;
+                    }
+                    return holdBuild.get();
+                });
+                server.start();
+                try (Connection first = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                     Connection second = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                     Statement join = first.createStatement();
+                     Statement other = second.createStatement();
+                     ExecutorService clients = Executors.newFixedThreadPool(2)) {
+                    holdBuild.set(true);
+                    try {
+                        final Future<?> build = clients.submit(() -> {
+                            try (ResultSet result = join.executeQuery(sql)) {
+                                Assert.fail("expected cancelled build");
+                            } catch (SQLException ex) {
+                                TestUtils.assertContains(ex.getMessage(), "cancel");
+                            }
+                        });
+                        final SqlConnectionFiberTask<?> waiting = awaitBuildWait(partitions, 0, owners);
+                        final Future<Integer> independent = clients.submit(() -> {
+                            try (ResultSet result = other.executeQuery("SELECT 19")) {
+                                Assert.assertTrue(result.next());
+                                return result.getInt(1);
+                            }
+                        });
+                        Assert.assertEquals(19, (int) independent.get(5, TimeUnit.SECONDS));
+                        // the wait wakes at each interval to check the circuit breaker, which finds the disconnect
+                        // below, and registers again while its build is held: read it as one that comes back
+                        TestUtils.assertEventually(() -> Assert.assertTrue("build dependency still pending", waiting.hasTaskWait()), 5);
+                        Assert.assertFalse(build.isDone());
+                        join.cancel();
+                        build.get(5, TimeUnit.SECONDS);
+                        Assert.assertFalse(waiting.hasTaskWait());
+                        try (Connection dropped = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES)) {
+                            final int beforeDrop = partitions.getHeldCount();
+                            final Future<?> disconnected = clients.submit(() -> {
+                                try (Statement statement = dropped.createStatement(); ResultSet result = statement.executeQuery(sql)) {
+                                    Assert.fail("expected disconnected build");
+                                } catch (SQLException ignored) {
+                                    Assert.assertTrue(dropped.isClosed());
+                                }
+                                return null;
+                            });
+                            final SqlConnectionFiberTask<?> dropping = awaitBuildWait(partitions, beforeDrop, owners);
+                            final var registry = server.getEngine().getQueryRegistry();
+                            final LongList ids = new LongList();
+                            registry.getEntryIds(ids);
+                            long queryId = -1;
+                            for (int i = 0; i < ids.size(); i++) {
+                                final var entry = registry.getEntry(ids.getQuick(i));
+                                if (entry != null && Chars.equals(sql, entry.getQuery())) {
+                                    queryId = ids.getQuick(i);
+                                    break;
+                                }
+                            }
+                            Assert.assertTrue(queryId >= 0);
+                            final long id = queryId;
+                            dropped.abort(Runnable::run);
+                            disconnected.get(5, TimeUnit.SECONDS);
+                            TestUtils.assertEventually(() -> Assert.assertNull(registry.getEntry(id)), 5);
+                            Assert.assertFalse(dropping.hasTaskWait());
+                        }
+                    } finally {
+                        partitions.release();
+                    }
+                    try (ResultSet result = join.executeQuery(sql)) {
+                        Assert.assertTrue(result.next());
+                        for (int i = 0; i < expected.length; i++) {
+                            Assert.assertEquals(expected[i], result.getInt(i + 1));
+                        }
+                        Assert.assertFalse(result.next());
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * Waits for the owner that awaits its build and returns it. The owner's wait clears for a moment at each wake
+     * interval, so the owner found waiting is the one the same check returns.
+     */
+    private static SqlConnectionFiberTask<?> awaitBuildWait(QueryDispatchGate partitions, int before, Set<SqlConnectionFiberTask<?>> owners) throws Exception {
+        final AtomicReference<SqlConnectionFiberTask<?>> waiting = new AtomicReference<>();
+        TestUtils.assertEventually(() -> {
+            Assert.assertTrue(partitions.getHeldCount() > before);
+            waiting.set(owners.stream().filter(SqlConnectionFiberTask::hasTaskWait).findFirst().orElse(null));
+            Assert.assertNotNull("connection owner must await its build", waiting.get());
+        }, 5);
+        return waiting.get();
+    }
+
+    @Test
+    public void testBatchNestedOpenWaitSuspends() throws Exception {
+        assertMemoryLeak(() -> {
+            try (ServerMain server = ServerMain.create(root, new HashMap<>() {{
+                put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), "batch");
+                put(PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false");
+            }})) {
+                server.start();
+                try (
+                        Connection connection = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                        Statement setup = connection.createStatement();
+                        ExecutorService clients = Executors.newFixedThreadPool(1)
+                ) {
+                    setup.execute("create table foo (ts timestamp) timestamp(ts) partition by day wal");
+                    setup.execute("insert into foo values (0)");
+                    final SeqTxnTracker tracker = server.getEngine().getTableSequencerAPI().getTxnTracker(server.getEngine().verifyTableName("foo"));
+                    final long registered = tracker.getWaiterRegistrationCount();
+                    // a scalar sub-query reads its own cursor, whose open waits: the reader passes the wait to the
+                    // connection, which resumes the query once the WAL target is applied
+                    final Future<String> waiting = clients.submit(() -> batchQuery("pg", connection, "select x from long_sequence(5) "
+                            + "where x <= (select max(x) from (select x from long_sequence(5) limit case when wait_wal_table('foo') then 3 else 1 end))"));
+                    awaitWaiterRegistered(server, "foo", registered + 1);
+                    Assert.assertFalse(waiting.isDone());
+                    TestUtils.drainWalQueue(server.getEngine());
+                    Assert.assertEquals("1,2,3,", waiting.get(10, TimeUnit.SECONDS));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBatchOpenWaitKeepsPipelineOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            try (ServerMain server = ServerMain.create(root, new HashMap<>() {{
+                put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), "batch");
+                put(PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false");
+            }})) {
+                server.start();
+                final Properties simple = new Properties();
+                simple.putAll(PG_CONNECTION_PROPERTIES);
+                simple.setProperty("preferQueryMode", "simple");
+                try (
+                        Connection setupConnection = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                        Statement setup = setupConnection.createStatement();
+                        ExecutorService clients = Executors.newFixedThreadPool(1)
+                ) {
+                    setup.execute("create table foo (ts timestamp) timestamp(ts) partition by day wal");
+                    setup.execute("create table t as (select x id, timestamp_sequence(0, 1000000) ts from long_sequence(5)) timestamp(ts) partition by day bypass wal");
+                    final SeqTxnTracker tracker = server.getEngine().getTableSequencerAPI().getTxnTracker(server.getEngine().verifyTableName("foo"));
+                    // the first statement's open waits before it opens t: the statements after it in the pipeline run once
+                    // its open completes, as legacy's do, so it reads t without their rows, and now() is its own; the
+                    // second input waits for a sub-query that its scan's bound reads, whose own open waits
+                    final String[] waitingInputs = {
+                            "(select x from long_sequence(1) limit case when wait_wal_table('foo') then 1 end) a",
+                            "(select id from t where ts >= (select max(ts) from t where id in (case when wait_wal_table('foo') then 1 else 9 end, 2)) limit 1) a"
+                    };
+                    long rowCount = 5;
+                    for (Properties properties : new Properties[]{PG_CONNECTION_PROPERTIES, simple}) {
+                        try (Connection connection = DriverManager.getConnection(PG_CONNECTION_URI, properties)) {
+                            for (int i = 0; i < 2 * waitingInputs.length; i++) {
+                                setup.execute("insert into foo values (0)");
+                                final long registered = tracker.getWaiterRegistrationCount();
+                                final String waiting = waitingInputs[i / 2];
+                                final boolean isInsert = i % 2 == 0;
+                                final String sql = isInsert
+                                        ? "select count() from " + waiting + " cross join t b; insert into t values (100, '1970-01-02')"
+                                        : "select now() from " + waiting + "; select now() from long_sequence(1)";
+                                final Future<long[]> results = clients.submit(() -> {
+                                    try (Statement statement = connection.createStatement()) {
+                                        Assert.assertTrue(statement.execute(sql));
+                                        final long[] values = new long[2];
+                                        try (ResultSet result = statement.getResultSet()) {
+                                            Assert.assertTrue(result.next());
+                                            values[0] = isInsert ? result.getLong(1) : result.getTimestamp(1).getTime();
+                                        }
+                                        if (isInsert) {
+                                            Assert.assertFalse(statement.getMoreResults());
+                                            values[1] = statement.getUpdateCount();
+                                        } else {
+                                            Assert.assertTrue(statement.getMoreResults());
+                                            try (ResultSet result = statement.getResultSet()) {
+                                                Assert.assertTrue(result.next());
+                                                values[1] = result.getTimestamp(1).getTime();
+                                            }
+                                        }
+                                        return values;
+                                    }
+                                });
+                                awaitWaiterRegistered(server, "foo", registered + 1);
+                                // a millisecond passes while the open waits, so the next statement's time differs
+                                final long waitStart = System.currentTimeMillis();
+                                TestUtils.assertEventually(() -> Assert.assertTrue(System.currentTimeMillis() > waitStart + 1), 10);
+                                TestUtils.drainWalQueue(server.getEngine());
+                                final long[] values = results.get(10, TimeUnit.SECONDS);
+                                if (isInsert) {
+                                    Assert.assertEquals(rowCount++, values[0]);
+                                    Assert.assertEquals(1, values[1]);
+                                } else if (properties == simple) {
+                                    // a simple query fixes now() once for all its statements
+                                    Assert.assertEquals(values[0], values[1]);
+                                } else {
+                                    // each Execute fixes now() for its statement, the second one's after the first one's open
+                                    Assert.assertTrue(values[0] + " < " + values[1], values[0] < values[1]);
+                                }
+                            }
+                            // an open that fails after its wait fails its Execute with the error the same open raises
+                            // without a wait, and the connection serves the next query
+                            final String failing = "select x from long_sequence(5) limit case when wait_wal_table('foo') then -3 end, 5";
+                            final String expected = failure(connection, failing);
+                            TestUtils.assertContains(expected, "LIMIT <negative>, <positive> is not allowed");
+                            setup.execute("insert into foo values (0)");
+                            final long registered = tracker.getWaiterRegistrationCount();
+                            final Future<String> failed = clients.submit(() -> failure(connection, failing));
+                            awaitWaiterRegistered(server, "foo", registered + 1);
+                            TestUtils.drainWalQueue(server.getEngine());
+                            Assert.assertEquals(expected, failed.get(10, TimeUnit.SECONDS));
+                            Assert.assertEquals("19,", batchQuery("pg", connection, "select 19L x"));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBatchOpenWaitReleasesOnlyConnectionSlot() throws Exception {
+        assertMemoryLeak(() -> {
+            try (ServerMain server = ServerMain.create(root, new HashMap<>() {{
+                put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), "batch");
+                put(PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false");
+                put(PropertyKey.PG_WORKER_COUNT.getEnvVarName(), "1");
+                put(PropertyKey.PG_WORKER_FIBER_MAX_LIVE.getEnvVarName(), "1");
+                put(PropertyKey.PG_WORKER_FIBER_MAX_RETAINED.getEnvVarName(), "1");
+                put(PropertyKey.HTTP_WORKER_COUNT.getEnvVarName(), "1");
+                put(PropertyKey.HTTP_WORKER_FIBER_MAX_LIVE.getEnvVarName(), "1");
+                put(PropertyKey.HTTP_WORKER_FIBER_MAX_RETAINED.getEnvVarName(), "1");
+                put(PropertyKey.SHARED_QUERY_WORKER_COUNT.getEnvVarName(), "1");
+                put(PropertyKey.SHARED_QUERY_WORKER_FIBER_MAX_LIVE.getEnvVarName(), "1");
+            }})) {
+                server.start();
+                final Properties simple = new Properties();
+                simple.putAll(PG_CONNECTION_PROPERTIES);
+                simple.setProperty("preferQueryMode", "simple");
+                try (
+                        Connection first = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                        Connection second = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                        Connection simpleFirst = DriverManager.getConnection(PG_CONNECTION_URI, simple);
+                        Statement setup = second.createStatement();
+                        ExecutorService clients = Executors.newFixedThreadPool(2)
+                ) {
+                    setup.execute("create table foo (ts timestamp) timestamp(ts) partition by day wal");
+                    setup.execute("create table days as (select x id, timestamp_sequence(0, 86400000000L) ts from long_sequence(5))"
+                            + " timestamp(ts) partition by day bypass wal");
+                    setup.execute("create table keyed as (select x id, ('k' || x)::symbol k, timestamp_sequence(0, 86400000000L) ts"
+                            + " from long_sequence(5)), index(k) timestamp(ts) partition by day bypass wal");
+                    final SeqTxnTracker tracker = server.getEngine().getTableSequencerAPI().getTxnTracker(server.getEngine().verifyTableName("foo"));
+                    final String waits = "case when wait_wal_table('foo') then ";
+                    // each query returns 1 to 5 once the WAL of foo is applied, and waits for it when its cursor opens
+                    final String limit = "select x from long_sequence(5) limit " + waits + "5 else 3 end";
+                    final String in = "select x from long_sequence(5) where x in (" + waits + "1 else 9 end, 2, 3, 4, 5)";
+                    final String interval = "select id from days where ts >= " + waits + "0::timestamp end";
+                    final String sampleBy = "select id from (select ts, max(id) id from days sample by 1d from " + waits + "0::timestamp end)";
+                    // a SYMBOL column, whose symbol table QWP reads before the rows of each batch
+                    final String symbols = "select x, ('s' || x)::symbol s from long_sequence(5) limit " + waits + "5 end";
+                    final String window = "select x + first_value(" + waits + "0L end) over (order by x rows between current row and 1 following) "
+                            + "from long_sequence(5)";
+                    // the build input of a join opens as a step of the cursor's open
+                    final String crossJoin = "select a.x from long_sequence(5) a cross join (select x from long_sequence(5) limit " + waits + "1 end) b";
+                    // a table function's argument, an open that reads a sub-query, a sub-query whose own open waits, a
+                    // join's ON residual and the order-sensitive chain an aggregate reads
+                    final String argument = "select x from long_sequence(" + waits + "5 end)";
+                    final String subquery = "select x from long_sequence(5) where x <= (select max(x) from long_sequence(5)) and x in ("
+                            + waits + "1 else 9 end, 2, 3, 4, 5)";
+                    final String nested = "select x from long_sequence(5) where x <= (select max(x) from long_sequence(5) where x in ("
+                            + waits + "1 else 9 end, 2, 3, 4, 5))";
+                    final String residual = "select a.x from long_sequence(5) a left join long_sequence(5) b on a.x = b.x and a.x + b.x in ("
+                            + waits + "2 else 0 end, 4, 6, 8, 10) order by a.x";
+                    final String fused = "select count() + 4 from (select rnd_int(1, 2, 0) * 0 + x r from long_sequence(5)) where r in ("
+                            + waits + "1 else 9 end, 2, 3, 4, 5)";
+                    // a scan's sub-query bound and the keys of an index read, which read a sub-query whose own open waits
+                    // and keep no row of it
+                    final String scanBound = "select id from days where ts >= (select min(ts) from days where id in (" + waits + "1 else 9 end, 2, 3, 4, 5))";
+                    final String keys = "select id from keyed where k in (select k from keyed where id in (" + waits + "1 else 9 end, 2, 3, 4, 5))";
+                    for (String[] query : new String[][]{{"pg", limit}, {"pg", in}, {"pg", interval}, {"pg", sampleBy}, {"pg", window}, {"pg", crossJoin},
+                            {"pg", argument}, {"pg", subquery}, {"pg", nested}, {"pg", residual}, {"pg", fused, "9,"}, {"pg", scanBound}, {"pg", keys},
+                            {"simple", limit}, {"simple", scanBound}, {"/exec", limit}, {"/exec", interval}, {"/exec", argument}, {"/exec", subquery},
+                            {"/exec", residual}, {"/exec", scanBound}, {"/exec", keys}, {"/exp", limit}, {"/exp", in}, {"/exp", nested}, {"/exp", keys},
+                            {"qwp", limit}, {"qwp", sampleBy}, {"qwp", symbols}, {"qwp", argument}, {"qwp", subquery}, {"qwp", nested},
+                            {"qwp", residual}, {"qwp", fused, "9,"}, {"qwp", scanBound}, {"qwp", keys}}) {
+                        final String protocol = query[0];
+                        setup.execute("insert into foo values (0)");
+                        final long registered = tracker.getWaiterRegistrationCount();
+                        final Future<String> waiting = clients.submit(() -> protocol.equals("simple")
+                                ? batchQuery("pg", simpleFirst, query[1]) : batchQuery(protocol, first, query[1]));
+                        try {
+                            awaitWaiterRegistered(server, "foo", registered + 1);
+                            final Future<String> probe = clients.submit(() -> batchQuery(protocol.equals("simple") ? "pg" : protocol, second, "select 19L x"));
+                            TestUtils.assertContains(probe.get(5, TimeUnit.SECONDS), "19");
+                            Assert.assertFalse(waiting.isDone());
+                        } finally {
+                            TestUtils.drainWalQueue(server.getEngine());
+                        }
+                        final String rows = waiting.get(10, TimeUnit.SECONDS);
+                        switch (protocol) {
+                            case "/exec" -> TestUtils.assertContains(rows, "\"dataset\":[[1],[2],[3],[4],[5]]");
+                            case "/exp" -> TestUtils.assertContains(rows.replace("\r", ""), "1\n2\n3\n4\n5\n");
+                            default -> Assert.assertEquals(query[1], query.length > 2 ? query[2] : "1,2,3,4,5,", rows);
+                        }
+                    }
+                    // a prepared statement executed twice waits at each execution's open, with the bind values of each
+                    try (PreparedStatement statement = first.prepareStatement("select x from long_sequence(5) limit " + waits + "? else 3 end")) {
+                        statement.unwrap(PGStatement.class).setPrepareThreshold(1);
+                        for (int bound = 4; bound <= 5; bound++) {
+                            setup.execute("insert into foo values (0)");
+                            final long registered = tracker.getWaiterRegistrationCount();
+                            statement.setLong(1, bound);
+                            final Future<String> waiting = clients.submit(() -> {
+                                final StringBuilder rows = new StringBuilder();
+                                try (ResultSet result = statement.executeQuery()) {
+                                    while (result.next()) {
+                                        rows.append(result.getLong(1)).append(',');
+                                    }
+                                }
+                                return rows.toString();
+                            });
+                            try {
+                                awaitWaiterRegistered(server, "foo", registered + 1);
+                                TestUtils.assertContains(clients.submit(() -> batchQuery("pg", second, "select 19L x")).get(5, TimeUnit.SECONDS), "19");
+                                Assert.assertFalse(waiting.isDone());
+                            } finally {
+                                TestUtils.drainWalQueue(server.getEngine());
+                            }
+                            Assert.assertEquals(bound == 4 ? "1,2,3,4," : "1,2,3,4,5,", waiting.get(10, TimeUnit.SECONDS));
+                        }
+                    }
+                    // a sleep the open waits for releases the slot too
+                    final Future<String> sleeping = clients.submit(() -> batchQuery("pg", first, "select x from long_sequence(5) cross join sleep(2)"));
+                    TestUtils.assertEventually(() -> Assert.assertTrue(server.getEngine().getTimerShards().size() > 0), 10);
+                    TestUtils.assertContains(clients.submit(() -> batchQuery("pg", second, "select 19L x")).get(5, TimeUnit.SECONDS), "19");
+                    Assert.assertFalse(sleeping.isDone());
+                    Assert.assertEquals("1,2,3,4,5,", sleeping.get(10, TimeUnit.SECONDS));
+                    // cancelling a pending open fails the query and releases it, and the connection serves the next query
+                    for (String sql : new String[]{limit, argument, nested, scanBound, keys}) {
+                        setup.execute("insert into foo values (0)");
+                        final long registered = tracker.getWaiterRegistrationCount();
+                        try (Statement statement = first.createStatement()) {
+                            final Future<String> cancelled = clients.submit(() -> {
+                                try (ResultSet ignore = statement.executeQuery(sql)) {
+                                    return "completed";
+                                } catch (PSQLException e) {
+                                    return e.getMessage();
+                                }
+                            });
+                            awaitWaiterRegistered(server, "foo", registered + 1);
+                            statement.cancel();
+                            TestUtils.assertContains(sql, cancelled.get(10, TimeUnit.SECONDS), "cancelled by user");
+                        }
+                        Assert.assertEquals("19,", batchQuery("pg", first, "select 19L x"));
+                        TestUtils.drainWalQueue(server.getEngine());
+                        Assert.assertEquals(sql, "1,2,3,4,5,", batchQuery("pg", first, sql));
+                    }
+                    // a QWP CANCEL of a pending open ends its query, and the connection serves the next one
+                    for (String sql : new String[]{limit, scanBound, keys}) {
+                        setup.execute("insert into foo values (0)");
+                        final long qwpRegistered = tracker.getWaiterRegistrationCount();
+                        try (QwpQueryClient client = QwpQueryClient.newPlainText("127.0.0.1", HTTP_PORT)) {
+                            client.connect();
+                            final Future<Byte> status = clients.submit(() -> {
+                                final byte[] code = {-1};
+                                client.execute(sql, new QwpColumnBatchHandler() {
+                                    @Override
+                                    public void onBatch(QwpColumnBatch batch) {
+                                    }
+
+                                    @Override
+                                    public void onEnd(long total) {
+                                        Assert.fail("cancelled query reached RESULT_END");
+                                    }
+
+                                    @Override
+                                    public void onError(byte error, String message) {
+                                        code[0] = error;
+                                    }
+                                });
+                                return code[0];
+                            });
+                            try {
+                                awaitWaiterRegistered(server, "foo", qwpRegistered + 1);
+                                client.cancel();
+                                Assert.assertEquals(sql, QwpConstants.STATUS_CANCELLED, status.get(5, TimeUnit.SECONDS).byteValue());
+                                Assert.assertEquals("19,", qwpRows(client, "select 19L x"));
+                            } finally {
+                                TestUtils.drainWalQueue(server.getEngine());
+                            }
+                            Assert.assertEquals(sql, "1,2,3,4,5,", qwpRows(client, sql));
+                        }
+                    }
+                    // a client that disconnects while the open waits for the sub-query's open releases the query, the
+                    // sub-query's cursor that the open holds and the table it reads, and the server serves the next query
+                    for (String sql : new String[]{scanBound, keys}) {
+                        for (String protocol : new String[]{"pg", "/exec", "qwp"}) {
+                            setup.execute("insert into foo values (0)");
+                            final long registered = tracker.getWaiterRegistrationCount();
+                            disconnectPendingOpen(server, protocol, sql, clients, registered + 1);
+                            Assert.assertEquals(sql, "19,", batchQuery("pg", second, "select 19L x"));
+                            TestUtils.drainWalQueue(server.getEngine());
+                            Assert.assertEquals(sql, "1,2,3,4,5,", batchQuery(protocol.equals("/exec") ? "pg" : protocol, first, sql));
+                        }
+                    }
+                }
+                Assert.assertEquals(0, server.getEngine().getTimerShards().size());
+            }
+        });
+    }
+
+    @Test
+    public void testBatchOpenWaitTimesOut() throws Exception {
+        assertMemoryLeak(() -> {
+            try (ServerMain server = ServerMain.create(root, new HashMap<>() {{
+                put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), "batch");
+                put(PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false");
+                put(PropertyKey.QUERY_TIMEOUT.getEnvVarName(), "300ms");
+                put(PropertyKey.PG_WORKER_COUNT.getEnvVarName(), "1");
+                put(PropertyKey.PG_WORKER_FIBER_MAX_LIVE.getEnvVarName(), "1");
+                put(PropertyKey.PG_WORKER_FIBER_MAX_RETAINED.getEnvVarName(), "1");
+            }})) {
+                server.start();
+                try (
+                        Connection first = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                        Connection second = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                        Statement setup = second.createStatement();
+                        ExecutorService clients = Executors.newFixedThreadPool(2)
+                ) {
+                    setup.execute("create table foo (ts timestamp) timestamp(ts) partition by day wal");
+                    setup.execute("insert into foo values (0)");
+                    final SeqTxnTracker tracker = server.getEngine().getTableSequencerAPI().getTxnTracker(server.getEngine().verifyTableName("foo"));
+                    final long registered = tracker.getWaiterRegistrationCount();
+                    final String sql = "select x from long_sequence(5) limit case when wait_wal_table('foo') then 5 else 3 end";
+                    final long started = System.currentTimeMillis();
+                    final Future<String> timedOut = clients.submit(() -> {
+                        try (Statement statement = first.createStatement(); ResultSet ignore = statement.executeQuery(sql)) {
+                            return "completed";
+                        } catch (PSQLException e) {
+                            return e.getMessage();
+                        }
+                    });
+                    awaitWaiterRegistered(server, "foo", registered + 1);
+                    // the breaker's timeout applies while the open is pending, and the wait holds no slot meanwhile
+                    TestUtils.assertContains(clients.submit(() -> batchQuery("pg", second, "select 19L x")).get(5, TimeUnit.SECONDS), "19");
+                    TestUtils.assertContains(timedOut.get(10, TimeUnit.SECONDS), "timeout, query aborted");
+                    Assert.assertTrue(System.currentTimeMillis() - started >= 300);
+                    Assert.assertEquals("19,", batchQuery("pg", first, "select 19L x"));
+                    TestUtils.drainWalQueue(server.getEngine());
+                    Assert.assertEquals("1,2,3,4,5,", batchQuery("pg", first, sql));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBatchWalWaitReleasesOnlyConnectionSlot() throws Exception {
+        assertMemoryLeak(() -> {
+            try (ServerMain server = ServerMain.create(root, new HashMap<>() {{
+                put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), "batch");
+                put(PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false");
+                put(PropertyKey.PG_WORKER_COUNT.getEnvVarName(), "1");
+                put(PropertyKey.PG_WORKER_FIBER_MAX_LIVE.getEnvVarName(), "1");
+                put(PropertyKey.PG_WORKER_FIBER_MAX_RETAINED.getEnvVarName(), "1");
+                put(PropertyKey.HTTP_WORKER_COUNT.getEnvVarName(), "1");
+                put(PropertyKey.HTTP_WORKER_FIBER_MAX_LIVE.getEnvVarName(), "1");
+                put(PropertyKey.HTTP_WORKER_FIBER_MAX_RETAINED.getEnvVarName(), "1");
+                put(PropertyKey.SHARED_QUERY_WORKER_COUNT.getEnvVarName(), "1");
+                put(PropertyKey.SHARED_QUERY_WORKER_FIBER_MAX_LIVE.getEnvVarName(), "1");
+            }})) {
+                server.start();
+                Assert.assertEquals(1, server.getWorkerPoolManager().getSharedPoolQuery().getFiberRuntime().getMaxLiveFiberCount());
+                try (
+                        Connection first = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                        Connection second = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                        Statement setup = second.createStatement();
+                        ExecutorService clients = Executors.newFixedThreadPool(2)
+                ) {
+                    setup.execute("create table foo (ts timestamp) timestamp(ts) partition by day wal");
+                    final SeqTxnTracker tracker = server.getEngine().getTableSequencerAPI().getTxnTracker(server.getEngine().verifyTableName("foo"));
+                    final String sql = "select x from long_sequence(5) where x != 3 or wait_wal_table('foo')";
+                    setup.execute("create table sweep_l as (select x id,timestamp_sequence(0,86400000000L) ts from long_sequence(5))"
+                            + " timestamp(ts) partition by day bypass wal");
+                    setup.execute("create table sweep_r as (select x id,timestamp_sequence(0,86400000000L) ts from long_sequence(5))"
+                            + " timestamp(ts) partition by day bypass wal");
+                    final String sweep = "select l.id*s.v x from sweep_l l asof join "
+                            + "(select ts,1L+id%1 v from sweep_r where id<3 or wait_wal_table('foo')) s";
+                    final String scalar = "select x from long_sequence(5) where x!=3 or "
+                            + "cast(x as timestamp)=(select cast(3L as timestamp) from long_sequence(1) where wait_wal_table('foo'))";
+                    final String shared = "select o.total from (select x, sum(x) total from long_sequence(5)"
+                            + " where wait_wal_table('foo') group by x) o"
+                            + " join lateral (select count() c from long_sequence(5) k where k.x<=o.total) l on true"
+                            + " join lateral (select count() c from long_sequence(5) k where k.x<o.total) r on true"
+                            + " where l.c+r.c>0 order by o.total";
+                    try (ResultSet plan = setup.executeQuery("explain " + shared)) {
+                        final StringBuilder text = new StringBuilder();
+                        while (plan.next()) {
+                            text.append(plan.getString(1)).append('\n');
+                        }
+                        TestUtils.assertContains(text, "Shared Result #1");
+                        TestUtils.assertContains(text, "Shared Read #1");
+                    }
+                    final String aggregate = "select sum(case when x=1 or wait_wal_table('foo') then x else 0L end) from long_sequence(5) group by x order by 1";
+                    final String window = "select max(case when x!=3 or wait_wal_table('foo') then x else 0L end) "
+                            + "over (order by x rows between unbounded preceding and current row) from long_sequence(5)";
+                    final String lag = "select lag(case when x!=3 or wait_wal_table('foo') then x+1 else 0L end, 1, 1L) "
+                            + "over (order by x) from long_sequence(5)";
+                    final String decimalWindow = "select cast(max(cast(case when x!=3 or wait_wal_table('foo') then x else 0L end as decimal(30,0))) "
+                            + "over (partition by x/3 order by x rows between 1 preceding and current row) as long) from long_sequence(5)";
+                    final String movingValue = "select last_value(case when x!=3 or wait_wal_table('foo') then x else 0L end) "
+                            + "over (partition by x/3 order by x rows between 1 preceding and current row) from long_sequence(5)";
+                    // positions whose operators cannot repeat a call that waits: a stage ahead of the window computes the
+                    // arguments that wait, and the aggregates and the window join repeat the call
+                    final String distinct = "select x + count_distinct(case when x!=3 or wait_wal_table('foo') then x end) - 1 "
+                            + "from long_sequence(5) group by x order by 1";
+                    final String bucketed = "select sum(case when x!=3 or wait_wal_table('foo') then x else 0L end) "
+                            + "from (select x, x::timestamp ts from long_sequence(5)) timestamp(ts) sample by 1U align to first observation";
+                    final String partitioned = "select row_number() over (partition by case when x!=3 or wait_wal_table('foo') then x else 0L end % 1 "
+                            + "order by x) from long_sequence(5)";
+                    final String following = "select case when s > 0 then f end from (select x, sum(case when x!=3 or wait_wal_table('foo') then x else 0L end) "
+                            + "over (order by x) s, first_value(x) over (order by x rows between current row and 1 following) f from long_sequence(5))";
+                    final String windowJoin = "select l.id, sum(case when l.id!=3 or wait_wal_table('foo') then s.id end) from sweep_l l "
+                            + "window join sweep_r s on (id) range between 1 hour preceding and 1 hour following";
+                    // aggregates that repeat the call a wait interrupts: over grouping sets, under a waiting key fixed for
+                    // the execution, in buckets, over an order-sensitive chain and in a window join
+                    final String groupingSets = "select x from (select x, last(case when x!=3 or wait_wal_table('foo') then x::varchar end) l "
+                            + "from long_sequence(5) group by grouping sets ((x), ())) where l::long = x order by x";
+                    final String waitingKey = "select x from (select wait_wal_table('foo') b, x, count() c from long_sequence(5) group by b, x) order by x";
+                    final String firstText = "select first(case when x!=3 or wait_wal_table('foo') then x::varchar end)::long "
+                            + "from (select x, x::timestamp ts from long_sequence(5)) timestamp(ts) sample by 1U align to first observation";
+                    final String lazy = "select x, last(r) from (select x, case when x!=3 or wait_wal_table('foo') then rnd_int() end r "
+                            + "from long_sequence(5)) group by x order by x";
+                    final String windowJoinText = "select last(case when l.id!=3 or wait_wal_table('foo') then s.id::varchar end)::long from sweep_l l "
+                            + "window join sweep_r s on (id) range between 1 hour preceding and 1 hour following";
+                    for (String[] query : new String[][]{{"pg", shared}, {"pg", sql}, {"/exec", sql}, {"/exp", sql}, {"qwp", sql},
+                            {"pg", sweep}, {"pg", scalar}, {"pg", aggregate}, {"pg", window}, {"pg", lag}, {"/exec", lag}, {"qwp", lag}, {"pg", decimalWindow}, {"pg", movingValue},
+                            {"pg", distinct}, {"pg", bucketed}, {"pg", partitioned}, {"pg", following}, {"pg", windowJoin},
+                            {"pg", groupingSets}, {"pg", waitingKey}, {"pg", firstText}, {"pg", lazy}, {"pg", windowJoinText}}) {
+                        final String protocol = query[0];
+                        setup.execute("insert into foo values (0)");
+                        final long registered = tracker.getWaiterRegistrationCount();
+                        final Future<String> waiting = clients.submit(() -> batchQuery(protocol, first, query[1]));
+                        try {
+                            awaitWaiterRegistered(server, "foo", registered + 1);
+                            final Future<String> probe = clients.submit(() -> batchQuery(protocol, second, "select 19L x"));
+                            TestUtils.assertContains(probe.get(5, TimeUnit.SECONDS), "19");
+                            Assert.assertFalse(waiting.isDone());
+                        } finally {
+                            TestUtils.drainWalQueue(server.getEngine());
+                        }
+                        final String rows = waiting.get(10, TimeUnit.SECONDS);
+                        switch (protocol) {
+                            case "/exec" -> TestUtils.assertContains(rows, "\"dataset\":[[1],[2],[3],[4],[5]]");
+                            case "/exp" -> TestUtils.assertContains(rows.replace("\r", ""), "1\n2\n3\n4\n5\n");
+                            default -> Assert.assertEquals("1,2,3,4,5,", rows);
+                        }
+                    }
+                    for (String limit : new String[]{"4,5", "1,2"}) {
+                        setup.execute("insert into foo values (0)");
+                        final long registered = tracker.getWaiterRegistrationCount();
+                        final Future<String> waiting = clients.submit(() -> httpRows("/exec", sql, limit));
+                        try {
+                            awaitWaiterRegistered(server, "foo", registered + 1);
+                            Assert.assertFalse(waiting.isDone());
+                        } finally {
+                            TestUtils.drainWalQueue(server.getEngine());
+                        }
+                        final String expected = limit.equals("4,5") ? "[[4],[5]]" : "[[1],[2]]";
+                        TestUtils.assertContains(waiting.get(5, TimeUnit.SECONDS), "\"dataset\":" + expected + ",\"count\":5");
+                    }
+                    for (String cancelSql : new String[]{sql, shared}) {
+                        setup.execute("insert into foo values (0)");
+                        final long registered = tracker.getWaiterRegistrationCount();
+                        try (QwpQueryClient client = QwpQueryClient.newPlainText("127.0.0.1", HTTP_PORT)) {
+                            client.connect();
+                            final Future<Byte> cancelled = clients.submit(() -> {
+                                final byte[] status = {-1};
+                                client.execute(cancelSql, new QwpColumnBatchHandler() {
+                                    @Override
+                                    public void onBatch(QwpColumnBatch batch) {
+                                    }
+
+                                    @Override
+                                    public void onEnd(long total) {
+                                        Assert.fail("cancelled query reached RESULT_END");
+                                    }
+
+                                    @Override
+                                    public void onError(byte code, String message) {
+                                        status[0] = code;
+                                    }
+                                });
+                                return status[0];
+                            });
+                            try {
+                                awaitWaiterRegistered(server, "foo", registered + 1);
+                                client.cancel();
+                                Assert.assertEquals(QwpConstants.STATUS_CANCELLED, cancelled.get(5, TimeUnit.SECONDS).byteValue());
+                                Assert.assertEquals("19,", qwpRows(client, "select 19L x"));
+                            } finally {
+                                TestUtils.drainWalQueue(server.getEngine());
+                            }
+                            Assert.assertEquals("1,2,3,4,5,", qwpRows(client, cancelSql));
+                        }
+                    }
+                }
+            }
+        });
     }
 
     @Test(timeout = 240_000)
@@ -320,6 +981,74 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
                 Assert.assertTrue("no dropped-connection waits ran (seeds=" + seed0 + "L, " + seed1 + "L)", droppedCount.get() > 0);
                 Assert.assertTrue("no multi-waiter drop terminal ran (seeds=" + seed0 + "L, " + seed1 + "L)", dropTerminalCount.get() > 0);
                 Assert.assertTrue("no multi-waiter suspend terminal ran (seeds=" + seed0 + "L, " + seed1 + "L)", suspendTerminalCount.get() > 0);
+            }
+        });
+    }
+
+    @Test
+    public void testServerCloseAbandonsOpenWaits() throws Exception {
+        assertMemoryLeak(() -> {
+            // the server shuts down under an open that waits at its consumer and one that waits in place on a fiber:
+            // close abandons both and the clients see the shutdown instead of a WAL progress that never comes
+            final ServerMain serverMain = ServerMain.create(root, new HashMap<>() {{
+                put(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), "batch");
+                put(PropertyKey.CAIRO_WAL_APPLY_ENABLED.getEnvVarName(), "false");
+                put(PropertyKey.QUERY_TIMEOUT.getEnvVarName(), "120s");
+            }});
+            boolean isServerClosed = false;
+            try {
+                serverMain.start();
+                try (
+                        Connection setupConn = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                        Statement stmt = setupConn.createStatement()
+                ) {
+                    stmt.execute("create table foo (ts timestamp) timestamp(ts) partition by day wal");
+                    stmt.execute("insert into foo values (0)");
+                }
+                final String[] queries = {
+                        "select x from long_sequence(5) limit case when wait_wal_table('foo') then 5 else 3 end",
+                        "select x from long_sequence(5) where x <= (select max(x) from (select x from long_sequence(5) "
+                                + "limit case when wait_wal_table('foo') then 3 else 1 end))",
+                        // the filter of the sub-query reads the value as it initializes, and initializes again after the wait
+                        "select x from long_sequence(5) where x <= (select max(x) from long_sequence(5) "
+                                + "where x in (case when wait_wal_table('foo') then 3 else 1 end, 2))"
+                };
+                final CountDownLatch clientsDone = new CountDownLatch(queries.length);
+                final ConcurrentLinkedQueue<Throwable> outcomes = new ConcurrentLinkedQueue<>();
+                final Thread[] waiters = new Thread[queries.length];
+                for (int i = 0; i < queries.length; i++) {
+                    final String sql = queries[i];
+                    waiters[i] = new Thread(() -> {
+                        try (
+                                Connection conn = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                                Statement stmt = conn.createStatement()
+                        ) {
+                            stmt.executeQuery(sql);
+                        } catch (Throwable th) {
+                            outcomes.add(th);
+                        } finally {
+                            clientsDone.countDown();
+                        }
+                    }, "open-wait-at-shutdown-" + i);
+                    waiters[i].setDaemon(true);
+                    waiters[i].start();
+                    awaitWaiterRegistered(serverMain, "foo", i + 1);
+                }
+                final long closeStartMs = System.currentTimeMillis();
+                serverMain.close();
+                isServerClosed = true;
+                final long closeMs = System.currentTimeMillis() - closeStartMs;
+                Assert.assertTrue("server close blocked on a waiting open: took " + closeMs + " ms", closeMs < 30_000);
+                Assert.assertTrue("waiting clients did not observe shutdown", clientsDone.await(10, TimeUnit.SECONDS));
+                for (Thread waiter : waiters) {
+                    waiter.join(5_000);
+                    Assert.assertFalse("waiter thread did not terminate", waiter.isAlive());
+                }
+                Assert.assertEquals("a client completed its query against a closed server", queries.length, outcomes.size());
+            } finally {
+                if (!isServerClosed) {
+                    serverMain.close();
+                }
             }
         });
     }
@@ -1196,6 +1925,12 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
      * box, JDBC connect + parse + suspend may exceed any chosen sleep, leaving the test
      * to drive its trigger (drop, drain, probe) before the waiter is actually parked.
      */
+    private static void awaitPendingOpenHoldsReader(ServerMain server, String sql, long registered) throws Exception {
+        awaitWaiterRegistered(server, "foo", registered);
+        Assert.assertTrue(sql, queryId(server, sql) >= 0);
+        Assert.assertTrue(sql, server.getEngine().getBusyReaderCount() > 0);
+    }
+
     private static void awaitWaiterRegistered(ServerMain serverMain) throws Exception {
         awaitWaiterRegistered(serverMain, "foo", 1);
     }
@@ -1217,6 +1952,148 @@ public class ServerMainWaitWalTableTest extends AbstractBootstrapTest {
                 ),
                 10
         );
+    }
+
+    private static String batchQuery(String protocol, Connection connection, String sql) throws Exception {
+        final StringBuilder rows = new StringBuilder();
+        if (protocol.equals("pg")) {
+            try (Statement statement = connection.createStatement(); ResultSet result = statement.executeQuery(sql)) {
+                while (result.next()) {
+                    rows.append(result.getLong(1)).append(',');
+                }
+            }
+        } else if (protocol.equals("qwp")) {
+            try (QwpQueryClient client = QwpQueryClient.fromConfig("ws::addr=127.0.0.1:" + HTTP_PORT + ";")) {
+                client.connect();
+                return qwpRows(client, sql);
+            }
+        } else {
+            return httpRows(protocol, sql, null);
+        }
+        return rows.toString();
+    }
+
+    /**
+     * Runs {@code sql} over {@code protocol} on a connection of its own, which it drops once the query's open waits
+     * with {@code registered} waiters on foo and the sub-query's cursor that the open holds keeps a table reader; then
+     * requires the server to unregister the query and release every reader.
+     */
+    private static void disconnectPendingOpen(ServerMain server, String protocol, String sql, ExecutorService clients, long registered) throws Exception {
+        switch (protocol) {
+            case "pg" -> {
+                final Connection dropped = DriverManager.getConnection(PG_CONNECTION_URI, PG_CONNECTION_PROPERTIES);
+                final Future<?> disconnected = clients.submit(() -> {
+                    try (Statement statement = dropped.createStatement(); ResultSet ignore = statement.executeQuery(sql)) {
+                        Assert.fail("expected a disconnected query: " + sql);
+                    } catch (SQLException ignored) {
+                        Assert.assertTrue(dropped.isClosed());
+                    }
+                    return null;
+                });
+                awaitPendingOpenHoldsReader(server, sql, registered);
+                dropped.abort(Runnable::run);
+                disconnected.get(5, TimeUnit.SECONDS);
+            }
+            case "qwp" -> {
+                try (QwpQueryClient client = QwpQueryClient.newPlainText("127.0.0.1", HTTP_PORT)) {
+                    client.connect();
+                    final Future<?> stopped = clients.submit(() -> qwpRows(client, sql, true));
+                    awaitPendingOpenHoldsReader(server, sql, registered);
+                    client.requestShutdown();
+                    stopped.get(5, TimeUnit.SECONDS);
+                }
+            }
+            default -> {
+                try (HttpClient client = HttpClientFactory.newPlainTextInstance()) {
+                    final HttpClient.Request request = client.newRequest("localhost", HTTP_PORT);
+                    request.GET().url(protocol).query("query", sql);
+                    request.send();
+                    awaitPendingOpenHoldsReader(server, sql, registered);
+                    client.disconnect();
+                }
+            }
+        }
+        TestUtils.assertEventually(() -> {
+            Assert.assertEquals(sql, 0, server.getEngine().getBusyReaderCount());
+            Assert.assertEquals(sql, -1, queryId(server, sql));
+        }, 10);
+    }
+
+    /**
+     * The message and position of the error {@code sql} fails with.
+     */
+    private static String failure(Connection connection, String sql) throws SQLException {
+        try (Statement statement = connection.createStatement(); ResultSet ignore = statement.executeQuery(sql)) {
+            throw new AssertionError("expected a failure: " + sql);
+        } catch (PSQLException e) {
+            return e.getServerErrorMessage().getMessage() + " at " + e.getServerErrorMessage().getPosition();
+        }
+    }
+
+    private static String httpRows(String protocol, String sql, String limit) {
+        try (HttpClient client = HttpClientFactory.newPlainTextInstance()) {
+            final HttpClient.Request request = client.newRequest("localhost", HTTP_PORT);
+            request.GET().url(protocol).query("query", sql);
+            if (limit != null) {
+                request.query("limit", limit).query("count", "true");
+            }
+            try (HttpClient.ResponseHeaders headers = request.send()) {
+                headers.await();
+                final StringSink sink = new StringSink();
+                drainResponse(headers.getResponse(), sink);
+                return sink.toString();
+            }
+        }
+    }
+
+    /**
+     * The id under which the query registry lists {@code sql}, or -1.
+     */
+    private static long queryId(ServerMain server, String sql) {
+        final var registry = server.getEngine().getQueryRegistry();
+        final LongList ids = new LongList();
+        registry.getEntryIds(ids);
+        for (int i = 0; i < ids.size(); i++) {
+            final var entry = registry.getEntry(ids.getQuick(i));
+            if (entry != null && Chars.equals(sql, entry.getQuery())) {
+                return ids.getQuick(i);
+            }
+        }
+        return -1;
+    }
+
+    private static String qwpRows(QwpQueryClient client, String sql) {
+        return qwpRows(client, sql, false);
+    }
+
+    /**
+     * The rows of {@code sql}; {@code isFailing}: the query ends with an error instead of its end.
+     */
+    private static String qwpRows(QwpQueryClient client, String sql, boolean isFailing) {
+        final StringBuilder rows = new StringBuilder();
+        final AtomicBoolean isFailed = new AtomicBoolean();
+        client.execute(sql, new QwpColumnBatchHandler() {
+            @Override
+            public void onBatch(QwpColumnBatch batch) {
+                for (int i = 0; i < batch.getRowCount(); i++) {
+                    rows.append(batch.getLongValue(0, i)).append(',');
+                }
+            }
+
+            @Override
+            public void onEnd(long total) {
+            }
+
+            @Override
+            public void onError(byte status, String message) {
+                if (!isFailing) {
+                    Assert.fail(message);
+                }
+                isFailed.set(true);
+            }
+        });
+        Assert.assertEquals(sql, isFailing, isFailed.get());
+        return rows.toString();
     }
 
     private static void drainResponse(Response response, StringSink sink) {

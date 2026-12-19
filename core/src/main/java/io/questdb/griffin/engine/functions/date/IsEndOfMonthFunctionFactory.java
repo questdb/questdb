@@ -36,7 +36,6 @@ import io.questdb.griffin.engine.functions.NullRejectingFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
 public class IsEndOfMonthFunctionFactory implements NullRejectingFunctionFactory {
@@ -85,11 +84,7 @@ public class IsEndOfMonthFunctionFactory implements NullRejectingFunctionFactory
 
         @Override
         public boolean getBool(Record rec) {
-            final long value = arg.getTimestamp(rec);
-            if (value == Numbers.LONG_NULL) {
-                return false;
-            }
-            return driver.getDayOfMonth(value) == driver.getDaysPerMonth(value);
+            return driver.isEndOfMonth(arg.getTimestamp(rec));
         }
 
         @Override

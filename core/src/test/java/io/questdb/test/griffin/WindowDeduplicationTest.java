@@ -59,6 +59,8 @@ public class WindowDeduplicationTest extends AbstractCairoTest {
 
     @Test
     public void testEqualCallDesignatingConsumerTimestampStaysSeparate() throws Exception {
+        // The window delivers rows in ts order, not in b order, so ORDER BY b keeps its sort: the planner cannot prove a
+        // window value ordered (the same elision returned wrong rows for ORDER BY a non-designated TIMESTAMP column).
         assertQuery("SELECT ts, first_value(ts) OVER (ORDER BY ts) a, first_value(ts) OVER (ORDER BY ts) b FROM lp_window_ts ORDER BY b")
                 .ddl("CREATE TABLE lp_window_ts AS (SELECT timestamp_sequence('2024-01-01', 3_600_000_000) ts FROM long_sequence(3)) TIMESTAMP(ts) PARTITION BY DAY")
                 .timestamp("b")

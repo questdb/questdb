@@ -43,7 +43,7 @@ import io.questdb.std.ObjList;
  * this factory only adds the gap threshold argument (a constant interval string such as {@code '1h'},
  * parsed with the same interval rules as SUBSAMPLE lttb's gap argument).
  */
-public class LttbGapFunctionFactory extends AbstractWindowFunctionFactory {
+public class LttbGapFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     // Uppercase 'L' for target (see LttbFunctionFactory): lets a bind-variable target reach
     // newInstance rather than being rejected by overload matching. The gap 's' stays constant-only.

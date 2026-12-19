@@ -54,6 +54,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -63,6 +64,9 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Uuid;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.Utf8Sequence;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.function.IntToLongFunction;
 
 /**
  * Analyzes sort column types at compile time, produces a byte-comparable
@@ -121,6 +125,10 @@ public class SortKeyEncoder implements QuietCloseable {
         this(metadata, sortColumnFilter, null);
     }
 
+    public SortKeyEncoder(RecordMetadata metadata, IntList sortColumnFilter, boolean includeSourceRowId) {
+        this(metadata, sortColumnFilter, null, includeSourceRowId);
+    }
+
     /**
      * A non-null {@code rankMapOwner} makes this encoder share the owner's rank
      * maps for its whole lifetime: building a rank map sorts the whole symbol
@@ -130,7 +138,11 @@ public class SortKeyEncoder implements QuietCloseable {
      * to the owner.
      */
     public SortKeyEncoder(RecordMetadata metadata, IntList sortColumnFilter, SortKeyEncoder rankMapOwner) {
-        int n = sortColumnFilter.size();
+        this(metadata, sortColumnFilter, rankMapOwner, false);
+    }
+
+    private SortKeyEncoder(RecordMetadata metadata, IntList sortColumnFilter, SortKeyEncoder rankMapOwner, boolean includeSourceRowId) {
+        int n = sortColumnFilter.size() + (includeSourceRowId ? 1 : 0);
         this.columnIndices = new int[n];
         this.columnTypes = new int[n];
         this.isDesc = new boolean[n];
@@ -149,11 +161,11 @@ public class SortKeyEncoder implements QuietCloseable {
 
         try {
             for (int i = 0; i < n; i++) {
-                final int encoded = sortColumnFilter.getQuick(i);
+                final int encoded = i < sortColumnFilter.size() ? sortColumnFilter.getQuick(i) : 0;
                 isDesc[i] = SortColumn.isDesc(encoded);
                 hasNullOrder[i] = SortColumn.hasNullOrder(encoded);
-                columnIndices[i] = SortColumn.columnIndex(encoded);
-                columnTypes[i] = ColumnType.tagOf(metadata.getColumnType(columnIndices[i]));
+                columnIndices[i] = encoded == 0 ? -1 : SortColumn.columnIndex(encoded);
+                columnTypes[i] = encoded == 0 ? ColumnType.LONG : ColumnType.tagOf(metadata.getColumnType(columnIndices[i]));
                 isNullMoved[i] = hasNullOrder[i] && isNullMovedBy(columnTypes[i], isDesc[i], SortColumn.isNullsFirst(encoded));
                 hasMovedNull |= isNullMoved[i];
                 nullMarkers[i] = (byte) ((isNullMoved[i] ? 2 : 0) ^ (isDesc[i] ? 0xFF : 0));
@@ -440,6 +452,78 @@ public class SortKeyEncoder implements QuietCloseable {
         Unsafe.putLong(destAddr + keyType.rowIdOffset(), rowId);
     }
 
+    /** Writes one fixed-width key column into successive entries, before finishFixedColumns orders the words. */
+    public void encodeFixedColumn(int key, long entries, int count, long data, long indexes, int start, int step, long selectedRows) {
+        assert !keyType.isVariable() && columnIndices[key] >= 0;
+        final int type = columnTypes[key];
+        final int shift = ColumnType.pow2SizeOf(type);
+        final boolean desc = isDesc[key];
+        final long missing = TableUtils.getNullLong(type, 0);
+        final int stride = keyType.entrySize();
+        long dest = entries + offsets[key];
+        for (int i = 0; i < count; i++, dest += stride) {
+            final long logical = selectedRows == 0 ? i : Unsafe.getInt(selectedRows + ((long) i << 2));
+            final long row = indexes == 0 ? start + logical * step : Unsafe.getInt(indexes + (logical << 2));
+            final long addr = data == 0 ? 0 : data + (row << shift);
+            switch (type) {
+                case ColumnType.BOOLEAN -> encodeBoolean(dest, addr != 0 && Unsafe.getByte(addr) == 1, desc);
+                case ColumnType.BYTE, ColumnType.GEOBYTE, ColumnType.DECIMAL8 ->
+                        encodeByte(dest, addr == 0 ? (byte) missing : Unsafe.getByte(addr), desc);
+                case ColumnType.SHORT, ColumnType.GEOSHORT, ColumnType.DECIMAL16 ->
+                        encodeShort(dest, addr == 0 ? (short) missing : Unsafe.getShort(addr), desc);
+                case ColumnType.CHAR -> encodeChar(dest, addr == 0 ? 0 : Unsafe.getChar(addr), desc);
+                case ColumnType.INT, ColumnType.GEOINT, ColumnType.DECIMAL32 ->
+                        encodeInt(dest, addr == 0 ? (int) missing : Unsafe.getInt(addr), desc);
+                case ColumnType.IPv4 -> encodeUnsignedInt(dest, addr == 0 ? (int) missing : Unsafe.getInt(addr), desc);
+                case ColumnType.FLOAT -> encodeFloat(dest, addr == 0 ? Float.NaN : Unsafe.getFloat(addr), desc);
+                case ColumnType.DOUBLE -> encodeDouble(dest, addr == 0 ? Double.NaN : Unsafe.getDouble(addr), desc);
+                case ColumnType.LONG, ColumnType.GEOLONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.DECIMAL64 ->
+                        encodeLong(dest, addr == 0 ? missing : Unsafe.getLong(addr), desc);
+                case ColumnType.SYMBOL -> {
+                    final int symbol = addr == 0 ? SymbolTable.VALUE_IS_NULL : Unsafe.getInt(addr);
+                    final int rank = symbol < 0 || symbol >= rankMapSizes[key] ? 0 : rankMaps.getQuick(key).get(symbol);
+                    encodeUnsignedRank(dest, rank, columnByteWidths[key], desc);
+                }
+                case ColumnType.LONG128 -> {
+                    encodeLong(dest, addr == 0 ? missing : Unsafe.getLong(addr + 8), desc);
+                    encodeUnsignedLong(dest + 8, addr == 0 ? missing : Unsafe.getLong(addr), desc);
+                }
+                case ColumnType.UUID -> encodeUuid(dest, addr == 0 ? missing : Unsafe.getLong(addr + 8),
+                        addr == 0 ? missing : Unsafe.getLong(addr), desc);
+                case ColumnType.LONG256 -> encodeLong256(dest, addr == 0 ? missing : Unsafe.getLong(addr),
+                        addr == 0 ? missing : Unsafe.getLong(addr + 8), addr == 0 ? missing : Unsafe.getLong(addr + 16),
+                        addr == 0 ? missing : Unsafe.getLong(addr + 24), desc);
+                case ColumnType.DECIMAL128, ColumnType.DECIMAL256 -> {
+                    encodeLong(dest, addr == 0 ? missing : Unsafe.getLong(addr), desc);
+                    for (int word = 1; word < 1 << (shift - 3); word++) {
+                        final int offset = word * Long.BYTES;
+                        encodeUnsignedLong(dest + offset, addr == 0 ? TableUtils.getNullLong(type, word) : Unsafe.getLong(addr + offset), desc);
+                    }
+                }
+                default -> throw new AssertionError(ColumnType.nameOf(type));
+            }
+        }
+    }
+
+    public void finishFixedColumns(long entries, int count, int slotBase, @Nullable IntToLongFunction sourceRows, long selectedRows) {
+        assert !keyType.isVariable();
+        final int tie = columnIndices.length - 1;
+        assert sourceRows != null || columnIndices[tie] >= 0;
+        for (int row = 0, stride = keyType.entrySize(); row < count; row++, entries += stride) {
+            long rowId = selectedRows == 0 ? (long) slotBase + row : Unsafe.getInt(selectedRows + ((long) row << 2));
+            if (sourceRows != null) {
+                final long source = sourceRows.applyAsLong(row);
+                if (columnIndices[tie] < 0) {
+                    encodeUnsignedLong(entries + offsets[tie], source, false);
+                } else {
+                    rowId = source;
+                }
+            }
+            finishFixedKey(entries);
+            Unsafe.putLong(entries + keyType.rowIdOffset(), rowId);
+        }
+    }
+
     /**
      * Encodes a whole page frame into the top-K buffer in one pass, dispatching once on
      * the key shape to a monomorphic batch loop that hoists the column address, type
@@ -503,6 +587,10 @@ public class SortKeyEncoder implements QuietCloseable {
     }
 
     public SortKeyType init(SymbolTableSource symbolTableSource) {
+        return init(symbolTableSource, null);
+    }
+
+    public SortKeyType init(SymbolTableSource symbolTableSource, @Nullable MemoryTracker memoryTracker) {
         // A borrowing encoder shares the owner's maps; rebuilding here would
         // mutate them behind the owner's back.
         assert !hasBorrowedRankMaps;
@@ -513,7 +601,9 @@ public class SortKeyEncoder implements QuietCloseable {
             if (isStaticSymbol[i]) {
                 StaticSymbolTable sst = getStaticSymbolTable(symbolTableSource.getSymbolTable(columnIndices[i]));
                 int symbolCount = sst.getSymbolCount();
-                buildRankMap(sst, rankMaps.getQuick(i));
+                final DirectIntList ranks = rankMaps.getQuick(i);
+                ranks.setMemoryTracker(memoryTracker);
+                buildRankMap(sst, ranks);
                 rankMapSizes[i] = symbolCount;
 
                 if (symbolCount <= 0xFF) {
@@ -1558,7 +1648,13 @@ public class SortKeyEncoder implements QuietCloseable {
             case ColumnType.GEOINT -> encodeInt(addr, record.getGeoInt(colIdx), desc);
             case ColumnType.DECIMAL32 -> encodeInt(addr, record.getDecimal32(colIdx), desc);
             case ColumnType.IPv4 -> encodeUnsignedInt(addr, record.getIPv4(colIdx), desc);
-            case ColumnType.LONG -> encodeLong(addr, record.getLong(colIdx), desc);
+            case ColumnType.LONG -> {
+                if (colIdx < 0) {
+                    encodeUnsignedLong(addr, record.getUpdateRowId(), false);
+                } else {
+                    encodeLong(addr, record.getLong(colIdx), desc);
+                }
+            }
             case ColumnType.GEOLONG -> encodeLong(addr, record.getGeoLong(colIdx), desc);
             case ColumnType.DECIMAL64 -> encodeLong(addr, record.getDecimal64(colIdx), desc);
             case ColumnType.DATE -> encodeLong(addr, record.getDate(colIdx), desc);
@@ -1656,6 +1752,10 @@ public class SortKeyEncoder implements QuietCloseable {
             }
         }
 
+        finishFixedKey(destAddr);
+    }
+
+    private void finishFixedKey(long destAddr) {
         // Reverse each 8-byte word from big-endian to native byte order.
         // The encoding writes big-endian bytes (for memcmp ordering), but
         // the native sort compares uint64_t values.

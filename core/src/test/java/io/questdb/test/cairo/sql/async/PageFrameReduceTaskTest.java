@@ -55,6 +55,7 @@ public class PageFrameReduceTaskTest extends AbstractTest {
                         .setCancellation(true)
                         .setInterruption(true)
                         .setOutOfMemory(true)
+                        .setSourceRetentionExpired(true)
         );
 
         final RuntimeException exception = error.buildException();
@@ -66,6 +67,7 @@ public class PageFrameReduceTaskTest extends AbstractTest {
         Assert.assertTrue(cairoException.isCritical());
         Assert.assertTrue(cairoException.isInterruption());
         Assert.assertTrue(cairoException.isOutOfMemory());
+        Assert.assertTrue(cairoException.isSourceRetentionExpired());
         TestUtils.assertContains(cairoException.getFlyweightMessage(), "disk on fire");
     }
 

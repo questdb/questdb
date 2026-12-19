@@ -94,6 +94,14 @@ public interface PageFrameMemory {
     int getFrameIndex();
 
     /**
+     * Identifies the values the buffers of column {@code columnIndex} hold: two calls that return the same generation
+     * see the same values. The frame index, for memory that holds the values of one frame per index.
+     */
+    default long getDecodeGeneration(int columnIndex) {
+        return getFrameIndex();
+    }
+
+    /**
      * Returns the decoded byte size of this frame when it holds a full-projection,
      * full-window, non-row-filtered decode, or {@code -1} otherwise.
      */
@@ -164,7 +172,18 @@ public interface PageFrameMemory {
     /**
      * Returns true if any column has a column top (zero address).
      */
-    boolean hasColumnTops();
+    default boolean hasColumnTops() {
+        final DirectLongList pageAddresses = getPageAddresses();
+        final DirectLongList auxPageAddresses = getAuxPageAddresses();
+        final int columnOffset = getColumnOffset();
+        for (int i = 0, n = getColumnCount(); i < n; i++) {
+            // a VARCHAR column of short values has no data vector, so its aux vector tells whether it has a top
+            if (pageAddresses.get(columnOffset + i) == 0 && auxPageAddresses.get(columnOffset + i) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /**
      * Returns true if any column requires a lazy type cast (e.g. fixed→varchar

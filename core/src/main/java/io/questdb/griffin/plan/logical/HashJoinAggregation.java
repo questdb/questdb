@@ -25,6 +25,7 @@
 package io.questdb.griffin.plan.logical;
 
 import io.questdb.griffin.HashJoinGroupByKeys;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjectFactory;
@@ -64,6 +65,11 @@ public final class HashJoinAggregation implements Mutable {
      */
     public static OutputSchema frameOutput(LogicalPlan source) {
         return source instanceof FilterPlan filter ? filter.getChild().getOutput() : source.getOutput();
+    }
+
+    void ownNames() {
+        buildAlias = Chars.toString(buildAlias);
+        probeAlias = Chars.toString(probeAlias);
     }
 
     @Override

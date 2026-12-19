@@ -87,7 +87,10 @@ public abstract class AbstractIntervalPartitionFrameCursor implements PartitionF
         Misc.free(parquetDecoder);
         compositeTimestampFinder.clear();
         nativeTimestampFinder.clear();
-        reader = Misc.free(reader);
+        if (reader != null) {
+            reader.releaseFrameCursor();
+            reader = null;
+        }
     }
 
     /**

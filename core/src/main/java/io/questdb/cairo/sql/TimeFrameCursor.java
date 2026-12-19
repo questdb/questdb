@@ -35,6 +35,8 @@ import io.questdb.std.QuietCloseable;
  */
 public interface TimeFrameCursor extends SymbolTableSource, QuietCloseable {
 
+    long FRAME_PENDING = -1;
+
     static void findSeekEstimate(
             long timestamp,
             int frameCount,
@@ -137,6 +139,11 @@ public interface TimeFrameCursor extends SymbolTableSource, QuietCloseable {
      */
     long open();
 
+    /** Returns the frame size, or FRAME_PENDING after registering a task wait. */
+    default long tryOpen() {
+        return open();
+    }
+
     /**
      * Moves to the next frame that has rows and opens it. A frame can open empty when its
      * declared row count is only an upper bound, for example when dedup on read removes
@@ -167,7 +174,6 @@ public interface TimeFrameCursor extends SymbolTableSource, QuietCloseable {
         }
         return false;
     }
-
     boolean prev();
 
     /**

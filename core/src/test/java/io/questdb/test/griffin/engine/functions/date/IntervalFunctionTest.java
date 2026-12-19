@@ -620,6 +620,32 @@ public class IntervalFunctionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testNullBoundIsNullInterval() throws Exception {
+        // A NULL bound makes a NULL interval, whether the bounds are constants, bind variables, which make a
+        // runtime constant, or columns. The runtime constant threw for a NULL upper bound and kept a NULL lower
+        // bound as the start of time.
+        assertMemoryLeak(() -> {
+            final String expected = "interval\n\n";
+            assertQuery("select interval(null::timestamp, '2000-01-02T01:00:00.000Z')").noLeakCheck().expectSize().returns(expected);
+            assertQuery("select interval('2000-01-02T01:00:00.000Z', null::timestamp)").noLeakCheck().expectSize().returns(expected);
+            for (int i = 0; i < 3; i++) {
+                bindVariableService.clear();
+                bindVariableService.setStr("lo", i == 1 ? "2000-01-03T01:00:00.000Z" : null);
+                bindVariableService.setStr("hi", i == 0 ? "2000-01-04T01:00:00.000Z" : null);
+                assertQuery("select interval(:lo, :hi)").noLeakCheck().expectSize().returns(expected);
+            }
+            assertQuery("select interval(case when x = 1 then null else x end, x + 10) from long_sequence(2)")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            interval
+
+                            ('1970-01-01T00:00:00.000Z', '1970-01-01T00:00:00.000Z')
+                            """);
+        });
+    }
+
+    @Test
     public void testTimestampInInterval() throws Exception {
         assertMemoryLeak(() -> {
             assertQuery("select true as result from long_sequence(1)\n" +

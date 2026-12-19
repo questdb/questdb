@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.Chars;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
 import io.questdb.std.ObjectPool;
@@ -42,6 +43,13 @@ public final class HorizonJoinSlave implements PlanFactSource {
 
     public void addKey(int masterId, int slaveId, int position) {
         keys.add(keyPool.next().of(masterId, slaveId, null, null, position));
+    }
+
+    void ownNames() {
+        alias = Chars.toString(alias);
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            keys.getQuick(i).ownNames();
+        }
     }
 
     @Override

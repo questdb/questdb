@@ -36,12 +36,13 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerFactory;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.EmptyTableRecordCursor;
 import io.questdb.griffin.engine.functions.CursorFunction;
@@ -56,9 +57,11 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.TableFunctionTestUtils;
 import io.questdb.test.tools.TableFunctionTestUtils.CloseCountingRecordCursorFactory;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TestUtils.CursorFunctionFactory;
 import org.jetbrains.annotations.Nullable;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -605,17 +608,10 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
                 // refusal comes from the plan of the IN sub-query, which generates while the
                 // statement binds. The compiler binds the statement again: the third and fourth
                 // factories agree.
-                assertQuery("SELECT * FROM src PIVOT (sum(v) FOR g IN ("
+                assertPivotFactoryOwnership("SELECT * FROM src PIVOT (sum(v) FOR g IN ("
                         + "SELECT 'a'::VARCHAR FROM " + RETYPED_FUNCTION_NAME + "() t CROSS JOIN z"
                         + " JOIN LATERAL (SELECT count() c FROM long_sequence(3) l WHERE l.x::TIMESTAMP = t.ts AND l.x >= z.k) q"
-                        + " UNION ALL SELECT 'a'::VARCHAR FROM long_sequence(1)) GROUP BY k)")
-                        .noLeakCheck()
-                        .expectSize()
-                        .returns("""
-                                k\ta
-                                1\t10
-                                """);
-                assertEquals(4, factories.size());
+                        + " UNION ALL SELECT 'a'::VARCHAR FROM long_sequence(1)) GROUP BY k)", factories, 4);
             } finally {
                 TableFunctionTestUtils.unregister(engine, RETYPED_FUNCTION_NAME);
             }
@@ -644,14 +640,7 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
                 // The IN sub-query compiles when it reads a column the factory resolves. The
                 // factory returns no rows, so the second branch of the union supplies the one IN
                 // value.
-                assertQuery("SELECT * FROM src PIVOT (sum(v) FOR g IN (SELECT ts::VARCHAR FROM " + PROJECTED_FUNCTION_NAME + "() UNION ALL SELECT 'a'::VARCHAR FROM long_sequence(1)) GROUP BY k)")
-                        .noLeakCheck()
-                        .expectSize()
-                        .returns("""
-                                k\ta
-                                1\t10
-                                """);
-                assertEquals(4, factories.size());
+                assertPivotFactoryOwnership("SELECT * FROM src PIVOT (sum(v) FOR g IN (SELECT ts::VARCHAR FROM " + PROJECTED_FUNCTION_NAME + "() UNION ALL SELECT 'a'::VARCHAR FROM long_sequence(1)) GROUP BY k)", factories, 1);
             } finally {
                 TableFunctionTestUtils.unregister(engine, PROJECTED_FUNCTION_NAME);
             }
@@ -1202,19 +1191,21 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
             // so the compiler discards the attempt's models and compiles the statement again. The
             // outer query does not select b, so neither attempt generates its sub-query, and each
             // attempt instantiates a factory of its own.
-            try (StaleTableCompiler compiler = new StaleTableCompiler("ALTER TABLE t ADD COLUMN y INT")) {
-                assertQuery("SELECT a FROM (SELECT x a, x = (SELECT count() FROM " + FUNCTION_NAME + "()) b FROM t)")
-                        .withCompiler(compiler)
-                        .noLeakCheck()
-                        .expectSize()
-                        .returns("""
-                                a
-                                1
-                                2
-                                """);
-                assertEquals("the compile must retry once", 2, compiler.attemptCount);
-                assertEquals(2, factories.size());
-                assertEachClosedOnce(factories, 2);
+            final String sql = "SELECT a FROM (SELECT x a, x = (SELECT count() FROM " + FUNCTION_NAME + "()) b FROM t)";
+            try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 1)) {
+                for (QueryEngine mode : QueryEngine.values()) {
+                    context.setQueryEngine(mode);
+                    factories.clear();
+                    // Each engine gets its own first attempt against a stale table version.
+                    try (StaleTableCompiler compiler = new StaleTableCompiler("ALTER TABLE t ADD COLUMN y_" + mode.getName() + " INT")) {
+                        try (RecordCursorFactory factory = select(compiler, sql, context)) {
+                            assertFactory(factory).withContext(context).inferRandomAccess().expectSize().returns("a\n1\n2\n");
+                        }
+                        assertEquals("the compile must retry once", 2, compiler.attemptCount);
+                        assertEquals(2, factories.size());
+                        assertEachClosedOnce(factories, 2);
+                    }
+                }
             } finally {
                 TableFunctionTestUtils.unregister(engine, FUNCTION_NAME);
             }
@@ -1247,6 +1238,30 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
         });
     }
 
+    private void assertPivotFactoryOwnership(String sql, ObjList<ProjectedCursorFactory> factories, int expectedFactoryCount) throws Exception {
+        try (SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, 1)) {
+            for (QueryEngine mode : QueryEngine.values()) {
+                context.setQueryEngine(mode);
+                factories.clear();
+                try (RecordCursorFactory factory = select(sql, context)) {
+                    final QueryAssertion result = assertFactory(factory).withContext(context);
+                    if (mode == QueryEngine.LEGACY) {
+                        result.expectSize();
+                    } else {
+                        result.inferRandomAccess().sizeMayVary();
+                    }
+                    result.returns("k\ta\n1\t10\n");
+                }
+                assertEquals(mode.getName(), expectedFactoryCount, factories.size());
+                for (int i = 0; i < factories.size(); i++) {
+                    assertEquals("projected table factory still owns its allocation", 0, factories.getQuick(i).memory);
+                }
+            }
+        }
+    }
+
+    // Covers every factory the fixture's functions handed out. A test asserts how many it expects
+    // of each function.
     private static void assertEachClosedOnce(CloseFailureFixture fixture) {
         assertEachClosedOnce(fixture.failingFactories, 0);
         assertEachClosedOnce(fixture.secondFailingFactories, 0);
@@ -1344,15 +1359,10 @@ public class TableFunctionOwnershipTest extends AbstractCairoTest {
             ObjList<ProjectedCursorFactory> factories
     ) throws SqlException {
         final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
-        descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+        descriptors.add(new FunctionFactoryDescriptor(new CursorFunctionFactory() {
             @Override
             public String getSignature() {
                 return functionName + "()";
-            }
-
-            @Override
-            public boolean isCursor() {
-                return true;
             }
 
             @Override

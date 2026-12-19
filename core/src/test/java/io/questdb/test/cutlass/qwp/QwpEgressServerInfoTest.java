@@ -24,6 +24,9 @@
 
 package io.questdb.test.cutlass.qwp;
 
+import io.questdb.PropertyKey;
+import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
+import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpEgressMsgKind;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.cutlass.qwp.client.QwpRoleMismatchException;
@@ -121,6 +124,8 @@ public class QwpEgressServerInfoTest extends AbstractQwpBootstrapTest {
                             0,
                             info.getCapabilities() & io.questdb.cutlass.qwp.codec.QwpEgressMsgKind.CAP_QUERY_FLAGS
                     );
+                    // A client that asks for no compression sees only bits the pinned client defines.
+                    Assert.assertEquals(QwpEgressMsgKind.CAP_QUERY_FLAGS, info.getCapabilities());
                 }
             }
         });
@@ -143,6 +148,32 @@ public class QwpEgressServerInfoTest extends AbstractQwpBootstrapTest {
                     // node_id and epoch are reserved defaults on OSS; spot-check shape rather than value
                     Assert.assertNotNull(info.getNodeId());
                     Assert.assertTrue("wall-clock hint should be positive", info.getServerWallNs() > 0);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testQueriesRunOnTheConfiguredEngine() throws Exception {
+        // QWP names no engine: every query on a connection runs on cairo.sql.query.engine.
+        TestUtils.assertMemoryLeak(() -> {
+            final String sql = "explain select x from long_sequence(3) where x > 1";
+            for (String engine : new String[]{"legacy", "batch"}) {
+                try (
+                        TestServerMain ignored = startFragmented(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), engine);
+                        QwpQueryClient client = QwpQueryClient.newPlainText("127.0.0.1", HTTP_PORT)
+                ) {
+                    client.connect();
+                    for (int pass = 0; pass < 2; pass++) {
+                        final String plan = collect(client, sql);
+                        if (engine.equals("batch")) {
+                            Assert.assertTrue(plan, plan.contains("| Operation"));
+                        } else {
+                            Assert.assertFalse(plan, plan.contains("| Operation"));
+                            Assert.assertTrue(plan, plan.contains("Filter filter: 1<x"));
+                        }
+                    }
+                    Assert.assertEquals("2\n3\n", collect(client, "select x from long_sequence(3) where x > 1"));
                 }
             }
         });
@@ -200,4 +231,31 @@ public class QwpEgressServerInfoTest extends AbstractQwpBootstrapTest {
         });
     }
 
+    private static String collect(QwpQueryClient client, String sql) {
+        final StringBuilder rows = new StringBuilder();
+        final StringBuilder error = new StringBuilder();
+        client.execute(sql, new QwpColumnBatchHandler() {
+            @Override
+            public void onBatch(QwpColumnBatch batch) {
+                for (int row = 0, n = batch.getRowCount(); row < n; row++) {
+                    if (batch.getColumnCount() == 1 && batch.getColumnWireType(0) == QwpConstants.TYPE_LONG) {
+                        rows.append(batch.getLongValue(0, row)).append('\n');
+                    } else {
+                        rows.append(batch.getString(0, row)).append('\n');
+                    }
+                }
+            }
+
+            @Override
+            public void onEnd(long totalRows) {
+            }
+
+            @Override
+            public void onError(byte status, String message) {
+                error.append(message);
+            }
+        });
+        Assert.assertEquals("", error.toString());
+        return rows.toString();
+    }
 }

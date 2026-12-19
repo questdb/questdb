@@ -27,6 +27,7 @@ package io.questdb.griffin.codegen;
 import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.EntityColumnFilter;
 import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
@@ -69,17 +70,20 @@ final class LatestByFactoryGenerator {
     private final BytecodeAssembler asm;
     private final SqlCodeGenerator codeGenerator;
     private final CairoConfiguration configuration;
+    private final EntityColumnFilter entityColumnFilter;
     private final LongList tmpLongs;
 
     LatestByFactoryGenerator(
             CairoConfiguration configuration,
             SqlCodeGenerator codeGenerator,
             BytecodeAssembler asm,
+            EntityColumnFilter entityColumnFilter,
             LongList tmpLongs
     ) {
         this.configuration = configuration;
         this.codeGenerator = codeGenerator;
         this.asm = asm;
+        this.entityColumnFilter = entityColumnFilter;
         this.tmpLongs = tmpLongs;
     }
 
@@ -263,9 +267,16 @@ final class LatestByFactoryGenerator {
             final RecordSink recordSink = RecordSinkFactory.getInstance(configuration, asm, metadata, listColumnFilterA);
             final int timestampIndex = schema.getColumnIndexById(latest.getTimestampColumnId());
             final LatestByPlan.Algorithm algorithm = latest.getAlgorithm();
+            final RecordSink rowSink;
+            if (algorithm == LatestByPlan.Algorithm.MATERIALIZED) {
+                entityColumnFilter.of(metadata.getColumnCount());
+                rowSink = RecordSinkFactory.getInstance(configuration, asm, metadata, entityColumnFilter);
+            } else {
+                rowSink = null;
+            }
             frame.commitResources(mark);
-            return algorithm == LatestByPlan.Algorithm.MATERIALIZED
-                    ? new LatestByRecordCursorFactory(configuration, base, recordSink, keyTypes, timestampIndex)
+            return rowSink != null
+                    ? new LatestByRecordCursorFactory(configuration, base, recordSink, rowSink, keyTypes, timestampIndex)
                     : new LatestByLightRecordCursorFactory(configuration, base, recordSink, keyTypes, timestampIndex,
                     algorithm == LatestByPlan.Algorithm.ASCENDING_LIGHT);
         } catch (Throwable th) {

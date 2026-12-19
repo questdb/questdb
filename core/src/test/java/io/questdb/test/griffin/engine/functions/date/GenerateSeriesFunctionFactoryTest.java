@@ -24,12 +24,20 @@
 
 package io.questdb.test.griffin.engine.functions.date;
 
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.LongFunction;
+import io.questdb.griffin.engine.functions.date.GenerateSeriesLongRecordCursorFactory;
+import io.questdb.std.IntList;
 import io.questdb.std.datetime.nanotime.StationaryNanosClock;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.griffin.BaseFunctionFactoryTest;
 import io.questdb.test.tools.StationaryMicrosClock;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -41,6 +49,70 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
         testMicrosClock = StationaryMicrosClock.INSTANCE;
         testNanoClock = StationaryNanosClock.INSTANCE;
         AbstractCairoTest.setUpStatic();
+    }
+
+    @Test
+    public void testPartialArgumentInitializationCanBeRetried() throws Exception {
+        assertMemoryLeak(() -> {
+            final RuntimeException initFailure = new IllegalStateException("bound argument init");
+            final RuntimeException closeFailure = new IllegalStateException("bound argument release");
+            class Bound extends LongFunction {
+                int closes;
+                boolean failClose;
+                boolean failInit;
+                int opens;
+
+                @Override
+                public void cursorClosed() {
+                    closes++;
+                    if (failClose) {
+                        throw closeFailure;
+                    }
+                }
+
+                @Override
+                public long getLong(Record record) {
+                    return 1;
+                }
+
+                @Override
+                public void init(SymbolTableSource symbols, SqlExecutionContext context) {
+                    opens++;
+                    if (failInit) {
+                        throw initFailure;
+                    }
+                }
+
+                @Override
+                public boolean isRuntimeConstant() {
+                    return true;
+                }
+            }
+
+            final Bound start = new Bound();
+            final Bound end = new Bound();
+            final Bound step = new Bound();
+            start.failClose = true;
+            end.failInit = true;
+            try (var factory = new GenerateSeriesLongRecordCursorFactory(start, end, step, IntList.createWithValues(0, 1, 2))) {
+                Assert.assertSame(initFailure, Assert.assertThrows(RuntimeException.class, () -> factory.getCursor(sqlExecutionContext)));
+                Assert.assertArrayEquals(new Throwable[]{closeFailure}, initFailure.getSuppressed());
+                Assert.assertEquals(1, start.closes);
+                Assert.assertEquals(1, end.closes);
+                Assert.assertEquals(0, step.opens);
+                Assert.assertEquals(0, step.closes);
+                start.failClose = false;
+                end.failInit = false;
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertEquals(1, cursor.getRecord().getLong(0));
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                Assert.assertEquals(2, start.closes);
+                Assert.assertEquals(2, end.closes);
+                Assert.assertEquals(1, step.closes);
+            }
+        });
     }
 
     @Test
@@ -829,6 +901,26 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
 
             bindVariableService.setDouble("stepDouble", 0.5);
             assertScanDirection(RecordCursorFactory.SCAN_DIRECTION_OTHER, "generate_series(1.0, 2.0, :stepDouble)");
+
+            // once opened, the string-step factory reports the direction of the step it opened with
+            try (RecordCursorFactory factory = engine.select("generate_series('2025-01-01', '2025-02-01', :stepStr)", sqlExecutionContext)) {
+                bindVariableService.setStr("stepStr", "-1d");
+                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_BACKWARD, factory.getScanDirection());
+                }
+                bindVariableService.setStr("stepStr", "1M");
+                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_FORWARD, factory.getScanDirection());
+                }
+                // a step that failed to open leaves the direction to the step function
+                bindVariableService.setStr("stepStr", "0d");
+                try (RecordCursor ignored = factory.getCursor(sqlExecutionContext)) {
+                    Assert.fail("expected a zero step");
+                } catch (SqlException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "step cannot be zero");
+                }
+                Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_OTHER, factory.getScanDirection());
+            }
         });
     }
 
@@ -962,7 +1054,6 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
         assertQuery("generate_series(9_223_372_036_854_775_806::timestamp, 9_223_372_036_854_775_807::timestamp, '1M')")
                 .timestamp("generate_series")
                 .noRandomAccess()
-                .expectSize()
                 .returns("""
                         generate_series
                         294247-01-10T04:00:54.775806Z
@@ -1656,13 +1747,10 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                         294247-01-10T04:00:54.775802Z
                         """);
 
-        // The calendar arm over the same too-wide span. Its count stays the estimate a
-        // calendar step allows, but reading the span as a signed magnitude made that
-        // estimate NEGATIVE - a row count no consumer can act on.
+        // The calendar arm over the same too-wide span, whose walk stays within the range.
         assertQuery("generate_series((-4_611_686_018_427_387_904)::timestamp, 4_611_686_018_427_387_904::timestamp, '1_000_000M')")
                 .timestamp("generate_series")
                 .noRandomAccess()
-                .expectSize()
                 .returns("""
                         generate_series
                         -144169-06-28T09:59:32.612096Z
@@ -1717,12 +1805,16 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                         """);
     }
 
+    /**
+     * A calendar step has no constant width, so the series reports no size: repeated addition clamps the day of month,
+     * and a count derived from the span between the ends misses rows, as it did here with 12 for 13 rows, and LIMIT -2
+     * skipped to the wrong rows.
+     */
     @Test
-    public void testTimestampStringSizeExpected() throws Exception {
+    public void testTimestampStringSizeOfCalendarStep() throws Exception {
         assertQuery("generate_series('2020-01-01', '2025-02-01', '2y');")
                 .timestamp("generate_series")
                 .noRandomAccess()
-                .expectSize()
                 .returns("""
                         generate_series
                         2020-01-01T00:00:00.000000Z
@@ -1732,7 +1824,6 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
         assertQuery("generate_series('2020-01-01', '2025-02-01', '8M');")
                 .timestamp("generate_series")
                 .noRandomAccess()
-                .expectSize()
                 .returns("""
                         generate_series
                         2020-01-01T00:00:00.000000Z
@@ -1748,7 +1839,6 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
         assertQuery("generate_series('2020-01-01'::timestamp_ns, '2025-02-01', '2y');")
                 .timestamp("generate_series")
                 .noRandomAccess()
-                .expectSize()
                 .returns("""
                         generate_series
                         2020-01-01T00:00:00.000000000Z
@@ -1758,7 +1848,6 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
         assertQuery("generate_series('2020-01-01', '2025-02-01'::timestamp_ns, '8M');")
                 .timestamp("generate_series")
                 .noRandomAccess()
-                .expectSize()
                 .returns("""
                         generate_series
                         2020-01-01T00:00:00.000000000Z
@@ -1769,6 +1858,52 @@ public class GenerateSeriesFunctionFactoryTest extends BaseFunctionFactoryTest {
                         2023-05-01T00:00:00.000000000Z
                         2024-01-01T00:00:00.000000000Z
                         2024-09-01T00:00:00.000000000Z
+                        """);
+
+        assertQuery("SELECT count() FROM generate_series('2024-01-31', '2025-01-31', '1M')")
+                .noRandomAccess()
+                .expectSize()
+                .returns("count\n13\n");
+        assertQuery("SELECT count() FROM generate_series('2024-01-01', '2224-01-01', '1M')")
+                .noRandomAccess()
+                .expectSize()
+                .returns("count\n2401\n");
+        assertQuery("generate_series('2024-01-31', '2025-01-31', '1M') LIMIT -2")
+                .timestamp("generate_series")
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        generate_series
+                        2024-12-29T00:00:00.000000Z
+                        2025-01-29T00:00:00.000000Z
+                        """);
+        // the series starts at its start, whose day of month a step clamps
+        assertQuery("generate_series('2024-03-31', '2024-06-30', '1M')")
+                .timestamp("generate_series")
+                .noRandomAccess()
+                .returns("""
+                        generate_series
+                        2024-03-31T00:00:00.000000Z
+                        2024-04-30T00:00:00.000000Z
+                        2024-05-30T00:00:00.000000Z
+                        2024-06-30T00:00:00.000000Z
+                        """);
+        assertQuery("generate_series('2025-01-31', '2024-01-31', '-1M') LIMIT 2")
+                .timestampDesc("generate_series")
+                .noRandomAccess()
+                .returns("""
+                        generate_series
+                        2025-01-31T00:00:00.000000Z
+                        2024-12-31T00:00:00.000000Z
+                        """);
+        // 2024-02-29 less a month is 2024-01-29, before the end
+        assertQuery("generate_series('2025-01-31', '2024-01-31', '-1M') LIMIT -1")
+                .timestampDesc("generate_series")
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        generate_series
+                        2024-02-29T00:00:00.000000Z
                         """);
     }
 

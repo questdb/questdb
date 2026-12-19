@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -34,10 +35,14 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionResource;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
+import io.questdb.std.DirectIntIntHashMap;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.DirectString;
@@ -63,17 +68,49 @@ public class CastStrToSymbolFunctionFactory implements FunctionFactory {
             return result;
         }
         Misc.free(args.getQuick(1));
-        return new Func(arg);
+        return new Func(arg, position);
     }
 
     public static class Func extends SymbolFunction implements UnaryFunction {
+        private static final int MEMORY_TAG = MemoryTag.NATIVE_FUNC_RSS;
         private final Function arg;
         private final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(false);
+        private final int position;
         private final DirectString symbolA = new DirectString();
         private final DirectString symbolB = new DirectString();
+        @Nullable
+        private MemoryTracker memoryTracker;
+        // the dictionary translate() reads, null before the first translation and after the translations are forgotten
+        private @Nullable SymbolTable translatedSource;
+        // per key of translatedSource that translate() met, its key here
+        private DirectIntIntHashMap translations;
+        private final SqlExecutionResource translationsResource = new SqlExecutionResource() {
+            @Override
+            public void clear() {
+                releaseTranslations();
+            }
+        };
 
         public Func(Function arg) {
+            this(arg, null, 0);
+        }
+
+        /**
+         * A SQL cast: {@code position} is its position in the SQL text, where the errors of its dictionary point.
+         */
+        public Func(Function arg, int position) {
+            this(arg, null, position);
+        }
+
+        public Func(Function arg, @Nullable MemoryTracker memoryTracker) {
+            this(arg, memoryTracker, 0);
+        }
+
+        private Func(Function arg, @Nullable MemoryTracker memoryTracker, int position) {
             this.arg = arg;
+            this.memoryTracker = memoryTracker;
+            this.position = position;
+            this.dictionary.setMemoryTracker(memoryTracker);
         }
 
         @Override
@@ -88,6 +125,22 @@ public class CastStrToSymbolFunctionFactory implements FunctionFactory {
         @Override
         public Function getArg() {
             return arg;
+        }
+
+        /**
+         * Forgets the keys {@link #translate} assigned, for a source that can assign its keys anew while it keeps its
+         * identity, as a cached cursor's dictionary does the next time it opens.
+         */
+        public void forgetTranslations() {
+            translatedSource = null;
+            if (translations != null) {
+                translations.clear();
+            }
+        }
+
+        public long getDictionarySize() {
+            return dictionary.getAllocatedSize()
+                    + (translations != null && translations.isOpen() ? (long) translations.capacity() * 2 * Integer.BYTES : 0);
         }
 
         @Override
@@ -114,13 +167,18 @@ public class CastStrToSymbolFunctionFactory implements FunctionFactory {
             releaseDictionary();
             arg.init(symbolTableSource, executionContext);
             dictionary.init(executionContext);
+            memoryTracker = translationsResource.registerWith(executionContext) ? executionContext.getMemoryTracker() : null;
         }
 
         public int intern(@Nullable CharSequence value) {
             if (value == null) {
                 return SymbolTable.VALUE_IS_NULL;
             }
-            return dictionary.intern(value);
+            try {
+                return dictionary.intern(value);
+            } catch (CairoException e) {
+                throw e.position(position);
+            }
         }
 
         @Override
@@ -143,6 +201,55 @@ public class CastStrToSymbolFunctionFactory implements FunctionFactory {
             sink.val(arg).val("::symbol");
         }
 
+        /**
+         * Interns the value {@code key} has in {@code source}: translates each key of {@code source} once while the keys
+         * come from it, and every key again once they come from another dictionary. A NULL key, and a key outside
+         * {@code source}, is NULL.
+         */
+        public int translate(SymbolTable source, int key) {
+            if (key == SymbolTable.VALUE_IS_NULL) {
+                return SymbolTable.VALUE_IS_NULL;
+            }
+            try {
+                if (source != translatedSource) {
+                    forgetTranslations();
+                    translatedSource = source;
+                }
+                if (translations == null) {
+                    translations = new DirectIntIntHashMap(16, 0.5, -1, SymbolTable.VALUE_NOT_FOUND, MEMORY_TAG, false);
+                }
+                if (!translations.isOpen()) {
+                    translations.setMemoryTracker(memoryTracker);
+                    translations.reopen();
+                }
+                final long index = translations.keyIndex(key);
+                if (index < 0) {
+                    return translations.valueAt(index);
+                }
+                final int translated = intern(source.valueOf(key));
+                translations.putAt(index, key, translated);
+                return translated;
+            } catch (CairoException e) {
+                throw e.position(position);
+            }
+        }
+
+        /** Discards unpublished keys after a failed materialization, without allocating during rollback. */
+        public void truncateDictionary(int count) {
+            assert count >= 0 && count <= dictionary.size();
+            forgetTranslations();
+            symbolA.clear();
+            symbolB.clear();
+            if (count == 0) {
+                final MemoryTracker tracker = memoryTracker;
+                releaseDictionary();
+                memoryTracker = tracker;
+                dictionary.setMemoryTracker(tracker);
+            } else {
+                dictionary.truncate(count);
+            }
+        }
+
         @Override
         public CharSequence valueBOf(int key) {
             return dictionary.valueOf(key, symbolB);
@@ -155,8 +262,17 @@ public class CastStrToSymbolFunctionFactory implements FunctionFactory {
 
         private void releaseDictionary() {
             dictionary.clear();
+            releaseTranslations();
             symbolA.clear();
             symbolB.clear();
+        }
+
+        private void releaseTranslations() {
+            if (translations != null) {
+                translations.close();
+            }
+            translatedSource = null;
+            memoryTracker = null;
         }
     }
 }

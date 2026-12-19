@@ -1,0 +1,37 @@
+# Proves which batch read mode the tests of this job ran under, after they ran, pass or fail: surefire
+# writes the system properties of the test JVM into every TEST-*.xml report, and the suite's mode is
+# exactly the questdb.test.batch.read.mode property (Overrides.TEST_BATCH_READ_MODE). The step fails the
+# job if any test class ran under another mode than `mode`.
+parameters:
+  - name: mode
+    type: string
+
+steps:
+  - bash: |
+      set -euo pipefail
+      reports=0
+      matched=0
+      mismatches=""
+      while IFS= read -r -d '' report; do
+        reports=$((reports + 1))
+        actual=$(grep -o '<property name="questdb.test.batch.read.mode" value="[^"]*"' "$report" | head -n 1 | sed 's/.*value="//; s/"$//' || true)
+        if [ "$actual" = "$EXPECTED" ]; then
+          matched=$((matched + 1))
+        else
+          mismatches="$mismatches  $(basename "$report"): ${actual:-property unset, suite default}"$'\n'
+        fi
+      done < <(find . -path '*/target/surefire-reports/TEST-*.xml' -print0)
+      if [ "$reports" -eq 0 ]; then
+        echo "No surefire reports: no test ran in this job."
+        exit 0
+      fi
+      if [ "$matched" -ne "$reports" ]; then
+        echo "##vso[task.logissue type=error]$((reports - matched)) of $reports test classes did not run with batch read mode $EXPECTED"
+        printf '%s' "$mismatches" | head -n 50
+        exit 1
+      fi
+      echo "Verified: all $reports test classes ran with batch read mode $EXPECTED."
+    displayName: "Verify test batch read mode"
+    condition: succeededOrFailed()
+    env:
+      EXPECTED: ${{ parameters.mode }}

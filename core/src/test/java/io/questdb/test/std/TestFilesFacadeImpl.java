@@ -88,6 +88,13 @@ public class TestFilesFacadeImpl extends FilesFacadeImpl {
     }
 
     @Override
+    public long openRODirect(LPSZ name) {
+        long fd = super.openRODirect(name);
+        track(name, fd);
+        return fd;
+    }
+
+    @Override
     public long openRW(LPSZ name, int opts) {
         long fd = super.openRW(name, opts);
         track(name, fd);

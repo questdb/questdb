@@ -34,10 +34,12 @@ import io.questdb.PropServerConfiguration;
 import io.questdb.PropertyKey;
 import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
+import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.text.DefaultTextConfiguration;
 import io.questdb.cutlass.text.TextConfiguration;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
@@ -141,6 +143,21 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public @NotNull String getAttachPartitionSuffix() {
         return TableUtils.ATTACHABLE_DIR_MARKER;
+    }
+
+    @Override
+    public long getBatchReadLateGapBytes() {
+        return 16 * 1024;
+    }
+
+    @Override
+    public ColumnReadMode getBatchReadMode() {
+        return ColumnReadMode.MMAP;
+    }
+
+    @Override
+    public int getBatchReadWorkerCount() {
+        return 4;
     }
 
     @Override
@@ -1386,6 +1403,11 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     }
 
     @Override
+    public QueryEngine getSqlQueryEngine() {
+        return QueryEngine.LEGACY;
+    }
+
+    @Override
     public int getSqlJoinContextPoolCapacity() {
         return 64;
     }
@@ -1918,6 +1940,16 @@ public class DefaultCairoConfiguration implements CairoConfiguration {
     @Override
     public boolean isAllPartitionOperationsAllowed() {
         return false;
+    }
+
+    @Override
+    public boolean isBatchReadDirectIoEnabled() {
+        return false;
+    }
+
+    @Override
+    public boolean isBatchReadLateMaterializationEnabled() {
+        return true;
     }
 
     @Override

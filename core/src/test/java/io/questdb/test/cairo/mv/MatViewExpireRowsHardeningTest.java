@@ -49,6 +49,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.ExpiryPolicyVersionChangedException;
 import io.questdb.griffin.ExpiryReadPolicy;
 import io.questdb.griffin.ExpiryValidationResult;
@@ -2543,13 +2544,14 @@ public class MatViewExpireRowsHardeningTest extends AbstractCairoTest {
                         .returns("expire_enforcement\nFILTER_AND_RECLAIM\n");
 
                 printSql("EXPLAIN SELECT * FROM mv");
+                final boolean batch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
                 if (Chars.equals(clock, "now_ns()")) {
                     // A runtime-constant clock reduces the keep filter to a timestamp interval, and the scan
                     // prunes partitions.
-                    TestUtils.assertContains(sink, "Interval forward scan");
-                    TestUtils.assertNotContains(sink, "not (");
+                    TestUtils.assertContains(sink, batch ? "Interval Scan" : "Interval forward scan");
+                    TestUtils.assertNotContains(sink, batch ? "filter:" : "not (");
                 } else {
-                    TestUtils.assertContains(sink, "Frame forward scan");
+                    TestUtils.assertContains(sink, batch ? "Table Scan" : "Frame forward scan");
                 }
 
                 assertQuery("SELECT sym FROM mv ORDER BY sym").noLeakCheck().returns("sym\nNEW\n");

@@ -31,6 +31,7 @@ import io.questdb.mp.Worker;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
@@ -42,6 +43,7 @@ import java.util.concurrent.atomic.LongAdder;
 
 public final class FiberRuntime {
     public static final int NO_WORKER = -1;
+    private static final long CONTROL_SLOT = 1L << Integer.SIZE;
     private static final long ADMISSION_OPEN = Long.MIN_VALUE;
     private static final long ADMISSION_PERMIT_MASK = Long.MAX_VALUE;
     private static final long DRAIN_TIME_BUDGET_NANOS = 2_000_000L;
@@ -75,6 +77,7 @@ public final class FiberRuntime {
     private final @Nullable Runnable beforeFiberAcquireForTesting;
     private final BindingRole bindingRole;
     private final LongAdder budgetExhaustionCount = new LongAdder();
+    final FiberEventWaitQueue shutdownWaitQueue = new FiberEventWaitQueue(FiberWaitCoordinator.REASON_SHUTDOWN);
     private final FiberEventWaitQueue capacityWaitQueue;
     private final SOCountDownLatch closedLatch = new SOCountDownLatch(1);
     private final ObjList<FiberRuntimeConfigurationListener> configurationListeners = new ObjList<>();
@@ -93,11 +96,15 @@ public final class FiberRuntime {
     private final LongAdder localSelectionCount = new LongAdder();
     private final LongAdder mountCount = new LongAdder();
     private final LongAdder mountedCount = new LongAdder();
+    private final FiberEventWaitQueue ordinaryCapacityWaitQueue = new FiberEventWaitQueue(FiberWaitCoordinator.REASON_CAPACITY);
     private final AtomicInteger orphanedCount = new AtomicInteger();
     private final LongAdder orphanedEntryRecoveryCount = new LongAdder();
     private final LongAdder orphanedShardTransitionCount = new LongAdder();
     private final long[] orphanedWords;
-    private final AtomicInteger outstandingTaskCount = new AtomicInteger();
+    private final FiberTaskQueue waitingTasks = new FiberTaskQueue();
+    private final AtomicInteger capacitySignals = new AtomicInteger();
+    private final FiberTaskQueue waitingControlTasks = new FiberTaskQueue();
+    private final AtomicLong taskSlots = new AtomicLong();
     private final LongAdder ownedDrainTimeoutCount = new LongAdder();
     private final ObjList<OwnerContext> ownerContexts;
     private final int ownerWorkerCount;
@@ -204,14 +211,24 @@ public final class FiberRuntime {
             int maxLiveFiberCount,
             @Nullable Runnable beforeFiberAcquireForTesting
     ) {
+        this(retainedFiberCount, maxLiveFiberCount, 0, beforeFiberAcquireForTesting);
+    }
+
+    @TestOnly
+    public FiberRuntime(
+            int retainedFiberCount,
+            int maxLiveFiberCount,
+            int ownerWorkerCount,
+            @Nullable Runnable beforeFiberAcquireForTesting
+    ) {
         this(
                 retainedFiberCount,
                 maxLiveFiberCount,
                 64,
                 beforeFiberAcquireForTesting,
                 null,
-                BindingRole.STANDALONE_TEST,
-                0,
+                ownerWorkerCount == 0 ? BindingRole.STANDALONE_TEST : BindingRole.POOL_BOUND,
+                ownerWorkerCount,
                 null,
                 FiberWakeSink.NO_OP
         );
@@ -378,9 +395,7 @@ public final class FiberRuntime {
                     && !coordinator.armCancellation(token, cancellationSignal, cancellationSignalGeneration)) {
                 throw new IllegalStateException("fiber capacity cancellation registration failed");
             }
-            if (state == FiberRuntimeState.OPEN
-                    && outstandingTaskCount.get() < configuration.maxLiveFiberCount
-                    && fiberPool.hasAvailableFiber()) {
+            if (state == FiberRuntimeState.OPEN && hasTaskCapacity(false)) {
                 return coordinator.preferPendingCancel(token, FiberWaitCoordinator.REASON_CAPACITY);
             }
             return fiber.suspendWait(token, FiberWaitCoordinator.REASON_NONE);
@@ -451,7 +466,10 @@ public final class FiberRuntime {
         try {
             wakeAllWorkers();
             beginQuiesceListeners();
+            retryWaitingTasks();
+            shutdownWaitQueue.shutdown();
             capacityWaitQueue.shutdown();
+            ordinaryCapacityWaitQueue.shutdown();
         } finally {
             isQuiesceListenerPassActive.set(false);
             tryClose();
@@ -504,6 +522,7 @@ public final class FiberRuntime {
             tryClose();
             return 0;
         }
+        retryWaitingTasks();
         int attempts = 0;
         long drainStartNanos = 0;
         while (attempts < attemptBudget) {
@@ -546,6 +565,7 @@ public final class FiberRuntime {
         if (scope.fiberDrainRuntime != null) {
             throw new IllegalStateException("owned Fiber drain cannot nest");
         }
+        retryWaitingTasks();
         final Fiber fiber = selectBeforePark(shard);
         if (fiber == null) {
             tryClose();
@@ -567,10 +587,8 @@ public final class FiberRuntime {
     public int drainOwned(OwnerContext ownerContext, int attemptBudget) {
         validateAttemptBudget(attemptBudget);
         final Shard shard = ownedShard(ownerContext);
-        // Every queued, mounted, parked, reserved, or dispatch-pending Fiber owns a task slot.
-        // External publication increments the count before queue commit and wakes after commit, so
-        // observing zero while OPEN can skip all queue probes without losing a concurrent launch.
-        if (state == FiberRuntimeState.OPEN && outstandingTaskCount.get() == 0) {
+        retryWaitingTasks();
+        if (state == FiberRuntimeState.OPEN && taskSlots.get() == 0) {
             return 0;
         }
         final SuspensionScope.CarrierScope scope = shard.carrierScope;
@@ -701,8 +719,17 @@ public final class FiberRuntime {
         return orphanedShardTransitionCount.sum();
     }
 
+    /**
+     * The workers that run the fibers this runtime launches; a runtime without any runs a launched task only when
+     * its owner drains it.
+     */
+    public int getOwnerWorkerCount() {
+        return ownerWorkerCount;
+    }
+
     public int getOutstandingTaskCount() {
-        return outstandingTaskCount.get();
+        final long slots = taskSlots.get();
+        return (int) slots + (int) (slots >>> Integer.SIZE);
     }
 
     public long getOwnedDrainTimeoutCount() {
@@ -715,15 +742,6 @@ public final class FiberRuntime {
                     + workerId + ", workerCount=" + ownerWorkerCount + ']');
         }
         return ownerContexts.getQuick(workerId);
-    }
-
-    /**
-     * The number of Workers that own and run this runtime's fibers. A dispatch controller may read
-     * it from {@link FiberDispatchController#openSession(FiberRuntime)}, since the constructor sets
-     * it before opening the session.
-     */
-    public int getOwnerWorkerCount() {
-        return ownerWorkerCount;
     }
 
     public int getParkedFiberCount() {
@@ -838,6 +856,73 @@ public final class FiberRuntime {
         return fiber != null && !fiber.isForeignTo(this);
     }
 
+    public TaskWaitRegistration awaitOrdinaryCapacity() {
+        return new TaskWaitRegistration((coordinator, token) -> {
+            if (!coordinator.armEvent(token, ordinaryCapacityWaitQueue)) {
+                return false;
+            }
+            if (state != FiberRuntimeState.OPEN || hasTaskCapacity(false)) {
+                coordinator.fire(token, state == FiberRuntimeState.OPEN ? FiberWaitCoordinator.REASON_CAPACITY : FiberWaitCoordinator.REASON_SHUTDOWN);
+            }
+            return true;
+        });
+    }
+
+    public void signalAvailableCapacity() {
+        if (ordinaryCapacityWaitQueue.hasWaiters() && state == FiberRuntimeState.OPEN && hasTaskCapacity(false)) {
+            ordinaryCapacityWaitQueue.fire();
+        }
+    }
+
+    public boolean hasDispatchController() {
+        return dispatchSession != null;
+    }
+
+    public @Nullable HandoffGrant requestHandoffGrant(FiberTask task, Runnable wake) {
+        if (!acquireAdmission()) {
+            return null;
+        }
+        HandoffGrant grant = null;
+        try {
+            final FiberDispatchRequest request = newDispatchRequest(null);
+            assert request != null;
+            final Fiber source = Fiber.current();
+            assert source != null;
+            final long epoch = request.begin(FiberDispatchRoute.REQUEST_RUN, currentOwnerContext(), task, source.getDispatchContextForDispatch());
+            grant = new HandoffGrant(request, epoch, wake);
+            request.handoffGrant = grant;
+            submitDispatch(request, epoch);
+            if (!grant.isReady()) {
+                grant.armShutdown();
+            }
+            return grant;
+        } catch (Throwable th) {
+            if (grant == null) {
+                releaseAdmission();
+            } else {
+                grant.close();
+            }
+            throw th;
+        }
+    }
+
+    public @Nullable Fiber tryReserveHandoff() {
+        if (!hasTaskCapacity(false)) {
+            saturationCount.increment();
+            return null;
+        }
+        return tryReserveFiber();
+    }
+
+    /** Submits bounded connection readiness or cleanup. The callback must neither wait nor run query work. */
+    public boolean submitControl(Runnable action) {
+        if (controlCapacity(configuration.maxLiveFiberCount) == 0) {
+            return false;
+        }
+        final ControlTask task = new ControlTask(action);
+        return launch(task) != LaunchResult.QUIESCING;
+    }
+
     public LaunchResult launch(FiberTask task) {
         return launch(task, task.getIncarnation(), null);
     }
@@ -855,9 +940,41 @@ public final class FiberRuntime {
             long taskIncarnation,
             @Nullable FiberDispatchContext dispatchContext
     ) {
+        return launch(task, taskIncarnation, dispatchContext, false);
+    }
+
+    /**
+     * Launches the task, or keeps it claimed in a bounded queue while no fiber slot is free, never SATURATED. The
+     * queued task learns of the wait through {@link FiberTask#onCapacityWait()} and runs once a slot is released.
+     */
+    public LaunchResult launchQueued(FiberTask task, @Nullable FiberDispatchContext dispatchContext) {
+        return launch(task, task.getIncarnation(), dispatchContext, true);
+    }
+
+    private LaunchResult launch(
+            FiberTask task,
+            long taskIncarnation,
+            @Nullable FiberDispatchContext dispatchContext,
+            boolean isQueuedWhenSaturated
+    ) {
         final LaunchResult result = preflight(task, taskIncarnation);
         if (result != null) {
             return record(result);
+        }
+        if (isQueuedWhenSaturated || dispatchSession != null || task instanceof ControlTask) {
+            if (!acquireAdmission()) {
+                return record(LaunchResult.QUIESCING);
+            }
+            final int claim = task.claim(taskIncarnation);
+            if (claim != FiberTask.CLAIM_LAUNCHED) {
+                releaseAdmission();
+                return record(switch (claim) {
+                    case FiberTask.CLAIM_ALREADY_OWNED, FiberTask.CLAIM_SIGNALLED -> LaunchResult.ALREADY_OWNED;
+                    case FiberTask.CLAIM_STALE -> LaunchResult.STALE_INCARNATION;
+                    default -> LaunchResult.TERMINAL;
+                });
+            }
+            return record(requestTaskDispatch(task, dispatchContext));
         }
         final Fiber fiber;
         try {
@@ -1002,7 +1119,7 @@ public final class FiberRuntime {
         if (fiber.isForeignTo(this)) {
             throw new IllegalArgumentException("fiber reservation does not belong to this runtime");
         }
-        releaseReservation(fiber, reservationEpoch, true);
+        releaseReservation(fiber, reservationEpoch, true, false);
     }
 
     @TestOnly
@@ -1043,16 +1160,25 @@ public final class FiberRuntime {
 
     @Nullable
     public Fiber tryReserveFiber() {
+        return tryReserveFiber(false);
+    }
+
+    private @Nullable Fiber tryReserveFiber(boolean control) {
         if (!acquireAdmission()) {
             return null;
         }
         boolean isReserved = false;
         try {
-            final int maxLiveFiberCount = configuration.maxLiveFiberCount;
-            if (outstandingTaskCount.getAndIncrement() >= maxLiveFiberCount) {
-                releaseTaskSlot();
-                saturationCount.increment();
-                return null;
+            while (true) {
+                final long slots = taskSlots.get();
+                if (!canReserve(slots, control)) {
+                    capacityWaitQueue.fire();
+                    saturationCount.increment();
+                    return null;
+                }
+                if (taskSlots.compareAndSet(slots, slots + (control ? CONTROL_SLOT : 1))) {
+                    break;
+                }
             }
             isReserved = true;
             final Runnable hook = beforeFiberAcquireForTesting;
@@ -1068,7 +1194,7 @@ public final class FiberRuntime {
             return fiber;
         } finally {
             if (isReserved) {
-                releaseTaskSlot();
+                releaseTaskSlot(control);
             }
             releaseAdmission();
         }
@@ -1133,8 +1259,12 @@ public final class FiberRuntime {
                 }
             }
         }
+        retryWaitingTasks();
         if (maxLiveFiberCount > previousMaxLiveFiberCount) {
             capacityWaitQueue.fireAll();
+            if (ordinaryCapacityWaitQueue.hasWaiters() && hasTaskCapacity(false)) {
+                ordinaryCapacityWaitQueue.fireAll();
+            }
         }
     }
 
@@ -1267,7 +1397,11 @@ public final class FiberRuntime {
     }
 
     private void completeAbandoned(FiberTask task, boolean isOwned) {
-        releaseTaskSlot();
+        releaseTaskSlot(task instanceof ControlTask);
+        notifyAbandoned(task, isOwned);
+    }
+
+    private void notifyAbandoned(FiberTask task, boolean isOwned) {
         try {
             if (isOwned) {
                 task.markCancelledFromOwned();
@@ -1284,7 +1418,7 @@ public final class FiberRuntime {
     }
 
     private void completeDone(FiberTask task) {
-        releaseTaskSlot();
+        releaseTaskSlot(task instanceof ControlTask);
         try {
             task.markDoneFromOwned();
         } catch (Throwable th) {
@@ -1294,7 +1428,19 @@ public final class FiberRuntime {
     }
 
     private void completeError(FiberTask task, Throwable th) {
-        releaseTaskSlot();
+        releaseTaskSlot(task instanceof ControlTask);
+        notifyError(task, th);
+    }
+
+    private static void notifyCapacityWait(FiberTask task) {
+        try {
+            task.notifyCapacityWait();
+        } catch (Throwable th) {
+            LOG.error().$("fiber task capacity wait callback failed [error=").$(th).I$();
+        }
+    }
+
+    private void notifyError(FiberTask task, Throwable th) {
         try {
             if (!task.isDone()) {
                 task.markDoneFromOwned();
@@ -1335,8 +1481,9 @@ public final class FiberRuntime {
             @Nullable Throwable failure
     ) {
         try {
-            assert dispatchSession != null;
-            dispatchSession.completeDispatch(request, ticket, epoch, wasMounted, false);
+            if (dispatchSession != null) {
+                dispatchSession.completeDispatch(request, ticket, epoch, wasMounted, false);
+            }
         } catch (Throwable th) {
             failure = Misc.foldCleanupFailure(failure, th);
         }
@@ -1381,7 +1528,45 @@ public final class FiberRuntime {
         }
     }
 
-    private boolean finalizePark(Fiber fiber, FiberTask task) {
+    private void acceptHandoff(FiberTask task, @Nullable FiberDispatchContext context) {
+        final HandoffGrant grant = task.takeHandoffGrant();
+        Fiber reserved = task.takeHandoffReservation();
+        if (reserved != null && dispatchSession != null && grant == null) {
+            releaseReservedFiber(reserved, reserved.getReservationEpoch());
+            reserved = null;
+        }
+        if (!acquireAdmission()) {
+            Misc.free(grant);
+            if (reserved != null) {
+                releaseReservedFiber(reserved, reserved.getReservationEpoch());
+            }
+            notifyAbandoned(task, true);
+        } else if (reserved == null) {
+            assert grant == null;
+            requestTaskDispatch(task, context);
+        } else {
+            final long epoch = reserved.getReservationEpoch();
+            try {
+                if (grant != null && !grant.attachTo(reserved)) {
+                    releaseReservedFiber(reserved, epoch);
+                    notifyAbandoned(task, true);
+                    return;
+                }
+                reserved.stageAndRequestRun(task, epoch, context);
+            } catch (Throwable th) {
+                if (grant != null) {
+                    reserved.detachDispatchRequest();
+                    th = returnUnstartedGrant(grant.request, th);
+                }
+                releaseReservedFiber(reserved, epoch);
+                notifyError(task, th);
+            } finally {
+                releaseAdmission();
+            }
+        }
+    }
+
+    private boolean finalizePark(Fiber fiber, FiberTask task, @Nullable FiberDispatchContext context) {
         finalizerCount.incrementAndGet();
         boolean hasFiberOwnership = true;
         try {
@@ -1392,17 +1577,39 @@ public final class FiberRuntime {
             }
             try {
                 task.preparePark();
+                final FiberRuntime target = task.takeHandoffTarget();
+                if (target != null) {
+                    assert target != this;
+                    fiber.detachDispatchRequest();
+                    hasFiberOwnership = false;
+                    releaseFiber(fiber);
+                    releaseTaskSlot(task instanceof ControlTask);
+                    target.acceptHandoff(task, context);
+                    return false;
+                }
                 if (!task.beginArming()) {
                     throw new IllegalStateException("fiber task is not owned");
                 }
                 task.publishPark();
+                fiber.detachDispatchRequest();
                 final int result = task.resolveArming();
                 if (result == FiberTask.PARK_IDLE) {
                     hasFiberOwnership = false;
                     releaseFiber(fiber);
-                    releaseTaskSlot();
+                    releaseTaskSlot(task instanceof ControlTask);
                 } else if (result == FiberTask.PARK_RELAUNCH) {
-                    fiber.restageAndRequestRun(task);
+                    if (dispatchSession == null) {
+                        fiber.restageAndRequestRun(task);
+                    } else {
+                        hasFiberOwnership = false;
+                        releaseFiber(fiber);
+                        releaseTaskSlot(task instanceof ControlTask);
+                        if (acquireAdmission()) {
+                            requestTaskDispatch(task, context);
+                        } else {
+                            notifyAbandoned(task, true);
+                        }
+                    }
                 } else {
                     hasFiberOwnership = false;
                     releaseFiber(fiber);
@@ -1483,6 +1690,7 @@ public final class FiberRuntime {
         try {
             final FiberTask task = fiber.getTaskAfterDriverFailure(outcome);
             try {
+                fiber.detachDispatchRequest();
                 fiberPool.retireAfterDriverFailure(fiber, th);
             } catch (Throwable retirementError) {
                 LOG.critical().$("fiber quarantine failed [error=").$(retirementError).I$();
@@ -1608,7 +1816,7 @@ public final class FiberRuntime {
             }
         } finally {
             if (hasFiberReservation) {
-                releaseReservation(fiber, reservationEpoch, hasTaskSlot);
+                releaseReservation(fiber, reservationEpoch, hasTaskSlot, task instanceof ControlTask);
             }
             if (hasAdmission) {
                 try {
@@ -1727,7 +1935,7 @@ public final class FiberRuntime {
         Fiber.Outcome outcome = fiber.getOutcomeScratch();
         outcome.clear();
         try {
-            if (dispatchSession == null) {
+            if (fiber.getDispatchRequest() == null) {
                 runMount(fiber, ownerContext);
             } else {
                 if (isDirectMount && !prepareDirectDispatch(fiber, ownerContext)) {
@@ -1741,6 +1949,7 @@ public final class FiberRuntime {
                 fiber.takeOutcome(outcome);
                 fiber.beginRetirement();
                 fiber.markRetired();
+                fiber.detachDispatchRequest();
                 finishFiberRetirement(fiber);
                 hasFiberOwnership = false;
                 finalizeOutcome(outcome);
@@ -1750,11 +1959,12 @@ public final class FiberRuntime {
                 fiber.publishDispatchYield();
             } else {
                 fiber.takeOutcome(outcome);
+                final FiberDispatchContext context = fiber.getDispatchContextForDispatch();
                 if (!fiber.transitionMountedToFree()) {
                     throw new IllegalStateException("fiber did not unmount to free");
                 }
                 if (outcome.type == Fiber.OUTCOME_PARKED) {
-                    hasFiberOwnership = finalizePark(fiber, outcome.task);
+                    hasFiberOwnership = finalizePark(fiber, outcome.task, context);
                 } else {
                     releaseFiber(fiber);
                     hasFiberOwnership = false;
@@ -1797,20 +2007,30 @@ public final class FiberRuntime {
         // Only the carrier that owns the shard may use its single-producer local queue; a grant
         // completed elsewhere carries the request's captured owner context and must go global.
         final boolean isOwnerPublication = ownerContext != null && ownerContext == currentOwnerContext();
+        // An owner that publishes from its worker loop selects the work next. One that publishes from a mounted Fiber
+        // keeps its carrier for as long as that Fiber runs, which only the Fiber decides.
+        final boolean isOwnerFree = isOwnerPublication && !Fiber.isMounted();
         if (route.isLocalPublicationAllowed
                 && isOwnerPublication
                 && ownerContext.shard.ownerState.get() == Shard.ACTIVE
                 && ownerContext.shard.localQueue.offer(fiber)) {
             incrementAfterCommit(localPublicationCount);
+            // A free owner keeps a single queued Fiber for locality. Any other local Fiber is work a parked peer can
+            // take now instead of when its park times out: one queued behind another, which the owner runs later,
+            // and one that waits for the Fiber holding the owner's carrier.
+            if (!isOwnerFree || ownerContext.shard.localQueue.depth() > 1) {
+                wakeAfterCommit(NO_WORKER);
+            }
             return;
         }
         runQueue.put(fiber);
         // An external publisher cannot service this runtime. A normal owner publication reaches
         // this branch only after its bounded local queue is unavailable, which is the structural
         // backlog signal that justifies adding one parked peer. Owner-generated cleanup is forced
-        // global to preserve FIFO behind injected work, but the active owner can service it and
-        // must not pay an eager-wake penalty.
-        if (!isOwnerPublication || route.isLocalPublicationAllowed) {
+        // global to preserve FIFO behind injected work; a free owner services it and must not pay
+        // an eager-wake penalty, while an owner inside a Fiber cannot service it until that Fiber
+        // leaves.
+        if (!isOwnerFree || route.isLocalPublicationAllowed) {
             wakeAfterCommit(!isOwnerPublication && route.isLastMountPreferenceAllowed
                     ? fiber.getLastMountWorkerId()
                     : NO_WORKER);
@@ -1835,6 +2055,7 @@ public final class FiberRuntime {
     }
 
     private void releaseFiber(Fiber fiber) {
+        fiber.detachDispatchRequest();
         try {
             fiberPool.release(fiber);
         } catch (Throwable th) {
@@ -1842,23 +2063,24 @@ public final class FiberRuntime {
         }
     }
 
-    private void releaseReservation(Fiber fiber, long reservationEpoch, boolean hasTaskSlot) {
+    private void releaseReservation(Fiber fiber, long reservationEpoch, boolean hasTaskSlot, boolean control) {
         if (!fiberPool.releaseReservation(fiber, reservationEpoch)) {
             return;
         }
         if (hasTaskSlot) {
             try {
-                releaseTaskSlot();
+                releaseTaskSlot(control);
             } catch (Throwable th) {
                 LOG.critical().$("fiber reservation task slot release failed [error=").$(th).I$();
             }
         }
     }
 
-    private void releaseTaskSlot() {
-        final int count = outstandingTaskCount.decrementAndGet();
-        if (count < 0) {
-            outstandingTaskCount.incrementAndGet();
+    private void releaseTaskSlot(boolean control) {
+        final long delta = control ? CONTROL_SLOT : 1;
+        final long previous = taskSlots.getAndAdd(-delta);
+        if ((control ? previous >>> Integer.SIZE : (int) previous) == 0) {
+            taskSlots.addAndGet(delta);
             throw new IllegalStateException("fiber runtime task slot underflow");
         }
         try {
@@ -2078,10 +2300,132 @@ public final class FiberRuntime {
         return null;
     }
 
+    private void admitGrantedTask(FiberDispatchRequest grant) {
+        final FiberTask task = grant.getTask();
+        assert task != null;
+        admitTask(task, grant.getDispatchContext(), grant);
+    }
+
+    private void admitTask(FiberTask task, @Nullable FiberDispatchContext context, @Nullable FiberDispatchRequest grant) {
+        final boolean control = task instanceof ControlTask;
+        final Fiber fiber;
+        try {
+            fiber = tryReserveFiber(control);
+        } catch (Throwable th) {
+            notifyError(task, grant == null ? th : returnUnstartedGrant(grant, th));
+            releaseAdmission();
+            return;
+        }
+        if (fiber == null) {
+            final Throwable failure = grant == null ? null : returnUnstartedGrant(grant, grant.getDispatchFailure());
+            if (failure != null) {
+                notifyError(task, failure);
+                releaseAdmission();
+            } else if (state != FiberRuntimeState.OPEN) {
+                notifyAbandoned(task, true);
+                releaseAdmission();
+            } else {
+                task.retryDispatchContext = context;
+                (control ? waitingControlTasks : waitingTasks).add(task);
+                notifyCapacityWait(task);
+                if (state != FiberRuntimeState.OPEN || hasTaskCapacity(control)) {
+                    retryWaitingTasks();
+                }
+            }
+            return;
+        }
+        final long epoch = fiber.getReservationEpoch();
+        if (grant != null) {
+            fiber.attachDispatchRequest(grant);
+        }
+        try {
+            fiber.stageAndRequestRun(task, epoch, context);
+        } catch (Throwable th) {
+            fiber.detachDispatchRequest();
+            releaseReservation(fiber, epoch, true, control);
+            throw th;
+        }
+        releaseAdmission();
+    }
+
+    private boolean canReserve(long slots, boolean control) {
+        final int max = configuration.maxLiveFiberCount;
+        return control ? (int) (slots >>> Integer.SIZE) < controlCapacity(max) : (int) slots < max;
+    }
+
+    // control slots come on top of the configured live-fiber limit, which stays the ordinary capacity
+    private int controlCapacity(int maxLiveFiberCount) {
+        return Math.min(ownerWorkerCount, Math.max(1, maxLiveFiberCount / 4));
+    }
+
+    private boolean hasTaskCapacity(boolean control) {
+        return canReserve(taskSlots.get(), control) && fiberPool.hasAvailableFiber();
+    }
+
+    private void retryWaitingTasks() {
+        if (waitingTasks.isEmpty() && waitingControlTasks.isEmpty() || capacitySignals.getAndIncrement() != 0) {
+            return;
+        }
+        int signals = 1;
+        do {
+            retryWaitingTasks(waitingControlTasks, true);
+            retryWaitingTasks(waitingTasks, false);
+            signals = capacitySignals.addAndGet(-signals);
+        } while (signals != 0);
+    }
+
+    private void retryWaitingTasks(FiberTaskQueue ready, boolean control) {
+        while (!ready.isEmpty() && (state != FiberRuntimeState.OPEN || hasTaskCapacity(control))) {
+            final FiberTask task = ready.poll();
+            if (task != null) {
+                final FiberDispatchContext context = task.retryDispatchContext;
+                task.retryDispatchContext = null;
+                if (state == FiberRuntimeState.OPEN) {
+                    requestTaskDispatch(task, context);
+                } else {
+                    notifyAbandoned(task, true);
+                    releaseAdmission();
+                }
+            }
+        }
+    }
+
+    private @Nullable Throwable returnUnstartedGrant(FiberDispatchRequest request, @Nullable Throwable failure) {
+        final long epoch = request.getDispatchEpoch();
+        final FiberDispatchTicket ticket = request.consume();
+        try {
+            ticket.onUnmount(request, false);
+        } catch (Throwable th) {
+            failure = Misc.foldCleanupFailure(failure, th);
+        }
+        return completeUnmount(request, ticket, epoch, false, failure);
+    }
+
+    private LaunchResult requestTaskDispatch(FiberTask task, @Nullable FiberDispatchContext context) {
+        try {
+            task.captureCancellationBinding();
+            if (dispatchSession == null) {
+                admitTask(task, context, null);
+            } else {
+                final FiberDispatchRequest request = task.dispatchRequest(this);
+                final FiberDispatchRoute route = task instanceof ControlTask
+                        ? FiberDispatchRoute.SHUTDOWN_CLEANUP
+                        : FiberDispatchRoute.REQUEST_RUN;
+                final long epoch = request.begin(route, currentOwnerContext(), task, context);
+                submitDispatch(request, epoch);
+            }
+            return LaunchResult.LAUNCHED;
+        } catch (Throwable th) {
+            notifyError(task, th);
+            releaseAdmission();
+            return LaunchResult.TERMINAL;
+        }
+    }
+
     private void submitDispatch(FiberDispatchRequest request, long dispatchEpoch) {
         final Fiber fiber = request.getFiber();
-        final long completedEpoch = fiber.getPendingDispatchEpoch();
-        final FiberDispatchTicket completedTicket = fiber.takePendingDispatchTicket();
+        final long completedEpoch = fiber != null ? fiber.getPendingDispatchEpoch() : 0;
+        final FiberDispatchTicket completedTicket = fiber != null ? fiber.takePendingDispatchTicket() : null;
         try {
             assert dispatchSession != null;
             if (completedTicket != null) {
@@ -2109,7 +2453,7 @@ public final class FiberRuntime {
         }
         if (state == FiberRuntimeState.QUIESCING
                 && isPoolQuiesced
-                && outstandingTaskCount.get() == 0
+                && taskSlots.get() == 0
                 && finalizerCount.get() == 0
                 && !hasQueuedWork()
                 && fiberPool.getCreatedCount() == fiberPool.getRetiredCount()
@@ -2213,16 +2557,20 @@ public final class FiberRuntime {
 
     void enqueue(Fiber fiber) {
         final OwnerContext ownerContext = currentOwnerContext();
-        if (dispatchSession != null) {
+        if (fiber.getDispatchRequest() != null) {
             final FiberDispatchRoute route = fiber.isShutdownRequested()
                     ? FiberDispatchRoute.SHUTDOWN_CLEANUP
                     : FiberDispatchRoute.REQUEST_RUN;
             final FiberDispatchRequest request = requireDispatchRequest(fiber);
+            if (request.isGranted()) {
+                publishAttachedGrant(request);
+                return;
+            }
             final long dispatchEpoch = request.begin(route, ownerContext);
             submitDispatch(request, dispatchEpoch);
             return;
         }
-        if (fiber.isShutdownRequested()) {
+        if (fiber.isShutdownRequested() || fiber.getAssignedTask() instanceof ControlTask) {
             // Retirement and runtime-shutdown continuations are cleanup, not affinity work. Keep
             // them on the global queue so they do not jump ahead of older injected tasks through
             // owner-local priority, and do not reuse a stale last-mounter wake hint.
@@ -2236,8 +2584,12 @@ public final class FiberRuntime {
         if (ownerContext != null) {
             validateOwner(ownerContext);
         }
-        if (dispatchSession != null) {
+        if (fiber.getDispatchRequest() != null) {
             final FiberDispatchRequest request = requireDispatchRequest(fiber);
+            if (request.isGranted()) {
+                publishAttachedGrant(request);
+                return;
+            }
             final long dispatchEpoch = request.getDispatchEpoch();
             if (request.getRoute() == FiberDispatchRoute.DIRECT_PENDING && request.isPending(dispatchEpoch)) {
                 submitDispatch(request, dispatchEpoch);
@@ -2263,12 +2615,19 @@ public final class FiberRuntime {
         publish(fiber, ownerContext, FiberDispatchRoute.POST_PROCESS_RESIGNAL);
     }
 
+    // the most fibers the pool may hold: every ordinary slot plus every control slot
+    int getFiberCapacity() {
+        final int max = configuration.maxLiveFiberCount;
+        return max + controlCapacity(max);
+    }
+
     @Nullable
-    FiberDispatchRequest newDispatchRequest(Fiber fiber) {
+    FiberDispatchRequest newDispatchRequest(@Nullable Fiber fiber) {
         final FiberDispatchSession dispatchSession = this.dispatchSession;
-        return dispatchSession != null
-                ? new FiberDispatchRequest(fiber, this, dispatchSession.createRequestState())
-                : null;
+        if (dispatchSession != null) {
+            return new FiberDispatchRequest(fiber, this, dispatchSession.createRequestState());
+        }
+        return null;
     }
 
     void onFiberPoolReleaseFailure(Throwable th) {
@@ -2298,12 +2657,28 @@ public final class FiberRuntime {
         // dispatch therefore uses the runtime's global queue directly and bypasses publication
         // test hooks. The original ticket still mounts and unmounts, so controller accounting is
         // settled symmetrically before the Fiber reports the publication failure.
-        publish(request.getFiber(), null, FiberDispatchRoute.POST_PROCESS_RESIGNAL);
+        if (request.getFiber() == null) {
+            admitGrantedTask(request);
+        } else {
+            publish(request.getFiber(), null, FiberDispatchRoute.POST_PROCESS_RESIGNAL);
+        }
     }
 
     void publishGrantedDispatch(FiberDispatchRequest request) {
         if (request.getRuntime() != this) {
             throw new IllegalArgumentException("Fiber dispatch request does not belong to this runtime");
+        }
+        if (request.getFiber() == null) {
+            admitGrantedTask(request);
+            return;
+        }
+        publishAttachedGrant(request);
+    }
+
+    private void publishAttachedGrant(FiberDispatchRequest request) {
+        if (request.getDispatchFailure() != null) {
+            publish(request.getFiber(), null, FiberDispatchRoute.POST_PROCESS_RESIGNAL);
+            return;
         }
         final FiberDispatchRoute route = request.getRoute();
         if (route == null) {
@@ -2329,8 +2704,16 @@ public final class FiberRuntime {
     }
 
     void signalCapacity() {
+        if (!waitingTasks.isEmpty() || !waitingControlTasks.isEmpty()) {
+            if (Thread.holdsLock(fiberPool) || Thread.holdsLock(this)) {
+                wakeAllWorkers();
+            } else {
+                retryWaitingTasks();
+            }
+        }
         if (state == FiberRuntimeState.OPEN) {
             capacityWaitQueue.fire();
+            signalAvailableCapacity();
         }
     }
 
@@ -2377,7 +2760,116 @@ public final class FiberRuntime {
         STANDALONE_TEST
     }
 
+    private static final class ControlTask extends FiberTask {
+        private Runnable action;
+
+        private ControlTask(Runnable action) {
+            this.action = action;
+        }
+
+        @Override
+        protected void onAbandoned() {
+            runStep();
+        }
+
+        @Override
+        protected void onError(Throwable failure) {
+            if (action != null) {
+                runStep();
+            } else {
+                LOG.error().$("Fiber control callback failed [error=").$(failure).I$();
+            }
+        }
+
+        @Override
+        protected boolean runStep() {
+            final Runnable callback = action;
+            action = null;
+            callback.run();
+            return true;
+        }
+    }
+
     private record Configuration(int maxLiveFiberCount, int maxRetainedFiberCount, int mountBudget) {
+    }
+
+    public final class HandoffGrant implements QuietCloseable {
+        private final long epoch;
+        private final FiberDispatchRequest request;
+        private final Runnable wake;
+        private boolean closed;
+        private volatile boolean ready;
+        private @Nullable TaskWaitRegistration shutdown;
+
+        private HandoffGrant(FiberDispatchRequest request, long epoch, Runnable wake) {
+            this.request = request;
+            this.epoch = epoch;
+            this.wake = wake;
+        }
+
+        @Override
+        public void close() {
+            Misc.free(shutdown);
+            synchronized (this) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                if (!ready) {
+                    if (request.abort(epoch)) {
+                        releaseAdmission();
+                    }
+                    return;
+                }
+            }
+            discard();
+        }
+
+        public boolean isReady() {
+            return ready;
+        }
+
+        private void armShutdown() {
+            shutdown = new TaskWaitRegistration((coordinator, token) -> coordinator.armEvent(token, shutdownWaitQueue));
+            shutdown.arm(() -> {
+                close();
+                wake.run();
+            });
+        }
+
+        private boolean attachTo(Fiber fiber) {
+            Misc.free(shutdown);
+            synchronized (this) {
+                if (closed) {
+                    return false;
+                }
+                assert ready;
+                closed = true;
+                request.handoffGrant = null;
+                fiber.attachDispatchRequest(request);
+            }
+            releaseAdmission();
+            return true;
+        }
+
+        private void discard() {
+            final Throwable failure = returnUnstartedGrant(request, request.getDispatchFailure());
+            releaseAdmission();
+            if (failure != null) {
+                LOG.error().$("unused handoff ticket failed [error=").$(failure).I$();
+            }
+        }
+
+        void publish() {
+            synchronized (this) {
+                if (!closed) {
+                    ready = true;
+                    wake.run();
+                    return;
+                }
+            }
+            discard();
+        }
     }
 
     public static final class OwnerContext {

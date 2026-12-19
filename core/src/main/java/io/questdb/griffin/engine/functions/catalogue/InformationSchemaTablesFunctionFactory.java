@@ -43,6 +43,10 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.metrics.QueryTracingJob;
 import io.questdb.std.Chars;
@@ -99,7 +103,7 @@ public class InformationSchemaTablesFunctionFactory implements FunctionFactory {
         };
     }
 
-    public static class InformationSchemaTablesCursorFactory extends AbstractRecordCursorFactory {
+    public static class InformationSchemaTablesCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         private final TableListRecordCursor cursor = new TableListRecordCursor();
         private final boolean hideTelemetryTable;
         private final CharSequence sysTablePrefix;
@@ -117,6 +121,11 @@ public class InformationSchemaTablesFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("information_schema.tables");
+        }
+
+        @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) {
             executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
             circuitBreaker = executionContext.getCircuitBreaker();
@@ -124,6 +133,11 @@ public class InformationSchemaTablesFunctionFactory implements FunctionFactory {
             securityContext = executionContext.getSecurityContext();
             cursor.toTop();
             return cursor;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

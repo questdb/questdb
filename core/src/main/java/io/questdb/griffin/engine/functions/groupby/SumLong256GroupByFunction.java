@@ -168,6 +168,11 @@ public class SumLong256GroupByFunction extends Long256Function implements GroupB
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }

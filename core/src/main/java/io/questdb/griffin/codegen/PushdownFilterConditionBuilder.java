@@ -50,7 +50,7 @@ import org.jetbrains.annotations.Nullable;
  * Builds the Parquet row-group pushdown conditions operator planning records in a {@link ParquetPushdown}: instantiates
  * their values and names their columns in the source the conditions prune.
  */
-final class PushdownFilterConditionBuilder {
+public final class PushdownFilterConditionBuilder {
     private PushdownFilterConditionBuilder() {
     }
 
@@ -60,7 +60,7 @@ final class PushdownFilterConditionBuilder {
      *
      * @param sourceIndexes maps input positions to {@code source} positions; null when they coincide
      */
-    static @Nullable ObjList<PushdownFilterCondition> build(
+    public static @Nullable ObjList<PushdownFilterCondition> build(
             ParquetPushdown pushdown,
             OutputSchema input,
             RecordMetadata metadata,

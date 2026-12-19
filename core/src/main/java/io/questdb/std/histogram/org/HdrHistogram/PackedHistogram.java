@@ -29,6 +29,8 @@
 
 package io.questdb.std.histogram.org.HdrHistogram;
 
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
+
 import io.questdb.std.histogram.org.HdrHistogram.packedarray.PackedLongArray;
 
 import java.io.IOException;
@@ -67,7 +69,9 @@ import java.util.zip.DataFormatException;
  */
 
 public class PackedHistogram extends Histogram {
+    private static final long serialVersionUID = -2832367285630769938L;
 
+    private transient GroupByAllocator allocator;
     private PackedLongArray packedCounts;
 
     /**
@@ -114,8 +118,13 @@ public class PackedHistogram extends Histogram {
      *                                       and separation. Must be a non-negative integer between 0 and 5.
      */
     public PackedHistogram(final long lowestDiscernibleValue, final long highestTrackableValue, final int numberOfSignificantValueDigits) {
+        this(lowestDiscernibleValue, highestTrackableValue, numberOfSignificantValueDigits, null);
+    }
+
+    PackedHistogram(long lowestDiscernibleValue, long highestTrackableValue, int numberOfSignificantValueDigits, GroupByAllocator allocator) {
         super(lowestDiscernibleValue, highestTrackableValue, numberOfSignificantValueDigits, false);
-        packedCounts = new PackedLongArray(countsArrayLength);
+        this.allocator = allocator;
+        packedCounts = new PackedLongArray(countsArrayLength, allocator);
         wordSizeInBytes = 8;
     }
 
@@ -221,7 +230,7 @@ public class PackedHistogram extends Histogram {
             // When things are shifted in a packed array its not simple to identify the region shifed,
             // so re-record everything from the old normalized indexes to the new normalized indexes:
 
-            PackedLongArray newPackedCounts = new PackedLongArray(countsArrayLength, packedCounts.getPhysicalLength());
+            PackedLongArray newPackedCounts = new PackedLongArray(countsArrayLength, packedCounts.getPhysicalLength(), allocator);
             // Copy everything up to the oldNormalizedZeroIndex in place:
             for (int fromIndex = 0; fromIndex < oldNormalizedZeroIndex; fromIndex++) {
                 long value = packedCounts.get(fromIndex);
@@ -241,6 +250,7 @@ public class PackedHistogram extends Histogram {
             }
             // All unrecorded values are implicitly zero in the packed array
 
+            packedCounts.release();
             packedCounts = newPackedCounts;
         } else {
             packedCounts.setVirtualLength(countsArrayLength);

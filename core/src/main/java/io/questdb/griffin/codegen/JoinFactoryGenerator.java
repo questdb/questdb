@@ -55,6 +55,7 @@ import io.questdb.griffin.Plannable;
 import io.questdb.griffin.PriorityMetadata;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.cast.CastStrToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastSymbolToStrFunctionFactory;
@@ -62,6 +63,7 @@ import io.questdb.griffin.engine.functions.cast.CastTimestampToTimestampFunction
 import io.questdb.griffin.engine.functions.cast.CastVarcharToStrFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastVarcharToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
 import io.questdb.griffin.engine.join.ArrayUnnestSource;
 import io.questdb.griffin.engine.join.AsOfJoinDenseRecordCursorFactory;
@@ -147,7 +149,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.ColumnType.*;
 
-final class JoinFactoryGenerator implements Mutable {
+public final class JoinFactoryGenerator implements Mutable {
     private static final FullFatJoinGenerator CREATE_FULL_FAT_AS_OF_JOIN = AsOfJoinRecordCursorFactory::new;
     private static final FullFatJoinGenerator CREATE_FULL_FAT_LT_JOIN = LtJoinRecordCursorFactory::new;
     private final CharSequenceIntHashMap argumentColumns = new CharSequenceIntHashMap();
@@ -190,6 +192,26 @@ final class JoinFactoryGenerator implements Mutable {
         this.slaveValueIndexes = slaveValueIndexes;
     }
 
+    public static FunctionExpression findWindowJoinSymbolEquality(BoundExpression predicate, OutputSchema scope, RecordMetadata metadata, int splitIndex) {
+        if (!(predicate instanceof FunctionExpression call)) {
+            return null;
+        }
+        if (call.isAnd() && call.getArgumentCount() == 2) {
+            final FunctionExpression left = findWindowJoinSymbolEquality(call.argumentAt(0), scope, metadata, splitIndex);
+            return left != null ? left : findWindowJoinSymbolEquality(call.argumentAt(1), scope, metadata, splitIndex);
+        }
+        if (!call.isEquality()
+                || !(call.argumentAt(0) instanceof ColumnExpression left) || !(call.argumentAt(1) instanceof ColumnExpression right)) {
+            return null;
+        }
+        final int leftIndex = scope.getColumnIndexById(left.getColumnId());
+        final int rightIndex = scope.getColumnIndexById(right.getColumnId());
+        return leftIndex >= 0 && rightIndex >= 0
+                && metadata.getColumnType(leftIndex) == ColumnType.SYMBOL && metadata.getColumnType(rightIndex) == ColumnType.SYMBOL
+                && (leftIndex < splitIndex) != (rightIndex < splitIndex)
+                && metadata.isSymbolTableStatic(leftIndex) && metadata.isSymbolTableStatic(rightIndex) ? call : null;
+    }
+
     @Override
     public void clear() {
         if (argumentColumns.size() > 0) {
@@ -204,21 +226,25 @@ final class JoinFactoryGenerator implements Mutable {
 
     /**
      * Instantiates the step's aggregates into the given list, which the caller owns and frees on
-     * failure, and declares their value types.
+     * failure, and declares their value types. The arguments that wait memoize into {@code saved},
+     * when not null.
      */
-    private static void instantiateWindowJoinAggregates(
+    public static void instantiateWindowJoinAggregates(
             ObjList<FunctionExpression> aggregates,
             OutputSchema scope,
-            JoinRecordMetadata joinMetadata,
+            RecordMetadata joinMetadata,
             ObjList<GroupByFunction> groupByFunctions,
             ArrayColumnTypes valueTypes,
             FunctionInstantiator instantiator,
-            SqlExecutionContext executionContext
+            SqlExecutionContext executionContext,
+            @Nullable ObjList<MemoizerFunction> saved
     ) throws SqlException {
         valueTypes.clear();
         for (int i = 0, n = aggregates.size(); i < n; i++) {
             final FunctionExpression call = aggregates.getQuick(i);
-            final GroupByFunction function = (GroupByFunction) instantiator.instantiateAggregate(call, scope, joinMetadata, executionContext);
+            final GroupByFunction function = (GroupByFunction) (saved != null && SqlExecutionRequirements.requiresLiveWalProgress(call)
+                    ? instantiator.instantiateBatchExpression(call, scope, joinMetadata, executionContext, saved)
+                    : instantiator.instantiateAggregate(call, scope, joinMetadata, executionContext));
             groupByFunctions.add(function);
             function.initValueTypes(valueTypes);
         }
@@ -231,7 +257,7 @@ final class JoinFactoryGenerator implements Mutable {
         return master.getTableToken() != null && master.getTableToken().equals(slave.getTableToken());
     }
 
-    private static boolean isWindowJoinSlaveOnly(BoundExpression expression, OutputSchema scope, int splitIndex) {
+    public static boolean isWindowJoinSlaveOnly(BoundExpression expression, OutputSchema scope, int splitIndex) {
         if (expression instanceof ColumnExpression column) {
             return scope.getColumnIndexById(column.getColumnId()) >= splitIndex;
         }
@@ -299,11 +325,11 @@ final class JoinFactoryGenerator implements Mutable {
     /**
      * The master columns this step passes through followed by its aggregate columns.
      */
-    private static GenericRecordMetadata windowJoinInnerMetadata(
+    public static GenericRecordMetadata windowJoinInnerMetadata(
             WindowJoinPlan plan,
             int stepIndex,
             RecordMetadata masterMetadata,
-            JoinRecordMetadata joinMetadata,
+            RecordMetadata joinMetadata,
             ObjList<GroupByFunction> groupByFunctions
     ) {
         final OutputSchema output = plan.getOutput();
@@ -1811,7 +1837,7 @@ final class JoinFactoryGenerator implements Mutable {
                 throw new IllegalStateException("temporal join has an ON residual");
             }
             assert isSelfJoin == isSelfJoin(master, slave) : "self-join differs from the factories";
-            final boolean isKeyed = PlanToFactoryRules.isKeyedTemporalJoin(step, masterOutput, masterMetadata.getTimestampIndex(),
+            final boolean isKeyed = LogicalPlans.isKeyedTemporalJoin(step, masterOutput, masterMetadata.getTimestampIndex(),
                     slaveMetadata.getTimestampIndex());
             if (isKeyed) {
                 resolveKeys(masterOutput, step.getInput().getOutput(), step.getKeys(), joinKeys);
@@ -2039,7 +2065,7 @@ final class JoinFactoryGenerator implements Mutable {
             final ObjList<FunctionExpression> aggregates = step.getAggregates();
             final ObjList<GroupByFunction> groupByFunctions = frame.ownList(new ObjList<>(aggregates.size()));
             instantiateWindowJoinAggregates(aggregates, scope, joinMetadata, groupByFunctions,
-                    valueTypes, functionInstantiator, executionContext);
+                    valueTypes, functionInstantiator, executionContext, null);
             final GenericRecordMetadata innerMetadata = windowJoinInnerMetadata(plan, stepIndex, masterMetadata, joinMetadata, groupByFunctions);
             GenericRecordMetadata outerMetadata = innerMetadata;
             IntList columnIndex = null;

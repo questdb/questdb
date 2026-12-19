@@ -27,20 +27,32 @@ package io.questdb.test.griffin.fuzz;
 import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
 import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
+import io.questdb.log.LogRecord;
 import io.questdb.mp.WorkerPool;
 import io.questdb.mp.WorkerPoolConfiguration;
 import io.questdb.mp.WorkerPoolMode;
 import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
+import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -48,16 +60,33 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.TestListener;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.cairo.fuzz.FailureFileFacade;
+import io.questdb.test.griffin.batch.PlanOrderOracle;
+import io.questdb.test.griffin.fuzz.clauses.GroupingSetsClause;
+import io.questdb.test.griffin.fuzz.clauses.LatestOnClause;
 import io.questdb.test.griffin.fuzz.clauses.SetOperationClause;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
+import io.questdb.test.griffin.fuzz.types.FloatType;
+import io.questdb.test.griffin.fuzz.types.IntKeyType;
+import io.questdb.test.griffin.fuzz.types.StringType;
+import io.questdb.test.griffin.fuzz.types.SymbolType;
+import io.questdb.test.griffin.fuzz.types.TimestampType;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Assume;
+import org.junit.Before;
 import org.junit.Test;
 
+import java.io.BufferedWriter;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -187,6 +216,14 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  *         the operator's own rule, which copies over the fuzz tables' equal
  *         row counts unless an interval leaves the probe under half the
  *         build).</li>
+ *     <li>{@code -Dquestdb.test.batch.read.mode=mmap|io} &mdash; how the batch
+ *         engine reads the native partitions of the run's tables: through mapped
+ *         pages or with explicit reads of the column files (default: the seed
+ *         picks one per run without drawing from it). A run that reads
+ *         explicitly also picks the read pool's worker count, direct IO, a
+ *         window budget and how its filtered scans read after their filters,
+ *         see {@link ExplicitReadSettings}. A FILE fault fires on
+ *         the reads of the file read pool as on the query's own threads.</li>
  *     <li>{@code -Dquestdb.fuzz.s0=L -Dquestdb.fuzz.s1=L} - replay a
  *         specific seed pair, as printed in the run's "random seeds: ..."
  *         line. Use to reproduce a failure deterministically.</li>
@@ -217,6 +254,24 @@ public class QueryFuzzTest extends AbstractCairoTest {
     // Per-constant chance, in percent, of substituting a bindable literal
     // with a bind variable inside the bind variant.
     private static final int CONSTANT_BIND_PROBABILITY_PCT = 50;
+    // Share of the fused on/off axis's completed comparisons (the pivot compiled and ran) that a
+    // working planner runs on the fused hash join GROUP BY, as runFuzz's guard models it.
+    private static final double FUSED_SHARE_BASELINE = 0.4;
+    // Lowest share, in percent, of a shape's differential queries that must actually run rather
+    // than be skipped on an expected error.
+    private static final int MIN_ACCEPTED_PCT_PER_SHAPE = 25;
+    // The share of a run's differential queries that has to read a table explicitly, in percent, when the run reads
+    // explicitly and one of its tables or shadows holds no Parquet partition. Eight measured runs of 1,500 to 3,000
+    // queries read explicitly in 34% to 70% of them; a third of the lowest leaves room for an unlucky schema.
+    private static final int MIN_EXPLICIT_READ_QUERY_PCT = 10;
+    // Fault-injected queries a run needs before runFuzz asserts that at least one
+    // fault actually fired.
+    private static final int MIN_FAULT_QUERIES_FOR_FIRE_FLOOR = 5;
+    // Fault queries of ONE type a run needs before runFuzz holds that type to its own fire floor.
+    private static final int MIN_FAULT_QUERIES_PER_TYPE_FOR_FIRE_FLOOR = 20;
+    // Differential queries a run needs before runFuzz asserts that a shape it could draw generated
+    // at least one query.
+    private static final int MIN_QUERIES_FOR_ZERO_GUARD = 500;
     // Differential queries a shape needs before runFuzz holds it to MIN_ACCEPTED_PCT_PER_SHAPE.
     // Below this count the accepted rate is too noisy to assert on. FuzzConfig's default budget is
     // sized so every shape the run can draw clears this - at the old 100-query default only
@@ -237,6 +292,15 @@ public class QueryFuzzTest extends AbstractCairoTest {
     private static final boolean[] SERIAL_FLAGS = new boolean[7];
     // Per-query chance, in percent, of running with parallel SQL execution disabled.
     private static final int SERIAL_PROBABILITY_PCT = 5;
+    private static final String WRITER_POOL_NAME = "fuzzWriter";
+
+    @Before
+    public void setUpQueryEngine() {
+        // The class-wide context outlives a test method, and setUp() leaves its engine as the last test left it, so a
+        // test that switched engines would decide the engine of the tests after it in the shuffled order. Each test
+        // starts on the configuration's engine, the one it runs on alone.
+        sqlExecutionContext.setQueryEngine(configuration.getSqlQueryEngine());
+    }
 
     @Test
     public void testBinomialLowerTail() {
@@ -257,9 +321,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
     @Test
     public void testConcurrentFiberQueryFuzz() throws Exception {
         assertMemoryLeak(() -> {
-            final Long s0 = Long.getLong("questdb.fuzz.s0");
-            final Long s1 = Long.getLong("questdb.fuzz.s1");
-            final Rnd rnd = s0 != null && s1 != null ? TestUtils.generateRandom(LOG, s0, s1) : TestUtils.generateRandom(LOG);
+            final Rnd rnd = newFuzzRandom();
             final FuzzConfig config = FuzzConfig.forConcurrency(rnd);
             final int queryWorkerCount = 1 + rnd.nextInt(2);
             final int ownerWorkerCount = 2 + rnd.nextInt(2);
@@ -282,7 +344,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
             final WorkerPool writerPool = TestWorkerPool.createWithRandomMode(rnd, new WorkerPoolConfiguration() {
                 @Override
                 public String getPoolName() {
-                    return "fuzzWriter";
+                    return WRITER_POOL_NAME;
                 }
 
                 @Override
@@ -297,9 +359,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
             ownerPool.start(LOG);
             final ObjList<SqlExecutionContextImpl> contexts = new ObjList<>();
             try {
-                final SqlExecutionContextImpl buildContext = newFuzzContext(queryWorkerCount);
-                contexts.add(buildContext);
-                final ObjList<FuzzTable> tables = createTables(rnd, config, buildContext);
+                final ObjList<FuzzTable> tables = createTables(rnd, config);
                 engine.releaseInactive();
                 writerPool.halt();
 
@@ -333,9 +393,15 @@ public class QueryFuzzTest extends AbstractCairoTest {
                     final SqlExecutionContextImpl context = newFuzzContext(queryWorkerCount);
                     contexts.add(context);
                     context.changePageFrameSizes(CONCURRENT_PAGE_FRAME_ROWS, CONCURRENT_PAGE_FRAME_ROWS);
+                    final SqlExecutionContextImpl reuseContext = config.isDiffReuseEnabled() ? newReuseContext(context) : null;
+                    if (reuseContext != null) {
+                        contexts.add(reuseContext);
+                        reuseContext.changePageFrameSizes(CONCURRENT_PAGE_FRAME_ROWS, CONCURRENT_PAGE_FRAME_ROWS);
+                    }
                     final QueryRunner runner = new QueryRunner(
                             engine,
                             context,
+                            config.isDiffEngineEnabled(),
                             config.isDiffJitEnabled(),
                             config.isDiffShadowEnabled(),
                             config.isDiffFusedEnabled(),
@@ -343,7 +409,8 @@ public class QueryFuzzTest extends AbstractCairoTest {
                             null,
                             config.isVerifyCursorEnabled(),
                             tables,
-                            QUERY_POOL_NAME + '_'
+                            QUERY_POOL_NAME + '_',
+                            reuseContext
                     );
                     final FiberTask owner = new FiberTask() {
                         // The runtime calls onDone() last on every exit, after onError(), so the
@@ -636,6 +703,133 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testReorderedRowsCompareEveryOccurrenceWithoutCopyingTheEntireResult() {
+        final StringSink first = new StringSink() {
+            @Override
+            public String toString() {
+                throw new AssertionError("comparison copied the complete result");
+            }
+        };
+        first.put("Aa\t1.0\t\nBB\t2.0\t\nAa\t1.0\t\n");
+        final StringSink second = new StringSink();
+        second.put("BB\t2.0\t\nAa\t1.0\t\nAa\t1.0\t\n");
+        final boolean[] types = {false, true};
+        Assert.assertTrue(QueryRunner.isToTopRowSetEqual(first, second, types, false));
+        second.clear();
+        second.put("BB\t2.0\t\nAa\t1.0000000000000002\t\nAa\t1.0\t\n");
+        Assert.assertTrue(QueryRunner.rowsetEqualsWithFpTolerance(first, second, types));
+        second.clear();
+        second.put("BB\t2.0\t\nBB\t2.0\t\nAa\t1.0\t\n");
+        Assert.assertFalse(QueryRunner.isToTopRowSetEqual(first, second, types, true));
+        Assert.assertTrue(QueryRunner.rowsetEqualsWithFpTolerance("x\n\n", "\nx\n", new boolean[]{false}));
+        Assert.assertFalse(QueryRunner.rowsetEqualsWithFpTolerance("x\n\n", "x\n", new boolean[]{false}));
+    }
+
+    @Test
+    public void testFailurePreviewKeepsBothEndsOfPagedRows() {
+        final QueryRunner.QueryRows rows = new QueryRunner.QueryRows();
+        rows.put("short");
+        Assert.assertSame(rows, QueryRunner.rowPreview(rows));
+        rows.clear();
+        rows.put("first\n");
+        rows.fillAscii('x', 20_000);
+        rows.put("\nlast");
+        final String preview = QueryRunner.rowPreview(rows).toString();
+        Assert.assertTrue(preview.startsWith("first\n"));
+        Assert.assertTrue(preview.endsWith("\nlast"));
+        TestUtils.assertContains(preview, (rows.length() - 4096) + " characters omitted");
+        Assert.assertTrue(preview.length() < 4200);
+    }
+
+    @Test
+    public void testPagedRowsPreserveUnicodeAndSlicesAcrossPageBoundaries() {
+        final QueryRunner.QueryRows rows = new QueryRunner.QueryRows();
+        final String text = "a".repeat(16382) + "雪🌕" + "b".repeat(16383) + "\t\n";
+        rows.put(text);
+        Assert.assertTrue(Chars.equals(text, rows));
+        Assert.assertEquals(text, rows.toString());
+        final CharSequence slice = rows.subSequence(16381, 16390);
+        Assert.assertTrue(QueryRunner.isToTopRowSetEqual(rows, text, new boolean[0], false));
+        rows.clear();
+        rows.put("new");
+        Assert.assertEquals(text.substring(16381, 16390), slice);
+        Assert.assertEquals("new", rows.toString());
+    }
+
+    @Test
+    public void testLargeResultIsReleasedEvenAfterTheNextExecutionWritesLess() {
+        QueryRunner.QueryRows rows = new QueryRunner.QueryRows();
+        rows.put("short");
+        Assert.assertSame(rows, rows.forNextQuery());
+        rows.clear();
+        rows.fillAscii('x', (1 << 20) + 1);
+        Assert.assertNotSame(rows, rows.forNextQuery());
+        rows.clear();
+        rows.put("short");
+        Assert.assertNotSame(rows, rows.forNextQuery());
+    }
+
+    @Test
+    public void testGroupingSetsReferencePreservesFloatKeys() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE q (f FLOAT, s STRING)");
+            execute("INSERT INTO q VALUES (0.1, 'alpha'), (0.1, 'alpha'), (-1.234567, 'beta'), (NULL, NULL)");
+            final ObjList<FuzzColumn> columns = new ObjList<>();
+            columns.add(new FuzzColumn("f", FloatType.INSTANCE));
+            columns.add(new FuzzColumn("s", StringType.INSTANCE));
+            final FuzzSource source = FuzzSource.direct(new FuzzTable("q", columns, null));
+            final GeneratedQuery query = GroupingSetsClause.generate(new Rnd(3209498292529518267L, 2475457778533243758L), source, null, false);
+            Assert.assertTrue(query.sql(), query.sql().contains("ROLLUP(f, s)"));
+            try (RecordCursorFactory factory = select(query.referenceSql())) {
+                Assert.assertEquals(ColumnType.FLOAT, factory.getMetadata().getColumnType(0));
+            }
+
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, null, true, new ObjList<>(), null, null);
+            final QueryRunner.Result result = runner.run(query);
+            Assert.assertEquals(1, runner.getReferenceAxisRuns());
+            Assert.assertFalse(String.valueOf(result.getFailure()), result.isFailed());
+
+            final String changed = "SELECT e0, e1, a0 + 1 AS a0 FROM (" + query.referenceSql() + ")";
+            final QueryRunner.Result different = runner.run(query.withReference(changed));
+            Assert.assertEquals(2, runner.getReferenceAxisRuns());
+            Assert.assertTrue(different.isFailed());
+            TestUtils.assertContains(different.getFailure().getMessage(), "grouping sets reference divergence");
+        });
+    }
+
+    @Test
+    public void testVarianceChecksBothSerialJoinOrders() throws Exception {
+        // Seeds 155721979285625, 1797061888213. Eleven alternating pairs and two runs of eleven
+        // give different Welford results just beyond the usual relative tolerance.
+        assertMemoryLeak(() -> {
+            execute("create table a as (select 1 k from long_sequence(11))");
+            execute("create table b(k int, v int)");
+            execute("insert into b values (1,409610),(1,409515)");
+            final String select = "select l.k e0, variance(r.v::double) a0, count() a1, count(r.k) a2 from ";
+            final String on = " on r.k = l.k order by e0";
+            final GeneratedQuery query = new GeneratedQuery(select + "a l join b r" + on, true)
+                    .withShape(QueryShape.HASH_JOIN_GROUP_BY)
+                    .withReference(select + "b r join a l" + on);
+            final String alternating = "1\t2363.690476190476\t22\t22\t\n";
+            final String grouped = "1\t2363.69047618799\t22\t22\t\n";
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, false, false, false, null, false, new ObjList<>(), null, null);
+            final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
+            Assert.assertThrows(AssertionError.class, () -> oracle.compare(query.sql(), alternating, grouped));
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            final boolean parallel = sqlExecutionContext.isParallelGroupByEnabled();
+            Assert.assertTrue(runner.matchesJoinOrders(query, alternating, grouped));
+            Assert.assertTrue(runner.matchesJoinOrders(query, grouped, alternating));
+            Assert.assertFalse(runner.matchesJoinOrders(query, grouped, grouped));
+            Assert.assertFalse(runner.matchesJoinOrders(query, alternating, grouped.replace("18799", "187")));
+            Assert.assertFalse(runner.matchesJoinOrders(query, alternating, grouped.replace("22", "21")));
+            Assert.assertFalse(runner.matchesJoinOrders(query, alternating, grouped.replace("1\t", "2\t")));
+            Assert.assertFalse(runner.matchesJoinOrders(query, alternating, grouped + grouped));
+            Assert.assertEquals(previous, sqlExecutionContext.getQueryEngine());
+            Assert.assertEquals(parallel, sqlExecutionContext.isParallelGroupByEnabled());
+        });
+    }
+
+    @Test
     public void testFpTolerantRowSetComparison() {
         final boolean[] fpMask = {false, true};
         // Last-digit drift in the FP column, rows in a different order.
@@ -865,6 +1059,46 @@ public class QueryFuzzTest extends AbstractCairoTest {
         ));
     }
 
+    @Test
+    public void testToTopReexecutesOnlyBatchCursors() throws Exception {
+        // only a batch result cursor runs its query again on toTop, so a legacy rewind keeps the exact comparison
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE totop AS (SELECT x, x::DOUBLE d FROM long_sequence(3))");
+            try {
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    try (RecordCursorFactory factory = select("SELECT x, avg(d) a FROM totop GROUP BY x");
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertEquals(queryEngine.name(), queryEngine == QueryEngine.BATCH, QueryRunner.isReexecutedByToTop(cursor));
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
+        });
+    }
+
+    @Test
+    public void testToTopRowSetToleratesFpDriftOnlyWhenReexecuted() {
+        // Seeds 303307904476333 / 1795483306247: a batch toTop executes the CUBE again, and the avg(k) of the
+        // (cnt) grouping set sums its doubles in another order.
+        final boolean[] fpMask = {false, false, false, true};
+        final StringSink first = sink(line("1", "null", "2", "0.5109530516336978"), line("10", "null", "0", "null"));
+        final StringSink drift = sink(line("10", "null", "0", "null"), line("1", "null", "2", "0.5109530516336979"));
+        Assert.assertTrue(QueryRunner.isToTopRowSetEqual(first, drift, fpMask, true));
+        // a rewind of computed state reproduces every value exactly
+        Assert.assertFalse(QueryRunner.isToTopRowSetEqual(first, drift, fpMask, false));
+        Assert.assertTrue(QueryRunner.isToTopRowSetEqual(first, sink(line("10", "null", "0", "null"),
+                line("1", "null", "2", "0.5109530516336978")), fpMask, false));
+        // integer cells stay exact on a second execution
+        Assert.assertFalse(QueryRunner.isToTopRowSetEqual(first, sink(line("1", "null", "3", "0.5109530516336978"),
+                line("10", "null", "0", "null")), fpMask, true));
+        // so do floating-point cells beyond reduction-order drift, and the row count
+        Assert.assertFalse(QueryRunner.isToTopRowSetEqual(first, sink(line("1", "null", "2", "0.511"),
+                line("10", "null", "0", "null")), fpMask, true));
+        Assert.assertFalse(QueryRunner.isToTopRowSetEqual(first, sink(line("1", "null", "2", "0.5109530516336978")), fpMask, true));
+    }
+
     // Comparing every row with every other row took over a minute at 125k rows and stalled
     // testConcurrentFiberQueryFuzz. The timeout turns a return of that into a failure, not a hang.
     @Test(timeout = 120_000)
@@ -942,6 +1176,39 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 rows(twoFpMask, row("1000.0", "1000.0"), row(Double.toString(1000.0 + 0.3 * t), Double.toString(1000.0 + 1.2 * t))),
                 twoFpMask
         ));
+    }
+
+    @Test
+    public void testRewindKeepsActualRowsAfterAPrefixChanges() throws Exception {
+        assertMemoryLeak(() -> {
+            final String sql = "select x, case when x % 2 = 0 then null else 'λ' end from long_sequence(37)";
+            try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                final StringSink actual = new StringSink();
+                final RecordMetadata metadata = factory.getMetadata();
+                Assert.assertEquals(37, FuzzQueryProbe.materialize(cursor, metadata, metadata.getColumnCount(), actual));
+                for (int length : new int[]{0, 1, actual.length() / 2, actual.length() - 1, actual.length(), actual.length() + 1}) {
+                    final StringSink first = new StringSink();
+                    first.put(actual, 0, Math.min(length, actual.length()));
+                    if (length > actual.length()) {
+                        first.put('x');
+                    }
+                    cursor.toTop();
+                    final FuzzQueryProbe.Rewind rewind = FuzzQueryProbe.readRewind(cursor, metadata, metadata.getColumnCount(), first);
+                    Assert.assertEquals(37, rewind.count());
+                    Assert.assertTrue(Chars.equals(actual, rewind.rows()));
+                    Assert.assertEquals(length == actual.length(), rewind.rows() == first);
+                }
+                for (int pos : new int[]{0, actual.length() / 2, actual.length() - 1}) {
+                    final StringSink first = new StringSink();
+                    first.put(actual);
+                    first.setCharAt(pos, '!');
+                    cursor.toTop();
+                    final FuzzQueryProbe.Rewind rewind = FuzzQueryProbe.readRewind(cursor, metadata, metadata.getColumnCount(), first);
+                    Assert.assertEquals(37, rewind.count());
+                    Assert.assertTrue(Chars.equals(actual, rewind.rows()));
+                }
+            }
+        });
     }
 
     @Test
@@ -1221,6 +1488,323 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testEarlyStoppingLatestOnFaultToleratedByOracle() throws Exception {
+        // Bug from fault-injection fuzzing: SELECT c3, c6 FROM fuzz_t1 WHERE test_fault() LATEST ON ts PARTITION BY c3
+        // ORDER BY ts DESC was reported as swallowing its fault on the batch engine. Over SYMBOL keys the LATEST ON
+        // reads the table newest first and stops once every key has a row, while the batch engine evaluates the filter
+        // over the whole batch and raises a row's error only where the row is read: test_fault() fires on a row past
+        // the stop that nothing reads. Legacy reads, and filters, the same rows, so both return the same result.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, ('s' || (x % 3))::SYMBOL c3, x::INT k, timestamp_sequence('2024-01-01', 1_000_000) ts "
+                    + "FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            // the newest three rows hold every key; the eleventh evaluation fails
+            final String sql = "SELECT c3, x FROM t WHERE test_fault() LATEST ON ts PARTITION BY c3";
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, null, false, new ObjList<>(), null, null);
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                Assert.assertFalse(runner.runFault(new GeneratedQuery(sql, true).withEarlyStop(), FaultType.FUNCTION, 10, false).isFailed());
+                Assert.assertEquals(1, runner.getFaultsFired(FaultType.FUNCTION));
+                final QueryRunner.Result reported = runner.runFault(new GeneratedQuery(sql, true), FaultType.FUNCTION, 10, false);
+                Assert.assertTrue(reported.isFailed());
+                TestUtils.assertContains(reported.getFailure().getMessage(), "fired but the query returned a result (swallowed)");
+                // over an INT key the query reads every row, and raises the error of the row whose evaluation failed
+                TestFaultFunctionFactory.armToFailAfter(10);
+                try {
+                    printSql("SELECT k, x FROM t WHERE test_fault() LATEST ON ts PARTITION BY k", new StringSink());
+                    Assert.fail("expected the injected failure");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "test_fault: injected failure");
+                } finally {
+                    TestFaultFunctionFactory.disarm();
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
+        });
+    }
+
+    @Test
+    public void testBatchPlanStopsFaultAtPresortedTopK() throws Exception {
+        // A Top K that leads with the order of its input stops reading it once a row past its LIMIT starts a new value of
+        // that order, as a LIMIT stops, when its bounds keep the first rows, and the execution reports the stop. Over any
+        // other order, over a SPLICE JOIN, whose rows do not follow the order of its master, with a LIMIT that keeps every
+        // row, or over an aggregate below it, it reads every row.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, (x % 3)::STRING::SYMBOL sym, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(1_000)) "
+                    + "TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE u AS (SELECT x, (x % 3)::STRING::SYMBOL sym, timestamp_sequence('2024-01-01', 2_000_000) ts FROM long_sequence(100)) "
+                    + "TIMESTAMP(ts) PARTITION BY DAY");
+            final String[] stopped = {
+                    "SELECT ts, x FROM t WHERE test_fault() ORDER BY ts, x DESC LIMIT 5",
+                    "SELECT ts, x FROM t WHERE test_fault() ORDER BY ts DESC, x LIMIT 5",
+                    "SELECT ts, x FROM t WHERE test_fault() ORDER BY ts, x DESC LIMIT 2, 5",
+                    "SELECT t.ts, h.offset o, u.x FROM t HORIZON JOIN u ON (sym) LIST (-1s, 0s) AS h WHERE test_fault() ORDER BY t.ts, o DESC LIMIT 5",
+                    "SELECT t.ts, t.x, u.x ux FROM t ASOF JOIN u ON (sym) WHERE test_fault() ORDER BY t.ts, ux DESC LIMIT 5"
+            };
+            final String[] drained = {
+                    "SELECT ts, x FROM t WHERE test_fault() ORDER BY x DESC, ts LIMIT 5",
+                    "SELECT t.ts, t.x, u.x ux FROM t SPLICE JOIN u ON (sym) WHERE test_fault() ORDER BY t.ts, ux DESC LIMIT 5",
+                    "SELECT ts, x FROM t WHERE test_fault() ORDER BY ts, x DESC LIMIT 5_000",
+                    "SELECT ts, c FROM (SELECT ts, count() c FROM t WHERE test_fault() SAMPLE BY 1m) ORDER BY ts, c DESC LIMIT 5"
+            };
+            final QueryEngine engineBefore = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                for (String sql : stopped) {
+                    Assert.assertTrue(sql, batchPlanStopsFaultAtLimit(sql));
+                }
+                for (String sql : drained) {
+                    Assert.assertFalse(sql, batchPlanStopsFaultAtLimit(sql));
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(engineBefore);
+            }
+        });
+    }
+
+    @Test
+    public void testBatchPlanStopsFaultOnlyAtLimitAboveStreamingOperations() throws Exception {
+        // The swallow oracle tolerates a fault on a batch plan only where a LIMIT stops the rows that test_fault() reads.
+        // A LIMIT over an aggregate, a sort or a hash build stops none of them: the engine raises their fault, and a
+        // result returned after it fired is a swallowed error.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, x % 5 k, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(1_000)) "
+                    + "TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE u AS (SELECT x, x % 5 k, timestamp_sequence('2024-01-01', 2_000_000) ts FROM long_sequence(100)) "
+                    + "TIMESTAMP(ts) PARTITION BY DAY");
+            final String[] stopped = {
+                    "SELECT x FROM t WHERE test_fault() LIMIT 5",
+                    // the implicit LIMIT 1 below the aggregate
+                    "SELECT first(ts) FROM t WHERE test_fault()",
+                    "SELECT x FROM t WHERE test_fault() ORDER BY ts DESC LIMIT 5",
+                    "SELECT x, row_number() OVER () rn FROM t WHERE test_fault() LIMIT 5",
+                    // the filter above the join reads the rows the probe streams; the build below reads no test_fault()
+                    "SELECT t.x, g.c FROM t JOIN (SELECT k, count() c FROM u GROUP BY k) g ON t.k = g.k WHERE test_fault() LIMIT 5",
+                    "SELECT a.x, b.x FROM t a ASOF JOIN u b WHERE test_fault() LIMIT 5",
+                    // the LIMIT of a subquery below the aggregate
+                    "SELECT count() FROM (SELECT x FROM t WHERE test_fault() LIMIT 5)"
+            };
+            final String[] drained = {
+                    "SELECT x FROM t WHERE test_fault()",
+                    "SELECT count() FROM t WHERE test_fault() LIMIT 5",
+                    "SELECT k, count() FROM t WHERE test_fault() GROUP BY k LIMIT 2",
+                    "SELECT ts, count() FROM t WHERE test_fault() SAMPLE BY 1m LIMIT 3",
+                    "SELECT x FROM t WHERE test_fault() ORDER BY x DESC LIMIT 3",
+                    "SELECT g.k, g.c FROM (SELECT k, count() c FROM t WHERE test_fault() GROUP BY k) g JOIN u ON u.k = g.k LIMIT 5"
+            };
+            final QueryEngine engineBefore = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                for (String sql : stopped) {
+                    Assert.assertTrue(sql, batchPlanStopsFaultAtLimit(sql));
+                }
+                for (String sql : drained) {
+                    Assert.assertFalse(sql, batchPlanStopsFaultAtLimit(sql));
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(engineBefore);
+            }
+        });
+    }
+
+    @Test
+    public void testPresortedTopKFaultToleratedByOracle() throws Exception {
+        // Bug from fault-injection fuzzing (seeds 534325999155416, 1795714324342): SELECT ... FROM fuzz_t0 t HORIZON JOIN
+        // fuzz_t1 p ON (t.sym = p.sym) LIST (-2h, -1h, 0h) AS h WHERE test_fault() ORDER BY e1 ASC, m1 DESC LIMIT 16, with
+        // e1 the master's timestamp, was reported as swallowing its fault on the batch engine. The HORIZON JOIN emits the
+        // order of the master's timestamp, so the Top K over it stops once a row past its LIMIT starts a new timestamp,
+        // while the filter evaluates the whole master batch and raises a row's error only where the row is read:
+        // test_fault() fires on a master row past the stop that nothing reads.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT (x % 3)::STRING::SYMBOL sym, x c2, timestamp_sequence('2024-01-01', 1_800_000_000) ts "
+                    + "FROM long_sequence(72)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE p AS (SELECT (x % 3)::STRING::SYMBOL sym, x c1, timestamp_sequence('2024-01-01', 1_800_000_000) ts "
+                    + "FROM long_sequence(72)) TIMESTAMP(ts) PARTITION BY DAY");
+            // three rows for each master row fill the LIMIT by the sixth, and the Top K reads the seventh
+            final String sql = "SELECT h.offset, t.ts, p.c1, t.c2 FROM t HORIZON JOIN p ON (sym) LIST (-2h, -1h, 0h) AS h "
+                    + "WHERE test_fault() ORDER BY t.ts, h.offset DESC LIMIT 16";
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, null, false, new ObjList<>(), null, null);
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                // the eighth evaluation fails on the eighth master row, past the stop
+                final QueryRunner.Result result = runner.runFault(new GeneratedQuery(sql, true), FaultType.FUNCTION, 7, false);
+                Assert.assertFalse(result.getFailure() != null ? result.getFailure().getMessage() : "", result.isFailed());
+                Assert.assertEquals(1, runner.getFaultsFired(FaultType.FUNCTION));
+                // the seventh fails on the seventh master row, which the Top K reads: the query fails
+                TestFaultFunctionFactory.armToFailAfter(6);
+                try {
+                    printSql(sql, new StringSink());
+                    Assert.fail("expected the injected failure");
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "test_fault: injected failure");
+                } finally {
+                    TestFaultFunctionFactory.disarm();
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
+        });
+    }
+
+    @Test
+    public void testSerialBatchEarlyTerminationFaultToleratedByOracle() throws Exception {
+        // Bug from serial fault-injection fuzzing (-Dquestdb.fuzz.fault.parallel=false): a LIMIT, the implicit LIMIT 1 of
+        // first(ts), and a window function under a LIMIT were reported as swallowing their fault on the batch engine. The
+        // engine evaluates test_fault() over the whole first batch whether or not the query runs in parallel, and raises
+        // a row's error only where the row is read: the eleventh evaluation fails on a row past the cutoff that nothing
+        // reads. The oracle tolerated these shapes only under parallel execution.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x, timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(1_000)) "
+                    + "TIMESTAMP(ts) PARTITION BY DAY");
+            final String[] queries = {
+                    "SELECT x FROM t WHERE test_fault() LIMIT 5",
+                    "SELECT first(ts) FROM t WHERE test_fault()",
+                    "SELECT x, row_number() OVER () rn FROM t WHERE test_fault() LIMIT 5"
+            };
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, null, false, new ObjList<>(), null, null);
+            final QueryEngine engineBefore = sqlExecutionContext.getQueryEngine();
+            // the fuzzer's serial fault runs switch parallel execution off
+            sqlExecutionContext.setParallelFilterEnabled(false);
+            sqlExecutionContext.setParallelGroupByEnabled(false);
+            sqlExecutionContext.setParallelTopKEnabled(false);
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                for (int i = 0; i < queries.length; i++) {
+                    final String sql = queries[i];
+                    final QueryRunner.Result result = runner.runFault(new GeneratedQuery(sql, true), FaultType.FUNCTION, 10, false);
+                    Assert.assertFalse(sql + ": " + (result.getFailure() != null ? result.getFailure().getMessage() : ""), result.isFailed());
+                    // the fault fired: the query was a candidate for the swallow oracle, not a run it never reached
+                    Assert.assertEquals(sql, i + 1, runner.getFaultsFired(FaultType.FUNCTION));
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(engineBefore);
+                sqlExecutionContext.setParallelFilterEnabled(configuration.isSqlParallelFilterEnabled());
+                sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+                sqlExecutionContext.setParallelTopKEnabled(configuration.isSqlParallelTopKEnabled());
+            }
+        });
+    }
+
+    @Test
+    public void testLegacyNarrowedWindowAverageToleratedByOracle() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (c2 DECIMAL(6, 2), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("""
+                    INSERT INTO t VALUES (1.25m, '2024-01-01T00:00'), (2.50m, '2024-01-01T01:00'), (null, '2024-01-01T02:00'),
+                    (-7.75m, '2024-01-01T03:00')""");
+            final String sql = "SELECT avg(c2, 0) OVER (ORDER BY ts) w FROM t WHERE 'avg(c2, 0)' = 'av' || 'g(c2, 0)'";
+            final GeneratedQuery query = new GeneratedQuery(sql, true).withShape(QueryShape.WINDOW);
+            final String reference = sql.replace("avg(c2, 0) OVER (ORDER BY ts)", "CASE WHEN count() OVER () > 0 THEN avg(c2, 0) OVER (ORDER BY ts) END");
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, true, false, false, null, true, new ObjList<>(), null, null);
+            for (QueryEngine primary : QueryEngine.values()) {
+                final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+                sqlExecutionContext.setQueryEngine(primary);
+                try {
+                    final QueryRunner.Result checked = runner.run(query.withReference(reference));
+                    Assert.assertFalse(String.valueOf(checked.getFailure()), checked.isFailed());
+                    Assert.assertTrue(runner.run(query.withReference(reference.replace("THEN avg(c2, 0)", "THEN avg(c2 * 2, 0)"))).isFailed());
+                    Assert.assertTrue(runner.run(query.withReference("SELECT * FROM missing_table")).isFailed());
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previous);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNarrowedWindowAverageRecoveryChecksTheCachedReference() throws Exception {
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (v DECIMAL(4,2), ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES (1.00m, 1), (3.00m, 2), (8.00m, 3)");
+            final String avg = "avg(v, 0) OVER (ORDER BY ts)";
+            final String sql = "SELECT " + avg + " w FROM t WHERE test_fault()";
+            final String cached = sql.replace(avg, "CASE WHEN count() OVER () > 0 THEN " + avg + " END");
+            final GeneratedQuery query = new GeneratedQuery(sql, true).withShape(QueryShape.WINDOW);
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, false, false, false, false, null, false, new ObjList<>(), null, null);
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            try {
+                for (int trigger : new int[]{0, 100}) {
+                    final QueryRunner.Result result = runner.runFault(query.withReference(cached), FaultType.FUNCTION, trigger, false);
+                    Assert.assertFalse(String.valueOf(result.getFailure()), result.isFailed());
+                    Assert.assertEquals(1, runner.getFaultsFired(FaultType.FUNCTION));
+                }
+                Assert.assertTrue(runner.runFault(query.withReference(cached.replace("avg(v, 0)", "avg(v * 2, 0)")), FaultType.FUNCTION, 0, false).isFailed());
+                Assert.assertTrue(runner.runFault(query, FaultType.FUNCTION, 0, false).isFailed());
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+        });
+    }
+
+    @Test
+    public void testNarrowedWindowReferenceChecksTheFailingCast() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, v LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO t VALUES (1, 0, 1), (1, 5, 2)");
+            final String window = "avg(v::DECIMAL(4,4), 2) OVER (PARTITION BY k ORDER BY ts)";
+            final GeneratedQuery query = new GeneratedQuery("SELECT " + window + " FROM t", true).withShape(QueryShape.WINDOW);
+            final String reference = "SELECT CASE WHEN count() OVER () > 0 THEN " + window + " END FROM t";
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, true, false, false, null, true, new ObjList<>(), null, null);
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine primary : QueryEngine.values()) {
+                    sqlExecutionContext.setQueryEngine(primary);
+                    final QueryRunner.Result checked = runner.run(query.withReference(reference));
+                    Assert.assertFalse(String.valueOf(checked.getFailure()), checked.isFailed());
+                    Assert.assertTrue(runner.run(query.withReference(reference.replace("v::", "(v + 1)::"))).isFailed());
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+        });
+    }
+
+    @Test
+    public void testLatestOnStatesEarlyStopOverSymbolKeysOnly() {
+        final ObjList<FuzzColumn> columns = new ObjList<>();
+        columns.add(new FuzzColumn("sym", SymbolType.INSTANCE));
+        columns.add(new FuzzColumn("c3", SymbolType.INSTANCE));
+        columns.add(new FuzzColumn("k", IntKeyType.INSTANCE));
+        columns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+        final FuzzSource source = FuzzSource.direct(new FuzzTable("t", columns, "ts"));
+        final Rnd rnd = TestUtils.generateRandom(LOG);
+        int early = 0;
+        int full = 0;
+        for (int i = 0; i < 200; i++) {
+            final GeneratedQuery query = LatestOnClause.generate(rnd, source, new BindContext(rnd, 0), false);
+            final String sql = query.sql();
+            final int lo = sql.indexOf(" PARTITION BY ") + " PARTITION BY ".length();
+            int hi = sql.indexOf(" ORDER BY ", lo);
+            if (hi < 0) {
+                hi = sql.indexOf(" LIMIT ", lo);
+            }
+            final String[] keys = sql.substring(lo, hi < 0 ? sql.length() : hi).split(", ");
+            boolean isGarbled = false;
+            boolean hasSymbolKeysOnly = true;
+            for (String key : keys) {
+                isGarbled |= key.startsWith("bork_col");
+                hasSymbolKeysOnly &= key.equals("sym") || key.equals("c3");
+            }
+            if (!isGarbled) {
+                Assert.assertEquals(sql, hasSymbolKeysOnly, query.hasEarlyStop());
+                if (hasSymbolKeysOnly) {
+                    early++;
+                } else {
+                    full++;
+                }
+            }
+        }
+        Assert.assertTrue(early > 0 && full > 0);
+    }
+
+    @Test
     public void testImplicitTimestampLimitTolerated() throws Exception {
         // Bug from fault-injection fuzzing: SELECT max(ts) FROM t WHERE test_fault()
         // swallowed the injected fault under parallel execution and was reported as a
@@ -1236,6 +1820,8 @@ public class QueryFuzzTest extends AbstractCairoTest {
         // (and so must surface a fired fault) do not carry it.
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
         assertMemoryLeak(() -> {
+            // the markers below are those of legacy plans
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             execute("CREATE TABLE t (c0 INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO t SELECT x::int, timestamp_sequence('2024-01-01', 1_000_000_000L) " +
                     "FROM long_sequence(100)");
@@ -1276,6 +1862,191 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrderOracleRejectionIsRecordedAsFailure() throws Exception {
+        // The window numbers groups whose keys are random, so the cut the order oracle captures is no slice of the
+        // groups legacy computed for it: the oracle rejects it, and the runner records the rejection as the query's
+        // failure instead of letting the assertion end the run.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x FROM long_sequence(20))");
+            final String sql = "SELECT k, row_number() OVER () n FROM (SELECT rnd_long() k, count() c FROM t GROUP BY k)";
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, false, false, false, null, false, new ObjList<>(), null, null);
+            final QueryRunner.Result result = runner.run(new GeneratedQuery(sql, true));
+            Assert.assertTrue(result.isFailed());
+            TestUtils.assertContains(result.getFailure().getMessage(), "order oracle rejected the rows above the cut");
+            TestUtils.assertContains(result.getFailure().getMessage(), sql);
+            Assert.assertEquals(sql, result.getSql());
+        });
+    }
+
+    @Test
+    public void testOrderReadingFailureAboveACutComparesWithLegacyAboveTheSameRows() throws Exception {
+        // Bug from concurrent fiber fuzzing (seeds 391764157195041, 1795571762500): first() reads the first row of an input
+        // without an order, there the groups of a keyed GROUP BY, and the cast of all rows but one fails. The engines
+        // deliver the rows in other orders, so one returned 0.00 and the other failed, each as legacy run above the rows
+        // that engine delivered does. The runner compares each engine's failure above the cut with legacy's run above the
+        // same rows instead of with the other engine. The test reads the unmatched rows of a RIGHT JOIN, which have no
+        // order either: each engine delivers them in one order of its own on every execution, while legacy's parallel
+        // GROUP BY changes the order of its groups from one execution to the next.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE l AS (SELECT (x + 100)::INT k FROM long_sequence(3))");
+            execute("CREATE TABLE r AS (SELECT (x - 1)::INT k FROM long_sequence(10))");
+            int legacyFirst = -1;
+            int batchFirst = -1;
+            for (int key = 0; key < 10; key++) {
+                if (!isFailingOn(firstUnmatchedCast(key), QueryEngine.LEGACY)) {
+                    legacyFirst = key;
+                }
+                if (!isFailingOn(firstUnmatchedCast(key), QueryEngine.BATCH)) {
+                    batchFirst = key;
+                }
+            }
+            // the engines deliver other first rows
+            Assert.assertTrue(legacyFirst >= 0 && batchFirst >= 0 && legacyFirst != batchFirst);
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, false, false, false, null, false, new ObjList<>(), null, null);
+            for (int key : new int[]{legacyFirst, batchFirst}) {
+                // one engine fails above its cut and the other returns 0.00, each as legacy above the rows it delivered
+                final QueryRunner.Result result = runner.run(new GeneratedQuery(firstUnmatchedCast(key), true));
+                Assert.assertFalse(result.getFailure() != null ? result.getFailure().getMessage() : "", result.isFailed());
+            }
+            Assert.assertNotNull(cutFailure(firstUnmatchedCast(legacyFirst), QueryEngine.BATCH, (cut, failure) -> {
+                // legacy above the rows that the batch engine delivered fails as the batch engine did, and only so
+                cut.verifyFailure(failure);
+                TestUtils.assertContains(Assert.assertThrows(AssertionError.class, () -> cut.verifyFailure(SqlException.$(7, "another failure"))).getMessage(),
+                        "where the engine failed with SqlException [7] another failure");
+                // a failure of the same class with another message
+                TestUtils.assertContains(Assert.assertThrows(AssertionError.class,
+                                () -> cut.verifyFailure(ImplicitCastException.inconvertibleValue(99, ColumnType.INT, ColumnType.LONG))).getMessage(),
+                        "where the engine failed with ImplicitCastException [0] inconvertible value: 99 [INT -> LONG]");
+            }));
+            // legacy above its own rows returns them
+            Assert.assertNull(cutFailure(firstUnmatchedCast(legacyFirst), QueryEngine.LEGACY, (cut, failure) -> TestUtils.assertContains(
+                    Assert.assertThrows(AssertionError.class, () -> cut.verifyFailure(SqlException.$(7, "a failure"))).getMessage(),
+                    "legacy above the cut returned its rows where the engine failed with SqlException [7] a failure")));
+        });
+    }
+
+    @Test
+    public void testConstantSortLimitChecksTheSelectedRowsBeforeALaterCastError() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE masters AS (SELECT x id, 'a'::SYMBOL k, x::TIMESTAMP ts FROM long_sequence(8)) TIMESTAMP(ts)");
+            execute("CREATE TABLE prev (ts TIMESTAMP, k SYMBOL, v LONG) TIMESTAMP(ts)");
+            execute("INSERT INTO prev VALUES (4,'a',1)");
+            final String query = "SELECT a.id,b.v::DECIMAL(4,4) d,false e FROM masters a LT JOIN prev b ON (k)";
+            final String sort = query + " ORDER BY e DESC";
+            final String limited = sort + " LIMIT 3";
+            Assert.assertTrue(isFailingOn(limited, QueryEngine.LEGACY));
+            Assert.assertFalse(isFailingOn(limited, QueryEngine.BATCH));
+            for (QueryEngine mode : QueryEngine.values()) {
+                Assert.assertTrue(isFailingOn(sort + " LIMIT 6", mode));
+                Assert.assertFalse(isFailingOn(query + " ORDER BY a.ts LIMIT 3", mode));
+            }
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, false, false, false, null, false, new ObjList<>(), null, null);
+            final QueryRunner.Result result = runner.run(new GeneratedQuery(limited, false));
+            Assert.assertFalse(result.getFailure() != null ? result.getFailure().getMessage() : "", result.isFailed());
+            Assert.assertFalse(result.getSkipReason(), result.isSkipped());
+            final String rows = FuzzQueryProbe.run(engine, sqlExecutionContext, query + " LIMIT 3").rows();
+            final ImplicitCastException error = Assert.assertThrows(ImplicitCastException.class, () -> printSql(limited, new StringSink()));
+            final String message = error.getFlyweightMessage().toString();
+            final int position = error.getPosition();
+            final PlanOrderOracle oracle = new PlanOrderOracle(engine, sqlExecutionContext);
+            Assert.assertTrue(oracle.matchesConstantSortPrefix(limited, rows, message, position));
+            Assert.assertFalse(oracle.matchesConstantSortPrefix(limited, rows.replace('1', '9'), message, position));
+            Assert.assertFalse(oracle.matchesConstantSortPrefix(limited, rows, "another cast", position));
+            Assert.assertFalse(oracle.matchesConstantSortPrefix(limited, rows, message, position + 1));
+            Assert.assertFalse(oracle.matchesConstantSortPrefix(query + " ORDER BY a.id DESC LIMIT 3", rows, message, position));
+            Assert.assertFalse(oracle.matchesConstantSortPrefix(query + " ORDER BY e,a.id DESC LIMIT 3", rows, message, position));
+            Assert.assertFalse(oracle.matchesConstantSortPrefix(sort + " LIMIT 6", rows, message, position));
+        });
+    }
+
+    @Test
+    public void testOrderReferenceFailingPastTheLimitComparesTheEngines() throws Exception {
+        // Bug from query fuzzing (seeds 513372943510416, 1795693371286): a LIMIT over a SPLICE JOIN, whose rows have no
+        // order, kept its rows on both engines, and (abs(a.c8))::DECIMAL(2, 2) of a row past them fails, as DECIMAL(2, 2)
+        // holds no 120. PostgreSQL also raises an error for 120::numeric(2, 2), and its LIMIT stops before the row too.
+        // The order oracle reads the LIMIT's whole input to list the rows the LIMIT may keep, and the runner recorded
+        // the failure of that read as the query's, or, above a cut, ran the statement as failed on every axis.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (k INT, s SHORT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE b (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            // the last row of a, on a day of its own, holds the 120
+            execute("""
+                    INSERT INTO a SELECT (x % 3)::INT, CASE WHEN x = 21 THEN 120 ELSE 0 END::SHORT,
+                    '2024-01-01'::TIMESTAMP + CASE WHEN x = 21 THEN 86_400_000_000 ELSE x * 3_600_000_000 END FROM long_sequence(21)""");
+            execute("INSERT INTO b SELECT (x % 3)::INT, '2024-01-01'::TIMESTAMP + x * 3_600_000_000 + 1_800_000_000 FROM long_sequence(20)");
+            final String input = "SELECT a.k, b.k bk FROM a SPLICE JOIN b ON a.k = b.k WHERE (abs(a.s))::DECIMAL(2, 2) != 0.5::DECIMAL(2, 1)";
+            final String limited = input + " LIMIT 3";
+            final String counted = "SELECT count() c FROM (" + limited + ")";
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    assertExceptionNoLeakCheck(input, input.indexOf("abs("), "inconvertible value: 120 [SHORT -> DECIMAL(2,2)]", sqlExecutionContext);
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+                Assert.assertFalse(isFailingOn(limited, queryEngine));
+                Assert.assertFalse(isFailingOn(counted, queryEngine));
+            }
+            // the engines' rows compare with each other and agree; the count over the LIMIT runs uncut and compares on
+            // the JIT axis too, which skipped it as a row choice when the oracle's failure stood for the statement's
+            final QueryRunner runner = new QueryRunner(engine, sqlExecutionContext, true, true, false, false, null, false, new ObjList<>(), null, null);
+            for (String sql : new String[]{limited, counted}) {
+                final QueryRunner.Result result = runner.run(new GeneratedQuery(sql, false));
+                Assert.assertFalse(sql, result.isFailed());
+                Assert.assertFalse(sql + ": " + result.getSkipReason(), result.isSkipped());
+            }
+            // a failure of the oracle's read that no value raises stays the statement's: the fault fires in the cut's
+            // capture, which reads first, and the peer engine, past the fault, returns its rows
+            TestFaultFunctionFactory.armToFailAfter(5);
+            try {
+                final QueryRunner.Result result = runner.run(new GeneratedQuery(counted.replace(" LIMIT 3", " AND test_fault() LIMIT 3"), false));
+                Assert.assertTrue(result.isFailed());
+                TestUtils.assertContains(result.getFailure().getMessage(), "test_fault: injected failure");
+            } finally {
+                TestFaultFunctionFactory.disarm();
+            }
+            // two runs of an unseeded rnd_long() stand for engines that disagree
+            final QueryRunner.Result result = new QueryRunner(engine, sqlExecutionContext, true, false, false, false, null, false, new ObjList<>(), null, null)
+                    .run(new GeneratedQuery(limited.replace("SELECT a.k,", "SELECT rnd_long() r, a.k,"), true));
+            Assert.assertTrue(result.isFailed());
+            TestUtils.assertContains(result.getFailure().getMessage(), QueryRunner.ENGINE_DIVERGENCE);
+        });
+    }
+
+    @Test
+    public void testRowChoiceFailureToleratedOffTheEngineAxis() {
+        // Bug from concurrent fiber fuzzing (seeds 391764157195041, 1795571762500): first(((k + k))::DECIMAL(2, 2)) over a
+        // hash-grouped CTE, whose groups legacy's parallel GROUP BY delivers in another order on each run, returned 0.00
+        // with JIT on and failed the cast of another first group with JIT off. A run of one engine against another of a
+        // statement with several correct results may fail a value the other run never reads.
+        final ImplicitCastException cast = ImplicitCastException.inconvertibleValue(18, ColumnType.INT, ColumnType.LONG);
+        Assert.assertTrue(QueryRunner.isRowChoiceFailure(cast, false, "JIT divergence"));
+        Assert.assertTrue(QueryRunner.isRowChoiceFailure(CairoException.nonCritical().put("sum aggregation failed: an overflow occurred"), false, "storage divergence"));
+        // the statement has one result
+        Assert.assertFalse(QueryRunner.isRowChoiceFailure(cast, true, "JIT divergence"));
+        // the engine axis compares each run with legacy above the rows its cut delivered
+        Assert.assertFalse(QueryRunner.isRowChoiceFailure(cast, false, QueryRunner.ENGINE_DIVERGENCE));
+        // no value of a row raises these
+        Assert.assertFalse(QueryRunner.isRowChoiceFailure(CairoException.nonCritical().put("could not open read-only"), false, "JIT divergence"));
+        Assert.assertFalse(QueryRunner.isRowChoiceFailure(new IllegalStateException("a bug"), false, "JIT divergence"));
+    }
+
+    @Test
+    public void testSameSeedsReproduceTheRun() throws Exception {
+        // The seeds a run prints reproduce its worker pool modes, its tables - schema, rows, parquet and composite
+        // partitions - and the queries it plans, while the writer pool applies the tables' WAL in parallel; only
+        // the scheduling of the work may differ between two runs.
+        assertMemoryLeak(() -> {
+            final Rnd seeds = TestUtils.generateRandom(LOG);
+            final long s0 = seeds.nextLong();
+            final long s1 = seeds.nextLong();
+            final String first = describeRun(s0, s1);
+            TestUtils.assertEquals(first, describeRun(s0, s1));
+        });
+    }
+
+    @Test
     public void testSetOperationFenceKeepsFiltersAboveTheSet() throws Exception {
         // QueryRunner compares a set operation with its fenced form, which proves something
         // only if the planner pushes the filters of the one into the set's branches and keeps
@@ -1283,6 +2054,8 @@ public class QueryFuzzTest extends AbstractCairoTest {
         // read the column at the set's type, and rewrites it at the precision of a branch that
         // reads the column at a coarser temporal type.
         assertMemoryLeak(() -> {
+            // the plans below are the legacy engine's
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
             execute("CREATE TABLE a (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE b (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("INSERT INTO a SELECT x::INT % 4, timestamp_sequence('2024-01-01', 1_800_000_000L) FROM long_sequence(150)");
@@ -1394,7 +2167,63 @@ public class QueryFuzzTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testToTopRepeatsFloatingPointAggregatesOnOneDriver() throws Exception {
+        // QueryRunner#checkToTop accepts FLOAT and DOUBLE drift on the batch engine's re-execution only for a plan that
+        // aggregates on several drivers, whose batches arrive in no fixed order. On one driver the average of the groups
+        // of another aggregate, summed in the order the groups arrived, must repeat bit for bit.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT rnd_double(8) c1, timestamp_sequence('2024-01-01', 1_800_000_000L) ts FROM long_sequence(120)) "
+                    + "TIMESTAMP(ts) PARTITION BY DAY");
+            final String sql = "WITH cte0 AS (SELECT c1 AS k, count() AS cnt FROM t) SELECT k AS e0, avg(k) AS a0 FROM cte0 GROUP BY CUBE(k)";
+            // a context of four workers plans the aggregate on four drivers where the engine has workers to run them
+            final TestWorkerPool pool = new TestWorkerPool("to-top-plan", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            try {
+                WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+                pool.start(LOG);
+                try (SqlExecutionContextImpl parallel = new SqlExecutionContextImpl(engine, 4).with(securityContext, bindVariableService, null, -1, null)) {
+                    parallel.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory factory = engine.select(sql, parallel)) {
+                        Assert.assertEquals(4, QueryRunner.maxPlanWorkers(planOf(factory, parallel)));
+                    }
+                }
+            } finally {
+                pool.halt();
+            }
+            final QueryEngine engineBefore = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
+                final String plan = planOf(factory, sqlExecutionContext);
+                Assert.assertEquals(plan, 1, QueryRunner.maxPlanWorkers(plan));
+                Assert.assertTrue(plan, QueryRunner.planAggregates(plan));
+                final StringSink first = new StringSink();
+                final StringSink again = new StringSink();
+                for (int i = 0; i < 50; i++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        first.clear();
+                        CursorPrinter.println(cursor, factory.getMetadata(), first);
+                        cursor.toTop();
+                        again.clear();
+                        CursorPrinter.println(cursor, factory.getMetadata(), again);
+                        TestUtils.assertEquals(first, again);
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(engineBefore);
+            }
+        });
+    }
+
+    @Test
+    public void testBatchQueryFuzz() throws Exception {
+        runQueryFuzz(QueryEngine.BATCH);
+    }
+
+    @Test
     public void testQueryFuzz() throws Exception {
+        runQueryFuzz(QueryEngine.LEGACY);
+    }
+
+    private void runQueryFuzz(QueryEngine queryEngine) throws Exception {
         // Enable dev mode so the test_fault() function the FUNCTION fault relies on
         // is active; it folds to the constant true otherwise.
         setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
@@ -1411,39 +2240,22 @@ public class QueryFuzzTest extends AbstractCairoTest {
             // SqlExecutionContext advertises the real pool width to the planner (the
             // default test context reports getSharedQueryWorkerCount()=1).
             final int workerCount = Integer.getInteger("questdb.fuzz.workers", 4);
-            final Rnd modeRnd = TestUtils.generateRandom(LOG);
-            final WorkerPool queryPool = TestWorkerPool.createWithRandomMode(modeRnd, new WorkerPoolConfiguration() {
-                @Override
-                public String getPoolName() {
-                    return QUERY_POOL_NAME;
-                }
-
-                @Override
-                public int getWorkerCount() {
-                    return workerCount;
-                }
-            });
+            final Rnd rnd = newFuzzRandom();
+            applyReadSettings(rnd);
+            final WorkerPool queryPool = newFuzzPool(rnd, QUERY_POOL_NAME, workerCount);
             WorkerPoolUtils.setupQueryJobs(queryPool, engine, true);
-            final WorkerPool writerPool = TestWorkerPool.createWithRandomMode(modeRnd, new WorkerPoolConfiguration() {
-                @Override
-                public String getPoolName() {
-                    return "fuzzWriter";
-                }
-
-                @Override
-                public int getWorkerCount() {
-                    return workerCount;
-                }
-            });
+            final WorkerPool writerPool = newFuzzPool(rnd, WRITER_POOL_NAME, workerCount);
             WorkerPoolUtils.setupWriterJobs(writerPool, engine);
             queryPool.start(LOG);
             writerPool.start(LOG);
             try (
                     SqlExecutionContext parallelCtx = new SqlExecutionContextImpl(engine, workerCount)
-                            .with(securityContext, bindVariableService, null, -1, circuitBreaker)
+                            .with(securityContext, bindVariableService, null, -1, circuitBreaker);
+                    SqlExecutionContextImpl reuseCtx = newReuseContext(parallelCtx)
             ) {
+                parallelCtx.setQueryEngine(queryEngine);
                 parallelCtx.initNow();
-                runFuzz(parallelCtx, writerPool, QUERY_POOL_NAME + '_');
+                runFuzz(rnd, parallelCtx, reuseCtx, writerPool, QUERY_POOL_NAME + '_');
             } finally {
                 // Suppress halt-time failures so they don't mask the original
                 // assertion or test exception that's already on its way out. halt()
@@ -1981,40 +2793,83 @@ public class QueryFuzzTest extends AbstractCairoTest {
         });
     }
 
-    private static ObjList<FuzzTable> createTables(Rnd rnd, FuzzConfig config, SqlExecutionContext sqlExecutionContext) throws SqlException {
+    /**
+     * Sets how the batch engine reads the native partitions of the run's tables: through mapped pages or with explicit
+     * reads of the column files, the mode -Dquestdb.test.batch.read.mode names, else one the seed picks, so that the
+     * suite fuzzes both paths. A run that reads explicitly picks the read threads, direct IO and the window budget too.
+     * It runs before the writer jobs, whose posting index purge reads a table at setup and so opens the read pool.
+     */
+    private static void applyReadSettings(Rnd rnd) {
+        ExplicitReadSettings reads = ExplicitReadSettings.of(rnd, Overrides.TEST_BATCH_READ_MODE_EXPLICIT ? Overrides.TEST_BATCH_READ_MODE : null);
+        if (!FuzzConfig.isParallelFaultConfigured()) {
+            // a serial FILE fault fails the Nth file op of the thread that runs the query, which a seed replays only when
+            // the file read pool runs the reads of an explicit scan on that thread rather than on workers of its own
+            reads = new ExplicitReadSettings(reads.isExplicitRead(), 0, reads.isDirectIo(), reads.windowByteLimit(), reads.lateFractionLimit(),
+                    reads.lateGapBytes(), reads.isPinning());
+        }
+        reads.apply(node1.getConfigurationOverrides());
+        reads.apply(engine.getBatchTestHooks());
+        if (reads.isExplicitRead()) {
+            LOG.info().$("batch read mode [mode=io, readWorkers=").$(reads.readWorkerCount())
+                    .$(", directIo=").$(reads.isDirectIo())
+                    .$(", windowByteLimit=").$(reads.windowByteLimit())
+                    .$(", lateFractionLimit=").$(reads.lateFractionLimit())
+                    .$(", lateGapBytes=").$(reads.lateGapBytes())
+                    .$(", pinning=").$(reads.isPinning())
+                    .I$();
+            // the engine cleared its read pool before the run, so it opens one of the run's worker count
+            Assert.assertEquals(reads.readWorkerCount(), engine.getFileReadPool().getWorkerCount());
+        } else {
+            LOG.info().$("batch read mode [mode=mmap]").$();
+        }
+    }
+
+    private static boolean batchPlanStopsFaultAtLimit(String sql) throws SqlException {
+        try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
+            final RecordCursorFactory base = factory instanceof QueryProgress progress ? progress.getBaseFactory() : factory;
+            Assert.assertTrue(sql, base instanceof BatchRecordCursorFactory);
+            final TextPlanSink sink = new TextPlanSink();
+            sink.of(factory, sqlExecutionContext);
+            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                while (cursor.hasNext()) {
+                    cursor.getRecord();
+                }
+                return QueryRunner.batchPlanStopsFaultAtLimit(sink, (BatchRecordCursorFactory) base);
+            }
+        }
+    }
+
+    /**
+     * Builds the run's tables. Their rows come from rnd_* calls on a legacy context whose generator the run's rnd
+     * seeds, and one thread draws them in row order, so the same seeds build the same rows whatever engine and
+     * worker pools the run queries with.
+     */
+    private static ObjList<FuzzTable> createTables(Rnd rnd, FuzzConfig config) throws SqlException {
         final FuzzTableFactory factory = new FuzzTableFactory(config);
         final ObjList<FuzzTable> tables = new ObjList<>();
-        for (int i = 0; i < config.getNumTables(); i++) {
-            final FuzzTable t = factory.create(
-                    rnd,
-                    "fuzz_t" + i,
-                    sql -> engine.execute(sql, sqlExecutionContext),
-                    QueryFuzzTest::drainWalQueue
-            );
-            tables.add(t);
+        try (SqlExecutionContextImpl build = new SqlExecutionContextImpl(engine, 1)
+                .with(securityContext, new BindVariableServiceImpl(configuration), new Rnd(rnd.nextLong(), rnd.nextLong()), -1, null)) {
+            build.setQueryEngine(QueryEngine.LEGACY);
+            build.initNow();
+            for (int i = 0; i < config.getNumTables(); i++) {
+                final FuzzTable t = factory.create(
+                        rnd,
+                        "fuzz_t" + i,
+                        sql -> engine.execute(sql, build),
+                        QueryFuzzTest::drainWalQueue
+                );
+                tables.add(t);
+                logSchema(t);
+                if (t.getShadow() != null) {
+                    logSchema(t.getShadow());
+                }
+            }
         }
         return tables;
     }
 
     private static void assertBinomialLowerTail(double expected, int k, int n) {
         Assert.assertEquals(expected, QueryFuzzDriver.binomialLowerTail(k, n, 0.4), expected * 1e-9);
-    }
-
-    /**
-     * Returns the exact binomial lower tail: the chance that {@code n} independent draws, each a
-     * success with probability {@code p}, yield at most {@code k} successes. The loop builds each
-     * term from the one before in log space, because the first term, (1 - p)^n, underflows a double
-     * at a few thousand draws, while the terms near {@code k} still carry the sum.
-     */
-    private static double binomialLowerTail(int k, int n, double p) {
-        final double logOdds = Math.log(p) - Math.log1p(-p);
-        double logTerm = n * Math.log1p(-p);
-        double tail = Math.exp(logTerm);
-        for (int i = 1; i <= k; i++) {
-            logTerm += Math.log((double) (n - i + 1) / i) + logOdds;
-            tail += Math.exp(logTerm);
-        }
-        return tail;
     }
 
     private static GeneratedQuery generateConcurrentQuery(Rnd rnd, ObjList<FuzzTable> tables, BindContext bindContext, FuzzConfig config) {
@@ -2034,6 +2889,77 @@ public class QueryFuzzTest extends AbstractCairoTest {
         );
     }
 
+    // Whether a table of the run, or its shadow, holds no Parquet partition.
+    private static boolean hasNativeTable(ObjList<FuzzTable> tables) {
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            final FuzzTable table = tables.getQuick(i);
+            if (table.getParquetMode() == FuzzTableFactory.ParquetMode.NONE || table.getShadow().getParquetMode() == FuzzTableFactory.ParquetMode.NONE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Says whether any of the run's tables carries a posting-indexed SYMBOL column, which is what
+     * PostingClause.tryGenerate needs to emit anything at all.
+     */
+    private static boolean hasPostingIndexedSymbol(ObjList<FuzzTable> tables) {
+        for (int i = 0, n = tables.size(); i < n; i++) {
+            final FuzzTable t = tables.getQuick(i);
+            for (int j = 0, m = t.getColumnCount(); j < m; j++) {
+                final FuzzIndex index = t.getColumn(j).getIndex();
+                if (index != null && index.isPosting()) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Runs {@code sql} above its order-reading cut on {@code queryEngine}, then {@code check} with the captured cut and
+     * the failure of the run, and returns the failure, or null when the run returned its rows.
+     */
+    private static @Nullable Exception cutFailure(String sql, QueryEngine queryEngine, CutCheck check) throws Exception {
+        sqlExecutionContext.setQueryEngine(queryEngine);
+        try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+             RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
+             PlanOrderOracle.Captured cut = new PlanOrderOracle(engine, sqlExecutionContext).capture(sql, compiler)) {
+            Assert.assertNotNull(factory);
+            Assert.assertNotNull(cut);
+            Exception failure = null;
+            try (RecordCursor cursor = cut.factory().getCursor(sqlExecutionContext)) {
+                CursorPrinter.println(cursor, cut.factory().getMetadata(), new StringSink());
+            } catch (ImplicitCastException e) {
+                failure = e;
+            }
+            check.run(cut, failure);
+            return failure;
+        } finally {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        }
+    }
+
+    /**
+     * first() over the rows of r, which no row of l matches, as a RIGHT JOIN delivers them: it casts the value of the
+     * row of {@code key} and fails for every other row.
+     */
+    private static String firstUnmatchedCast(int key) {
+        return "SELECT first(CASE WHEN r.k = " + key + " THEN 0 ELSE 10 END::DECIMAL(2, 2)) a0 FROM l RIGHT JOIN r ON l.k = r.k";
+    }
+
+    private static boolean isFailingOn(String sql, QueryEngine queryEngine) throws SqlException {
+        sqlExecutionContext.setQueryEngine(queryEngine);
+        try {
+            printSql(sql, new StringSink());
+            return false;
+        } catch (ImplicitCastException e) {
+            return true;
+        } finally {
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        }
+    }
     private static boolean[] parallelFlags(SqlExecutionContext context) {
         return new boolean[]{
                 context.isParallelFilterEnabled(),
@@ -2044,6 +2970,12 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 context.isParallelTopKEnabled(),
                 context.isParallelWindowJoinEnabled()
         };
+    }
+
+    private static String planOf(RecordCursorFactory factory, SqlExecutionContext context) {
+        final TextPlanSink sink = new TextPlanSink();
+        sink.of(factory, context);
+        return sink.getSink().toString();
     }
 
     private static String planOf(String sql) throws SqlException {
@@ -2073,6 +3005,115 @@ public class QueryFuzzTest extends AbstractCairoTest {
         digest.endRow();
     }
 
+    private static String describeMissingJoinTables(ObjList<FuzzTable> tables) {
+        return tables.size() >= 2
+                ? null
+                : "the run drew " + tables.size() + " table(s) and QueryGenerator gates the join band on two or more";
+    }
+
+    /**
+     * Sets a run up from {@code s0} and {@code s1} as {@link #runQueryFuzz} does, builds its tables while the writer
+     * pool runs, plans its first queries, and drops the tables again; describes the pool modes, each table's DDL,
+     * rows and partitions, and each planned query with its choices.
+     */
+    private static String describeRun(long s0, long s1) throws Exception {
+        final StringSink description = new StringSink();
+        final Rnd rnd = TestUtils.generateRandom(LOG, s0, s1);
+        final WorkerPool queryPool = newFuzzPool(rnd, QUERY_POOL_NAME, 4);
+        final WorkerPool writerPool = newFuzzPool(rnd, WRITER_POOL_NAME, 4);
+        description.put("pools: ").put(queryPool.getWorkerPoolMode().name()).put(' ').put(writerPool.getWorkerPoolMode().name()).put('\n');
+        WorkerPoolUtils.setupWriterJobs(writerPool, engine);
+        writerPool.start(LOG);
+        try {
+            final FuzzConfig config = new FuzzConfig(rnd);
+            final ObjList<FuzzTable> tables = setUpRun(rnd, config);
+            writerPool.halt();
+            for (int i = 0, n = tables.size(); i < n; i++) {
+                final FuzzTable table = tables.getQuick(i);
+                describeTable(table.getName(), description);
+                describeTable(table.getShadow().getName(), description);
+            }
+            try (SqlExecutionContextImpl context = newFuzzContext(4)) {
+                final QueryRunner runner = newRunner(context, config, tables, QUERY_POOL_NAME + '_', null);
+                for (int q = 0; q < 200; q++) {
+                    final PlannedQuery planned = planQuery(rnd, tables, config, runner);
+                    description.put(planned.query().sql()).put(" | bind: ").put(planned.query().bindSql())
+                            .put(" | fault: ").put(planned.faultType() == null ? "none" : planned.faultType().name()).put(' ').put(planned.faultTrigger())
+                            .put(" | serial: ").put(planned.isSerial()).put(" | latest by jit: ").put(planned.isLatestByJit()).put('\n');
+                }
+            }
+            for (int i = 0, n = tables.size(); i < n; i++) {
+                execute("DROP TABLE " + tables.getQuick(i).getName());
+                execute("DROP TABLE " + tables.getQuick(i).getShadow().getName());
+            }
+        } finally {
+            haltQuietly(writerPool);
+            haltQuietly(queryPool);
+        }
+        return description.toString();
+    }
+
+    private static void describeTable(String name, StringSink description) throws Exception {
+        try (RecordCursorFactory factory = select("SHOW CREATE TABLE " + name);
+             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            CursorPrinter.println(cursor, factory.getMetadata(), description, false, false);
+        }
+        try (TableReader reader = engine.getReader(name)) {
+            for (int i = 0, n = reader.getPartitionCount(); i < n; i++) {
+                description.put("partition ").put(reader.getPartitionTimestampByIndex(i))
+                        .put(" parquet=").put(reader.getTxFile().isPartitionParquet(i))
+                        .put(" composite=").put(reader.getTxFile().isPartitionComposite(i)).put('\n');
+            }
+        }
+        try (RecordCursorFactory factory = select("SELECT * FROM " + name);
+             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+            CursorPrinter.println(cursor, factory.getMetadata(), description, true, false);
+        }
+    }
+
+    /**
+     * Names why {@code shape} could not have generated a single query in this run, or returns
+     * {@code null} when the run's tables and knobs allow it. runFuzz asserts a zero-query shape only
+     * in the {@code null} case, so a deliberately disabled shape - or one whose per-run precondition
+     * the random draw never met - cannot fail the run.
+     * <p>
+     * The switch covers {@link QueryShape} exhaustively on purpose: adding a shape stops the test
+     * compiling until whoever adds it declares whether a zero-query run is legitimate for it.
+     */
+    private static String describeUngeneratableShape(QueryShape shape, FuzzConfig config, ObjList<FuzzTable> tables) {
+        return switch (shape) {
+            case GROUP_BY, SAMPLE_BY, SIMPLE -> null;
+            case GROUPING_SETS -> config.isGroupingSetsEnabled()
+                    ? null
+                    : "-D" + FuzzConfig.GROUPING_SETS_PROP + "=false";
+            case HASH_JOIN_GROUP_BY -> config.isHashJoinEnabled()
+                    ? describeMissingJoinTables(tables)
+                    : "-D" + FuzzConfig.HASH_JOIN_PROP + "=false";
+            case HORIZON_JOIN -> config.isHorizonJoinEnabled()
+                    ? describeMissingJoinTables(tables)
+                    : "-D" + FuzzConfig.HORIZON_JOIN_PROP + "=false";
+            case LATEST_ON -> config.isLatestOnEnabled()
+                    ? null
+                    : "-D" + FuzzConfig.LATEST_ON_PROP + "=false";
+            case OUTER_JOIN -> config.isOuterJoinEnabled()
+                    ? describeMissingJoinTables(tables)
+                    : "-D" + FuzzConfig.OUTER_JOIN_PROP + "=false";
+            case POSTING -> hasPostingIndexedSymbol(tables)
+                    ? null
+                    : "the run's random schema drew no posting-indexed SYMBOL, so PostingClause.tryGenerate returns null on every draw";
+            case SET_OPERATION -> config.isSetOperationEnabled()
+                    ? null
+                    : "-D" + FuzzConfig.SET_OPERATION_PROP + "=false";
+            case TEMPORAL_JOIN -> describeMissingJoinTables(tables);
+            case WINDOW -> config.isWindowEnabled()
+                    ? null
+                    : "-D" + FuzzConfig.WINDOW_PROP + "=false";
+            case WINDOW_JOIN -> config.isWindowJoinEnabled()
+                    ? describeMissingJoinTables(tables)
+                    : "-D" + FuzzConfig.WINDOW_JOIN_PROP + "=false";
+        };
+    }
+
     private static void assertRunOk(QueryRunner.Result result) {
         if (result.isFailed() || result.isSkipped()) {
             throw new AssertionError("run failed or skipped: " + result.getSkipReason(), result.getFailure());
@@ -2085,6 +3126,29 @@ public class QueryFuzzTest extends AbstractCairoTest {
         } catch (NumberFormatException e) {
             return Double.NaN;
         }
+    }
+
+    private static void logSchema(FuzzTable t) {
+        StringBuilder sb = new StringBuilder("fuzz schema ").append(t.getName())
+                .append(" (parquet=").append(t.getParquetMode());
+        if (t.getParquetPartitions() != null) {
+            sb.append(" partitions=[").append(t.getParquetPartitions()).append(']');
+        }
+        if (t.getCompositeDay() != null) {
+            sb.append(" composite=").append(t.getCompositeDay());
+        }
+        sb.append("):");
+        for (int j = 0, n = t.getColumnCount(); j < n; j++) {
+            FuzzColumn c = t.getColumn(j);
+            sb.append(' ').append(c.getName()).append('=').append(c.getType().getDdl());
+            if (c.isIndexed()) {
+                sb.append(c.getIndex().describe());
+            }
+            if (c.hasColumnTop()) {
+                sb.append(" (column top)");
+            }
+        }
+        LOG.info().$safe(sb.toString()).$();
     }
 
     // Whether two rows of tab-separated cells match with the floating-point tolerance, the columns
@@ -2107,6 +3171,41 @@ public class QueryFuzzTest extends AbstractCairoTest {
         return sink.toString();
     }
 
+    /**
+     * The materialized rows of a pass, one {@link #line} each.
+     */
+    private static StringSink sink(String... lines) {
+        final StringSink sink = new StringSink();
+        for (String line : lines) {
+            sink.put(line).put('\n');
+        }
+        return sink;
+    }
+
+    /**
+     * The run's generator, seeded from {@code questdb.fuzz.s0} and {@code questdb.fuzz.s1} when both are set; it
+     * prints its seeds, and every choice of the run comes from it, so they replay the run.
+     */
+    private static Rnd newFuzzRandom() {
+        final Long s0 = Long.getLong("questdb.fuzz.s0");
+        final Long s1 = Long.getLong("questdb.fuzz.s1");
+        return s0 != null && s1 != null ? TestUtils.generateRandom(LOG, s0, s1) : TestUtils.generateRandom(LOG);
+    }
+
+    private static TestWorkerPool newFuzzPool(Rnd rnd, String name, int workerCount) {
+        return TestWorkerPool.createWithRandomMode(rnd, new WorkerPoolConfiguration() {
+            @Override
+            public String getPoolName() {
+                return name;
+            }
+
+            @Override
+            public int getWorkerCount() {
+                return workerCount;
+            }
+        });
+    }
+
     private static SqlExecutionContextImpl newFuzzContext(int workerCount) {
         final SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, workerCount)
                 .with(securityContext, new BindVariableServiceImpl(configuration), null, -1, null);
@@ -2114,14 +3213,512 @@ public class QueryFuzzTest extends AbstractCairoTest {
         return context;
     }
 
-    private static void runFuzz(SqlExecutionContext sqlExecutionContext, WorkerPool writerPool, String queryWorkerNamePrefix) throws Exception {
-        Long s0 = Long.getLong("questdb.fuzz.s0");
-        Long s1 = Long.getLong("questdb.fuzz.s1");
-        Rnd rnd = (s0 != null && s1 != null)
-                ? TestUtils.generateRandom(LOG, s0, s1)
-                : TestUtils.generateRandom(LOG);
-        FuzzConfig config = new FuzzConfig(rnd);
+    /**
+     * {@code reuseContext}: the context of another worker count the runner's reuse axis runs the second execution of
+     * each query's plan for, or null without the axis.
+     */
+    private static QueryRunner newRunner(SqlExecutionContext context, FuzzConfig config, ObjList<FuzzTable> tables, String queryWorkerNamePrefix,
+                                         @Nullable SqlExecutionContext reuseContext) {
+        return new QueryRunner(
+                engine,
+                context,
+                config.isDiffEngineEnabled(),
+                config.isDiffJitEnabled(),
+                config.isDiffShadowEnabled(),
+                config.isDiffFusedEnabled(),
+                config.isDiffStreamEnabled(),
+                config.isDiffMapPageEnabled() ? node1.getConfigurationOverrides() : null,
+                config.isVerifyCursorEnabled(),
+                tables,
+                queryWorkerNamePrefix,
+                reuseContext
+        );
+    }
 
+    /**
+     * A context like {@code context} that runs another number of drivers, half its workers or two, for the reuse axis
+     * of a runner, see {@link QueryRunner}.
+     */
+    private static SqlExecutionContextImpl newReuseContext(SqlExecutionContext context) {
+        final int workers = context.getSharedQueryWorkerCount();
+        return newFuzzContext(workers > 1 ? workers / 2 : 2);
+    }
+
+    private static BufferedWriter openDump(String path) throws IOException {
+        if (path == null || path.isEmpty()) {
+            return null;
+        }
+        return new BufferedWriter(new FileWriter(Paths.get(path).toFile(), true));
+    }
+
+    /**
+     * Draws the next query of a run with every choice the run makes for it; nothing else draws from {@code rnd}
+     * between two queries, and no draw depends on how a query ran, so the printed seeds reproduce the queries.
+     */
+    private static PlannedQuery planQuery(Rnd rnd, ObjList<FuzzTable> tables, FuzzConfig config, QueryRunner runner) {
+        final boolean isLatestByJit = rnd.nextBoolean();
+        // Decide fault injection before generation so a FUNCTION fault can
+        // ask the generator to emit the fault function.
+        final FaultType faultType = config.isFaultInjectionEnabled() && rnd.nextInt(100) < config.getFaultProbabilityPct()
+                ? runner.chooseFaultType(rnd)
+                : null;
+        final boolean injectFaultFn = faultType == FaultType.FUNCTION;
+        final long preGenS0 = rnd.getSeed0();
+        final long preGenS1 = rnd.getSeed1();
+        GeneratedQuery query = QueryGenerator.generate(rnd, tables, null, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isSetOperationEnabled(), config.isGroupingSetsEnabled(), config);
+        if (faultType != null) {
+            // Fault queries use a crash-and-recover oracle, not the differential
+            // one, so they skip the spelling, bind and serial variants.
+            return new PlannedQuery(query, isLatestByJit, faultType, runner.drawFaultTrigger(faultType, rnd), false);
+        }
+        // Regenerate the same query in plain spelling for the spelling axis. The
+        // rewind makes the second call draw the same rnd ops as the first, so the
+        // trees match and rnd ends where the first call left it; the assertion
+        // catches a generator that draws differently under a non-null BindContext.
+        final long postGenS0 = rnd.getSeed0();
+        final long postGenS1 = rnd.getSeed1();
+        rnd.reset(preGenS0, preGenS1);
+        final String spellingSql = QueryGenerator.generate(rnd, tables, BindContext.plainSpelling(), injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isSetOperationEnabled(), config.isGroupingSetsEnabled(), config).sql();
+        Assert.assertTrue(
+                "plain spelling drew a different rnd stream for: " + query.sql(),
+                rnd.getSeed0() == postGenS0 && rnd.getSeed1() == postGenS1
+        );
+        if (!spellingSql.equals(query.sql())) {
+            query = query.withSpelling(spellingSql);
+        }
+        // With small probability, regenerate the same query with a
+        // BindContext threaded through so a fraction of bindable
+        // typed constants emit as ?::TYPE bind variables. The Rnd
+        // is rewound to the pre-literal state so the tree shape
+        // matches; the BindContext gets its own derived Rnd so the
+        // bind/no-bind decisions are deterministic per seed.
+        //
+        // Determinism invariant: the second QueryGenerator.generate()
+        // call must draw the same number and order of rnd ops as the
+        // first. The two calls only differ in whether they consult
+        // the BindContext (which uses its own seeded Rnd), so adding
+        // any rnd operation to the bind path - or skipping one on
+        // the literal path - desynchronises the two trees and the
+        // shapes will diverge. Take care when modifying any code
+        // reachable from QueryGenerator.generate().
+        if (rnd.nextInt(100) < QUERY_BIND_PROBABILITY_PCT) {
+            final long bindS0 = rnd.nextLong();
+            final long bindS1 = rnd.nextLong();
+            rnd.reset(preGenS0, preGenS1);
+            final BindContext ctx = new BindContext(new Rnd(bindS0, bindS1), CONSTANT_BIND_PROBABILITY_PCT);
+            final GeneratedQuery bindForm = QueryGenerator.generate(rnd, tables, ctx, injectFaultFn, config.isWindowEnabled(), config.isLatestOnEnabled(), config.isHorizonJoinEnabled(), config.isWindowJoinEnabled(), config.isHashJoinEnabled(), config.isSetOperationEnabled(), config.isGroupingSetsEnabled(), config);
+            if (ctx.getBindValues().size() > 0) {
+                query = query.withBind(bindForm.sql(), ctx.getBindNames(), ctx.getBindValues());
+            }
+        }
+        return new PlannedQuery(query, isLatestByJit, null, 0, rnd.nextInt(100) < SERIAL_PROBABILITY_PCT);
+    }
+
+    /**
+     * {@code reuseContext}: the context of another worker count for the reuse axis, which the run uses unless
+     * {@link FuzzConfig#isDiffReuseEnabled()} says otherwise.
+     */
+    private static void runFuzz(Rnd rnd, SqlExecutionContext sqlExecutionContext, SqlExecutionContext reuseContext, WorkerPool writerPool,
+                                String queryWorkerNamePrefix) throws Exception {
+        final FuzzConfig config = new FuzzConfig(rnd);
+        final ObjList<FuzzTable> tables = setUpRun(rnd, config);
+
+        // Writes are done: close the build-phase writers and halt the writer pool
+        // so the query loop runs background-silent (see testQueryFuzz). A column
+        // purge scheduled by the writer close is abandoned -- it only touches
+        // on-disk files, which the leak oracle does not measure.
+        engine.releaseInactive();
+        writerPool.halt();
+
+        final QueryRunner runner = newRunner(sqlExecutionContext, config, tables, queryWorkerNamePrefix, config.isDiffReuseEnabled() ? reuseContext : null);
+        // Snapshot the parallel-execution flags so the per-query serial
+        // override can restore them. Snapshotting once outside the loop also
+        // preserves any global override the user passed via system properties.
+        // HORIZON JOIN, WINDOW JOIN and the fused hash join GROUP BY must be
+        // included: without them the serial control arm still runs those joins
+        // in parallel, defeating the determinism the serial arm exists to
+        // provide. isParallelHashJoinGroupByEnabled() also requires parallel
+        // GROUP BY and query workers, both on at this point, so the snapshot
+        // reads the context's own flag.
+        final boolean savedParallelFilter = sqlExecutionContext.isParallelFilterEnabled();
+        final boolean savedParallelGroupBy = sqlExecutionContext.isParallelGroupByEnabled();
+        final boolean savedParallelHashJoinGroupBy = sqlExecutionContext.isParallelHashJoinGroupByEnabled();
+        final boolean savedParallelHorizonJoin = sqlExecutionContext.isParallelHorizonJoinEnabled();
+        final boolean savedParallelReadParquet = sqlExecutionContext.isParallelReadParquetEnabled();
+        final boolean savedParallelTopK = sqlExecutionContext.isParallelTopKEnabled();
+        final boolean savedParallelWindowJoin = sqlExecutionContext.isParallelWindowJoinEnabled();
+        int bindGen = 0;
+        int faultGen = 0;
+        int skipped = 0;
+        int serial = 0;
+        int spellingGen = 0;
+        // Per-shape differential-query counts, so a generator that emits nothing the engine can
+        // compile cannot hide behind the aggregate (see MIN_ACCEPTED_PCT_PER_SHAPE). Fault queries
+        // run a different oracle and are left out of both counts.
+        final int[] generatedByShape = new int[QueryShape.values().length];
+        final int[] skippedByShape = new int[QueryShape.values().length];
+        final int[] comparedByShape = new int[QueryShape.values().length];
+        ObjList<QueryRunner.Result> failures = new ObjList<>();
+        final String releaseJar = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? System.getProperty("questdb.fuzz.releaseJar") : null;
+        final ObjList<GeneratedQuery> releaseQueries = releaseJar == null ? null : new ObjList<>();
+        try (BufferedWriter dump = openDump(config.getDumpPath())) {
+            for (int q = 0; q < config.getNumQueries(); q++) {
+                final PlannedQuery planned = planQuery(rnd, tables, config, runner);
+                setProperty(PropertyKey.CAIRO_SQL_LATEST_BY_JIT_ENABLED, Boolean.toString(planned.isLatestByJit()));
+                final FaultType faultType = planned.faultType();
+                final GeneratedQuery query = planned.query();
+                QueryRunner.Result result;
+                if (faultType != null) {
+                    // Fault queries use a crash-and-recover oracle, not the
+                    // differential one, so they skip the bind/serial variants.
+                    faultGen++;
+                    if (dump != null) {
+                        dump.write(query.sql());
+                        dump.newLine();
+                    }
+                    // With the knob on, all fault types run under parallel SQL
+                    // execution so the parallel filter / GROUP BY / top-K reduce
+                    // error paths get exercised. The writer pool is halted for the
+                    // whole query loop, so no background job competes: FUNCTION is
+                    // data-scoped, FILE is scoped to the query execution, and
+                    // MALLOC's process-global RSS ceiling can only be tripped by the
+                    // query's own allocations.
+                    boolean runFaultParallel = config.isParallelFaultEnabled();
+                    LOG.info().$("fuzz fault (").$(faultType.name()).$(runFaultParallel ? ", parallel" : ", serial").$("): ").$safe(query.sql()).$();
+                    if (!runFaultParallel) {
+                        sqlExecutionContext.setParallelFilterEnabled(false);
+                        sqlExecutionContext.setParallelGroupByEnabled(false);
+                        sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+                        sqlExecutionContext.setParallelHorizonJoinEnabled(false);
+                        sqlExecutionContext.setParallelReadParquetEnabled(false);
+                        sqlExecutionContext.setParallelTopKEnabled(false);
+                        sqlExecutionContext.setParallelWindowJoinEnabled(false);
+                    }
+                    try {
+                        result = runner.runFault(query, faultType, planned.faultTrigger(), runFaultParallel);
+                    } finally {
+                        if (!runFaultParallel) {
+                            sqlExecutionContext.setParallelFilterEnabled(savedParallelFilter);
+                            sqlExecutionContext.setParallelGroupByEnabled(savedParallelGroupBy);
+                            sqlExecutionContext.setParallelHashJoinGroupByEnabled(savedParallelHashJoinGroupBy);
+                            sqlExecutionContext.setParallelHorizonJoinEnabled(savedParallelHorizonJoin);
+                            sqlExecutionContext.setParallelReadParquetEnabled(savedParallelReadParquet);
+                            sqlExecutionContext.setParallelTopKEnabled(savedParallelTopK);
+                            sqlExecutionContext.setParallelWindowJoinEnabled(savedParallelWindowJoin);
+                        }
+                    }
+                } else {
+                    if (releaseQueries != null) {
+                        releaseQueries.add(query);
+                    }
+                    generatedByShape[query.shape().ordinal()]++;
+                    if (query.spellingSql() != null) {
+                        spellingGen++;
+                    }
+                    if (query.hasBind()) {
+                        bindGen++;
+                        LOG.info().$("fuzz bind: ").$safe(query.bindSql()).$();
+                    }
+                    if (dump != null) {
+                        dump.write(query.sql());
+                        dump.newLine();
+                    }
+                    final boolean disableParallel = planned.isSerial();
+                    if (disableParallel) {
+                        serial++;
+                        sqlExecutionContext.setParallelFilterEnabled(false);
+                        sqlExecutionContext.setParallelGroupByEnabled(false);
+                        sqlExecutionContext.setParallelHashJoinGroupByEnabled(false);
+                        sqlExecutionContext.setParallelHorizonJoinEnabled(false);
+                        sqlExecutionContext.setParallelReadParquetEnabled(false);
+                        sqlExecutionContext.setParallelTopKEnabled(false);
+                        sqlExecutionContext.setParallelWindowJoinEnabled(false);
+                        LOG.info().$("fuzz serial: ").$safe(query.sql()).$();
+                    }
+                    try {
+                        result = runner.run(query);
+                    } finally {
+                        if (disableParallel) {
+                            sqlExecutionContext.setParallelFilterEnabled(savedParallelFilter);
+                            sqlExecutionContext.setParallelGroupByEnabled(savedParallelGroupBy);
+                            sqlExecutionContext.setParallelHashJoinGroupByEnabled(savedParallelHashJoinGroupBy);
+                            sqlExecutionContext.setParallelHorizonJoinEnabled(savedParallelHorizonJoin);
+                            sqlExecutionContext.setParallelReadParquetEnabled(savedParallelReadParquet);
+                            sqlExecutionContext.setParallelTopKEnabled(savedParallelTopK);
+                            sqlExecutionContext.setParallelWindowJoinEnabled(savedParallelWindowJoin);
+                        }
+                    }
+                }
+                if (result.isSkipped()) {
+                    skipped++;
+                    if (faultType == null) {
+                        skippedByShape[query.shape().ordinal()]++;
+                    }
+                    LOG.info().$("fuzz skip (").$safe(result.getSkipReason()).$("): ").$safe(query.sql()).$();
+                } else if (result.isFailed()) {
+                    LOG.error().$("fuzz failure on query: ").$safe(query.sql())
+                            .$(" -- ").$(result.getFailure().getClass().getName())
+                            .$(": ").$safe(result.getFailure().getMessage())
+                            .$();
+                    failures.add(result);
+                } else if (faultType == null && query.deterministic() && referencesTable(query, tables)) {
+                    comparedByShape[query.shape().ordinal()]++;
+                }
+            }
+        }
+        if (releaseQueries != null) {
+            ReleasedReference.verify(Path.of(releaseJar), temp.newFolder("released-reference").toPath(), engine, sqlExecutionContext, tables, releaseQueries);
+        }
+        int differentialGen = 0;
+        for (QueryShape shape : QueryShape.values()) {
+            differentialGen += generatedByShape[shape.ordinal()];
+        }
+        LOG.info().$("fuzz done: ").$(config.getNumQueries()).$(" queries, ")
+                .$(serial).$(" serial, ")
+                .$(faultGen).$(" with fault injection (").$(runner.getFaultsFired()).$(" fired), ")
+                .$(bindGen).$(" with bind variant, ")
+                .$(spellingGen).$(" with plain spelling (").$(runner.getSpellingAxisRuns()).$(" compared), ")
+                .$(skipped).$(" skipped on expected errors, ")
+                .$(failures.size()).$(" failures")
+                .$();
+        LOG.info().$("fuzz faults by type: ")
+                .$("FILE ").$(runner.getFaultsFired(FaultType.FILE)).$('/').$(runner.getFaultsArmed(FaultType.FILE))
+                .$(", MALLOC ").$(runner.getFaultsFired(FaultType.MALLOC)).$('/').$(runner.getFaultsArmed(FaultType.MALLOC))
+                .$(", FUNCTION ").$(runner.getFaultsFired(FaultType.FUNCTION)).$('/').$(runner.getFaultsArmed(FaultType.FUNCTION))
+                .$(" (fired/armed); FILE faults fired on explicit reads: ").$(runner.getFileFaultsFiredOnReads())
+                .$();
+        LogRecord shapeLog = LOG.info().$("fuzz shapes (compared/accepted/generated): ");
+        for (QueryShape shape : QueryShape.values()) {
+            final int generated = generatedByShape[shape.ordinal()];
+            shapeLog.$(shape.name()).$(' ').$(comparedByShape[shape.ordinal()]).$('/')
+                    .$(generated - skippedByShape[shape.ordinal()]).$('/').$(generated).$(' ');
+        }
+        shapeLog.$();
+        LOG.info().$("fuzz fused axis: ").$(runner.getFusedAxisSelected()).$(" of ")
+                .$(runner.getFusedAxisCompletedRuns()).$(" completed comparisons used the fused plan; ")
+                .$(runner.getFusedAxisRuns()).$(" comparisons across ")
+                .$(generatedByShape[QueryShape.HASH_JOIN_GROUP_BY.ordinal()]).$(" equi-join GROUP BY queries; ")
+                .$(runner.getBuildChoiceRuns()).$(" runs picked the build per execution")
+                .$();
+        LOG.info().$("fuzz map page axis: ").$(runner.getMapPageAxisRuns()).$(" comparisons").$();
+        LOG.info().$("fuzz stream axis: ").$(runner.getStreamAxisRuns()).$(" comparisons against the hash GROUP BY").$();
+        LOG.info().$("fuzz reuse axis: ").$(runner.getReuseAxisRuns()).$(" comparisons").$();
+        LOG.info().$("fuzz explicit reads: ").$(runner.getExplicitReadQueries()).$(" of ").$(differentialGen)
+                .$(" differential queries read a table explicitly").$();
+        LOG.info().$("fuzz toTop: ").$(runner.getToTopFpReorders())
+                .$(" re-executions summed FLOAT or DOUBLE values in another order").$();
+        LOG.info().$("fuzz reference axis: ").$(runner.getReferenceAxisRuns(QueryShape.GROUPING_SETS)).$(" comparisons across ")
+                .$(generatedByShape[QueryShape.GROUPING_SETS.ordinal()]).$(" grouping sets queries, ")
+                .$(runner.getReferenceAxisRuns(QueryShape.HORIZON_JOIN)).$(" across ")
+                .$(generatedByShape[QueryShape.HORIZON_JOIN.ordinal()]).$(" HORIZON JOIN queries")
+                .$();
+
+        if (failures.size() > 0) {
+            throw QueryFuzzDriver.buildFailure(failures);
+        }
+        // Guard each generator against emitting SQL the engine cannot compile, and against emitting
+        // nothing at all. A shape whose generator drifts out of step with the engine's rules still
+        // leaves the run green: every query it emits raises an expected error, gets counted as
+        // skipped, and asserts nothing. A shape whose dispatch in QueryGenerator has gone
+        // unreachable is worse - it reports zero generated, and the accepted-rate floor below reads
+        // a zero as "too small a sample" and skips it.
+        for (QueryShape shape : QueryShape.values()) {
+            final int generated = generatedByShape[shape.ordinal()];
+            if (generated == 0) {
+                // Zero is legitimate for a shape this run could never draw: its -D toggle is off,
+                // or - for POSTING - the run's random schema carries no posting-indexed SYMBOL.
+                // Assert only when the run's tables and knobs allow the shape, so the guard cannot
+                // fail a working generator on an unlucky seed.
+                final String reason = describeUngeneratableShape(shape, config, tables);
+                if (reason != null) {
+                    LOG.info().$("fuzz shape cannot generate this run, NOT guarded: ")
+                            .$(shape.name()).$(" (").$safe(reason).$(')')
+                            .$();
+                    continue;
+                }
+                if (differentialGen < MIN_QUERIES_FOR_ZERO_GUARD) {
+                    LOG.info().$("fuzz shape generated nothing but the run is too small to guard it: ")
+                            .$(shape.name()).$(", ").$(differentialGen).$('/').$(MIN_QUERIES_FOR_ZERO_GUARD)
+                            .$(" differential queries; raise -D").$(FuzzConfig.QUERIES_PROP).$(" to guard it")
+                            .$();
+                    continue;
+                }
+                Assert.fail("the " + shape.name() + " generator emitted no query across "
+                        + differentialGen + " differential queries, though this run's tables and knobs"
+                        + " allow the shape; QueryGenerator no longer reaches that generator");
+            }
+            if (generated < MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+                // Not enough queries to hold this shape to the floor. Say so out loud: a shape that
+                // quietly stops generating (or goes rare) is otherwise indistinguishable from one
+                // that passed, and the guard for it is off for this run.
+                LOG.info().$("fuzz shape below the accept-floor sample size, NOT guarded this run: ")
+                        .$(shape.name()).$(' ').$(generated).$('/').$(MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR)
+                        .$(" queries; raise -D").$(FuzzConfig.QUERIES_PROP).$(" to guard it")
+                        .$();
+                continue;
+            }
+            final int accepted = generated - skippedByShape[shape.ordinal()];
+            Assert.assertTrue("no completed content comparison for " + shape,
+                    comparedByShape[shape.ordinal()] > 0);
+            Assert.assertTrue(
+                    "the " + shape.name() + " generator ran only " + accepted + " of its " + generated
+                            + " queries; the rest were skipped on expected errors, so it looks out of step with the engine",
+                    100L * accepted >= (long) MIN_ACCEPTED_PCT_PER_SHAPE * generated
+            );
+        }
+        // Guard the fused on/off axis against going vacuous. It compares two different plans only
+        // when the pivot selected the fused hash join GROUP BY, and a planner change that stops
+        // selecting it leaves every comparison ordinary against ordinary. The share counts only
+        // completed comparisons: the serial arm and the fault branch never run the axis, and a
+        // query that fails to compile fails in both plans. The guard fails a run only when a working
+        // planner would select the fused plan this rarely with a chance below FUSED_SHARE_FALSE_ALARM.
+        // It holds the run to the same sample floor as the accepted rate above, and logs below it.
+        final int fusedCompleted = runner.getFusedAxisCompletedRuns();
+        if (config.isDiffFusedEnabled() && generatedByShape[QueryShape.HASH_JOIN_GROUP_BY.ordinal()] > 0) {
+            if (fusedCompleted < MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+                LOG.info().$("fuzz fused axis below the sample size, NOT guarded this run: ")
+                        .$(fusedCompleted).$('/').$(MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR)
+                        .$(" completed comparisons; raise -D").$(FuzzConfig.QUERIES_PROP).$(" to guard it")
+                        .$();
+            } else {
+                final int fusedSelected = runner.getFusedAxisSelected();
+                Assert.assertFalse(
+                        "the fused hash join GROUP BY ran on only " + fusedSelected + " of " + fusedCompleted
+                                + " completed comparisons, which a planner that fuses " + Math.round(100 * FUSED_SHARE_BASELINE)
+                                + "% of them does with probability "
+                                + QueryFuzzDriver.binomialLowerTail(fusedSelected, fusedCompleted, FUSED_SHARE_BASELINE)
+                                + "; the fused on/off axis looks vacuous",
+                        QueryFuzzDriver.isFusedShareImplausible(fusedSelected, fusedCompleted)
+                );
+            }
+        }
+        // SAMPLE BY plans the stream GROUP BY by default on legacy, so the axis should run on a large enough sample.
+        final int sampleByGenerated = generatedByShape[QueryShape.SAMPLE_BY.ordinal()];
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.LEGACY
+                && config.isDiffStreamEnabled() && sampleByGenerated >= MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+            Assert.assertTrue(
+                    "no SAMPLE BY of " + sampleByGenerated + " used the stream GROUP BY; the stream on/off axis looks vacuous",
+                    runner.getStreamAxisRuns() > 0
+            );
+        }
+        // Guard the reference axis against going vacuous. It compares only when a grouping sets
+        // query and its UNION ALL rewrite both run, so a rewrite that stops compiling would leave
+        // every grouping sets query unchecked against it while the shape still counts as accepted.
+        final int groupingSetsGenerated = generatedByShape[QueryShape.GROUPING_SETS.ordinal()];
+        if (groupingSetsGenerated >= MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+            Assert.assertTrue(
+                    "the reference axis compared none of the " + groupingSetsGenerated
+                            + " grouping sets queries; the UNION ALL rewrite looks out of step with the engine",
+                    runner.getReferenceAxisRuns(QueryShape.GROUPING_SETS) > 0
+            );
+        }
+        // Guard the spelling axis the same way: a plain spelling that stopped compiling would
+        // leave every CASE, extract() and cast() keyword form unchecked against it.
+        if (spellingGen >= MIN_SHAPE_QUERIES_FOR_ACCEPT_FLOOR) {
+            Assert.assertTrue(
+                    "the spelling axis compared none of the " + spellingGen
+                            + " queries with a plain spelling; the spellings look out of step with the engine",
+                    runner.getSpellingAxisRuns() > 0
+            );
+        }
+        // Guard the reuse axis against going vacuous: a batch plan that stops serving a second execution, or a harness
+        // that stops opening one, would leave every query unchecked against its reuse.
+        if (config.isDiffReuseEnabled() && differentialGen >= MIN_QUERIES_FOR_ZERO_GUARD) {
+            Assert.assertTrue("the reuse axis compared none of " + differentialGen + " differential queries", runner.getReuseAxisRuns() > 0);
+        }
+        // Guard the explicit reads against going vacuous: a run that reads explicitly but plans most queries over mapped
+        // pages tests the mapped path twice. A table with a Parquet partition maps in either mode, so the guard holds a
+        // run to it only when one of its tables has none.
+        if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH && engine.getConfiguration().getBatchReadMode() == ColumnReadMode.IO
+                && hasNativeTable(tables) && differentialGen >= MIN_QUERIES_FOR_ZERO_GUARD) {
+            Assert.assertTrue(
+                    runner.getExplicitReadQueries() + " of " + differentialGen + " differential queries read a table explicitly, want "
+                            + MIN_EXPLICIT_READ_QUERY_PCT + "% at least",
+                    100L * runner.getExplicitReadQueries() >= (long) MIN_EXPLICIT_READ_QUERY_PCT * differentialGen
+            );
+        }
+        // Guard the fault injector against a silent disarm. It has several ways to stop biting while
+        // the run stays green and tests nothing but the happy path: dev mode off (test_fault() folds
+        // to the constant true), the FailureFileFacade not installed on the engine, or the MALLOC RSS
+        // ceiling armed above what the query allocates.
+        //
+        // The facade case never even arms - QueryRunner drops FILE from its fault types when the
+        // engine's FilesFacade is not a FailureFileFacade - so it reads as "armed 0, fired 0" and no
+        // fire-count floor can see it. Assert the type is on offer instead.
+        if (!config.isFaultInjectionEnabled()) {
+            return;
+        }
+        for (FaultType type : FaultType.values()) {
+            Assert.assertTrue(
+                    "fault type " + type.name() + " was never offered to the runner; that injector looks disarmed",
+                    runner.isFaultTypeAvailable(type)
+            );
+        }
+        if (faultGen >= MIN_FAULT_QUERIES_FOR_FIRE_FLOOR) {
+            Assert.assertTrue(
+                    "fault injection ran on " + faultGen + " queries but no fault fired; the injector looks disarmed",
+                    runner.getFaultsFired() > 0
+            );
+        }
+        // The aggregate floor above cannot tell a live FUNCTION injector from a dead FILE one: a single
+        // FUNCTION fire satisfies it while FILE and MALLOC fire zero all run. Hold each type to its own
+        // floor, but only once it has armed often enough that a zero-fire run means something. Arming
+        // does not imply firing - each fault arms at a random trigger point (the Nth file op, the Nth
+        // test_fault() call, an RSS ceiling a few KB up), and a query that does fewer ops than its
+        // trigger runs clean - so a strict "armed once, must fire" would flake. Measured per-arm fire
+        // rates run 49-88% by type; at a pessimistic 30% the odds of 20 arms all missing are below
+        // 1e-3. A default run arms ~5 per type, so this floor engages on a soak
+        // (-Dquestdb.fuzz.queries=500, or a raised -Dquestdb.fuzz.fault.pct).
+        for (FaultType type : FaultType.values()) {
+            final int armed = runner.getFaultsArmed(type);
+            if (armed >= MIN_FAULT_QUERIES_PER_TYPE_FOR_FIRE_FLOOR) {
+                Assert.assertTrue(
+                        "fault type " + type.name() + " armed on " + armed
+                                + " queries but never fired; that injector looks disarmed",
+                        runner.getFaultsFired(type) > 0
+                );
+            }
+        }
+    }
+
+    private static boolean referencesTable(GeneratedQuery query, ObjList<FuzzTable> tables) {
+        String sql = query.sql().toLowerCase(Locale.ROOT);
+        for (int i = 0; i < tables.size(); i++) {
+            if (sql.contains(tables.getQuick(i).getName().toLowerCase(Locale.ROOT))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String[] row(String... cells) {
+        return cells;
+    }
+
+    // A result of these rows, each FLOAT/DOUBLE cell valued as its text parses.
+    private static RowSetDigest rows(boolean[] fpColumnMask, String[]... rows) {
+        final RowSetDigest digest = new RowSetDigest();
+        digest.of(fpColumnMask);
+        for (String[] row : rows) {
+            addRow(digest, row);
+        }
+        return digest;
+    }
+
+    private static void setParallelFlags(SqlExecutionContext context, boolean[] flags) {
+        context.setParallelFilterEnabled(flags[0]);
+        context.setParallelGroupByEnabled(flags[1]);
+        context.setParallelHashJoinGroupByEnabled(flags[2]);
+        context.setParallelHorizonJoinEnabled(flags[3]);
+        context.setParallelReadParquetEnabled(flags[4]);
+        context.setParallelTopKEnabled(flags[5]);
+        context.setParallelWindowJoinEnabled(flags[6]);
+    }
+
+    /**
+     * Draws the settings of a run past its configuration and builds its tables.
+     */
+    private static ObjList<FuzzTable> setUpRun(Rnd rnd, FuzzConfig config) throws SqlException {
         // Composite partitions ship OFF; the test defaults (Overrides) turn them ON. A per-run coin
         // here keeps both configurations fuzzed rather than pinning ON every run: on the runs that
         // draw false the suite exercises the shipped default write path - the OFF branches in
@@ -2149,6 +3746,7 @@ public class QueryFuzzTest extends AbstractCairoTest {
                 .$(", rows=").$(config.getRowsPerTable())
                 .$(", pageFrameMaxRows=").$(config.getPageFrameMaxRows())
                 .$(", queries=").$(config.getNumQueries())
+                .$(", diffEngine=").$(config.isDiffEngineEnabled())
                 .$(", diffJit=").$(config.isDiffJitEnabled())
                 .$(", diffShadow=").$(config.isDiffShadowEnabled())
                 .$(", verifyCursor=").$(config.isVerifyCursorEnabled())
@@ -2172,41 +3770,17 @@ public class QueryFuzzTest extends AbstractCairoTest {
         }
         config.getHashJoinBuildMode().applyProperties(node1.getConfigurationOverrides());
 
-        ObjList<FuzzTable> tables = createTables(rnd, config, sqlExecutionContext);
-
-        // Writes are done: close the build-phase writers and halt the writer pool
-        // so the query loop runs background-silent (see testQueryFuzz). A column
-        // purge scheduled by the writer close is abandoned -- it only touches
-        // on-disk files, which the leak oracle does not measure.
-        engine.releaseInactive();
-        writerPool.halt();
-
-        QueryFuzzDriver.run(engine, sqlExecutionContext, config, rnd, tables, queryWorkerNamePrefix,
-                QueryFuzzDriver.Phase.MIXED,
-                queryRnd -> setProperty(PropertyKey.CAIRO_SQL_LATEST_BY_JIT_ENABLED, Boolean.toString(queryRnd.nextBoolean())));
+        return createTables(rnd, config);
     }
 
-    private static String[] row(String... cells) {
-        return cells;
+    /**
+     * A query of a run with the choices the run draws for it, see {@link #planQuery}.
+     */
+    @FunctionalInterface
+    private interface CutCheck {
+        void run(PlanOrderOracle.Captured cut, @Nullable Exception failure) throws Exception;
     }
 
-    // A result of these rows, each FLOAT/DOUBLE cell valued as its text parses.
-    private static RowSetDigest rows(boolean[] fpColumnMask, String[]... rows) {
-        final RowSetDigest digest = new RowSetDigest();
-        digest.of(fpColumnMask);
-        for (String[] row : rows) {
-            addRow(digest, row);
-        }
-        return digest;
-    }
-
-    private static void setParallelFlags(SqlExecutionContext context, boolean[] flags) {
-        context.setParallelFilterEnabled(flags[0]);
-        context.setParallelGroupByEnabled(flags[1]);
-        context.setParallelHashJoinGroupByEnabled(flags[2]);
-        context.setParallelHorizonJoinEnabled(flags[3]);
-        context.setParallelReadParquetEnabled(flags[4]);
-        context.setParallelTopKEnabled(flags[5]);
-        context.setParallelWindowJoinEnabled(flags[6]);
+    private record PlannedQuery(GeneratedQuery query, boolean isLatestByJit, FaultType faultType, int faultTrigger, boolean isSerial) {
     }
 }

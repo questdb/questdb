@@ -68,7 +68,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     public static final LongComparator GREATER_THAN = (a, b) -> a > b;
     public static final ArrayColumnTypes MAX_COLUMN_TYPES;
@@ -224,7 +224,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
                         map = MapFactory.createUnorderedMap(
                                 configuration,
                                 partitionByKeyTypes,
-                                valueTypes
+                                valueTypes, false, !liveView || rowsLo == Long.MIN_VALUE
                         );
                         mem = Vm.getCARWInstance(
                                 configuration.getSqlWindowStorePageSize(),
@@ -648,7 +648,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
     // Removable cumulative aggregation with timestamp & value stored in resizable ring buffers
     // When the lower bound is unbounded, we only need to keep one maximum value in history.
     // However, when the lower bound is not unbounded, we need a monotonically deque to maintain the history of records.
-    public static class MaxMinOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction implements WindowLongFunction {
+    public static class MaxMinOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowLongFunction {
 
         private static final int DEQUE_RECORD_SIZE = Long.BYTES;
         private static final int RECORD_SIZE = Long.BYTES + Long.BYTES;
@@ -664,7 +664,6 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
         private final int initialBufferSize;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final long maxDiff;
         // holds resizable ring buffers
         private final MemoryARW memory;
@@ -727,23 +726,8 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
             // every route to the unbounded-lo one, so that arm keeps the plain layout
             // and reports no checkpoint support. See MaxMinOverPartitionRangeFrameBase
             // in MaxMinWindowFunctionFactoryHelper.
-            if (liveView && frameLoBounded) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = MAX_OVER_PARTITION_RANGE_BOUNDED_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(MAX_OVER_PARTITION_RANGE_BOUNDED_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 9;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView && frameLoBounded ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = keyColumnTypes != null ? 9 : -1;
         }
 
         /**
@@ -780,7 +764,6 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
             long frameSize;
             long startOffset;
             long size;
@@ -793,6 +776,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
             long dequeEndIndex = 0;
             long timestamp = record.getTimestamp(timestampIndex);
             long l = arg.getLong(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -1005,8 +989,7 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return keyColumnTypes != null ? MAX_OVER_PARTITION_RANGE_BOUNDED_COLUMN_TYPES_LV.getColumnCount()
                     : (frameLoBounded
                        ? MAX_OVER_PARTITION_RANGE_BOUNDED_COLUMN_TYPES
                        : MAX_OVER_PARTITION_RANGE_COLUMN_TYPES).getColumnCount();
@@ -1269,25 +1252,8 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
          * and `{upper}` is `current row` when `minDiff == 0` or `{minDiff} preceding` otherwise.
          */
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff);
         }
 
         /**
@@ -1451,11 +1417,11 @@ public class MaxLongWindowFunctionFactory extends AbstractWindowFunctionFactory 
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
 
             long loIdx; //current index of lo frame value ('oldest')
             long startOffset;
             long l = arg.getLong(record);
+            MapValue value = key.createValue();
 
             long dequeStartOffset = 0;
             long dequeStartIndex = 0;

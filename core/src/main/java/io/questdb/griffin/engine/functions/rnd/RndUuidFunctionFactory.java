@@ -28,14 +28,13 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.UuidFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
-public class RndUuidFunctionFactory implements FunctionFactory {
+public class RndUuidFunctionFactory implements RndFunctionFactory {
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.UUID;
@@ -57,11 +56,11 @@ public class RndUuidFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+    public Uuids newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return new RndFunction(sqlExecutionContext);
     }
 
-    private static class RndFunction extends UuidFunction implements Function {
+    private static class RndFunction extends UuidFunction implements Uuids {
         private final Rnd rnd;
 
         private RndFunction(SqlExecutionContext sqlExecutionContext) {
@@ -71,6 +70,11 @@ public class RndUuidFunctionFactory implements FunctionFactory {
 
         @Override
         public long getLong128Hi(Record rec) {
+            return nextHigh(rnd);
+        }
+
+        @Override
+        public long nextHigh(Rnd rnd) {
             long hi = rnd.nextLong();
             // set version to 4
             hi &= 0xffffffffffff0fffL;
@@ -80,6 +84,11 @@ public class RndUuidFunctionFactory implements FunctionFactory {
 
         @Override
         public long getLong128Lo(Record rec) {
+            return nextLow(rnd);
+        }
+
+        @Override
+        public long nextLow(Rnd rnd) {
             long lo = rnd.nextLong();
             // set variant to 1
             lo &= 0x3fffffffffffffffL;
@@ -90,16 +99,6 @@ public class RndUuidFunctionFactory implements FunctionFactory {
         @Override
         public String getName() {
             return "rnd_uuid4";
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

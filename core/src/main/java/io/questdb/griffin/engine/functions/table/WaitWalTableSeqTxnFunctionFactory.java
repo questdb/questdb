@@ -31,6 +31,7 @@ import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.plan.logical.BoundExpression;
@@ -41,7 +42,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
-public class WaitWalTableSeqTxnFunctionFactory implements FunctionFactory {
+public class WaitWalTableSeqTxnFunctionFactory implements RecordFreeFunctionFactory {
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -93,11 +94,6 @@ public class WaitWalTableSeqTxnFunctionFactory implements FunctionFactory {
     @Override
     public boolean isRuntimeConstant() {
         return true;
-    }
-
-    @Override
-    public boolean isStableWithinExecution() {
-        return false;
     }
 
     @Override

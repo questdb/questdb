@@ -962,6 +962,34 @@ public class WindowJoinTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConstantFalseFilterPadsAggregatesByTheirEmptyResult() throws Exception {
+        // A WINDOW JOIN whose filter is constant false aggregates no rows: it pads the aggregates that return NULL
+        // over no rows with NULL and computes the others, a count and isOrdered(), which is true over no rows.
+        Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
+        Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE m (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO m VALUES ('2021-01-01T00:00:00', 1), ('2021-01-01T00:00:01', 2)");
+            execute("CREATE TABLE p (ts TIMESTAMP, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO p VALUES ('2021-01-01T00:00:00', 1.0)");
+            final String[][] cases = {
+                    {"max(p.v)", "ExtraNullColumnRecord\n", "null"},
+                    {"stddev_samp(p.v)", "ExtraNullColumnRecord\n", "null"},
+                    {"string_agg(p.v::STRING, ',')", "ExtraNullColumnRecord\n", ""},
+                    {"count(p.v)", "ExtraEmptyValueColumnRecord\n", "0"},
+                    {"isOrdered(p.v::LONG)", "ExtraEmptyValueColumnRecord\n", "true"}
+            };
+            for (String[] c : cases) {
+                assertQuery("SELECT m.x, " + c[0] + " a FROM m WINDOW JOIN p ON (1 = 2) RANGE BETWEEN 1 MINUTE PRECEDING AND 1 MINUTE FOLLOWING EXCLUDE PREVAILING")
+                        .noLeakCheck()
+                        .expectSize()
+                        .withPlanContaining(c[1])
+                        .returns("x\ta\n1\t" + c[2] + "\n2\t" + c[2] + "\n");
+            }
+        });
+    }
+
+    @Test
     public void testConstantFalseFilterParquetMasterSplicedColumnsReadNull() throws Exception {
         // The same truncated column mapping is what PageFrameMemoryPool.resolveParquetColumn consults
         // to map a query column onto a parquet column. Reading past the mapping picked up a stale slot
@@ -7252,6 +7280,64 @@ public class WindowJoinTest extends AbstractCairoTest {
                                 1\t10.0\t10.0\t10.0\t10.0\t1
                                 2\tnull\tnull\tnull\tnull\t0
                                 """);
+            }
+        });
+    }
+
+    @Test
+    public void testNonParallelStringAggSurvivesAllocatorClear() throws Exception {
+        // toTop() clears the join's GROUP BY allocator. string_agg() keeps a pool of sinks over that
+        // allocator, so the second pass of returns(...) must not write the sinks of the first one.
+        // The first pass fits one chunk, which the system allocator hands back for the first chunk of
+        // the second pass, so the fresh memory that max() takes for a master row lands on the old sinks.
+        Assume.assumeTrue(leftTableTimestampType == TestTimestampType.MICRO);
+        Assume.assumeTrue(rightTableTimestampType == TestTimestampType.MICRO);
+        setProperty(PropertyKey.CAIRO_SQL_GROUPBY_ALLOCATOR_DEFAULT_CHUNK_SIZE, 32 * 1024L);
+        assertMemoryLeak(() -> {
+            final int masterRows = 400;
+            final int slaveRows = 4_000;
+            execute("CREATE TABLE m (ts TIMESTAMP, sym SYMBOL, x INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO m SELECT dateadd('s', 10 * x::INT, '2021-01-01'), 'A', x::INT FROM long_sequence(" + masterRows + ")");
+            execute("CREATE TABLE p (ts TIMESTAMP, sym SYMBOL, s STRING, v VARCHAR) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO p SELECT dateadd('s', x::INT, '2021-01-01'), 'A', 'v' || x, 'w' || x FROM long_sequence(" + slaveRows + ")");
+
+            final StringBuilder expected = new StringBuilder("x\tsa\tva\tms\tc\n");
+            for (int x = 1; x <= masterRows; x++) {
+                final StringBuilder sa = new StringBuilder();
+                final StringBuilder va = new StringBuilder();
+                String max = null;
+                int count = 0;
+                for (int y = Math.max(1, 10 * x - 30); y <= Math.min(slaveRows, 10 * x); y++) {
+                    if (count++ > 0) {
+                        sa.append(',');
+                        va.append(',');
+                    }
+                    sa.append('v').append(y);
+                    va.append('w').append(y);
+                    final String s = "v" + y;
+                    if (max == null || s.compareTo(max) > 0) {
+                        max = s;
+                    }
+                }
+                expected.append(x).append('\t').append(sa).append('\t').append(va).append('\t')
+                        .append(max).append('\t').append(count).append('\n');
+            }
+
+            final String[][] variants = {{"", "Window Join\n"}, {"ON (m.sym = p.sym)", "Window Fast Join\n"}};
+            for (String[] variant : variants) {
+                assertQuery("""
+                        SELECT m.x, string_agg(p.s, ',') sa, string_agg(p.v, ',') va, max(p.s) ms, count() c
+                        FROM m
+                        WINDOW JOIN p
+                        %s
+                        RANGE BETWEEN 30 SECONDS PRECEDING AND CURRENT ROW
+                        EXCLUDE PREVAILING
+                        """.formatted(variant[0]))
+                        .withPlanContaining(variant[1])
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns(expected);
             }
         });
     }

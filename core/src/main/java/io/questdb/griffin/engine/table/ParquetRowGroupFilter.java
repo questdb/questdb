@@ -103,10 +103,10 @@ public final class ParquetRowGroupFilter {
             }
             return skip;
         } catch (CairoException e) {
-            LOG.error().$("error during row group filter pushdown, skipping [rowGroup=").$(rowGroupIndex).$(", msg=").$(e.getFlyweightMessage()).$(']').$();
+            LOG.error().$("could not check Parquet row group, keeping it [rowGroup=").$(rowGroupIndex).$(", msg=").$(e.getFlyweightMessage()).$(']').$();
             return false;
         } catch (Exception e) {
-            LOG.error().$("error during row group filter pushdown, skipping [rowGroup=").$(rowGroupIndex).$(", msg=").$(e).$(']').$();
+            LOG.error().$("could not check Parquet row group, keeping it [rowGroup=").$(rowGroupIndex).$(", msg=").$(e).$(']').$();
             return false;
         }
     }
@@ -195,19 +195,22 @@ public final class ParquetRowGroupFilter {
                     continue;
                 }
 
-                // Skip pushdown for type-converted columns -- parquet metadata
-                // (bloom filters, min/max stats, null counts) reflects the old column type.
-                int parquetColumnType = legacyMetadata != null
+                final int columnType = condition.getColumnType();
+                final int parquetColumnType = legacyMetadata != null
                         ? legacyMetadata.getColumnType(columnIndex)
                         : parquetMetaReader.getColumnType(columnIndex);
-                if (parquetColumnType != condition.getColumnType()) {
+                // The metadata describes the stored type. read_parquet exposes a stored SYMBOL as
+                // VARCHAR while preserving the UTF-8 values in its footer statistics and bloom.
+                final boolean externalSymbol = legacyMetadata != null
+                        && parquetColumnType == ColumnType.SYMBOL && columnType == ColumnType.VARCHAR;
+                if (parquetColumnType != columnType && !externalSymbol) {
                     continue;
                 }
 
                 if (opType == PushdownFilterCondition.OP_IS_NULL || opType == PushdownFilterCondition.OP_IS_NOT_NULL) {
                     filterList.add(encodeColumnCountAndOp(columnIndex, 0, opType));
                     filterList.add(0);
-                    filterList.add(condition.getColumnType());
+                    filterList.add(columnType);
                     continue;
                 }
 
@@ -224,7 +227,6 @@ public final class ParquetRowGroupFilter {
                     continue;
                 }
 
-                final int columnType = condition.getColumnType();
                 final long valuesOffset = filterValues.getAppendOffset();
                 boolean supported = true;
                 // The op and value count the filter list carries. The INT arm rewrites the op for a
@@ -235,8 +237,8 @@ public final class ParquetRowGroupFilter {
                 int effectiveCount = valueCount;
                 // Whether a decline below is a property of the values alone. The arms themselves and
                 // the generic catch are: they dispatch on the condition's own column type and value
-                // functions, and line 197 has already skipped any partition whose parquet type
-                // differs. A CairoException is not - its documented cause is a memory limit while
+                // functions, and the type check above has already skipped incompatible columns.
+                // A CairoException is not - its documented cause is a memory limit while
                 // appending, which the next partition may well clear - so it must not be cached.
                 boolean isDeclineDeterministic = false;
                 // A bound the arms below cannot materialise throws rather than returning a

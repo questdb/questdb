@@ -399,6 +399,7 @@ public class MultiHorizonJoinNotKeyedRecordCursorFactory extends AbstractRecordC
 
                 final long horizonTs = horizonIterator.getHorizonTimestamp();
                 final long masterRowId = horizonIterator.getMasterRowId();
+                final long outputRowId = horizonIterator.getOutputRowId();
                 final int offsetIdx = horizonIterator.getOffsetIndex();
                 final long offset = offsets[offsetIdx];
 
@@ -441,10 +442,10 @@ public class MultiHorizonJoinNotKeyedRecordCursorFactory extends AbstractRecordC
 
                 horizonJoinRecord.of(masterRecord, offset, horizonTs, matchedSlaveRecords);
                 if (value.isNew()) {
-                    groupByFunctionsUpdater.updateNew(value, horizonJoinRecord, masterRowId);
+                    groupByFunctionsUpdater.updateNew(value, horizonJoinRecord, outputRowId);
                     value.setNew(false);
                 } else {
-                    groupByFunctionsUpdater.updateExisting(value, horizonJoinRecord, masterRowId);
+                    groupByFunctionsUpdater.updateExisting(value, horizonJoinRecord, outputRowId);
                 }
             }
 

@@ -66,8 +66,6 @@ import org.jetbrains.annotations.Nullable;
  */
 @SuppressWarnings("unused")
 public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
-    // Approximate meters per degree of latitude (constant everywhere on Earth)
-    private static final double METERS_PER_DEG = 111_320.0;
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -155,8 +153,7 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
             }
 
             // Precompute expensive operations
-            final double cosLat = Math.cos(Math.toRadians(lat1));
-            final double metersPerDegLon = METERS_PER_DEG * cosLat;
+            final double metersPerDegLon = GeoCoordinates.metersPerDegreeLongitude(lat1);
 
             Misc.free(lat1Func);
             Misc.free(lon1Func);
@@ -280,21 +277,9 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
                 return Double.NaN;
             }
 
-            // Validate lat2
-            if (lat2 < -90.0 || lat2 > 90.0) {
-                throw CairoException.nonCritical().position(lat2Pos)
-                        .put("latitude must be between -90 and 90 [value=").put(lat2).put(']');
-            }
+            GeoCoordinates.validate(lat2, lon2, lat2Pos, lon2Pos);
 
-            // Validate lon2
-            if (lon2 < -180.0 || lon2 > 180.0) {
-                throw CairoException.nonCritical().position(lon2Pos)
-                        .put("longitude must be between -180 and 180 [value=").put(lon2).put(']');
-            }
-
-            final double dx = (lon2 - lon1) * metersPerDegLon;
-            final double dy = (lat2 - lat1) * METERS_PER_DEG;
-            return Math.sqrt(dx * dx + dy * dy);
+            return GeoCoordinates.distance(lat1, lon1, lat2, lon2, metersPerDegLon);
         }
 
         @Override
@@ -458,37 +443,14 @@ public class GeoDistanceMetersFunctionFactory implements FunctionFactory {
                 return Double.NaN;
             }
 
-            // Validate lat1
-            if (lat1 < -90.0 || lat1 > 90.0) {
-                throw CairoException.nonCritical().position(lat1Pos)
-                        .put("latitude must be between -90 and 90 [value=").put(lat1).put(']');
-            }
+            GeoCoordinates.validate(lat1, lon1, lat1Pos, lon1Pos);
 
-            // Validate lon1
-            if (lon1 < -180.0 || lon1 > 180.0) {
-                throw CairoException.nonCritical().position(lon1Pos)
-                        .put("longitude must be between -180 and 180 [value=").put(lon1).put(']');
-            }
-
-            // Validate lat2
-            if (lat2 < -90.0 || lat2 > 90.0) {
-                throw CairoException.nonCritical().position(lat2Pos)
-                        .put("latitude must be between -90 and 90 [value=").put(lat2).put(']');
-            }
-
-            // Validate lon2
-            if (lon2 < -180.0 || lon2 > 180.0) {
-                throw CairoException.nonCritical().position(lon2Pos)
-                        .put("longitude must be between -180 and 180 [value=").put(lon2).put(']');
-            }
+            GeoCoordinates.validate(lat2, lon2, lat2Pos, lon2Pos);
 
             // Use midpoint latitude for the cosLat calculation
-            final double midLatRad = Math.toRadians((lat1 + lat2) * 0.5);
-            final double metersPerDegLon = METERS_PER_DEG * Math.cos(midLatRad);
+            final double metersPerDegLon = GeoCoordinates.metersPerDegreeLongitude((lat1 + lat2) * 0.5);
 
-            final double dx = (lon2 - lon1) * metersPerDegLon;
-            final double dy = (lat2 - lat1) * METERS_PER_DEG;
-            return Math.sqrt(dx * dx + dy * dy);
+            return GeoCoordinates.distance(lat1, lon1, lat2, lon2, metersPerDegLon);
         }
 
         @Override

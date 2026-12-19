@@ -39,7 +39,7 @@ import io.questdb.std.ObjList;
  * min() over a DATE argument. Registers the {@code min(M)} signature and reuses the DATE subclasses
  * of {@link MaxDateWindowFunctionFactory} with a {@code LESS_THAN} comparator.
  */
-public class MinDateWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class MinDateWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
     private static final String SIGNATURE = MinTimestampWindowFunctionFactory.NAME + "(M)";
 
     @Override

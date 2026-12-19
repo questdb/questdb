@@ -1,12 +1,16 @@
+use crate::allocator::QdbAllocator;
 use crate::parquet::error::{fmt_err, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMetaCol, QdbMetaColFormat};
 use crate::parquet_metadata::reader::ParquetMetaReader;
 use crate::parquet_metadata::row_group::RowGroupBlockReader;
 use crate::parquet_metadata::types::{ColumnFlags, StatFlags};
+use crate::parquet_read::column_sink::var::copy_varchar_slices;
+use crate::parquet_read::decode_column;
 use crate::parquet_read::decode_column::{
     decode_column_chunk_filtered_with_params, decode_column_chunk_with_params,
     reconstruct_descriptor,
 };
+use crate::parquet_read::decode_progress::WindowDecode;
 use crate::parquet_read::row_groups::{
     decode_records_top_rows, has_no_null_sentinel, plan_decode_conversion, post_convert, DecodeAs,
 };
@@ -398,6 +402,10 @@ pub fn decode_row_group(
     // context after a failed decode are invisible to the Java cache budget.
     let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
     let ctx = ctx_guard.ctx();
+    // SAFETY: the owner of the progress sets the pointer for the duration of this call and keeps
+    // the progress alive meanwhile; the progress is an allocation of its own, which nothing else
+    // the call reaches aliases.
+    let mut progress = unsafe { ctx.progress.as_mut() };
     let rg_count = parquet_meta_reader.row_group_count();
     if row_group_index >= rg_count as usize {
         return Err(fmt_err!(
@@ -425,7 +433,8 @@ pub fn decode_row_group(
             col_count,
         )?;
 
-        let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_idx];
+        let (column_chunk_bufs, pages) =
+            row_group_bufs.decode_slot(dest_col_idx, progress.is_some())?;
         if prepared.is_all_null {
             column_chunk_bufs.reset();
             decoded = row_group_hi.saturating_sub(row_group_lo);
@@ -444,7 +453,7 @@ pub fn decode_row_group(
             prepared.col_info.column_type,
             &prepared.descriptor,
         );
-        decoded = decode_column_chunk_with_params(
+        let chunk_decoded = decode_column_chunk_with_params(
             ctx,
             column_chunk_bufs,
             chunk_data,
@@ -458,7 +467,18 @@ pub fn decode_row_group(
             row_group_index,
             true,
             records_top_rows,
-        )?;
+            progress
+                .as_deref_mut()
+                .zip(pages)
+                .map(|(p, pages)| WindowDecode { progress: p.chunk(dest_col_idx), pages }),
+        );
+        if chunk_decoded.is_err() {
+            // a failed decode may have read past what the progress records: the next one starts over
+            if let Some(progress) = progress.as_deref_mut() {
+                progress.chunk(dest_col_idx).discard();
+            }
+        }
+        decoded = chunk_decoded?;
 
         if !records_top_rows
             && takes_counted_column_top(
@@ -478,6 +498,79 @@ pub fn decode_row_group(
     }
 
     Ok(decoded)
+}
+
+/// The bytes of the decompressed pages that [`decode_row_group`] of rows
+/// `[row_group_lo, row_group_hi)` of the columns `col_pairs` would hold through the progress of
+/// `ctx`, see [`decode_column::window_page_bytes`]; `allocator` charges the directory and the
+/// dictionary the measure reads into the progress.
+#[allow(clippy::too_many_arguments)]
+pub fn window_page_bytes(
+    ctx: &mut DecodeContext,
+    allocator: &QdbAllocator,
+    source: ColumnChunkSource<'_>,
+    parquet_meta_reader: &ParquetMetaReader,
+    col_pairs: &[(ParquetColumnIndex, ColumnType)],
+    row_group_index: usize,
+    row_group_lo: usize,
+    row_group_hi: usize,
+) -> ParquetResult<usize> {
+    // SAFETY: as in `decode_row_group`, the owner of the progress keeps it alive for this call.
+    let progress = unsafe { ctx.progress.as_mut() }.ok_or_else(|| {
+        fmt_err!(
+            InvalidType,
+            "measure of window pages without a decode progress"
+        )
+    })?;
+    let rg_count = parquet_meta_reader.row_group_count();
+    if row_group_index >= rg_count as usize {
+        return Err(fmt_err!(
+            InvalidType,
+            "row group index {} out of range [0,{})",
+            row_group_index,
+            rg_count
+        ));
+    }
+    source.validate(col_pairs.len())?;
+    let rg_block = parquet_meta_reader.row_group(row_group_index)?;
+    let col_count = parquet_meta_reader.column_count();
+    let mut bytes = 0usize;
+    for (dest_col_idx, &(column_idx, to_column_type)) in col_pairs.iter().enumerate() {
+        let prepared = prepare_column(
+            parquet_meta_reader,
+            &rg_block,
+            column_idx as usize,
+            to_column_type,
+            col_count,
+        )?;
+        if prepared.is_all_null {
+            continue;
+        }
+        let chunk_data = source.chunk_data(
+            dest_col_idx,
+            column_idx as usize,
+            prepared.col_start,
+            prepared.col_len,
+        )?;
+        let column_bytes = decode_column::window_page_bytes(
+            ctx,
+            allocator,
+            chunk_data,
+            prepared.compression,
+            prepared.descriptor,
+            prepared.num_values,
+            prepared.col_info.column_type,
+            row_group_index,
+            row_group_lo,
+            row_group_hi,
+            progress.chunk(dest_col_idx),
+        );
+        if column_bytes.is_err() {
+            progress.chunk(dest_col_idx).discard();
+        }
+        bytes = bytes.saturating_add(column_bytes?);
+    }
+    Ok(bytes)
 }
 
 /// Decode a contiguous run of whole row groups [row_group_lo_idx, row_group_hi_idx]
@@ -552,7 +645,7 @@ pub fn decode_row_group_range(
             to_column_type,
             col_count,
         )?;
-        let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_idx];
+        let (column_chunk_bufs, _) = row_group_bufs.decode_slot(dest_col_idx, false)?;
         let mut col_decoded = 0usize;
         // The column-top rows of a no-in-band-sentinel source (Boolean/Byte/Short/Char) sit
         // at their own rows of each group, which the concatenation shifts by the rows of the
@@ -594,6 +687,7 @@ pub fn decode_row_group_range(
                 rg,
                 rg == row_group_lo_idx,
                 records_top_rows,
+                None,
             )?;
             if takes_counted_top {
                 let leading_nulls = window_leading_nulls(chunk.col_top, 0, chunk_decoded);
@@ -648,6 +742,12 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
     // context after a failed decode are invisible to the Java cache budget.
     let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
     let ctx = ctx_guard.ctx();
+    // SAFETY: as for decode_row_group; a decode that fills the rows the filter skips takes none.
+    let mut progress = if FILL_NULLS {
+        None
+    } else {
+        unsafe { ctx.progress.as_mut() }
+    };
     let rg_block = parquet_meta_reader.row_group(row_group_index)?;
     let col_count = parquet_meta_reader.column_count();
 
@@ -663,7 +763,8 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
             col_count,
         )?;
 
-        let column_chunk_bufs = &mut row_group_bufs.column_bufs[column_offset + dest_col_idx];
+        let (column_chunk_bufs, mut pages) =
+            row_group_bufs.decode_slot(column_offset + dest_col_idx, progress.is_some())?;
         if prepared.is_all_null {
             column_chunk_bufs.reset();
             decoded = if FILL_NULLS {
@@ -686,7 +787,7 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
             prepared.col_info.column_type,
             &prepared.descriptor,
         );
-        decoded = decode_column_chunk_filtered_with_params::<FILL_NULLS>(
+        let chunk_decoded = decode_column_chunk_filtered_with_params::<FILL_NULLS>(
             ctx,
             column_chunk_bufs,
             chunk_data,
@@ -700,7 +801,29 @@ pub fn decode_row_group_filtered<const FILL_NULLS: bool>(
             prepared.column_name,
             row_group_index,
             records_top_rows,
-        )?;
+            progress
+                .as_deref_mut()
+                .zip(pages.as_deref_mut())
+                .map(|(p, pages)| WindowDecode { progress: p.chunk(dest_col_idx), pages }),
+        );
+        if chunk_decoded.is_err() {
+            // a failed decode may have read past what the progress records: the next one starts over
+            if let Some(progress) = progress.as_deref_mut() {
+                progress.chunk(dest_col_idx).discard();
+            }
+        }
+        decoded = chunk_decoded?;
+
+        if !FILL_NULLS
+            && ctx.copies_varchar_slices
+            && prepared.col_info.column_type.tag() == ColumnTypeTag::VarcharSlice
+        {
+            copy_varchar_slices(column_chunk_bufs)?;
+            // no value of the chunk points into the pages its window shares any more
+            if let Some(pages) = pages {
+                pages.release();
+            }
+        }
 
         if !records_top_rows
             && takes_counted_column_top(

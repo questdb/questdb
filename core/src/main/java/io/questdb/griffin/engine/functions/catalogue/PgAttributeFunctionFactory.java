@@ -43,6 +43,10 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -102,7 +106,7 @@ public class PgAttributeFunctionFactory implements FunctionFactory {
         };
     }
 
-    private static class AttributeCatalogueCursorFactory extends AbstractRecordCursorFactory {
+    private static class AttributeCatalogueCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         private final AttributeClassCatalogueCursor cursor;
         private final VisibleTablesSnapshot tables;
 
@@ -113,12 +117,22 @@ public class PgAttributeFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("pg_attribute");
+        }
+
+        @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) {
             executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
             cursor.circuitBreaker = executionContext.getCircuitBreaker();
             tables.refresh(executionContext);
             cursor.toTop();
             return cursor;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

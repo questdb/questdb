@@ -63,7 +63,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-public class PercentileContDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class PercentileContDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     private static final ArrayColumnTypes COLUMN_TYPES = new ArrayColumnTypes();
     private static final String NAME = "percentile_cont";

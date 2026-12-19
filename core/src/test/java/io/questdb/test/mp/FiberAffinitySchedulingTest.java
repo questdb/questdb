@@ -42,6 +42,7 @@ import io.questdb.mp.continuation.FiberWalWaitRegistration;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.SourceRegistrationResult;
 import io.questdb.mp.continuation.SuspensionScope;
+import io.questdb.std.LongList;
 import io.questdb.std.Os;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.DirectUtf8Sink;
@@ -724,24 +725,135 @@ public class FiberAffinitySchedulingTest {
     }
 
     @Test
+    public void testSchedOwnerFiberControlSubmissionWakesReadyPeer() throws Exception {
+        // a control task goes to the global queue behind older injected work, and its owner keeps running the Fiber
+        assertOwnerFiberPublicationWakesReadyPeer(true);
+    }
+
+    @Test
+    public void testSchedOwnerFiberLaunchWakesReadyPeer() throws Exception {
+        // a single local task waits behind the Fiber that launched it, which keeps its owner's carrier
+        assertOwnerFiberPublicationWakesReadyPeer(false);
+    }
+
+    @Test
+    public void testSchedOwnerLocalBacklogWakesOneReadyPeerPerQueuedTask() throws Exception {
+        // the owner keeps its first local task and wakes a ready peer for each task queued behind it, while peers last
+        TestUtils.assertMemoryLeak(() -> {
+            final WorkerPool pool = new WorkerPool(fiberConfiguration("fiber-same-runtime-backlog-wake", 3));
+            final FiberRuntime runtime = pool.getFiberRuntime();
+            final int taskCount = 4;
+            final CountDownLatch peersBlocked = new CountDownLatch(2);
+            final CountDownLatch publicationCommitted = new CountDownLatch(1);
+            final CountDownLatch releasePeers = new CountDownLatch(1);
+            final CountDownLatch releasePublisher = new CountDownLatch(1);
+            final CountDownLatch tasksRan = new CountDownLatch(taskCount);
+            final AtomicBoolean isLaunched = new AtomicBoolean();
+            final AtomicBoolean isSyntheticReadyRegistered = new AtomicBoolean();
+            // the wake claims after the first task, after the second and after the last
+            final LongList claims = new LongList();
+            final AtomicReference<Throwable> jobError = new AtomicReference<>();
+            pool.assign(0, workerContext -> {
+                if (isLaunched.compareAndSet(false, true)) {
+                    try {
+                        Assert.assertTrue(peersBlocked.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                        // the peers stay out of the steal scans while each exposes a claimable ready bit
+                        Assert.assertTrue(pool.registerReadyWorkerForTesting(1));
+                        Assert.assertTrue(pool.registerReadyWorkerForTesting(2));
+                        isSyntheticReadyRegistered.set(true);
+                        for (int i = 0; i < taskCount; i++) {
+                            Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                                @Override
+                                protected boolean runStep() {
+                                    tasksRan.countDown();
+                                    return true;
+                                }
+                            }));
+                            if (i < 2) {
+                                claims.add(runtime.getWakeClaimCount());
+                            }
+                        }
+                        claims.add(runtime.getWakeClaimCount());
+                        publicationCommitted.countDown();
+                        if (!releasePublisher.await(AWAIT_SECONDS, TimeUnit.SECONDS)) {
+                            throw new AssertionError("timed out waiting to release publishing Worker");
+                        }
+                    } catch (Throwable th) {
+                        jobError.compareAndSet(null, th);
+                        publicationCommitted.countDown();
+                    }
+                }
+                return false;
+            });
+            for (int workerId = 1; workerId < 3; workerId++) {
+                final AtomicBoolean isPeerBlocked = new AtomicBoolean();
+                pool.assign(workerId, workerContext -> {
+                    if (isPeerBlocked.compareAndSet(false, true)) {
+                        peersBlocked.countDown();
+                        try {
+                            Assert.assertTrue(releasePeers.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                        } catch (Throwable th) {
+                            jobError.compareAndSet(null, th);
+                        }
+                    }
+                    return false;
+                });
+            }
+            pool.start();
+            try {
+                Assert.assertTrue(publicationCommitted.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                rethrow(jobError);
+                Assert.assertEquals(taskCount, runtime.getLocalPublicationCount());
+                Assert.assertEquals(0, runtime.getLocalFallbackPublicationCount());
+                Assert.assertEquals(taskCount, runtime.getLocalQueueDepthForTesting(0));
+                // the first task claims no peer, the second and third each claim one, the fourth finds none left
+                Assert.assertEquals("[0,1,2]", claims.toString());
+                Assert.assertEquals(0, pool.getReadyWorkerCountForTesting());
+                isSyntheticReadyRegistered.set(false);
+                Assert.assertEquals(taskCount, tasksRan.getCount());
+                releasePeers.countDown();
+                releasePublisher.countDown();
+                Assert.assertTrue(tasksRan.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                rethrow(jobError);
+                awaitOutstanding(runtime, 0);
+            } finally {
+                if (isSyntheticReadyRegistered.getAndSet(false)) {
+                    pool.unregisterReadyWorkerForTesting(1);
+                    pool.unregisterReadyWorkerForTesting(2);
+                }
+                releasePublisher.countDown();
+                releasePeers.countDown();
+                pool.halt();
+            }
+        });
+    }
+
+    @Test
     public void testSameRuntimeOverflowWakesParkedPeer() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final WorkerPool pool = new WorkerPool(fiberConfiguration("fiber-same-runtime-overflow-wake", 8));
             final FiberRuntime runtime = pool.getFiberRuntime();
             final int taskCount = runtime.getLocalQueueCapacityForTesting(0) + 1;
             final CountDownLatch allTasksRan = new CountDownLatch(taskCount);
+            final CountDownLatch peersBlocked = new CountDownLatch(pool.getWorkerCount() - 1);
             final CountDownLatch publicationCommitted = new CountDownLatch(1);
+            final CountDownLatch releasePeers = new CountDownLatch(1);
             final CountDownLatch releasePublisher = new CountDownLatch(1);
             final AtomicBoolean isLaunched = new AtomicBoolean();
+            final AtomicBoolean isSyntheticReadyRegistered = new AtomicBoolean();
             final AtomicInteger firstMountedWorkerId = new AtomicInteger(FiberRuntime.NO_WORKER);
             final AtomicReference<Throwable> jobError = new AtomicReference<>();
             pool.assign(0, workerContext -> {
                 if (isLaunched.compareAndSet(false, true)) {
                     try {
-                        for (int workerId = 1; workerId < pool.getWorkerCount(); workerId++) {
-                            awaitWorkerReady(pool, workerId);
-                        }
+                        // A local backlog wakes a ready peer too, so the peers stay out of the steal scans and expose no
+                        // ready bit until the overflowing publication: its wake must claim the bit exposed for it.
+                        Assert.assertTrue(peersBlocked.await(AWAIT_SECONDS, TimeUnit.SECONDS));
                         for (int i = 0; i < taskCount; i++) {
+                            if (i == taskCount - 1) {
+                                Assert.assertTrue(pool.registerReadyWorkerForTesting(1));
+                                isSyntheticReadyRegistered.set(true);
+                            }
                             Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
                                 @Override
                                 protected boolean runStep() {
@@ -765,6 +877,20 @@ public class FiberAffinitySchedulingTest {
                 }
                 return false;
             });
+            for (int workerId = 1; workerId < pool.getWorkerCount(); workerId++) {
+                final AtomicBoolean isPeerBlocked = new AtomicBoolean();
+                pool.assign(workerId, workerContext -> {
+                    if (isPeerBlocked.compareAndSet(false, true)) {
+                        peersBlocked.countDown();
+                        try {
+                            Assert.assertTrue(releasePeers.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                        } catch (Throwable th) {
+                            jobError.compareAndSet(null, th);
+                        }
+                    }
+                    return false;
+                });
+            }
             pool.start();
             try {
                 Assert.assertTrue(publicationCommitted.await(AWAIT_SECONDS, TimeUnit.SECONDS));
@@ -772,10 +898,17 @@ public class FiberAffinitySchedulingTest {
                 Assert.assertEquals(taskCount - 1L, runtime.getLocalPublicationCount());
                 Assert.assertEquals(1, runtime.getLocalFallbackPublicationCount());
                 Assert.assertEquals(1, runtime.getWakeClaimCount());
+                Assert.assertFalse(pool.isWorkerReadyForTesting(1));
+                isSyntheticReadyRegistered.set(false);
+                releasePeers.countDown();
                 Assert.assertTrue(allTasksRan.await(AWAIT_SECONDS, TimeUnit.SECONDS));
                 Assert.assertNotEquals(0, firstMountedWorkerId.get());
                 awaitOutstanding(runtime, 0);
             } finally {
+                if (isSyntheticReadyRegistered.getAndSet(false)) {
+                    pool.unregisterReadyWorkerForTesting(1);
+                }
+                releasePeers.countDown();
                 releasePublisher.countDown();
                 pool.halt();
             }
@@ -1273,7 +1406,11 @@ public class FiberAffinitySchedulingTest {
             final FiberMetrics metrics = new FiberMetrics();
             metrics.register("test", runtime);
             final CountDownLatch recovered = new CountDownLatch(2);
+            final CountDownLatch peerBlocked = new CountDownLatch(1);
+            final CountDownLatch releasePeer = new CountDownLatch(1);
             final AtomicBoolean isFailurePending = new AtomicBoolean(true);
+            final AtomicBoolean isPeerBlocked = new AtomicBoolean();
+            final AtomicBoolean isSyntheticReadyRegistered = new AtomicBoolean();
             final AtomicInteger mountedWorkerId = new AtomicInteger(FiberRuntime.NO_WORKER);
             final AtomicReference<Throwable> jobError = new AtomicReference<>();
             pool.assign(0, workerContext -> {
@@ -1281,11 +1418,11 @@ public class FiberAffinitySchedulingTest {
                     // haltOnError: a thrown setup failure is indistinguishable from the
                     // deterministic failure injected below.
                     try {
-                        // Ready alone is not enough: the peer sets its ready bit before it re-checks
-                        // for work and parks, and a stale permit can return it from the park at once.
-                        // Until it is blocked in the park, it can steal both fibers from this
-                        // still-active owner, bypassing the orphan path under test.
-                        awaitWorkerParked(pool, 1);
+                        // A parked peer would be woken by the second task queued behind the first
+                        // and steal both fibers from this still-active owner, bypassing the orphan
+                        // path under test. The peer stays out of the steal scans instead, and
+                        // exposes a ready bit only for the exit's wake to claim.
+                        Assert.assertTrue(peerBlocked.await(AWAIT_SECONDS, TimeUnit.SECONDS));
                         for (int i = 0; i < 2; i++) {
                             final LaunchResult launchResult = runtime.launch(new FiberTask() {
                                 @Override
@@ -1299,6 +1436,13 @@ public class FiberAffinitySchedulingTest {
                                 recordFailure(jobError, "launch was rejected [result=" + launchResult + ']');
                             }
                         }
+                        if (runtime.getWakeClaimCount() != 0) {
+                            recordFailure(jobError, "the local backlog claimed a peer that was not ready");
+                        }
+                        if (!pool.registerReadyWorkerForTesting(1)) {
+                            recordFailure(jobError, "the blocked peer was already ready");
+                        }
+                        isSyntheticReadyRegistered.set(true);
                     } catch (Throwable th) {
                         jobError.compareAndSet(null, th);
                     }
@@ -1306,23 +1450,38 @@ public class FiberAffinitySchedulingTest {
                         while (recovered.getCount() > 0) {
                             recovered.countDown();
                         }
+                        releasePeer.countDown();
                         return false;
                     }
                     throw new RuntimeException("deterministic owner failure");
                 }
                 return false;
             });
+            pool.assign(1, workerContext -> {
+                if (isPeerBlocked.compareAndSet(false, true)) {
+                    peerBlocked.countDown();
+                    try {
+                        Assert.assertTrue(releasePeer.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                    } catch (Throwable th) {
+                        jobError.compareAndSet(null, th);
+                    }
+                }
+                return false;
+            });
             pool.start();
             try {
+                // the exiting owner wakes a ready peer for the work it leaves behind
+                awaitWakeClaimCount(runtime, 1);
+                Assert.assertFalse(pool.isWorkerReadyForTesting(1));
+                isSyntheticReadyRegistered.set(false);
+                releasePeer.countDown();
                 Assert.assertTrue(recovered.await(AWAIT_SECONDS, TimeUnit.SECONDS));
                 rethrow(jobError);
                 Assert.assertEquals(1, mountedWorkerId.get());
                 Assert.assertEquals(1, runtime.getOrphanedShardTransitionCount());
                 Assert.assertEquals(2, runtime.getOrphanedEntryRecoveryCount());
                 Assert.assertEquals(2, runtime.getStolenSelectionCount());
-                // The exiting owner counts the claim after the unpark, so the recovered latch
-                // does not order it.
-                awaitWakeClaimCount(runtime, 1);
+                Assert.assertEquals(1, runtime.getWakeClaimCount());
                 awaitOutstanding(runtime, 0);
 
                 try (DirectUtf8Sink sink = new DirectUtf8Sink(2048)) {
@@ -1365,6 +1524,10 @@ public class FiberAffinitySchedulingTest {
                     );
                 }
             } finally {
+                if (isSyntheticReadyRegistered.getAndSet(false)) {
+                    pool.unregisterReadyWorkerForTesting(1);
+                }
+                releasePeer.countDown();
                 pool.halt();
             }
             Assert.assertEquals(1, runtime.getOrphanedShardTransitionCount());
@@ -1834,6 +1997,105 @@ public class FiberAffinitySchedulingTest {
             final long startNanos = System.nanoTime();
             while (System.nanoTime() - startNanos < TimeUnit.MILLISECONDS.toNanos(20)) {
                 Thread.onSpinWait();
+            }
+        });
+    }
+
+    /**
+     * A Fiber mounted on Worker 0 launches one task, or submits one control task, while Worker 1 stays out of the steal
+     * scans and exposes a claimable ready bit: the publication must claim it, since Worker 0 runs the publishing Fiber
+     * until the test releases it.
+     */
+    private static void assertOwnerFiberPublicationWakesReadyPeer(boolean isControl) throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final WorkerPool pool = new WorkerPool(fiberConfiguration("fiber-owner-fiber-publication-wake", 2));
+            final FiberRuntime runtime = pool.getFiberRuntime();
+            final CountDownLatch peerBlocked = new CountDownLatch(1);
+            final CountDownLatch publicationCommitted = new CountDownLatch(1);
+            final CountDownLatch releasePeer = new CountDownLatch(1);
+            final CountDownLatch releasePublisher = new CountDownLatch(1);
+            final CountDownLatch published = new CountDownLatch(1);
+            final AtomicBoolean isLaunched = new AtomicBoolean();
+            final AtomicBoolean isPeerBlocked = new AtomicBoolean();
+            final AtomicBoolean isSyntheticReadyRegistered = new AtomicBoolean();
+            final AtomicLong claims = new AtomicLong(-1);
+            final AtomicReference<Throwable> jobError = new AtomicReference<>();
+            final FiberTask publisher = new FiberTask() {
+                @Override
+                protected boolean runStep() {
+                    try {
+                        Assert.assertTrue(Fiber.isMounted());
+                        Assert.assertTrue(pool.registerReadyWorkerForTesting(1));
+                        isSyntheticReadyRegistered.set(true);
+                        if (isControl) {
+                            Assert.assertTrue(runtime.submitControl(published::countDown));
+                        } else {
+                            Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                                @Override
+                                protected boolean runStep() {
+                                    published.countDown();
+                                    return true;
+                                }
+                            }));
+                        }
+                        claims.set(runtime.getWakeClaimCount());
+                        publicationCommitted.countDown();
+                        if (!releasePublisher.await(AWAIT_SECONDS, TimeUnit.SECONDS)) {
+                            throw new AssertionError("timed out waiting to release publishing Fiber");
+                        }
+                    } catch (Throwable th) {
+                        jobError.compareAndSet(null, th);
+                        publicationCommitted.countDown();
+                    }
+                    return true;
+                }
+            };
+            pool.assign(0, workerContext -> {
+                if (isLaunched.compareAndSet(false, true)) {
+                    try {
+                        Assert.assertTrue(peerBlocked.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                        // a launch from the worker loop with nothing queued keeps the task for this Worker
+                        Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(publisher));
+                    } catch (Throwable th) {
+                        jobError.compareAndSet(null, th);
+                        publicationCommitted.countDown();
+                    }
+                }
+                return false;
+            });
+            pool.assign(1, workerContext -> {
+                if (isPeerBlocked.compareAndSet(false, true)) {
+                    peerBlocked.countDown();
+                    try {
+                        Assert.assertTrue(releasePeer.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                    } catch (Throwable th) {
+                        jobError.compareAndSet(null, th);
+                    }
+                }
+                return false;
+            });
+            pool.start();
+            try {
+                Assert.assertTrue(publicationCommitted.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                rethrow(jobError);
+                Assert.assertEquals(isControl ? 1 : 2, runtime.getLocalPublicationCount());
+                Assert.assertEquals(isControl ? 1 : 0, runtime.getGlobalPublicationCount());
+                Assert.assertEquals(1, claims.get());
+                Assert.assertFalse("the publication left the ready peer parked", pool.isWorkerReadyForTesting(1));
+                isSyntheticReadyRegistered.set(false);
+                Assert.assertEquals(1, published.getCount());
+                releasePeer.countDown();
+                Assert.assertTrue(published.await(AWAIT_SECONDS, TimeUnit.SECONDS));
+                releasePublisher.countDown();
+                rethrow(jobError);
+                awaitOutstanding(runtime, 0);
+            } finally {
+                if (isSyntheticReadyRegistered.getAndSet(false)) {
+                    pool.unregisterReadyWorkerForTesting(1);
+                }
+                releasePublisher.countDown();
+                releasePeer.countDown();
+                pool.halt();
             }
         });
     }

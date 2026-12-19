@@ -183,9 +183,17 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     final CompiledQuery selectQuery;
                     executionContext.pushTimestampRequiredFlag(partitionBy != -1 && partitionBy != PartitionBy.NONE);
+                    // the export reads the page frames of the plan's scan where it can, see ParquetExportMode, and runs
+                    // the plan later in a context that tolerates partition-format changes, which nothing compiles again
+                    final boolean wasPageFrameRead = executionContext.isPageFrameRead();
+                    final boolean wasFormatChangeTolerated = executionContext.isPartitionFormatChangeTolerated();
+                    executionContext.setPageFrameRead(true);
+                    executionContext.setPartitionFormatChangeTolerated(true);
                     try {
                         selectQuery = compiler.compile(resolvedSelectText, executionContext);
                     } finally {
+                        executionContext.setPartitionFormatChangeTolerated(wasFormatChangeTolerated);
+                        executionContext.setPageFrameRead(wasPageFrameRead);
                         executionContext.popTimestampRequiredFlag();
                     }
                     if (selectQuery.getType() != CompiledQuery.SELECT) {
@@ -299,7 +307,7 @@ public class CopyExportFactory extends AbstractRecordCursorFactory {
                         rawArrayEncoding,
                         nowTimestampType,
                         now,
-                        false,
+                        exportMode == ParquetExportMode.BATCH_COLUMNS && selectFactory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD,
                         null,
                         null,
                         null,

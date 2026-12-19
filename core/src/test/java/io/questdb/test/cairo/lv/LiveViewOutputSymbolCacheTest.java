@@ -26,11 +26,16 @@ package io.questdb.test.cairo.lv;
 
 import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.lv.LiveViewInMemoryBuffer;
 import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewSymbolCache;
+import io.questdb.cairo.wal.WalDataCursor;
+import io.questdb.cairo.wal.WalReader;
+import io.questdb.cairo.wal.WalWriter;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -287,6 +292,66 @@ public class LiveViewOutputSymbolCacheTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testSegmentLocalKeysAcrossWritersAndAppliedReplay() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table base (ts timestamp, g symbol, x double) timestamp(ts) partition by day wal");
+            final String query = "select ts, g, sum(x) over (partition by g order by ts " +
+                    "rows 5 preceding) s from base where g = 'a' or g = 'late'";
+            execute("create live view lv flush every 1s in memory 1h start from now as " + query);
+            final TableToken token = engine.verifyTableName("base");
+            final LiveViewInstance view = engine.getLiveViewRegistry().getViewInstance("lv");
+            try (WalWriter first = engine.getWalWriter(token);
+                 WalWriter second = engine.getWalWriter(token);
+                 LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                // Both writers allocate their local keys before either dictionary reaches the base table.
+                appendSymbol(first, 1, "a", 1);
+                appendSymbol(first, 2, "b", 2);
+                appendSymbol(second, 3, "b", 4);
+                appendSymbol(second, 5, "a", 8);
+                appendSymbol(second, 6, "late", 16);
+                first.commit();
+                assertWalSymbols(token, first, new int[]{0, 1}, new String[]{"a", "b"});
+                drainWalQueue();
+                setCurrentMicros(1_100_000);
+                drainJob(job);
+                drainWalQueue();
+                assertSqlCursors(query, "select * from lv");
+
+                second.commit();
+                assertWalSymbols(token, second, new int[]{0, 1, 2}, new String[]{"b", "a", "late"});
+                drainWalQueue();
+                drainJob(job);
+                Assert.assertEquals(2, view.getLeadRowCount());
+                assertSqlCursors(query, "select * from lv");
+
+                final LiveViewInMemoryTier tier = view.getInMemoryTier();
+                final LiveViewInMemoryBuffer slot = tier.getSlot(tier.getPublishedIdx());
+                final int aKey = slot.getInt(slot.rowCount() - 2, 1);
+                final int lateKey = slot.getInt(slot.rowCount() - 1, 1);
+                Assert.assertNotEquals(aKey, lateKey);
+                setCurrentMicros(2_200_000);
+                drainJob(job);
+                drainWalQueue();
+                Assert.assertEquals(0, view.getLeadRowCount());
+                try (TableReader reader = getReader("lv")) {
+                    Assert.assertEquals(3, reader.size());
+                    Assert.assertEquals(aKey, reader.getSymbolMapReader(1).keyOf("a"));
+                    Assert.assertEquals(lateKey, reader.getSymbolMapReader(1).keyOf("late"));
+                }
+
+                // Force the next refresh to repair already flushed output from the applied table.
+                appendSymbol(first, 4, "a", 32);
+                first.commit();
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+                Assert.assertTrue(view.getO3ReplayScanRows() > 0);
+                Assert.assertEquals(0, view.getRefreshFaultCount());
+                assertSqlCursors(query, "select * from lv");
+            }
+        });
+    }
+
+    @Test
     public void testSymbolCapacityIsNotInherited() throws Exception {
         // Pins the deliberate half of the decision. A base capacity of 2M leaves
         // the view at the server default, because inheriting it measured 5-7x
@@ -357,5 +422,25 @@ public class LiveViewOutputSymbolCacheTest extends AbstractLiveViewTest {
                             s\tfalse\t0
                             """);
         });
+    }
+
+    private static void appendSymbol(WalWriter writer, long ts, String symbol, double value) {
+        TableWriter.Row row = writer.newRow(ts);
+        row.putSym(1, symbol);
+        row.putDouble(2, value);
+        row.append();
+    }
+
+    private static void assertWalSymbols(TableToken token, WalWriter writer, int[] keys, String[] values) {
+        try (WalReader reader = engine.getWalReader(sqlExecutionContext.getSecurityContext(), token,
+                writer.getWalName(), 0, keys.length);
+             WalDataCursor cursor = reader.getDataCursor()) {
+            for (int i = 0; i < keys.length; i++) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(keys[i], cursor.getRecord().getInt(1));
+                Assert.assertEquals(values[i], cursor.getRecord().getSymA(1).toString());
+            }
+            Assert.assertFalse(cursor.hasNext());
+        }
     }
 }

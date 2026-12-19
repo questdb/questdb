@@ -46,10 +46,12 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TimeFrame;
 import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.engine.table.HorizonJoinTimeFrameHelper;
 import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rows;
 import io.questdb.std.datetime.NanosecondClock;
@@ -579,6 +581,117 @@ public class HorizonJoinTimeFrameHelperTest extends AbstractTest {
     }
 
     @Test
+    public void testFilteredLookupResumesAfterUnavailableAndEmptyFrames() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (PollingEngine engine = new PollingEngine(root, new State())) {
+                for (boolean keyed : new boolean[]{false, true}) {
+                    assertFilteredLookupResumes(engine, keyed);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFilteredToleranceMissKeepsEarlierRowsReachable() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (PollingEngine engine = new PollingEngine(root, new State())) {
+                for (boolean keyed : new boolean[]{false, true}) {
+                    final Cursor cursor = new Cursor(new Trace(), 10, 10);
+                    final LongList visited = new LongList();
+                    final BooleanFunction filter = new BooleanFunction() {
+                        @Override
+                        public boolean getBool(Record record) {
+                            final long timestamp = record.getTimestamp(0);
+                            visited.add(timestamp);
+                            return timestamp == 5;
+                        }
+                    };
+                    try (HorizonJoinTimeFrameHelper helper = helper(cursor, filter, 64); Map keys = newMap(engine)) {
+                        for (long time : new long[]{10_009, 7, 8, 9}) {
+                            if (time == 7) {
+                                helper.toTop();
+                                keys.clear();
+                            }
+                            cursor.seekIndex = (int) (time / 10_000);
+                            visited.clear();
+                            int steps = 0;
+                            while (!helper.stepMatch(time, time - 2, 1, cursor.getRecord(), KEY_SINK, KEY_SINK,
+                                    keyed ? keys : null, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER)) {
+                                Assert.assertTrue(++steps < 100);
+                            }
+                            Assert.assertEquals("keyed=" + keyed + ", time=" + time, time == 7 ? 5 : Long.MIN_VALUE, helper.getMatchRowId());
+                            for (int i = 0; i < visited.size(); i++) {
+                                Assert.assertTrue(visited.getQuick(i) >= time - 2 && visited.getQuick(i) <= time);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testFrameLookupWithOneStepAcrossWaitsAndReversedMasters() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (PollingEngine engine = new PollingEngine(root, new State())) {
+                final long[] sizes = {3, 0, 4, 0, 3};
+                final long[] timestamps = {0, 1, 20_001, 30_055, 40_002, 40_001, 19_999, 0};
+                for (boolean keyed : new boolean[]{false, true}) {
+                    for (boolean strict : new boolean[]{false, true}) {
+                        final boolean[] opened = new boolean[sizes.length];
+                        final Cursor cursor = new Cursor(new Trace(), sizes) {
+                            @Override
+                            public long tryOpen() {
+                                final int frame = getTimeFrame().getFrameIndex();
+                                if (!opened[frame]) {
+                                    opened[frame] = true;
+                                    return TimeFrameCursor.FRAME_PENDING;
+                                }
+                                return open();
+                            }
+                        };
+                        int waits = 0;
+                        try (HorizonJoinTimeFrameHelper helper = helper(cursor, null, 64); Map keys = newMap(engine)) {
+                            long previous = Long.MIN_VALUE;
+                            for (long timestamp : timestamps) {
+                                final long target = strict ? timestamp - 1 : timestamp;
+                                if (target < previous) {
+                                    helper.toTop();
+                                    keys.clear();
+                                }
+                                previous = target;
+                                cursor.seekIndex = (int) (timestamp / 10_000);
+                                int steps = 0;
+                                while (true) {
+                                    Assert.assertTrue("lookup did not advance", ++steps < 200);
+                                    try {
+                                        if (helper.stepMatch(target, Long.MIN_VALUE, 1, cursor.getRecord(), KEY_SINK, KEY_SINK,
+                                                keyed ? keys : null, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER)) {
+                                            break;
+                                        }
+                                    } catch (QueryPendingException e) {
+                                        waits++;
+                                    }
+                                }
+                                long expected = Long.MIN_VALUE;
+                                for (int frame = 0; frame < sizes.length; frame++) {
+                                    for (int row = 0; row < sizes[frame]; row++) {
+                                        if (frame * 10_000L + row <= target) {
+                                            expected = Rows.toRowID(frame, row);
+                                        }
+                                    }
+                                }
+                                Assert.assertEquals("keyed=" + keyed + ", strict=" + strict + ", target=" + target, expected, helper.getMatchRowId());
+                            }
+                        }
+                        Assert.assertTrue(waits >= 3);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testNotKeyedMatchOutOfOrderLookups() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             Trace trace = new Trace();
@@ -686,6 +799,58 @@ public class HorizonJoinTimeFrameHelperTest extends AbstractTest {
         });
     }
 
+    private static void assertFilteredLookupResumes(CairoEngine engine, boolean keyed) {
+        final Trace trace = new Trace();
+        final boolean[] opened = new boolean[5];
+        final Cursor cursor = new Cursor(trace, 3, 0, 4, 0, 3) {
+            @Override
+            public long open() {
+                final int frame = getTimeFrame().getFrameIndex();
+                if ((frame & 1) == 0 && !opened[frame]) {
+                    opened[frame] = true;
+                    throw QueryPendingException.INSTANCE;
+                }
+                return super.open();
+            }
+        };
+        final long expected = Rows.toRowID(0, 1);
+        final LongList visited = new LongList();
+        final BooleanFunction predicate = new BooleanFunction() {
+            @Override
+            public boolean getBool(Record record) {
+                final long row = record.getRowId();
+                visited.add(row);
+                return row == expected;
+            }
+        };
+        final SqlExecutionCircuitBreaker breaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+        try (HorizonJoinTimeFrameHelper helper = helper(cursor, predicate, 64); Map keys = newMap(engine)) {
+            cursor.seekIndex = 4;
+            int waits = 0;
+            int yields = 0;
+            while (true) {
+                final int previous = visited.size();
+                try {
+                    final boolean done = helper.stepMatch(40_002, Long.MIN_VALUE, 1, cursor.getRecord(), KEY_SINK, KEY_SINK, keyed ? keys : null, breaker);
+                    if (done) {
+                        break;
+                    }
+                    yields++;
+                } catch (QueryPendingException e) {
+                    waits++;
+                }
+                Assert.assertTrue(visited.size() <= previous + 1);
+                Assert.assertTrue(waits + yields < 32);
+            }
+            Assert.assertEquals(expected, helper.getMatchRowId());
+            Assert.assertEquals(3, waits);
+            Assert.assertEquals(9, visited.size());
+            Assert.assertTrue(yields >= 8);
+            for (int i = 1; i < visited.size(); i++) {
+                Assert.assertTrue(visited.getQuick(i) < visited.getQuick(i - 1));
+            }
+        }
+    }
     private static void assertFrameBranch(PollingEngine engine, State state, int branch, int throttle, boolean isCancel) {
         Trace trace = new Trace();
         Cursor cursor = new Cursor(trace, branch == 3 ? 0 : 1, 0, 0, 0, 0, 0, 0, 0, 0, 1);

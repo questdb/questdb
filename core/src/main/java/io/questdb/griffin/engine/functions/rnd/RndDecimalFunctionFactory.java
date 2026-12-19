@@ -48,7 +48,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndDecimalFunctionFactory implements FunctionFactory {
+public class RndDecimalFunctionFactory implements RndFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -78,7 +78,7 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Generator newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -95,7 +95,7 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
 
         if (scale >= 0 && precision > 0 && precision >= scale && precision <= Decimals.MAX_PRECISION) {
             final int decimalType = ColumnType.getDecimalType(precision, scale);
-            final Function result = switch (ColumnType.tagOf(decimalType)) {
+            final Generator result = switch (ColumnType.tagOf(decimalType)) {
                 case ColumnType.DECIMAL8 -> new Decimal8Func(decimalType, nullRate);
                 case ColumnType.DECIMAL16 -> new Decimal16Func(decimalType, nullRate);
                 case ColumnType.DECIMAL32 -> new Decimal32Func(decimalType, nullRate);
@@ -138,7 +138,7 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
         throw SqlException.$(position, "invalid precision and scale: ").put(precision).put(", ").put(scale);
     }
 
-    private static abstract class BaseFunc extends DecimalFunction {
+    private static abstract class BaseFunc extends DecimalFunction implements Generator {
         protected final int nanRate;
         protected Rnd rnd;
 
@@ -183,16 +183,6 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
-        }
-
-        @Override
         public boolean shouldMemoize() {
             return true;
         }
@@ -207,7 +197,7 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class Decimal128Func extends BaseFunc {
+    private static class Decimal128Func extends BaseFunc implements Decimals128 {
         private final long highRange;
 
         public Decimal128Func(int type, int nanRate) {
@@ -218,6 +208,11 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
 
         @Override
         public void getDecimal128(Record rec, Decimal128 sink) {
+            nextDecimal128(rnd, sink);
+        }
+
+        @Override
+        public void nextDecimal128(Rnd rnd, Decimal128 sink) {
             if ((rnd.nextInt() % nanRate) == 1) {
                 sink.ofRawNull();
             } else {
@@ -229,7 +224,7 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class Decimal16Func extends BaseFunc {
+    private static class Decimal16Func extends BaseFunc implements Primitive {
         private final short range;
 
         public Decimal16Func(int type, int nanRate) {
@@ -239,6 +234,11 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
 
         @Override
         public short getDecimal16(Record rec) {
+            return (short) nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             if ((rnd.nextInt() % nanRate) == 1) {
                 return Decimals.DECIMAL16_NULL;
             }
@@ -246,7 +246,7 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class Decimal256Func extends BaseFunc {
+    private static class Decimal256Func extends BaseFunc implements Decimals256 {
         private final long hhRange;
         private final long hlRange;
 
@@ -262,6 +262,11 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
 
         @Override
         public void getDecimal256(Record rec, Decimal256 sink) {
+            nextDecimal256(rnd, sink);
+        }
+
+        @Override
+        public void nextDecimal256(Rnd rnd, Decimal256 sink) {
             if ((rnd.nextInt() % nanRate) == 1) {
                 sink.ofRawNull();
             } else {
@@ -275,7 +280,7 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class Decimal32Func extends BaseFunc {
+    private static class Decimal32Func extends BaseFunc implements Primitive {
         private final int range;
 
         public Decimal32Func(int type, int nanRate) {
@@ -285,6 +290,11 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
 
         @Override
         public int getDecimal32(Record rec) {
+            return (int) nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             if ((rnd.nextInt() % nanRate) == 1) {
                 return Decimals.DECIMAL32_NULL;
             }
@@ -292,7 +302,7 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class Decimal64Func extends BaseFunc {
+    private static class Decimal64Func extends BaseFunc implements Primitive {
         private final long range;
 
         public Decimal64Func(int type, int nanRate) {
@@ -302,6 +312,11 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
 
         @Override
         public long getDecimal64(Record rec) {
+            return nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             if ((rnd.nextInt() % nanRate) == 1) {
                 return Decimals.DECIMAL64_NULL;
             }
@@ -309,7 +324,7 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class Decimal8Func extends BaseFunc {
+    private static class Decimal8Func extends BaseFunc implements Primitive {
         private final byte range;
 
         public Decimal8Func(int type, int nanRate) {
@@ -319,6 +334,11 @@ public class RndDecimalFunctionFactory implements FunctionFactory {
 
         @Override
         public byte getDecimal8(Record rec) {
+            return (byte) nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             if ((rnd.nextInt() % nanRate) == 1) {
                 return Decimals.DECIMAL8_NULL;
             }

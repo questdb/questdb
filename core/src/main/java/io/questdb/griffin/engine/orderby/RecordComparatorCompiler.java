@@ -110,6 +110,23 @@ public class RecordComparatorCompiler {
     }
 
     /**
+     * Raises the error {@link #compile} raises for the first of the keys whose column type ORDER BY cannot compare,
+     * the types {@link SortKeyEncoder#isEncodable} does not encode.
+     *
+     * @param metadata         types of columns in the cursor
+     * @param keyColumnIndices 1-based indexes of the key columns, negative for a descending key
+     * @throws SqlException for the first key of a type that does not compare
+     */
+    public static void validateKeyTypes(RecordMetadata metadata, @Transient IntList keyColumnIndices) throws SqlException {
+        for (int i = 0, n = keyColumnIndices.size(); i < n; i++) {
+            final int columnType = metadata.getColumnType(Math.abs(keyColumnIndices.getQuick(i)) - 1);
+            if (!SortKeyEncoder.isEncodable(ColumnType.tagOf(columnType))) {
+                throw SqlException.$(0, "column type is not supported for order by: ").put(ColumnType.nameOf(columnType));
+            }
+        }
+    }
+
+    /**
      * Generates byte code for record comparator. To avoid frequent calls to
      * record field getters comparator caches values of left argument.
      *
@@ -121,6 +138,7 @@ public class RecordComparatorCompiler {
      */
     public Class<RecordComparator> compile(RecordMetadata metadata, @Transient IntList keyColumnIndices) throws SqlException {
         assert keyColumnIndices.size() < SqlParser.MAX_ORDER_BY_COLUMNS;
+        validateKeyTypes(metadata, keyColumnIndices);
 
         asm.init(RecordComparator.class);
         asm.setupPool();
@@ -811,7 +829,8 @@ public class RecordComparatorCompiler {
                     }
                     break;
                 default:
-                    throw SqlException.$(0, "column type is not supported for order by: ").put(ColumnType.nameOf(columnType));
+                    // validateKeyTypes() rejected the key
+                    throw new AssertionError(ColumnType.nameOf(columnType));
             }
             fieldRecordTypes.add(fieldRecordType);
 

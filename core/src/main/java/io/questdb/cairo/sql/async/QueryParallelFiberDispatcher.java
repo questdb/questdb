@@ -41,6 +41,7 @@ import io.questdb.mp.continuation.FiberEventWaitQueue;
 import io.questdb.mp.continuation.FiberRuntime;
 import io.questdb.mp.continuation.FiberRuntimeConfigurationListener;
 import io.questdb.mp.continuation.FiberRuntimeQuiesceListener;
+import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.SuspensionScope;
@@ -284,9 +285,7 @@ public final class QueryParallelFiberDispatcher implements FiberRuntimeConfigura
                 ? null
                 : new IllegalStateException("query parallel fiber dispatcher has active publications");
         try {
-            if (messageBus.getQueryParallelFiberDispatcher() == this) {
-                messageBus.setQueryParallelFiberDispatcher(null);
-            }
+            messageBus.uninstallQueryParallelFiberDispatcher(this);
         } catch (Throwable th) {
             failure = addFailure(failure, th);
         }
@@ -565,15 +564,58 @@ public final class QueryParallelFiberDispatcher implements FiberRuntimeConfigura
         return vectorAggregateTaskPool.getCreatedCount();
     }
 
+    public int getDriverLimit() {
+        return Math.max(1, Math.min(runtime.getOwnerWorkerCount(), runtime.getMaxLiveFiberCount()));
+    }
+
+    public FiberRuntime getRuntime() {
+        return runtime;
+    }
+
+    public boolean hasWorkers() {
+        return runtime.getOwnerWorkerCount() > 0;
+    }
+
+    public boolean isCurrentFiberOwned() {
+        return runtime.isCurrentFiberOwned();
+    }
+
     public boolean isOwnerParkable() {
         return !isClosed
                 && quiesceState.get() == QUIESCE_OPEN
                 && isFiberOwner();
     }
 
+    public boolean isQuiescing() {
+        return isClosed || quiesceState.get() != QUIESCE_OPEN;
+    }
+
     @Override
     public boolean isQuiesced() {
         return quiesceState.get() == QUIESCE_DRAINED;
+    }
+
+    /**
+     * Launches a task of a query's own, or keeps it queued until a fiber slot frees, which the task learns through
+     * {@link FiberTask#onCapacityWait()}. Never throws: LAUNCHED also covers a task that a run already owns, which
+     * observes its readiness when it parks, and a stale incarnation, whose request is dropped; QUIESCING means the
+     * runtime takes no more work; RESOURCE_FAILURE and TERMINAL end the execution.
+     */
+    public LaunchResult launchQueryTask(FiberTask task, @Nullable FiberDispatchContext dispatchContext) {
+        if (!acquirePublicationPermit()) {
+            return LaunchResult.QUIESCING;
+        }
+        try {
+            return switch (runtime.launchQueued(task, dispatchContext)) {
+                case LAUNCHED, ALREADY_OWNED, STALE_INCARNATION -> LaunchResult.LAUNCHED;
+                case QUIESCING -> LaunchResult.QUIESCING;
+                case TERMINAL -> LaunchResult.TERMINAL;
+                case RESOURCE_FAILURE -> LaunchResult.RESOURCE_FAILURE;
+                case SATURATED -> throw new AssertionError("a queued launch is never saturated");
+            };
+        } finally {
+            releasePublication();
+        }
     }
 
     @Override
@@ -637,21 +679,7 @@ public final class QueryParallelFiberDispatcher implements FiberRuntimeConfigura
     }
 
     public boolean tryAcquirePublication() {
-        if (runtime.isCurrentFiberOwned()) {
-            return false;
-        }
-        while (true) {
-            final long current = publicationAdmission.get();
-            if ((current & PUBLICATION_OPEN) == 0) {
-                return false;
-            }
-            if ((current & PUBLICATION_PERMIT_MASK) == PUBLICATION_PERMIT_MASK) {
-                throw new IllegalStateException("query parallel publication admission overflow");
-            }
-            if (publicationAdmission.compareAndSet(current, current + 1)) {
-                return true;
-            }
-        }
+        return !isCurrentFiberOwned() && acquirePublicationPermit();
     }
 
     private static <T extends AbstractQueryParallelFiberTask> void abortOrRelease(
@@ -871,6 +899,21 @@ public final class QueryParallelFiberDispatcher implements FiberRuntimeConfigura
             addSuppressed(failure, cleanupFailure);
         }
         completeFailedCursorOwnership(subSeq, cursor, progressState, failure);
+    }
+
+    private boolean acquirePublicationPermit() {
+        while (true) {
+            final long current = publicationAdmission.get();
+            if ((current & PUBLICATION_OPEN) == 0) {
+                return false;
+            }
+            if ((current & PUBLICATION_PERMIT_MASK) == PUBLICATION_PERMIT_MASK) {
+                throw new IllegalStateException("query parallel publication admission overflow");
+            }
+            if (publicationAdmission.compareAndSet(current, current + 1)) {
+                return true;
+            }
+        }
     }
 
     private boolean drainLatestBy() {

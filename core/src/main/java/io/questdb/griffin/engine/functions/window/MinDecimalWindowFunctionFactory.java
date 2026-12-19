@@ -35,7 +35,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
-public class MinDecimalWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class MinDecimalWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     public static final String NAME = "min";
     private static final String SIGNATURE = NAME + "(Ξ)";

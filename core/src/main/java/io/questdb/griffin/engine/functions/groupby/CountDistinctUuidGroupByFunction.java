@@ -142,6 +142,11 @@ public class CountDistinctUuidGroupByFunction extends LongFunction implements Un
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }

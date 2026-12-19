@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.IntFunction;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -108,19 +109,7 @@ public class GroupingFunction extends IntFunction implements GroupByFunction {
         perSetValues = new int[setCount];
 
         for (int s = 0; s < setCount; s++) {
-            IntList activeKeys = groupingSets.getQuick(s);
-            int result = 0;
-            for (int a = 0, nArgs = argKeyPositions.size(); a < nArgs; a++) {
-                int keyPos = argKeyPositions.getQuick(a);
-                assert keyPos >= 0;
-                // The key is rolled up (1) when the set does not group by it, active (0)
-                // otherwise. GroupingIdFunctionFactory caps the arguments at 31, so the
-                // result fits an INT however many keys the query has.
-                if (!activeKeys.contains(keyPos)) {
-                    result |= 1 << (nArgs - 1 - a);
-                }
-            }
-            perSetValues[s] = result;
+            perSetValues[s] = LogicalPlans.groupingBitmask(argKeyPositions, groupingSets.getQuick(s));
         }
     }
 

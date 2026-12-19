@@ -39,6 +39,7 @@ import io.questdb.cairo.vm.api.MemoryMARW;
 import io.questdb.cairo.vm.api.MemoryMR;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.DirectBinarySequence;
 import io.questdb.std.DirectBitSet;
@@ -2128,6 +2129,16 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         return (long) (count + 1) * (longOffsets ? Long.BYTES : Integer.BYTES);
     }
 
+    /** Warms the mappings and sparse sidecar offsets for the selected keys without decoding their row IDs. */
+    public void prepareForDetachedReads(IntList keys, int[] requiredCoverColumns) {
+        warmMappings(requiredCoverColumns);
+        if (coverCount > 0 && genLookup.anySparseGen()) {
+            for (int i = 0, n = keys.size(); i < n; i++) {
+                populateCacheForKey(keys.getQuick(i));
+            }
+        }
+    }
+
     /**
      * Single-threaded warm-up so the reader can later be read concurrently by N worker
      * cursors without any of them mutating shared state. For each key, drives a full cursor
@@ -2136,16 +2147,18 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
      * published size so iteration-time extend() calls become no-ops.
      */
     public void warmForKeys(int[] keys, int[] requiredCoverColumns) {
+        warmMappings(requiredCoverColumns);
+        for (int i = 0, n = keys.length; i < n; i++) {
+            warmCacheForKey(keys[i], requiredCoverColumns);
+        }
+    }
+
+    private void warmMappings(int[] requiredCoverColumns) {
         reloadConditionally();
         if (valueMemSize > 0) {
             valueMem.extend(valueMemSize);
         }
-        // Open sidecars up front so the pre-warm side effect (sidecar mmaps + coveredAvailable)
-        // holds even when keys is empty; getCursor below re-runs this idempotently per key.
         openRequiredSidecars(requiredCoverColumns);
-        for (int i = 0, n = keys.length; i < n; i++) {
-            warmCacheForKey(keys[i], requiredCoverColumns);
-        }
     }
 
     private void warmCacheForKey(int key, int[] requiredCoverColumns) {
@@ -2243,7 +2256,7 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             // here: zeroing-then-rewriting coveredAvailable[] would race sibling workers
             // and momentarily publish a false availability. The array is already correct,
             // so this is a no-op while frozen.
-            assert allRequiredCoveredAvailable(requiredCoverColumns)
+            assert hasPreparedCoveringColumns(requiredCoverColumns)
                     : "frozen reader missing a warm-opened sidecar for the requested cover columns";
             return;
         }
@@ -2269,19 +2282,15 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         operatingThreadId = Thread.currentThread().threadId();
     }
 
-    // -ea-only invariant check used by the frozen no-op path of openRequiredSidecars:
-    // every column a detached worker cursor requests must already have been opened and
-    // marked available by the single-threaded warm pass, so the frozen reader never needs
-    // to (and never may) rewrite the shared coveredAvailable[] from a worker thread.
-    private boolean allRequiredCoveredAvailable(int[] requiredCoverColumns) {
-        if (requiredCoverColumns == null) {
+    public boolean hasPreparedCoveringColumns(int[] requiredCoverColumns) {
+        if (requiredCoverColumns == null || requiredCoverColumns.length == 0) {
             return true;
         }
         if (coveredAvailable == null) {
             return false;
         }
         for (int c : requiredCoverColumns) {
-            if (c >= 0 && c < coverCount && !coveredAvailable[c]) {
+            if (c >= 0 && (c >= coverCount || !coveredAvailable[c])) {
                 return false;
             }
         }
@@ -2334,6 +2343,9 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         protected int sealedGenKeyCount;
         protected int sidecarOrdinal;
         protected int sidecarStrideKeyStart;
+        private int runFirst;
+        private int runSize;
+        private int runStep;
         private final ObjList<BorrowedArray> arrayViews = new ObjList<>();
         private final ObjList<DirectBinarySequence> binViews = new ObjList<>();
         private long[] colCacheAddrs;
@@ -2342,6 +2354,53 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
         private long[] colPointBlockAddrs;
         private long varValueAddr;
         private long varValueSize;
+
+        @Override
+        public long getFixedRunAddress(int includeIdx, int type) {
+            assert runSize > 0 && !ColumnType.isVarSize(type);
+            final int shift = ColumnType.pow2SizeOf(type);
+            final long rowOffset = (long) (runStep < 0 ? runFirst - runSize + 1 : runFirst) << shift;
+            if (!isCurrentGenDense) {
+                final MemoryMR mem = sidecarMems.getQuick(includeIdx);
+                return mem.size() == 0 ? 0 : mem.addressOf(currentGenSidecarOffsets.getQuick(includeIdx) + Integer.BYTES + rowOffset);
+            }
+            final long block = keyBlockAddrs != null ? keyBlockAddrs[includeIdx] : 0;
+            if (block == 0) {
+                return 0;
+            }
+            if (shift >= 4) {
+                return block + Integer.BYTES + rowOffset;
+            }
+            if (runSize == 1) {
+                return colCacheBlockAddrs != null && colCacheBlockAddrs[includeIdx] == block ? colCacheAddrs[includeIdx] + rowOffset : 0;
+            }
+            return ensureColumnDecoded(includeIdx, true) ? colCacheAddrs[includeIdx] + rowOffset : 0;
+        }
+
+        @Override
+        public void positionInRun(int row) {
+            assert row >= 0 && row < runSize;
+            cachedSidecarIdx = runFirst + row * runStep;
+        }
+
+        @Override
+        public int readRun(DirectIntList rowIds, int maxRows) {
+            assert maxRows > 0;
+            rowIds.clear();
+            runSize = 0;
+            if (hasNext()) {
+                runFirst = cachedSidecarIdx;
+                do {
+                    rowIds.add((int) next());
+                } while (rowIds.size() < maxRows && hasNextInGeneration());
+                runSize = (int) rowIds.size();
+                runStep = cachedSidecarIdx < runFirst ? -1 : 1;
+                assert cachedSidecarIdx == runFirst + (runSize - 1) * runStep;
+            }
+            return runSize;
+        }
+
+        protected abstract boolean hasNextInGeneration();
 
         @Override
         public ArrayView getCoveredArray(int includeIdx, int columnType) {
@@ -3433,6 +3492,10 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
          * point queries never pay the bulk-decode cost.
          */
         protected boolean ensureColumnDecoded(int includeIdx) {
+            return ensureColumnDecoded(includeIdx, false);
+        }
+
+        private boolean ensureColumnDecoded(int includeIdx, boolean bulk) {
             if (colCacheBlockAddrs == null) {
                 colCacheAddrs = new long[coverCount];
                 colCacheBlockAddrs = new long[coverCount];
@@ -3448,7 +3511,9 @@ public abstract class AbstractPostingIndexReader implements IndexReader {
             }
             if (colPointBlockAddrs[includeIdx] != blockAddr) {
                 colPointBlockAddrs[includeIdx] = blockAddr;
-                return false;
+                if (!bulk) {
+                    return false;
+                }
             }
             int rawCount = Unsafe.getInt(blockAddr);
             int count = rawCount & ~CoveringCompressor.RAW_BLOCK_FLAG;

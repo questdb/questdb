@@ -471,6 +471,7 @@ final class BindContext implements Mutable {
     ExpressionNode binaryNode(int type, CharSequence token, int precedence, ExpressionNode lhs, ExpressionNode rhs, int position) {
         final ExpressionNode node = bindingExpressions.next().of(type, token, precedence, position);
         node.paramCount = 2;
+        node.isImplicitConjunction = node.isAnd();
         node.lhs = lhs;
         node.rhs = rhs;
         return node;
@@ -631,7 +632,7 @@ final class BindContext implements Mutable {
      * group, see {@link #isRowCount}: the block classifies each aggregate it collects.
      */
     boolean isCollectedRowCount(ExpressionNode expression) {
-        if (expression.type != ExpressionNode.FUNCTION || expression.windowExpression != null || expression.paramCount > 1) {
+        if (expression.type != ExpressionNode.FUNCTION || expression.windowExpression != null || expression.hasAggregateFilter || expression.paramCount > 1) {
             return false;
         }
         final int index = rowCountIndex(expression);
@@ -995,7 +996,7 @@ final class BindContext implements Mutable {
      * as a literal TRUE or FALSE always has. The call binds over no columns, and the binding is dropped again.
      */
     private boolean classifyRowCount(ExpressionNode call, SqlExecutionContext executionContext) throws SqlException {
-        if (call == null || call.type != ExpressionNode.FUNCTION || call.paramCount > 1) {
+        if (call == null || call.type != ExpressionNode.FUNCTION || call.hasAggregateFilter || call.paramCount > 1) {
             return false;
         }
         final int index = rowCountIndex(call);

@@ -38,6 +38,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.Arrays;
 
@@ -936,6 +937,14 @@ public final class Numbers {
         }
     }
 
+    public static int getIPv4NetmaskOrNull(@Nullable CharSequence subnet) {
+        if (subnet == null) {
+            return IPv4_NULL;
+        }
+        final int mask = getIPv4Netmask(subnet);
+        return mask == BAD_NETMASK ? IPv4_NULL : mask;
+    }
+
     // returns net addr + netmask in a single long value
     // throws NumericException on error
     public static long getIPv4Subnet(CharSequence sequence) throws NumericException {
@@ -1174,6 +1183,17 @@ public final class Numbers {
             return parseDouble(sequence);
         } catch (NumericException e) {
             return Double.NaN;
+        }
+    }
+
+    public static float parseFloatQuiet(CharSequence sequence) {
+        if (sequence == null) {
+            return Float.NaN;
+        }
+        try {
+            return parseFloat(sequence);
+        } catch (NumericException e) {
+            return Float.NaN;
         }
     }
 
@@ -2283,7 +2303,7 @@ public final class Numbers {
     }
 
     public static double roundHalfEven(double value, int scale) throws NumericException {
-        if (scale + 2 < pow10max && scale > -pow10max) {
+        if (scale < pow10max - 2 && scale > -pow10max) {
             return value > 0 ? roundHalfEven0(value, scale) : -roundHalfEven0(-value, scale);
         }
         throw NumericException.instance().put("scale out of range: ").put(scale);
@@ -2328,7 +2348,7 @@ public final class Numbers {
     }
 
     public static double roundHalfUp(double value, int scale) throws NumericException {
-        if (scale + 2 < pow10max && scale > -pow10max) {
+        if (scale < pow10max - 2 && scale > -pow10max) {
             long valueBits = Double.doubleToRawLongBits(value);
             long signMask = valueBits & Numbers.SIGN_BIT_MASK;
             double absValue = Double.longBitsToDouble(valueBits & ~Numbers.SIGN_BIT_MASK);

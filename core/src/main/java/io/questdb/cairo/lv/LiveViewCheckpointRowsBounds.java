@@ -41,8 +41,11 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.vm.api.MemoryA;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.LiveViewFrameScan;
+import io.questdb.griffin.batch.LiveViewInputProjection;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -90,6 +93,8 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
             .add(ColumnType.LONG)
             .add(ColumnType.LONG);
     private final CairoConfiguration configuration;
+    private LiveViewInputProjection batchInput;
+    private LiveViewFrameScan filteredBounds;
     private final FilteringRecordCursor filteringCursor = new FilteringRecordCursor();
     // Q in first-seen order, as table-local symbol keys. Populated only while the indexed
     // seek is available, which is the only path that iterates the key domain.
@@ -197,6 +202,33 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
             long changeLowTs,
             long changeMaxTs
     ) throws SqlException {
+        discover(plan, pageFrameFactory, executionContext, filter, null, viewLowerBoundTs, outputLowTs, changeLowTs, changeMaxTs);
+    }
+
+    public void discover(
+            LiveViewCheckpointRowsPlan plan,
+            LiveViewCompiledPlan compiled,
+            SqlExecutionContext context,
+            long viewLowerBoundTs,
+            long outputLowTs,
+            long changeLowTs,
+            long changeMaxTs
+    ) throws SqlException {
+        discover(plan, compiled.getPageFrameFactory(), context, compiled.getFilter(), compiled.getBatchInputProjection(),
+                viewLowerBoundTs, outputLowTs, changeLowTs, changeMaxTs);
+    }
+
+    private void discover(
+            LiveViewCheckpointRowsPlan plan,
+            PageFrameRecordCursorFactory pageFrameFactory,
+            SqlExecutionContext executionContext,
+            @Nullable Function filter,
+            @Nullable LiveViewInputProjection batchInput,
+            long viewLowerBoundTs,
+            long outputLowTs,
+            long changeLowTs,
+            long changeMaxTs
+    ) throws SqlException {
         clear();
         scanRowBudget = budgetOf(configuration.getLiveViewCheckpointRepairScanMaxRows());
         outputKeyBudget = budgetOf(configuration.getLiveViewCheckpointRepairScanMaxKeys());
@@ -219,10 +251,16 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
         if (pageFrameFactory.isIndexedBackwardTimestampRangeSupported(keyColumnIndex)) {
             indexedKeyColumnIndex = keyColumnIndex;
         }
-        openKeyMap(plan);
-        if (discoverHighBoundAndKeys(plan, pageFrameFactory, executionContext, filter, outputLowTs, changeLowTs, changeMaxTs)) {
-            isOutputKeyDomainComplete = true;
-            discoverDependencyLowTs(plan, pageFrameFactory, executionContext, filter, viewLowerBoundTs, outputLowTs);
+        this.batchInput = filter != null ? batchInput : null;
+        try {
+            openKeyMap(plan);
+            if (discoverHighBoundAndKeys(plan, pageFrameFactory, executionContext, filter, outputLowTs, changeLowTs, changeMaxTs)) {
+                isOutputKeyDomainComplete = true;
+                discoverDependencyLowTs(plan, pageFrameFactory, executionContext, filter, viewLowerBoundTs, outputLowTs);
+            }
+        } finally {
+            this.batchInput = null;
+            filteredBounds = null;
         }
     }
 
@@ -338,6 +376,20 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
         return scanBudgetStatus != ScanBudgetStatus.WITHIN;
     }
 
+    private RecordCursor openRange(PageFrameRecordCursorFactory factory, SqlExecutionContext context, long lo, long hi,
+                                   boolean backward, int keyColumn, int symbolKey) throws SqlException {
+        filteredBounds = null;
+        if (context.getQueryEngine() == QueryEngine.BATCH) {
+            final LiveViewFrameScan scan = LiveViewFrameScan.openBounds(factory, context, lo, hi, backward, keyColumn, symbolKey, batchInput);
+            filteredBounds = batchInput != null ? scan : null;
+            return scan;
+        }
+        if (keyColumn >= 0) {
+            return factory.getCursorInTimestampRangeBackwardIndexed(context, lo, hi, keyColumn, symbolKey);
+        }
+        return backward ? factory.getCursorInTimestampRangeBackward(context, lo, hi) : factory.getCursorInTimestampRange(context, lo, hi);
+    }
+
     /**
      * Base rows the open scan has pulled, given the {@code qualifyingRows} it has
      * returned. The two coincide without a filter; with one, only the base count
@@ -346,7 +398,7 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
      * at zero.
      */
     private long baseRowsConsumed(Function filter, long qualifyingRows) {
-        return filter != null ? filteringCursor.getBaseRowsConsumed() : qualifyingRows;
+        return filteredBounds != null ? filteredBounds.getBoundsRowsConsumed() : filter != null ? filteringCursor.getBaseRowsConsumed() : qualifyingRows;
     }
 
     private void clear() {
@@ -459,11 +511,7 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
         // deliberately excludes that row - it belongs to neither the interval nor Q - but
         // the budget counts every row read.
         long pulled = 0;
-        try (RecordCursor pageCursor = pageFrameFactory.getCursorInTimestampRange(
-                executionContext,
-                outputLowTs,
-                Long.MAX_VALUE
-        )) {
+        try (RecordCursor pageCursor = openRange(pageFrameFactory, executionContext, outputLowTs, Long.MAX_VALUE, false, -1, 0)) {
             final SqlExecutionCircuitBreaker circuitBreaker = executionContext.getCircuitBreaker();
             final RecordCursor source = openSource(plan, pageCursor, filter, executionContext);
             final Record record = source.getRecord();
@@ -576,7 +624,7 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
             SqlExecutionContext executionContext
     ) throws SqlException {
         plan.initKeyFunctions(pageCursor, executionContext);
-        if (filter == null) {
+        if (filter == null || filteredBounds != null) {
             return pageCursor;
         }
         filteringCursor.of(pageCursor, filter, executionContext);
@@ -607,11 +655,7 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
     ) throws SqlException {
         final long precedingRows = plan.getMaxPrecedingRows();
         long pendingKeys = outputKeyCount;
-        try (RecordCursor pageCursor = pageFrameFactory.getCursorInTimestampRangeBackward(
-                executionContext,
-                viewLowerBoundTs,
-                outputLowTs - 1
-        )) {
+        try (RecordCursor pageCursor = openRange(pageFrameFactory, executionContext, viewLowerBoundTs, outputLowTs - 1, true, -1, 0)) {
             final SqlExecutionCircuitBreaker circuitBreaker = executionContext.getCircuitBreaker();
             final RecordCursor source = openSource(plan, pageCursor, filter, executionContext);
             final Record record = source.getRecord();
@@ -677,10 +721,12 @@ public final class LiveViewCheckpointRowsBounds implements QuietCloseable {
             indexedKeyLookups++;
             long preceding = 0;
             long keyLowTs = Numbers.LONG_NULL;
-            try (RecordCursor pageCursor = pageFrameFactory.getCursorInTimestampRangeBackwardIndexed(
+            try (RecordCursor pageCursor = openRange(
+                    pageFrameFactory,
                     executionContext,
                     viewLowerBoundTs,
                     outputLowTs - 1,
+                    true,
                     indexedKeyColumnIndex,
                     outputKeys.getQuick(i)
             )) {

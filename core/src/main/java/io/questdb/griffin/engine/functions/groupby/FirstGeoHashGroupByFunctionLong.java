@@ -58,8 +58,8 @@ class FirstGeoHashGroupByFunctionLong extends GeoLongFunction implements GroupBy
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         mapValue.putLong(valueIndex + 1, arg.getGeoLong(record));
+        mapValue.putLong(valueIndex, rowId);
     }
 
     @Override
@@ -109,6 +109,11 @@ class FirstGeoHashGroupByFunctionLong extends GeoLongFunction implements GroupBy
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

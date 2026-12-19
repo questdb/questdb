@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -52,7 +53,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * to free constructed instances on the throwing-Nth-call path surfaces via
  * {@code assertMemoryLeak}.
  */
-public class TestThrowingFilterFunctionFactory implements FunctionFactory {
+public class TestThrowingFilterFunctionFactory implements RecordFreeFunctionFactory {
     public static final AtomicInteger CLOSE_COUNT = new AtomicInteger();
     public static final AtomicInteger CONSTRUCT_COUNT = new AtomicInteger();
     public static final String SIGNATURE = "test_throwing_filter()";
@@ -108,7 +109,7 @@ public class TestThrowingFilterFunctionFactory implements FunctionFactory {
         return new Func();
     }
 
-    private static class Func extends BooleanFunction {
+    private static class Func extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
         private static final long ALLOC_SIZE = 64;
         private long addr;
 
@@ -126,6 +127,11 @@ public class TestThrowingFilterFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
+            return getBool();
+        }
+
+        @Override
+        public boolean getBool() {
             return true;
         }
 

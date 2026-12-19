@@ -276,7 +276,8 @@ public final class GroupingSetsClause {
             if ((set & (1 << k)) != 0) {
                 appendColumn(sink, alias, keys.getQuick(k).getName());
             } else {
-                sink.put("NULL::").put(keys.getQuick(k).getType().getDdl());
+                // Postgres-style ::FLOAT denotes DOUBLE. CAST uses the declared column type.
+                sink.put("CAST(NULL AS ").put(keys.getQuick(k).getType().getDdl()).put(')');
             }
             sink.put(" AS e").put(k).put(", ");
         }

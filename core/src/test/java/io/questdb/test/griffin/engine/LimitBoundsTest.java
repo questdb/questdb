@@ -24,14 +24,82 @@
 
 package io.questdb.test.griffin.engine;
 
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.LimitBounds;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.std.Numbers;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class LimitBoundsTest {
     private static final long NULL = Numbers.LONG_NULL;
+
+    @Test
+    public void testReleaseStartedBoundsAfterInitFailure() throws Exception {
+        final Bound lo = new Bound(2);
+        final Bound hi = new Bound(5);
+        try (LimitBounds bounds = new LimitBounds(lo, hi, 7)) {
+            lo.failInit = true;
+            Assert.assertSame(lo.initError, Assert.assertThrows(RuntimeException.class, () -> bounds.initFunctions(null, null)));
+            Assert.assertEquals(1, lo.closed);
+            Assert.assertEquals(0, hi.closed);
+
+            lo.failInit = false;
+            lo.failClose = true;
+            hi.failInit = true;
+            final Throwable error = Assert.assertThrows(RuntimeException.class, () -> bounds.initFunctions(null, null));
+            Assert.assertSame(hi.initError, error);
+            Assert.assertArrayEquals(new Throwable[]{lo.closeError}, error.getSuppressed());
+            Assert.assertEquals(2, lo.closed);
+            Assert.assertEquals(1, hi.closed);
+
+            hi.failInit = false;
+            lo.failClose = false;
+            bounds.initFunctions(null, null);
+            Assert.assertEquals(2, lo.closed);
+            bounds.evaluate();
+            Assert.assertEquals(2, bounds.getValues().getLo());
+            Assert.assertEquals(5, bounds.getValues().getHi());
+            Assert.assertEquals(3, lo.closed);
+            Assert.assertEquals(2, hi.closed);
+            // evaluate released the functions
+            Assert.assertNull(bounds.release(null));
+            Assert.assertEquals(3, lo.closed);
+        }
+    }
+
+    @Test
+    public void testReadThatFailsLeavesBoundsToRelease() throws Exception {
+        final Bound lo = new Bound(2);
+        final Bound hi = new Bound(5);
+        try (LimitBounds bounds = new LimitBounds(lo, hi, 7, true)) {
+            Assert.assertTrue(bounds.isWaiting());
+            bounds.initFunctions(null, null);
+            hi.failRead = true;
+            Assert.assertSame(hi.readError, Assert.assertThrows(RuntimeException.class, bounds::evaluate));
+            // a read that fails, as one that waits does, leaves both functions initialized: the read can run again
+            Assert.assertEquals(0, lo.closed);
+            Assert.assertEquals(0, hi.closed);
+            hi.failRead = false;
+            bounds.evaluate();
+            Assert.assertEquals(5, bounds.getValues().getHi());
+            Assert.assertEquals(1, lo.closed);
+            Assert.assertEquals(1, hi.closed);
+
+            bounds.initFunctions(null, null);
+            hi.failRead = true;
+            Assert.assertThrows(RuntimeException.class, bounds::evaluate);
+            // the consumer that abandons the read releases them, once
+            Assert.assertNull(bounds.release(null));
+            Assert.assertNull(bounds.release(null));
+            Assert.assertEquals(2, lo.closed);
+            Assert.assertEquals(2, hi.closed);
+        }
+        Assert.assertFalse(new LimitBounds(new Bound(1), null, 0).isWaiting());
+    }
 
     @Test
     public void testIsWithoutOffset() {
@@ -81,5 +149,42 @@ public class LimitBoundsTest {
         final LimitBounds.Values values = new LimitBounds.Values();
         values.of(lo, hi, hasHi, 0);
         Assert.assertEquals("LIMIT " + lo + (hasHi ? ", " + hi : ""), expected, values.getLastRowCount());
+    }
+
+    private static class Bound extends LongConstant {
+        private final RuntimeException closeError = new RuntimeException("bound close");
+        private final RuntimeException initError = new RuntimeException("bound init");
+        private final RuntimeException readError = new RuntimeException("bound read");
+        private int closed;
+        private boolean failClose;
+        private boolean failInit;
+        private boolean failRead;
+
+        private Bound(long value) {
+            super(value);
+        }
+
+        @Override
+        public void cursorClosed() {
+            closed++;
+            if (failClose) {
+                throw closeError;
+            }
+        }
+
+        @Override
+        public long getLong(Record rec) {
+            if (failRead) {
+                throw readError;
+            }
+            return super.getLong(rec);
+        }
+
+        @Override
+        public void init(SymbolTableSource source, SqlExecutionContext context) {
+            if (failInit) {
+                throw initError;
+            }
+        }
     }
 }

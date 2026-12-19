@@ -126,6 +126,7 @@ public class SimpleMapValue implements MapValue, Mutable, QuietCloseable {
 
     @Override
     public long getAddress(int index) {
+        assert index >= 0 && index < columnCount : "value slot " + index + " outside layout of " + columnCount;
         return ptr + 32L * index;
     }
 

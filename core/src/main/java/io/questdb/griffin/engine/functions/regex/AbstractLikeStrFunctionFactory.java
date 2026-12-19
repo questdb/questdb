@@ -131,65 +131,52 @@ public abstract class AbstractLikeStrFunctionFactory implements NullRejectingFun
 
         if (pattern.isConstant()) {
             final CharSequence likeSeq = pattern.getStrA(null);
-            final int len = likeSeq.length();
-            if (countChar(likeSeq, '_') == 0 && countChar(likeSeq, '\\') == 0) {
-                final int anyCount = countChar(likeSeq, '%');
-                if (anyCount == 1) {
-                    if (len == 1) {
-                        // LIKE '%' case
-                        final NegatableBooleanFunction notNullFunc = new EqStrFunctionFactory.NullCheckFunc(value);
-                        notNullFunc.setNegated();
-                        Misc.free(pattern);
-                        return notNullFunc;
-                    } else if (likeSeq.charAt(0) == '%') {
-                        // LIKE/ILIKE '%abc' case
-                        final String patternStr = likeSeq.subSequence(1, len).toString();
-                        Misc.free(pattern);
-                        if (isCaseInsensitive()) {
-                            return new ConstIEndsWithStrFunction(value, patternStr);
-                        } else {
-                            return new ConstEndsWithStrFunction(value, patternStr);
-                        }
-                    } else if (likeSeq.charAt(len - 1) == '%') {
-                        // LIKE/ILIKE 'abc%' case
-                        final String patternStr = likeSeq.subSequence(0, len - 1).toString();
-                        Misc.free(pattern);
-                        if (isCaseInsensitive()) {
-                            return new ConstIStartsWithStrFunction(value, patternStr);
-                        } else {
-                            return new ConstStartsWithStrFunction(value, patternStr);
-                        }
+            final LikeShape shape = likeShape(likeSeq);
+            switch (shape) {
+                case NOT_NULL -> {
+                    final NegatableBooleanFunction notNullFunc = new EqStrFunctionFactory.NullCheckFunc(value);
+                    notNullFunc.setNegated();
+                    Misc.free(pattern);
+                    return notNullFunc;
+                }
+                case SUFFIX -> {
+                    final String patternStr = likeLiteral(likeSeq, shape);
+                    Misc.free(pattern);
+                    if (isCaseInsensitive()) {
+                        return new ConstIEndsWithStrFunction(value, patternStr);
+                    } else {
+                        return new ConstEndsWithStrFunction(value, patternStr);
                     }
-                } else if (anyCount == 2) {
-                    if (len == 2) {
-                        // LIKE '%%' case
-                        final NegatableBooleanFunction notNullFunc = new EqStrFunctionFactory.NullCheckFunc(value);
-                        notNullFunc.setNegated();
-                        Misc.free(pattern);
-                        return notNullFunc;
-                    } else if (likeSeq.charAt(0) == '%' && likeSeq.charAt(len - 1) == '%') {
-                        // LIKE/ILIKE '%abc%' case
-                        final String patternStr = likeSeq.subSequence(1, len - 1).toString();
-                        Misc.free(pattern);
-                        if (isCaseInsensitive()) {
-                            return new ConstIContainsStrFunction(value, patternStr);
-                        } else {
-                            return new ConstContainsStrFunction(value, patternStr);
-                        }
+                }
+                case PREFIX -> {
+                    final String patternStr = likeLiteral(likeSeq, shape);
+                    Misc.free(pattern);
+                    if (isCaseInsensitive()) {
+                        return new ConstIStartsWithStrFunction(value, patternStr);
+                    } else {
+                        return new ConstStartsWithStrFunction(value, patternStr);
                     }
+                }
+                case CONTAINS -> {
+                    final String patternStr = likeLiteral(likeSeq, shape);
+                    Misc.free(pattern);
+                    if (isCaseInsensitive()) {
+                        return new ConstIContainsStrFunction(value, patternStr);
+                    } else {
+                        return new ConstContainsStrFunction(value, patternStr);
+                    }
+                }
+                // a NULL or empty pattern matches no row, see isMatchingPattern
+                default -> {
+                    assert shape == LikeShape.REGEX : shape;
                 }
             }
 
             String p = escapeSpecialChars(likeSeq, null);
             assert p != null;
-            int flags = Pattern.DOTALL;
-            if (isCaseInsensitive()) {
-                flags |= Pattern.CASE_INSENSITIVE;
-                p = p.toLowerCase();
-            }
             final Function result = new ConstLikeStrFunction(
                     value,
-                    Pattern.compile(p, flags).matcher("")
+                    RegexUtils.likeMatcher(p, isCaseInsensitive())
             );
             Misc.free(pattern);
             return result;
@@ -197,6 +184,52 @@ public abstract class AbstractLikeStrFunctionFactory implements NullRejectingFun
 
         // bind variable
         return new BindLikeStrFunction(value, pattern, isCaseInsensitive());
+    }
+
+    /**
+     * The literal that a {@link LikeShape#PREFIX}, {@link LikeShape#SUFFIX} or {@link LikeShape#CONTAINS} pattern
+     * matches: the pattern without its wildcards.
+     */
+    public static String likeLiteral(CharSequence pattern, LikeShape shape) {
+        final int len = pattern.length();
+        return switch (shape) {
+            case PREFIX -> pattern.subSequence(0, len - 1).toString();
+            case SUFFIX -> pattern.subSequence(1, len).toString();
+            case CONTAINS -> pattern.subSequence(1, len - 1).toString();
+            default -> throw new IllegalArgumentException(shape.name());
+        };
+    }
+
+    /**
+     * The shape of a constant LIKE pattern, which picks how a LIKE over it matches, see {@link LikeShape}.
+     */
+    public static LikeShape likeShape(@Nullable CharSequence pattern) {
+        if (pattern == null || pattern.isEmpty()) {
+            return LikeShape.NONE;
+        }
+        if (countChar(pattern, '_') == 0 && countChar(pattern, '\\') == 0) {
+            final int len = pattern.length();
+            final int anyCount = countChar(pattern, '%');
+            if (anyCount == 1) {
+                if (len == 1) {
+                    return LikeShape.NOT_NULL;
+                }
+                if (pattern.charAt(0) == '%') {
+                    return LikeShape.SUFFIX;
+                }
+                if (pattern.charAt(len - 1) == '%') {
+                    return LikeShape.PREFIX;
+                }
+            } else if (anyCount == 2) {
+                if (len == 2) {
+                    return LikeShape.NOT_NULL;
+                }
+                if (pattern.charAt(0) == '%' && pattern.charAt(len - 1) == '%') {
+                    return LikeShape.CONTAINS;
+                }
+            }
+        }
+        return LikeShape.REGEX;
     }
 
     static @Nullable BoundExpression bindLikeCall(
@@ -222,7 +255,7 @@ public abstract class AbstractLikeStrFunctionFactory implements NullRejectingFun
         throw SqlException.$(argPositions.getQuick(1), "use constant or bind variable");
     }
 
-    static int countChar(@NotNull CharSequence seq, char c) {
+    public static int countChar(@NotNull CharSequence seq, char c) {
         int count = 0;
         for (int i = 0, n = seq.length(); i < n; i++) {
             if (seq.charAt(i) == c) {
@@ -248,6 +281,22 @@ public abstract class AbstractLikeStrFunctionFactory implements NullRejectingFun
     }
 
     protected abstract boolean isCaseInsensitive();
+
+    /** How a LIKE over a constant pattern matches, see {@link #likeShape}. */
+    public enum LikeShape {
+        /** A NULL or empty pattern, which matches no row. */
+        NONE,
+        /** '%' or '%%', which matches every value that is not NULL. */
+        NOT_NULL,
+        /** A literal followed by '%'. */
+        PREFIX,
+        /** '%' followed by a literal. */
+        SUFFIX,
+        /** A literal between two '%'. */
+        CONTAINS,
+        /** Any other pattern, which matches through its regular expression, see {@link #escapeSpecialChars}. */
+        REGEX
+    }
 
     static class BindLikeStrFunction extends BooleanFunction implements BinaryFunction {
         private final boolean caseInsensitive;

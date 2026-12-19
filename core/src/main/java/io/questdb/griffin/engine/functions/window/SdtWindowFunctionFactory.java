@@ -92,7 +92,7 @@ import org.jetbrains.annotations.Nullable;
  * ORDER BY is required and custom framing is not allowed. PARTITION BY is supported via a
  * map-backed per-partition {@link SwingingDoor} state (see {@link SdtOverPartitionFunction}).
  */
-public class SdtWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class SdtWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     public static final String NAME = "sdt";
     private static final String SIGNATURE = NAME + "(NDd)";
@@ -424,6 +424,11 @@ public class SdtWindowFunctionFactory extends AbstractWindowFunctionFactory {
         }
 
         @Override
+        public void setCircuitBreaker(SqlExecutionCircuitBreaker circuitBreaker) {
+            this.circuitBreaker = circuitBreaker;
+        }
+
+        @Override
         public void setMemoryTracker(@Nullable MemoryTracker tracker) {
             mem.setMemoryTracker(tracker);
         }
@@ -568,6 +573,8 @@ public class SdtWindowFunctionFactory extends AbstractWindowFunctionFactory {
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
+            long ts = tsArg.getTimestamp(record);
+            double v = arg.getDouble(record);
             MapValue value = key.createValue();
             if (value.isNew()) {
                 scratch.reset();
@@ -585,8 +592,6 @@ public class SdtWindowFunctionFactory extends AbstractWindowFunctionFactory {
                 );
             }
 
-            long ts = tsArg.getTimestamp(record);
-            double v = arg.getDouble(record);
             // A row with a NULL timestamp has no position on the time axis, so it can no more
             // join a corridor than a NULL value can; both follow the function's nulls mode.
             boolean isNull = Numbers.isNull(v) || ts == Numbers.LONG_NULL;

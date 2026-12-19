@@ -32,6 +32,7 @@ import io.questdb.std.BinarySequence;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Mutable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
@@ -49,17 +50,22 @@ public final class DirectArray extends MutableArray implements Mutable {
     private static final int MEM_TAG = MemoryTag.NATIVE_ND_ARRAY;
     private final CairoConfiguration configuration;
     private final FlatViewMemory flatViewMemory = new FlatViewMemory();
+    private final @Nullable MemoryTracker tracker;
     private long ptr = 0;
     private long size;
 
-    public DirectArray(CairoConfiguration configuration) {
+    public DirectArray(@Nullable CairoConfiguration configuration, @Nullable MemoryTracker tracker) {
+        this.tracker = tracker;
         this.flatView = new BorrowedFlatArrayView();
         this.configuration = configuration;
     }
 
+    public DirectArray(CairoConfiguration configuration) {
+        this(configuration, null);
+    }
+
     public DirectArray() {
-        this.flatView = new BorrowedFlatArrayView();
-        this.configuration = null;
+        this(null, null);
     }
 
     public void applyShape() {
@@ -89,7 +95,7 @@ public final class DirectArray extends MutableArray implements Mutable {
     @Override
     public void close() {
         type = ColumnType.UNDEFINED;
-        ptr = Unsafe.free(ptr, size, MEM_TAG);
+        ptr = Unsafe.free(ptr, size, MEM_TAG, tracker);
         flatViewLength = 0;
         size = 0;
         shape.clear();
@@ -165,7 +171,7 @@ public final class DirectArray extends MutableArray implements Mutable {
             return;
         }
         if (ptr == 0) {
-            ptr = Unsafe.malloc(requiredSize, MEM_TAG);
+            ptr = Unsafe.malloc(requiredSize, MEM_TAG, tracker);
             Vect.memset(ptr, requiredSize, 0);
             size = requiredSize;
             return;
@@ -177,7 +183,7 @@ public final class DirectArray extends MutableArray implements Mutable {
                 throw CairoException.nonCritical().put("array capacity overflow");
             }
         }
-        ptr = Unsafe.realloc(ptr, size, newSize, MEM_TAG);
+        ptr = Unsafe.realloc(ptr, size, newSize, MEM_TAG, tracker);
         long sizeToInitialize = newSize - size;
         // arrays are grow-only, so we should never shrink
         assert sizeToInitialize > 0 : "shrinking array";

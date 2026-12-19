@@ -91,6 +91,19 @@ public final class CaseExpr implements FuzzExpr {
         return kind;
     }
 
+    @Override
+    public boolean isConstant() {
+        if (operand != null && !operand.isConstant()) {
+            return false;
+        }
+        for (int i = 0, n = whens.size(); i < n; i++) {
+            if (!whens.getQuick(i).isConstant() || !thens.getQuick(i).isConstant()) {
+                return false;
+            }
+        }
+        return elseValue == null || elseValue.isConstant();
+    }
+
     /**
      * {@code lhs > rhs}, the WHEN condition of the searched form.
      */
@@ -113,6 +126,11 @@ public final class CaseExpr implements FuzzExpr {
         @Override
         public ColumnKind getKind() {
             return ColumnKind.BOOLEAN;
+        }
+
+        @Override
+        public boolean isConstant() {
+            return lhs.isConstant() && rhs.isConstant();
         }
     }
 }

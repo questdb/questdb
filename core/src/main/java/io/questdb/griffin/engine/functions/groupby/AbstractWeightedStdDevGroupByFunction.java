@@ -199,6 +199,11 @@ public abstract class AbstractWeightedStdDevGroupByFunction extends DoubleFuncti
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return BinaryFunction.super.isThreadSafe();
     }

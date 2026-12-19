@@ -157,6 +157,11 @@ public class PercentileDiscLongGroupByFunction extends LongFunction implements B
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isRuntimeConstant() {
         return false;
     }

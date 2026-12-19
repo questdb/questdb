@@ -34,11 +34,13 @@ import io.questdb.cairo.ListColumnFilter;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.lv.BatchLiveViewWindowFactory;
 import io.questdb.cairo.lv.LiveViewAnchor;
 import io.questdb.cairo.lv.LiveViewCheckpointAnchorPlan;
 import io.questdb.cairo.lv.LiveViewCheckpointKeyProjector;
 import io.questdb.cairo.lv.LiveViewCheckpointRangePlan;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
+import io.questdb.cairo.lv.LiveViewCompiledPlan;
 import io.questdb.cairo.lv.LiveViewWindowStatePlan;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
@@ -49,6 +51,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionResolver;
 import io.questdb.griffin.GenerationFault;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.RecordComparator;
@@ -70,9 +73,9 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FilterPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
-import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.SortDirection;
 import io.questdb.griffin.plan.logical.UniqueColumnNames;
@@ -393,8 +396,12 @@ final class WindowFactoryGenerator {
             final LiveViewWindowStatePlan windowStatePlan = LiveViewCheckpointFunctionCompiler.windowStatePlan(functions,
                     anchorable, inputMetadata);
             final LiveViewAnchor anchor = compileAnchor(frame, mark, plan, functions, anchorable, input, inputMetadata, executionContext);
+            final IntList callColumns = executionContext.getQueryEngine() == QueryEngine.BATCH ? new IntList(frame.windowFunctionPositions) : null;
             frame.commitResources(mark);
-            return generateStreamingWindow(base, metadata, functions, null, anchorable, keyProjector, rangePlan, rowsPlan,
+            return callColumns != null
+                    ? new BatchLiveViewWindowFactory(base, metadata, functions, callColumns, anchorable, keyProjector, rangePlan, rowsPlan,
+                    windowStatePlan, anchor)
+                    : generateStreamingWindow(base, metadata, functions, null, anchorable, keyProjector, rangePlan, rowsPlan,
                     windowStatePlan, anchor);
         } catch (Throwable th) {
             frame.releaseResources(mark, th);
@@ -660,15 +667,20 @@ final class WindowFactoryGenerator {
     RecordCursorFactory generateWindow(GenerationFrame frame, WindowPlan window, @Nullable ProjectPlan projection, boolean isRowSelecting,
                                        SqlExecutionContext executionContext) throws SqlException {
         final RecordCursorFactory base = codeGenerator.generate(frame, window.getChild(), executionContext);
-        return generateWindow(frame, window, projection, base, isRowSelecting, executionContext);
+        return generateWindow(frame, window, projection, base, isRowSelecting, false, executionContext);
     }
 
     /**
      * Consumes the input and builds window functions against its final record layout. A column-only
      * projection, when given, orders the output; the cached chain keeps unselected inputs after it.
      */
+    RecordCursorFactory generateWindow(GenerationFrame frame, WindowPlan plan, @Nullable ProjectPlan projection, RecordCursorFactory base,
+                                       SqlExecutionContext executionContext, boolean incrementalOnly) throws SqlException {
+        return generateWindow(frame, plan, projection, base, false, incrementalOnly, executionContext);
+    }
+
     private RecordCursorFactory generateWindow(GenerationFrame frame, WindowPlan plan, @Nullable ProjectPlan projection, RecordCursorFactory base,
-                                               boolean isRowSelecting, SqlExecutionContext executionContext) throws SqlException {
+                                               boolean isRowSelecting, boolean incrementalOnly, SqlExecutionContext executionContext) throws SqlException {
         final OutputSchema input = plan.getChild().getOutput();
         final ObjObjHashMap<IntList, SortGroup> groups = frame.windowGroups;
         groups.clear();
@@ -785,7 +797,10 @@ final class WindowFactoryGenerator {
                 metadata.add(sources.getQuick(i) >= 0 ? outputColumns.getQuick(i) : windowMetadata.getQuick(i));
             }
             metadata.setTimestampIndex(projection == null ? inputMetadata.getTimestampIndex()
-                    : PlanToFactoryRules.projectedTimestampIndex(projection, inputMetadata.getTimestampIndex()));
+                    : LogicalPlans.projectedTimestampIndex(projection, inputMetadata.getTimestampIndex()));
+            if (!isStreaming && incrementalOnly) {
+                throw LiveViewCompiledPlan.nonIncrementalWindow(executionContext.getLiveViewCompilePosition());
+            }
             isTransferred = true;
             if (isStreaming) {
                 return buildStreamingWindow(frame, plan, base, metadata, functions, specs, isCheckpointed, inputMetadata, executionContext);

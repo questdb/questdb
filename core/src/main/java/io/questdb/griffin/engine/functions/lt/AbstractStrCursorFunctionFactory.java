@@ -38,7 +38,6 @@ import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
@@ -164,45 +163,7 @@ public abstract class AbstractStrCursorFunctionFactory implements FunctionFactor
 
         @Override
         protected void readValue(Record record) {
-            sink.clear();
-            if (cursorTag == ColumnType.VARCHAR) {
-                final Utf8Sequence us = record.getVarcharA(0);
-                value = us != null && Utf8s.utf8ToUtf16(us, sink) ? sink : null;
-                return;
-            }
-            if (cursorTag == ColumnType.CHAR) {
-                final char c = record.getChar(0);
-                if (c != 0) {
-                    sink.put(c);
-                    value = sink;
-                } else {
-                    value = null;
-                }
-                return;
-            }
-            final long key = switch (cursorTag) {
-                case ColumnType.BYTE -> record.getByte(0);
-                case ColumnType.SHORT -> record.getShort(0);
-                case ColumnType.INT -> Numbers.intToLong(record.getInt(0));
-                case ColumnType.LONG -> record.getLong(0);
-                default -> Numbers.LONG_NULL;
-            };
-            if (key != Numbers.LONG_NULL) {
-                sink.put(key);
-                value = sink;
-                return;
-            }
-            final CharSequence cs = switch (cursorTag) {
-                case ColumnType.STRING -> record.getStrA(0);
-                case ColumnType.SYMBOL -> record.getSymA(0);
-                default -> null;
-            };
-            if (cs != null) {
-                sink.put(cs);
-                value = sink;
-            } else {
-                value = null;
-            }
+            value = ScalarSubQueryUtils.readTextValue(record, cursorTag, sink);
         }
 
         @Override

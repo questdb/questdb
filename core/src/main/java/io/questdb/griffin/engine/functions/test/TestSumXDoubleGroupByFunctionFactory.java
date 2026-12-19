@@ -29,19 +29,24 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.batch.AggregateKernel;
+import io.questdb.griffin.batch.AggregateKernelFactory;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class TestSumXDoubleGroupByFunctionFactory implements FunctionFactory {
+public class TestSumXDoubleGroupByFunctionFactory implements AggregateKernelFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -84,8 +89,8 @@ public class TestSumXDoubleGroupByFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isGroupBy() {
-        return true;
+    public AggregateKernel newAggregateKernel(FunctionExpression call, FunctionInstantiator.ChildCompiler arguments, GroupByAllocator allocator) {
+        return TestSumKernel.DOUBLE;
     }
 
     @Override

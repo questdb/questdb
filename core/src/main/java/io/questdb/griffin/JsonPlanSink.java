@@ -131,12 +131,16 @@ public class JsonPlanSink extends BasePlanSink {
 
     @Override
     public void of(RecordCursorFactory factory, SqlExecutionContext executionContext) {
+        of(factory, factory, executionContext);
+    }
+
+    public void of(RecordCursorFactory factory, Plannable plan, SqlExecutionContext executionContext) {
         clear();
         start();
         this.executionContext = executionContext;
         if (factory != null) {
             factoryStack.push(factory);
-            factory.toPlan(this);
+            plan.toPlan(this);
         }
         end();
     }

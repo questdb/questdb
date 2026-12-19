@@ -1,0 +1,31 @@
+# One job that runs the stage's tests with the batch engine's scans reading column files explicitly
+# (-Dquestdb.test.batch.read.mode=io), which the suites that branch on the read mode need besides the
+# jobs of self-hosted-jobs.yml, whose tests map the column files, the suite default.
+jobs:
+  - job: linux_x64_batch_read_io
+    workspace:
+      clean: all
+    displayName: "on linux-x64, explicit reads"
+    pool:
+      name: "hetzner-incus-zfs"
+    timeoutInMinutes: 60
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'true'))
+    variables:
+      SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.SOURCE_CODE_CHANGED']]
+      RUST_SOURCE_CODE_CHANGED: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.RUST_SOURCE_CODE_CHANGED']]
+      CODE_COVERAGE_TOOL_OPTION: $[stageDependencies.CheckChanges.CheckChanges.outputs['check_coverage.CODE_COVERAGE_TOOL_OPTION']]
+      DIFF_COVER_THRESHOLD_PCT: 50
+      ARCHIVED_CRASH_LOG: "$(Build.ArtifactStagingDirectory)/questdb-crash-$(Build.SourceBranchName)-$(Build.SourceVersion)-$(System.StageAttempt)-$(Agent.OS)-$(jdk).log"
+      testset: "all"
+      javadoc_step: ""
+      javadoc_profile: ""
+      jdk: "1.25"
+      os: Linux
+      JAVA_HOME_25_X64: "/usr/lib/jvm/java-25-openjdk-amd64"
+      JAVA_HOME: "/usr/lib/jvm/java-25-openjdk-amd64"
+      poolName: "hetzner-incus-zfs"
+    steps:
+      - template: steps.yml
+        parameters:
+          prebuiltRustArtifact: qdbr-native-linux-x86-64
+          testBatchReadMode: io

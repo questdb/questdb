@@ -46,6 +46,10 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
@@ -138,7 +142,7 @@ public class PgClassFunctionFactory implements FunctionFactory {
         };
     }
 
-    private static class PgClassCursorFactory extends AbstractRecordCursorFactory {
+    private static class PgClassCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         private final PgClassRecordCursor cursor;
         private Path path;
         private long tempMem;
@@ -156,10 +160,20 @@ public class PgClassFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("pg_class");
+        }
+
+        @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) {
             cursor.of(executionContext.getCairoEngine(), executionContext.getSecurityContext(), executionContext.getCircuitBreaker());
             cursor.toTop();
             return cursor;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

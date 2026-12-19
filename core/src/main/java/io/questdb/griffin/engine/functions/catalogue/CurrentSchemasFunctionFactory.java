@@ -27,12 +27,10 @@ package io.questdb.griffin.engine.functions.catalogue;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.FunctionExtension;
-import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.functions.StrArrayFunction;
+import io.questdb.griffin.engine.functions.constants.StringArrayConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -62,63 +60,25 @@ public class CurrentSchemasFunctionFactory implements FunctionFactory {
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         Misc.freeObjList(args);
-        return new CurrentSchemaFunction();
+        return CurrentSchemaFunction.INSTANCE;
     }
 
-    private static class CurrentSchemaFunction extends StrArrayFunction implements FunctionExtension {
-        @Override
-        public FunctionExtension extendedOps() {
-            return this;
-        }
+    private static class CurrentSchemaFunction extends StringArrayConstant {
+        private static final CurrentSchemaFunction INSTANCE = new CurrentSchemaFunction();
 
         @Override
-        public int getArrayLength() {
-            return 1;
-        }
-
-        @Override
-        public Record getRecord(Record rec) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public CharSequence getStrA(Record rec) {
-            return "{public}";
-        }
-
-        @Override
-        public CharSequence getStrA(Record rec, int arrayIndex) {
+        public CharSequence item(int index) {
             return Constants.PUBLIC_SCHEMA;
         }
 
         @Override
-        public CharSequence getStrB(Record rec) {
-            return getStrA(rec);
+        public int size() {
+            return 1;
         }
 
         @Override
-        public CharSequence getStrB(Record rec, int arrayIndex) {
-            return getStrA(rec, arrayIndex);
-        }
-
-        @Override
-        public int getStrLen(Record rec) {
-            return getStrA(rec).length();
-        }
-
-        @Override
-        public int getStrLen(Record rec, int arrayIndex) {
-            return getStrA(rec, arrayIndex).length();
-        }
-
-        @Override
-        public boolean isConstant() {
-            return true;
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return true;
+        public CharSequence text() {
+            return "{public}";
         }
 
         @Override

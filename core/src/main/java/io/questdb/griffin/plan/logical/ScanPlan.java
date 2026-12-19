@@ -77,12 +77,16 @@ public final class ScanPlan extends LeafPlan {
     private SortDirection indexDirection = SortDirection.ASCENDING;
     private IndexOrder indexOrder = IndexOrder.NONE;
     private IndexRead indexRead = IndexRead.NONE;
+    private BoundExpression intervalPredicate;
     private IntervalScan intervalScan = IntervalScan.NONE;
+    // the authorized columns are ordered once for a detached plan, whose executions read them concurrently
+    private boolean isAuthorizationOrdered;
     private boolean isExpiringRead;
     private boolean isMasterSuffixRead;
     private boolean isRandomAccess = true;
     private boolean isResidualJitEligible;
     private boolean isRewound;
+    private boolean isRowIdKept;
     private boolean isRowIdRead;
     private boolean isSequencedUpdate;
     private boolean isTimestampDropped;
@@ -96,17 +100,25 @@ public final class ScanPlan extends LeafPlan {
     private long metadataVersion = -1;
     private long minRowCount;
     private int nativeTimestampColumnId = -1;
+    private int nativeTimestampSourceIndex = -1;
     private int nativeTimestampType = ColumnType.UNDEFINED;
     private long nativeTimestampUpperBound = Long.MAX_VALUE;
     private BoundExpression residual;
     private FilterPlan.Algorithm residualAlgorithm;
     private TableRowCountProbe rowCountProbe;
     private LogicalPlan rowIdFrameReader;
-    private RowOrder rowOrder = RowOrder.REQUIRED;
     private SortDirection scanDirection = SortDirection.ASCENDING;
     private TableToken tableToken;
     private ViewRead viewRead;
     private FunctionExpression within;
+
+    @Override
+    void ownNames() {
+        super.ownNames();
+        OutputSchema.ownNames(referencedColumnNames);
+        orderAuthorizedColumns();
+        isAuthorizationOrdered = true;
+    }
 
     @Override
     public void clear() {
@@ -114,6 +126,7 @@ public final class ScanPlan extends LeafPlan {
         authorizedColumnIndexes.clear();
         authorizedColumns.clear();
         authorizedOrigins.clear();
+        isAuthorizationOrdered = false;
         indexedColumnIds.clear();
         referencedColumnIndexes.clear();
         referencedColumnNames.clear();
@@ -124,6 +137,7 @@ public final class ScanPlan extends LeafPlan {
         limitLo = null;
         metadataVersion = -1;
         nativeTimestampColumnId = -1;
+        nativeTimestampSourceIndex = -1;
         nativeTimestampType = ColumnType.UNDEFINED;
         nativeTimestampUpperBound = Long.MAX_VALUE;
         tableToken = null;
@@ -132,11 +146,11 @@ public final class ScanPlan extends LeafPlan {
         isUpdate = false;
         isSequencedUpdate = false;
         isRandomAccess = true;
+        isRowIdKept = false;
         isRewound = false;
         isRowIdRead = false;
         rowCountProbe = null;
         rowIdFrameReader = null;
-        rowOrder = RowOrder.REQUIRED;
         scanDirection = SortDirection.ASCENDING;
         hints = 0;
         clearAccessPath();
@@ -157,6 +171,7 @@ public final class ScanPlan extends LeafPlan {
         indexDirection = SortDirection.ASCENDING;
         indexOrder = IndexOrder.NONE;
         indexRead = IndexRead.NONE;
+        intervalPredicate = null;
         intervalScan = IntervalScan.NONE;
         staticIntervals.clear();
         countedUnnest = null;
@@ -181,7 +196,9 @@ public final class ScanPlan extends LeafPlan {
      * then the ones only the scan reads, in table order.
      */
     public void collectAuthorizedColumnNames(ObjList<CharSequence> sink) {
-        orderAuthorizedColumns();
+        if (!isAuthorizationOrdered) {
+            orderAuthorizedColumns();
+        }
         for (int i = 0, n = authorizedColumns.size(); i < n; i++) {
             final int origin = authorizedOrigins.getQuick((int) authorizedColumns.getQuick(i));
             sink.add(origin < 0 ? getOutput().getColumnName(-origin - 1) : referencedColumnNames.getQuick(origin));
@@ -200,10 +217,8 @@ public final class ScanPlan extends LeafPlan {
      * The table indexes of the columns {@link #collectAuthorizedColumnNames} names, in its order.
      */
     public IntList getAuthorizedColumnIndexes() {
-        authorizedColumnIndexes.clear();
-        orderAuthorizedColumns();
-        for (int i = 0, n = authorizedColumns.size(); i < n; i++) {
-            authorizedColumnIndexes.add((int) authorizedColumns.getQuick(i));
+        if (!isAuthorizationOrdered) {
+            orderAuthorizedColumns();
         }
         return authorizedColumnIndexes;
     }
@@ -324,6 +339,16 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
+     * The predicate the generator extracts the intervals of a {@link IntervalScan#RUNTIME runtime} interval scan from as
+     * it instantiates the functions of their bounds: the predicate of the filter the scan fuses with; null for any other
+     * scan, and where only the execution context bounds the intervals.
+     */
+    public BoundExpression getIntervalPredicate() {
+        checkAccessPath("ScanPlan.intervalPredicate");
+        return intervalPredicate;
+    }
+
+    /**
      * How the scan reads the partitions of the table through intervals, which access path planning decides.
      */
     public IntervalScan getIntervalScan() {
@@ -418,6 +443,13 @@ public final class ScanPlan extends LeafPlan {
         return nativeTimestampColumnId;
     }
 
+    /**
+     * The table column index of the native timestamp, which the output need not hold.
+     */
+    public int getNativeTimestampSourceIndex() {
+        return nativeTimestampSourceIndex;
+    }
+
     public int getNativeTimestampType() {
         return nativeTimestampType;
     }
@@ -474,9 +506,6 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
-     * What the consumers of the scan require of the order of its rows.
-     */
-    /**
      * The probe the scan's frames report the table's row count to at each cursor open, for an operator that makes a
      * choice from it again at each execution, see {@link #observeRowCount}; null when none does.
      */
@@ -491,10 +520,6 @@ public final class ScanPlan extends LeafPlan {
      */
     public LogicalPlan getRowIdFrameReader() {
         return rowIdFrameReader;
-    }
-
-    public RowOrder getRowOrder() {
-        return rowOrder;
     }
 
     /**
@@ -659,6 +684,14 @@ public final class ScanPlan extends LeafPlan {
     }
 
     /**
+     * Whether the consumer of the statement reads the update row ids of this scan's rows, see
+     * {@link io.questdb.griffin.SqlCompiler#compile(CharSequence, io.questdb.griffin.SqlExecutionContext, TableToken)}.
+     */
+    public boolean isRowIdKept() {
+        return isRowIdKept;
+    }
+
+    /**
      * True when the scan belongs to the client-side compilation of an UPDATE of a WAL table, see
      * {@link io.questdb.griffin.bind.UpdateTarget#isSequenced()}, and is not the scan of a sub-query whose rows
      * binding consumes, which the client runs: the client only validates the statement, so the scan reads no rows and
@@ -732,12 +765,15 @@ public final class ScanPlan extends LeafPlan {
         isExpiringRead = true;
     }
 
+    public void markRowIdKept() {
+        isRowIdKept = true;
+    }
+
     public void markRowIdRead(LogicalPlan frameReader) {
         checkRewritable("ScanPlan.markRowIdRead");
         isRowIdRead = true;
         rowIdFrameReader = frameReader;
     }
-
     /**
      * Marks the scan as part of the client-side compilation of an UPDATE of a WAL table, see
      * {@link #isSequencedUpdate}; the binder marks every scan it binds for such a statement but the scans of a
@@ -870,9 +906,11 @@ public final class ScanPlan extends LeafPlan {
         limitHi = hi;
     }
 
-    public void setNativeTimestamp(int columnId, int columnType) {
+    public void setNativeTimestamp(int columnId, int columnType, int sourceIndex) {
+        assert columnId < 0 || sourceIndex >= 0 : "a native timestamp is a column of the table";
         nativeTimestampColumnId = columnId;
         nativeTimestampType = columnType;
+        nativeTimestampSourceIndex = sourceIndex;
     }
 
     public void setNativeTimestampUpperBound(long upperBound) {
@@ -896,25 +934,22 @@ public final class ScanPlan extends LeafPlan {
         this.isRewound = isRewound;
     }
 
-    public void setRowOrder(RowOrder rowOrder) {
-        checkRewritable("ScanPlan.setRowOrder");
-        this.rowOrder = rowOrder;
-    }
-
     public void setScanDirection(SortDirection scanDirection) {
         this.scanDirection = scanDirection;
     }
 
     /**
      * Records how the scan reads the partitions through intervals, with the intervals as sorted [lo, hi] pairs when
-     * they are {@link IntervalScan#STATIC static}.
+     * they are {@link IntervalScan#STATIC static}, and the predicate they come from, see {@link #getIntervalPredicate},
+     * when runtime values bound them.
      */
-    public void setIntervalScan(IntervalScan intervalScan, LongList staticIntervals) {
+    public void setIntervalScan(IntervalScan intervalScan, LongList staticIntervals, BoundExpression predicate) {
         this.intervalScan = intervalScan;
         this.staticIntervals.clear();
         if (intervalScan == IntervalScan.STATIC) {
             this.staticIntervals.add(staticIntervals);
         }
+        intervalPredicate = intervalScan == IntervalScan.RUNTIME ? predicate : null;
     }
 
     public void setTimestampDropped(boolean isTimestampDropped) {
@@ -956,6 +991,7 @@ public final class ScanPlan extends LeafPlan {
         visitor.fact("isRandomAccess", isRandomAccess);
         visitor.fact("isResidualJitEligible", isResidualJitEligible);
         visitor.fact("isRewound", isRewound);
+        visitor.fact("isRowIdKept", isRowIdKept);
         visitor.fact("isRowIdRead", isRowIdRead);
         visitor.fact("isSequencedUpdate", isSequencedUpdate);
         visitor.fact("isTimestampDropped", isTimestampDropped);
@@ -973,7 +1009,6 @@ public final class ScanPlan extends LeafPlan {
         visitor.fact("residualAlgorithm", residualAlgorithm);
         visitor.fact("rowCountProbe", rowCountProbe);
         visitor.fact("rowIdFrameReader", rowIdFrameReader);
-        visitor.fact("rowOrder", rowOrder);
         visitor.fact("scanDirection", scanDirection);
         visitor.facts("staticIntervals", staticIntervals);
         visitor.fact("tableToken", tableToken);
@@ -987,6 +1022,7 @@ public final class ScanPlan extends LeafPlan {
         limitHi = PlanReads.expression(limitHi, visitor);
         indexColumnId = PlanReads.columnId(indexColumnId, -1, visitor);
         residual = PlanReads.expression(residual, visitor);
+        intervalPredicate = PlanReads.expression(intervalPredicate, visitor);
         frameResidual = PlanReads.expression(frameResidual, visitor);
         PlanReads.expressions(indexKeys, visitor);
         PlanReads.expressions(excludedKeys, visitor);
@@ -1005,7 +1041,8 @@ public final class ScanPlan extends LeafPlan {
 
     /**
      * Fills {@link #authorizedColumns} with one {@code position << 32 | table index} key per column the scan
-     * authorizes, ordered by its first reference position then table index, and {@link #authorizedOrigins}, by table
+     * authorizes, ordered by its first reference position then table index, {@link #authorizedColumnIndexes} with the
+     * table indexes in that order, and {@link #authorizedOrigins}, by table
      * index, with the origin of each: an index into the referenced columns, or {@code -1 - i} for output column
      * {@code i}, which takes the position {@link Integer#MAX_VALUE}.
      */
@@ -1040,6 +1077,10 @@ public final class ScanPlan extends LeafPlan {
             }
         }
         authorizedColumns.sort();
+        authorizedColumnIndexes.clear();
+        for (int i = 0, n = authorizedColumns.size(); i < n; i++) {
+            authorizedColumnIndexes.add((int) authorizedColumns.getQuick(i));
+        }
     }
 
     /**
@@ -1149,23 +1190,5 @@ public final class ScanPlan extends LeafPlan {
          * Through intervals that runtime values bound, which the generator extracts with their functions.
          */
         RUNTIME
-    }
-
-    /**
-     * What the consumers of a scan require of the order of its rows.
-     */
-    public enum RowOrder {
-        /**
-         * The order the scan reads its rows in.
-         */
-        REQUIRED,
-        /**
-         * Nothing, as every consumer re-sorts or discards the row order.
-         */
-        ANY,
-        /**
-         * Nothing, as an aggregate without keys folds every row into a single group.
-         */
-        ANY_SINGLE_GROUP
     }
 }

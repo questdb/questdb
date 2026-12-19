@@ -30,10 +30,12 @@ import io.questdb.cairo.ParquetMetaFileReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
+import io.questdb.std.Files;
 import io.questdb.std.Os;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Parquet partition decoder that decode row-groups from `data.parquet`
@@ -59,6 +61,12 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
 
     public static int decodeRowGroupIndex(long encodedIndex) {
         return (int) ((encodedIndex >> 1) - 1);
+    }
+
+    public void classifyReadFailure(Throwable failure) {
+        if (parquetAddr == 0 && parquetMetaAddr != 0 && failure instanceof CairoException e && Files.isErrnoFileDoesNotExist(e.getErrno())) {
+            e.setSourceRetentionExpired(true);
+        }
     }
 
     @Override
@@ -102,6 +110,66 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
                 rowLo,
                 rowHi
         );
+    }
+
+    /**
+     * Decodes the row range through {@code progress}, which the decode context holds for the duration of the
+     * decode, whatever source of column chunks the decode reads.
+     */
+    @Override
+    public void decodeRowGroup(
+            RowGroupBuffers rowGroupBuffers,
+            DirectIntList columns,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            ParquetDecodeProgress progress
+    ) {
+        ensureDecodeContext();
+        final long context = decodeContextPtr;
+        progress.bind(context);
+        try {
+            decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, rowLo, rowHi);
+        } finally {
+            ParquetDecodeProgress.unbind(context);
+        }
+    }
+
+    /**
+     * Measures the pages of the rows in the parquet file, see {@link ParquetDecoder#windowPageBytes}; 0 for a decoder of
+     * column chunks that are not mapped, whose pages it cannot read before it fetches them.
+     */
+    @Override
+    public long windowPageBytes(
+            long allocator,
+            DirectIntList columns,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            ParquetDecodeProgress progress
+    ) {
+        if (parquetAddr == 0) {
+            return 0;
+        }
+        ensureDecodeContext();
+        final long context = decodeContextPtr;
+        progress.bind(context);
+        try {
+            return windowPageBytes(
+                    context,
+                    parquetAddr,
+                    parquetSize,
+                    parquetMetaReader.getOrCreateNativeReaderPtr(),
+                    allocator,
+                    columns.getAddress(),
+                    (int) (columns.size() >>> 1),
+                    rowGroupIndex,
+                    rowLo,
+                    rowHi
+            );
+        } finally {
+            ParquetDecodeProgress.unbind(context);
+        }
     }
 
     /**
@@ -151,6 +219,36 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
                 rowGroupIndex, rowLo, rowHi,
                 filteredRows.getAddress(), filteredRows.size()
         );
+    }
+
+    /**
+     * Decodes the filtered rows with the decode context set to copy their VARCHAR values out of the pages, and to
+     * decode through {@code progress}, whatever source of column chunks the decode reads.
+     */
+    @Override
+    public void decodeRowGroupPacked(
+            RowGroupBuffers rowGroupBuffers,
+            int columnOffset,
+            DirectIntList columns,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            DirectLongList filteredRows,
+            boolean isCopyingVarchars,
+            @Nullable ParquetDecodeProgress progress
+    ) {
+        ensureDecodeContext();
+        final long context = decodeContextPtr;
+        setCopiesVarcharSlices(context, isCopyingVarchars);
+        if (progress != null) {
+            progress.bind(context);
+        }
+        try {
+            decodeRowGroupWithRowFilter(rowGroupBuffers, columnOffset, columns, rowGroupIndex, rowLo, rowHi, filteredRows);
+        } finally {
+            ParquetDecodeProgress.unbind(context);
+            setCopiesVarcharSlices(context, false);
+        }
     }
 
     public void decodeRowGroupWithRowFilterFillNulls(
@@ -274,6 +372,11 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             }
         }
         return false;
+    }
+
+    @Override
+    public boolean isDecodeProgressSupported() {
+        return true;
     }
 
     public ParquetMetaFileReader metadata() {
@@ -430,6 +533,19 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             int rowHi
     ) throws CairoException;
 
+    private static native long windowPageBytes(
+            long decodeContextPtr,
+            long parquetFilePtr,
+            long parquetFileSize,
+            long parquetMetaReaderPtr,
+            long allocator,
+            long columnsPtr,
+            int columnCount,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi
+    ) throws CairoException;
+
     private static native int decodeRowGroupRange(
             long decodeContextPtr,
             long parquetFilePtr,
@@ -526,6 +642,9 @@ public class ParquetPartitionDecoder implements ParquetDecoder, QuietCloseable {
             long rowHi,
             int timestampColumnIndex
     ) throws CairoException;
+
+    private static native void setCopiesVarcharSlices(long decodeContextPtr, boolean isCopying);
+
 
     private void destroy() {
         if (decodeContextPtr != 0) {

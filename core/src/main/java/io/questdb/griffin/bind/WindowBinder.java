@@ -427,6 +427,22 @@ final class WindowBinder implements Mutable {
         return orderViolation;
     }
 
+    /**
+     * Carries the designated timestamp of the rows under the projection that evaluates the computed columns beneath the
+     * windows into it, for a window call that reads it, see {@link WindowPlan#readsDesignatedTimestamp}, as the windows
+     * carry it when they read those rows directly: the windows from the projection up to {@code top} lay their outputs
+     * out again, designating it.
+     */
+    private void carryDesignatedTimestamp(ProjectPlan project, WindowPlan top) {
+        final OutputSchema input = project.getChild().getOutput();
+        final int timestampIndex = input.getTimestampIndex();
+        if (timestampIndex < 0) {
+            return;
+        }
+        addWindowInnerColumn(project, input, timestampIndex);
+        deriveWindowOutputs(project, top, input.getColumnId(timestampIndex));
+    }
+
     private void clearSelectAliasIndexes() {
         ctx.scope().clearSelectAliasIndexes();
     }
@@ -487,6 +503,18 @@ final class WindowBinder implements Mutable {
         final ExpressionNode copy = ExpressionNode.deepClone(ctx.bindingExpressions, syntax);
         addWindowCopies(copy, occurrence);
         return copy;
+    }
+
+    /**
+     * Lays the outputs of the windows from the one over {@code bottom} up to {@code window} out again over their inputs,
+     * designating column {@code timestampId}.
+     */
+    private void deriveWindowOutputs(LogicalPlan bottom, WindowPlan window, int timestampId) {
+        if (window.getChild() != bottom) {
+            deriveWindowOutputs(bottom, (WindowPlan) window.getChild(), timestampId);
+        }
+        window.deriveOutput(ctx.tmpScope);
+        window.getOutput().setTimestampColumnId(timestampId);
     }
 
     private int findAggregateOverWindowPosition(ExpressionNode expression) {
@@ -751,6 +779,7 @@ final class WindowBinder implements Mutable {
         copy.queryModel = expression.queryModel;
         copy.isQuoted = expression.isQuoted;
         copy.isTimestampOrderInherited = expression.isTimestampOrderInherited;
+        copy.hasAggregateFilter = expression.hasAggregateFilter;
         copy.windowExpression = expression.windowExpression;
         copy.lhs = replaceWindowReferences(expression.lhs);
         copy.rhs = replaceWindowReferences(expression.rhs);
@@ -985,6 +1014,26 @@ final class WindowBinder implements Mutable {
     }
 
     /**
+     * Rejects a window function in the FILTER condition of an aggregate, as PostgreSQL does.
+     */
+    private void validateAggregateFilters(ExpressionNode expression) throws SqlException {
+        if (expression == null) {
+            return;
+        }
+        if (expression.hasAggregateFilter) {
+            final int position = findWindowFunctionPosition(expression.paramCount < 3 ? expression.rhs : expression.args.getQuick(0));
+            if (position >= 0) {
+                throw SqlException.$(position, "window functions are not allowed in FILTER");
+            }
+        }
+        validateAggregateFilters(expression.lhs);
+        validateAggregateFilters(expression.rhs);
+        for (int i = 0, n = expression.args.size(); i < n; i++) {
+            validateAggregateFilters(expression.args.getQuick(i));
+        }
+    }
+
+    /**
      * The id of the input column a name in the ORDER BY of a window no call reads binds to, or -1 when it binds to
      * none. A SELECT alias reads as in the ORDER BY of a window a call reads, see {@link #rewriteWindowAliases}: the
      * alias of a column names that column, the alias of a computed column names no column of the input, and the alias
@@ -1018,6 +1067,7 @@ final class WindowBinder implements Mutable {
      * The position of the expression when it is itself a window call, -1 otherwise.
      */
     private int validateWindowAggregation(ExpressionNode expression) throws SqlException {
+        validateAggregateFilters(expression);
         if (expression.windowExpression != null) {
             return expression.position;
         }
@@ -1262,6 +1312,9 @@ final class WindowBinder implements Mutable {
                 if (i == orderViolationIndex) {
                     throw SqlException.invalidColumn(orderViolation.position, orderViolation.token);
                 }
+                if (innerProject != null && innerProject.getOutput().getTimestampIndex() < 0 && WindowPlan.readsDesignatedTimestamp(function)) {
+                    carryDesignatedTimestamp(innerProject, window);
+                }
                 final int id = ctx.planNodes.nextColumnId();
                 window.getFunctions().add(function);
                 window.getSpecs().add(spec);
@@ -1488,6 +1541,12 @@ final class WindowBinder implements Mutable {
         final long rowsLo = frameBoundValue(syntax.getRowsLoExpr(), executionContext);
         final long rowsHi = frameBoundValue(syntax.getRowsHiExpr(), executionContext);
         if (syntax.getRowsHiExpr() != null && syntax.getRowsHiKind() == WindowExpression.FOLLOWING && rowsHi == Long.MAX_VALUE) {
+            if (syntax.getFramingMode() == WindowExpression.FRAMING_ROWS
+                    && syntax.getExclusionKind() == WindowExpression.EXCLUDE_NO_OTHERS
+                    && !executionContext.isLiveViewCompile()
+                    && syntax.getRowsLoKind() != WindowExpression.FOLLOWING) {
+                WindowContextImpl.checkRowsBound(rowsHi, syntax.getRowsHiExprPos(), "end");
+            }
             throw WindowContextImpl.unsupportedFrameEnd(syntax.getRowsHiKindPos());
         }
         SqlUtil.normalizeWindowFrame(syntax, rowsLo, rowsHi);

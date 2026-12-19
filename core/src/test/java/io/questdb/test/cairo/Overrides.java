@@ -65,6 +65,14 @@ public class Overrides {
     public static final String FUZZ_COMMIT_MODE = System.getProperty("questdb.test.fuzz.commit.mode");
 
     /**
+     * The engine axis: {@code -Dquestdb.test.engine.axis=true} runs every {@code QueryAssertion.returns(...)} on the
+     * batch engine after legacy, against the same expected rows; see {@code QueryAssertion#returns(CharSequence)}. The
+     * sqllogictest runner's server runs its files on the batch engine instead of legacy.
+     * Off by default, so a suite runs on legacy alone and takes the time it always took.
+     */
+    public static final boolean IS_ENGINE_AXIS_ENABLED = Boolean.getBoolean("questdb.test.engine.axis");
+
+    /**
      * Commit mode every test runs under, unless it sets one itself. The suite runs ADAPTIVE while the shipped
      * default ({@link CommitMode#DEFAULT}) is NOSYNC, so the durable path is exercised everywhere; sweep the other
      * way with {@code -Dquestdb.test.commit.mode=nosync}. CI names the mode itself: a PR build runs NOSYNC
@@ -76,6 +84,19 @@ public class Overrides {
      * {@code TestCommitModeSwitchTest} fails if another path skips it.
      */
     public static final String TEST_COMMIT_MODE = System.getProperty("questdb.test.commit.mode", "adaptive");
+
+    /**
+     * How the batch engine reads the column files of native partitions in every test that does not set
+     * {@code cairo.sql.batch.read.mode} itself: {@code -Dquestdb.test.batch.read.mode=io} runs a suite with explicit
+     * reads. Both {@code DefaultTestCairoConfiguration} and the properties path read it.
+     */
+    public static final String TEST_BATCH_READ_MODE = System.getProperty("questdb.test.batch.read.mode", "mmap");
+
+    /**
+     * Whether {@code questdb.test.batch.read.mode} is set on the command line, as opposed to defaulted. A test that
+     * draws the read mode of a run itself, as the query fuzzer does, keeps the mode the property names.
+     */
+    public static final boolean TEST_BATCH_READ_MODE_EXPLICIT = System.getProperty("questdb.test.batch.read.mode") != null;
 
     /**
      * Whether {@code questdb.test.commit.mode} is set on the command line, as opposed to defaulted.
@@ -210,6 +231,8 @@ public class Overrides {
         }
     };
     private boolean adaptiveRecoveryRollForwardEnabled = true;
+    private double batchReadLateFractionLimit;
+    private long batchReadWindowByteLimit;
     private ObjIntConsumer<ColumnPurgeTask> columnPurgeTruncateRefusalListener = null;
     private long currentMicros = -1;
     private final MicrosecondClock defaultMicrosecondClock = () -> currentMicros >= 0 ? currentMicros : MicrosecondClockImpl.INSTANCE.getTicks();
@@ -254,6 +277,14 @@ public class Overrides {
         } else {
             return getDefaultConfiguration(root);
         }
+    }
+
+    public double getBatchReadLateFractionLimit() {
+        return batchReadLateFractionLimit;
+    }
+
+    public long getBatchReadWindowByteLimit() {
+        return batchReadWindowByteLimit;
     }
 
     public ObjIntConsumer<ColumnPurgeTask> getColumnPurgeTruncateRefusalListener() {
@@ -332,6 +363,8 @@ public class Overrides {
         spinLockTimeout = AbstractCairoTest.DEFAULT_SPIN_LOCK_TIMEOUT;
         freeLeakedReaders = false;
         adaptiveRecoveryRollForwardEnabled = true;
+        batchReadLateFractionLimit = 0;
+        batchReadWindowByteLimit = 0;
     }
 
     /**
@@ -340,6 +373,22 @@ public class Overrides {
      */
     public void setAdaptiveRecoveryRollForwardEnabled(boolean enabled) {
         this.adaptiveRecoveryRollForwardEnabled = enabled;
+    }
+
+    /**
+     * Sets the payload fraction below which the scans that read the column files explicitly read a window in two
+     * phases, see {@link CairoConfiguration#getBatchReadLateFractionLimit()}; 0 restores the default.
+     */
+    public void setBatchReadLateFractionLimit(double limit) {
+        this.batchReadLateFractionLimit = limit;
+    }
+
+    /**
+     * Caps the window budget of the scans that read the column files explicitly, see
+     * {@link CairoConfiguration#getBatchReadWindowByteLimit()}; 0 removes the cap.
+     */
+    public void setBatchReadWindowByteLimit(long bytes) {
+        this.batchReadWindowByteLimit = bytes;
     }
 
     public void setColumnPurgeTruncateRefusalListener(ObjIntConsumer<ColumnPurgeTask> listener) {
@@ -455,6 +504,7 @@ public class Overrides {
         // DefaultTestCairoConfiguration, but a test that sets any property switches to
         // PropServerConfiguration and would inherit the shipped default instead of the suite's mode.
         properties.setProperty(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath(), TEST_COMMIT_MODE);
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), TEST_BATCH_READ_MODE);
         // The same trap for the epoch interval: the interface default is 1 s, the shipped default 60 s, so a test
         // that set an unrelated property would silently run on the shipped cadence. The suite's value is the
         // interface default; TestCommitModeSwitchTest pins both paths to it.

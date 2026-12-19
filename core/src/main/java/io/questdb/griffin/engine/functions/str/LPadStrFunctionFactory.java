@@ -63,6 +63,33 @@ public class LPadStrFunctionFactory implements FallibleFunctionFactory {
         return new LPadStrFunc(strFunc, lenFunc, fillTextFunc, maxLength);
     }
 
+    @Nullable
+    public static StringSink pad(CharSequence str, int len, CharSequence fillText, StringSink sink, int maxLength) {
+        if (str != null && len >= 0 && fillText != null && fillText.length() > 0) {
+            if (len > maxLength) {
+                throw CairoException.nonCritical()
+                        .put("breached memory limit set for ").put(SIGNATURE)
+                        .put(" [maxLength=").put(maxLength)
+                        .put(", requiredLength=").put(len).put(']');
+            }
+            sink.clear();
+            if (len > str.length()) {
+                final int fillTextLen = fillText.length();
+                for (int i = 0, n = (len - str.length()) / fillTextLen; i < n; i++) {
+                    sink.put(fillText);
+                }
+                for (int i = 0, n = (len - str.length()) % fillTextLen; i < n; i++) {
+                    sink.put(fillText.charAt(i));
+                }
+                sink.put(str);
+            } else {
+                sink.put(str, 0, len);
+            }
+            return sink;
+        }
+        return null;
+    }
+
     public static class LPadStrFunc extends StrFunction implements TernaryFunction {
         private final Function fillTextFunc;
         private final Function lenFunc;
@@ -105,12 +132,12 @@ public class LPadStrFunctionFactory implements FallibleFunctionFactory {
 
         @Override
         public CharSequence getStrA(final Record rec) {
-            return lPadStr(strFunc.getStrA(rec), lenFunc.getInt(rec), fillTextFunc.getStrA(rec), sinkA);
+            return pad(strFunc.getStrA(rec), lenFunc.getInt(rec), fillTextFunc.getStrA(rec), sinkA, maxLength);
         }
 
         @Override
         public CharSequence getStrB(final Record rec) {
-            return lPadStr(strFunc.getStrB(rec), lenFunc.getInt(rec), fillTextFunc.getStrB(rec), sinkB);
+            return pad(strFunc.getStrB(rec), lenFunc.getInt(rec), fillTextFunc.getStrB(rec), sinkB, maxLength);
         }
 
         @Override
@@ -128,33 +155,6 @@ public class LPadStrFunctionFactory implements FallibleFunctionFactory {
         @Override
         public boolean isThreadSafe() {
             return false;
-        }
-
-        @Nullable
-        private StringSink lPadStr(CharSequence str, int len, CharSequence fillText, StringSink sink) {
-            if (str != null && len >= 0 && fillText != null && fillText.length() > 0) {
-                if (len > maxLength) {
-                    throw CairoException.nonCritical()
-                            .put("breached memory limit set for ").put(SIGNATURE)
-                            .put(" [maxLength=").put(maxLength)
-                            .put(", requiredLength=").put(len).put(']');
-                }
-                sink.clear();
-                if (len > str.length()) {
-                    final int fillTextLen = fillText.length();
-                    for (int i = 0, n = (len - str.length()) / fillTextLen; i < n; i++) {
-                        sink.put(fillText);
-                    }
-                    for (int i = 0, n = (len - str.length()) % fillTextLen; i < n; i++) {
-                        sink.put(fillText.charAt(i));
-                    }
-                    sink.put(str);
-                } else {
-                    sink.put(str, 0, len);
-                }
-                return sink;
-            }
-            return null;
         }
     }
 }

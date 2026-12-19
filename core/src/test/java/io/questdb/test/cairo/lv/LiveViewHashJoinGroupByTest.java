@@ -27,6 +27,7 @@ package io.questdb.test.cairo.lv;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.test.QueryAssertion;
 import org.junit.Assert;
@@ -109,6 +110,8 @@ public class LiveViewHashJoinGroupByTest extends AbstractLiveViewTest {
             for (boolean isFused : new boolean[]{false, true}) {
                 try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 4)
                         .with(AllowAllSecurityContext.INSTANCE, null, null, -1, null)) {
+                    // The fused-plan assertions below target the legacy hash join group by.
+                    context.setQueryEngine(QueryEngine.LEGACY);
                     context.setParallelGroupByEnabled(true);
                     context.setParallelHashJoinGroupByEnabled(isFused);
                     final QueryAssertion leftAssertion = assertQuery(leftSql)

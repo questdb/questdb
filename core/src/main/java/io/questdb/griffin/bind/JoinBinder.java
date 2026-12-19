@@ -458,7 +458,7 @@ final class JoinBinder implements Mutable {
     }
 
     private ExpressionNode appendJoinConjuncts(ExpressionNode prefix, ExpressionNode expression) {
-        if (expression.isAnd()) {
+        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
             return appendJoinConjuncts(appendJoinConjuncts(prefix, expression.lhs), expression.rhs);
         }
         if (prefix == null) {
@@ -699,7 +699,7 @@ final class JoinBinder implements Mutable {
     private BoundExpression bindJoinConjunct(ExpressionNode expression, ExpressionNode conjunction, boolean hasKeyConjuncts, JoinPlan join,
                                              QueryModel source, int lastInput, int originalOnSource, SqlExecutionContext executionContext) throws SqlException {
         final BindScope scope = ctx.scope();
-        if (expression.isAnd()) {
+        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
             final BoundExpression left = bindJoinConjunct(expression.lhs, conjunction, hasKeyConjuncts, join, source, lastInput, originalOnSource,
                     executionContext);
             final BoundExpression right = bindJoinConjunct(expression.rhs, conjunction, hasKeyConjuncts, join, source, lastInput, originalOnSource,
@@ -1161,7 +1161,7 @@ final class JoinBinder implements Mutable {
         if (expression == null) {
             return null;
         }
-        if (expression.isAnd()) {
+        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
             final ExpressionNode left = collectJoinConditions(expression.lhs, join, origin, hasBarriers, hasNonEquiNullingJoin);
             final ExpressionNode right = collectJoinConditions(expression.rhs, join, origin, hasBarriers, hasNonEquiNullingJoin);
             return ctx.combinePredicates(left, right);
@@ -1268,6 +1268,20 @@ final class JoinBinder implements Mutable {
             final boolean isBarrier = slave.getJoinType().isBarrier();
             setOnScope(join, i);
             ExpressionNode onCriteria = occurrence.getJoinCriteria();
+            final ObjList<ExpressionNode> shorthand = occurrence.getJoinColumns();
+            for (int k = 0, count = shorthand.size(); k < count; k++) {
+                final ExpressionNode column = shorthand.getQuick(k);
+                final int leftIndex = ctx.bindColumnIndex(column, master.getSourceOutput(), master.getBindingAlias());
+                final int rightIndex = ctx.bindColumnIndex(column, slave.getSourceOutput(), slave.getBindingAlias());
+                final CharSequence leftName = ctx.qualifiedJoinName(master.getBindingAlias(), column.token);
+                final CharSequence rightName = ctx.qualifiedJoinName(slave.getBindingAlias(), column.token);
+                if (ctx.functionBinder.hasIntrinsicColumnEquality(master.getSourceOutput().getColumnType(leftIndex), slave.getSourceOutput().getColumnType(rightIndex))) {
+                    joinGraphBuilder.addEquality(0, master.getSourceOutput().getColumnId(leftIndex), leftName, column.position,
+                            i, slave.getSourceOutput().getColumnId(rightIndex), rightName, column.position, i);
+                } else {
+                    onCriteria = ctx.combinePredicates(onCriteria, comparison(leftName, column.position, rightName, column.position));
+                }
+            }
             if (latestOnInputs.indexOf(i, latestOnInputBase, latestOnInputs.size()) >= 0) {
                 splitJoinTerms(onCriteria, JoinTerms.LATEST_FILTER, join, 0);
                 onCriteria = rejectedTerms;
@@ -1337,16 +1351,6 @@ final class JoinBinder implements Mutable {
                 joinScope.onNodes.setQuick(i, selectedTerms);
                 collectJoinConditions(rejectedTerms, join, i, hasBarriers, hasNonEquiNullingJoin);
             }
-            final ObjList<ExpressionNode> shorthand = occurrence.getJoinColumns();
-            for (int k = 0, count = shorthand.size(); k < count; k++) {
-                final ExpressionNode column = shorthand.getQuick(k);
-                final int leftIndex = ctx.bindColumnIndex(column, master.getSourceOutput(), master.getBindingAlias());
-                final int rightIndex = ctx.bindColumnIndex(column, slave.getSourceOutput(), slave.getBindingAlias());
-                joinGraphBuilder.addEquality(0, master.getSourceOutput().getColumnId(leftIndex),
-                        ctx.qualifiedJoinName(master.getBindingAlias(), column.token), column.position,
-                        i, slave.getSourceOutput().getColumnId(rightIndex),
-                        ctx.qualifiedJoinName(slave.getBindingAlias(), column.token), column.position, i);
-            }
         }
         setOnScope(join, -1);
         for (int i = 0, n = nullingJoinBoundaries.size(); i < n; i++) {
@@ -1396,6 +1400,13 @@ final class JoinBinder implements Mutable {
             }
         }
         return 0;
+    }
+
+    private ExpressionNode comparison(CharSequence leftName, int leftPosition, CharSequence rightName, int rightPosition) {
+        return ctx.binaryNode(ExpressionNode.OPERATION, "=", 0,
+                ctx.bindingExpressions.next().of(ExpressionNode.LITERAL, leftName, 0, leftPosition),
+                ctx.bindingExpressions.next().of(ExpressionNode.LITERAL, rightName, 0, rightPosition),
+                leftPosition);
     }
 
     /**
@@ -1454,7 +1465,7 @@ final class JoinBinder implements Mutable {
      * filter for -1.
      */
     private int countJoinFilterConjuncts(ExpressionNode conjunction, int filterInput, JoinPlan join, int lastInput) {
-        if (conjunction.isAnd()) {
+        if (ctx.functionBinder.isIntrinsicConjunction(conjunction)) {
             return countJoinFilterConjuncts(conjunction.lhs, filterInput, join, lastInput)
                     + countJoinFilterConjuncts(conjunction.rhs, filterInput, join, lastInput);
         }
@@ -1500,7 +1511,7 @@ final class JoinBinder implements Mutable {
     }
 
     private boolean hasOwnJoinKey(ExpressionNode expression, JoinPlan join, int input) {
-        if (expression.isAnd()) {
+        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
             return hasOwnJoinKey(expression.lhs, join, input) || hasOwnJoinKey(expression.rhs, join, input);
         }
         if (isColumnEquality(expression, join)) {
@@ -1537,7 +1548,12 @@ final class JoinBinder implements Mutable {
         }
         equalityLeftIndex = FunctionBinder.findColumn(expression.lhs, join.getOutput(), null);
         equalityRightIndex = FunctionBinder.findColumn(expression.rhs, join.getOutput(), null);
-        return !isOuterColumn(expression.lhs, equalityLeftIndex) && !isOuterColumn(expression.rhs, equalityRightIndex);
+        if (isOuterColumn(expression.lhs, equalityLeftIndex) || isOuterColumn(expression.rhs, equalityRightIndex)) {
+            return false;
+        }
+        final OutputSchema output = join.getOutput();
+        return equalityLeftIndex < 0 || equalityRightIndex < 0
+                || ctx.functionBinder.hasIntrinsicColumnEquality(output.getColumnType(equalityLeftIndex), output.getColumnType(equalityRightIndex));
     }
 
     private boolean isForwardLeftFilteredKey(int leftSource, int rightSource, int origin) {
@@ -1801,7 +1817,7 @@ final class JoinBinder implements Mutable {
         if (expression == null) {
             return prefix;
         }
-        if (expression.isAnd()) {
+        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
             return spliceResidual(spliceResidual(prefix, expression.lhs, join, slave), expression.rhs, join, slave);
         }
         if (isColumnEquality(expression, join)) {
@@ -1822,7 +1838,7 @@ final class JoinBinder implements Mutable {
             rejectedTerms = null;
             return;
         }
-        if (expression.isAnd()) {
+        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
             splitJoinTerms(expression.lhs, terms, join, origin);
             final ExpressionNode selectedLeft = selectedTerms;
             final ExpressionNode rejectedLeft = rejectedTerms;
@@ -1894,7 +1910,7 @@ final class JoinBinder implements Mutable {
         if (expression == null) {
             return;
         }
-        if (expression.isAnd()) {
+        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
             validateSpliceOnAnalysis(expression.lhs, join);
             validateSpliceOnAnalysis(expression.rhs, join);
         } else if (expression.token != null && (Chars.equals(expression.token, '=') || Chars.equals(expression.token, '~'))) {

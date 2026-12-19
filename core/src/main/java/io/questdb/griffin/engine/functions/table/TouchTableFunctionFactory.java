@@ -38,12 +38,15 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchExecution;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.table.AsyncFilterAtom;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Files;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
@@ -54,7 +57,7 @@ import org.jetbrains.annotations.NotNull;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
 
-public class TouchTableFunctionFactory implements FunctionFactory {
+public class TouchTableFunctionFactory implements RecordFreeFunctionFactory {
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -64,6 +67,11 @@ public class TouchTableFunctionFactory implements FunctionFactory {
     @Override
     public String getSignature() {
         return "touch(C)";
+    }
+
+    @Override
+    public boolean isCursorArgumentReadAsPageFrames() {
+        return true;
     }
 
     @Override
@@ -79,17 +87,21 @@ public class TouchTableFunctionFactory implements FunctionFactory {
 
         // factory belongs to the function, do not close
         final RecordCursorFactory recordCursorFactory = function.getRecordCursorFactory();
-        if (recordCursorFactory == null || !recordCursorFactory.supportsPageFrameCursor()) {
+        final boolean hasFrames = recordCursorFactory instanceof BatchRecordCursorFactory batch
+                ? batch.hasFrameRows()
+                : recordCursorFactory != null && recordCursorFactory.supportsPageFrameCursor();
+        if (!hasFrames) {
             throw SqlException.$(pos, "query does not support framing execution and cannot be pre-touched");
         }
 
         return new TouchTableFunc(function);
     }
 
-    private static class TouchTableFunc extends StrFunction implements UnaryFunction {
+    private static class TouchTableFunc extends StrFunction implements UnaryFunction, RecordFreeFunctionFactory.Text {
         private static final Log LOG = LogFactory.getLog(TouchTableFunc.class);
 
         private final Function arg;
+        private final IntList frameColumns;
         private final StringSink result = new StringSink();
         // Exposes result as a stateless ASCII UTF-8 view so getVarcharA()/getVarcharB()
         // never allocate a second sink or touch StrFunction's utf8SinkA/utf8SinkB.
@@ -119,6 +131,9 @@ public class TouchTableFunctionFactory implements FunctionFactory {
                 return result.toString();
             }
         };
+        private long dataPages;
+        private long indexKeyPages;
+        private long indexValuePages;
         private boolean isStateInherited;
         private boolean isStateShared;
         private boolean isTouched;
@@ -126,6 +141,15 @@ public class TouchTableFunctionFactory implements FunctionFactory {
 
         public TouchTableFunc(Function arg) {
             this.arg = arg;
+            if (arg.getRecordCursorFactory() instanceof BatchRecordCursorFactory batch) {
+                final int n = batch.getMetadata().getColumnCount();
+                frameColumns = new IntList(n);
+                for (int i = 0; i < n; i++) {
+                    frameColumns.add(batch.getProjectionColumn(i));
+                }
+            } else {
+                frameColumns = null;
+            }
             arg.markShareableWithWorkers();
         }
 
@@ -147,12 +171,16 @@ public class TouchTableFunctionFactory implements FunctionFactory {
 
         @Override
         public CharSequence getStrA(Record rec) {
-            ensureTouched();
-            return result;
+            return getText(false);
         }
 
         @Override
         public CharSequence getStrB(Record rec) {
+            return getText(true);
+        }
+
+        @Override
+        public CharSequence getText(boolean secondary) {
             ensureTouched();
             return result;
         }
@@ -255,34 +283,46 @@ public class TouchTableFunctionFactory implements FunctionFactory {
             return pageCount;
         }
 
-        private void touchTable(SqlExecutionContext executionContext) {
-            long dataPages = 0;
-            long indexKeyPages = 0;
-            long indexValuePages = 0;
+        private void touchFrames(PageFrameCursor pageFrameCursor, RecordMetadata metadata) {
             final long pageSize = Files.PAGE_SIZE;
+            PageFrame frame;
+            while ((frame = pageFrameCursor.next()) != null) {
+                for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                    final int columnIndex = frameColumns == null ? i : frameColumns.getQuick(i);
+
+                    final long columnMemorySize = frame.getPageSize(columnIndex);
+                    final long columnBaseAddress = frame.getPageAddress(columnIndex);
+                    dataPages += touchMemory(pageSize, columnBaseAddress, columnMemorySize);
+
+                    if (metadata.isColumnIndexed(i)) {
+                        final IndexReader indexReader = frame.getIndexReader(columnIndex, IndexReader.DIR_BACKWARD);
+
+                        final long keyBaseAddress = indexReader.getKeyBaseAddress();
+                        final long keyMemorySize = indexReader.getKeyMemorySize();
+                        indexKeyPages += touchMemory(pageSize, keyBaseAddress, keyMemorySize);
+
+                        final long valueBaseAddress = indexReader.getValueBaseAddress();
+                        final long valueMemorySize = indexReader.getValueMemorySize();
+                        indexValuePages += touchMemory(pageSize, valueBaseAddress, valueMemorySize);
+                    }
+                }
+            }
+        }
+
+        private void touchTable(SqlExecutionContext executionContext) {
+            dataPages = 0;
+            indexKeyPages = 0;
+            indexValuePages = 0;
             // factory belongs to the function, do not close
             final RecordCursorFactory recordCursorFactory = arg.getRecordCursorFactory();
-            try (PageFrameCursor pageFrameCursor = recordCursorFactory.getPageFrameCursor(executionContext, ORDER_ASC)) {
-                PageFrame frame;
-                final RecordMetadata metadata = recordCursorFactory.getMetadata();
-                while ((frame = pageFrameCursor.next()) != null) {
-                    for (int columnIndex = 0, sz = metadata.getColumnCount(); columnIndex < sz; columnIndex++) {
-
-                        final long columnMemorySize = frame.getPageSize(columnIndex);
-                        final long columnBaseAddress = frame.getPageAddress(columnIndex);
-                        dataPages += touchMemory(pageSize, columnBaseAddress, columnMemorySize);
-
-                        if (metadata.isColumnIndexed(columnIndex)) {
-                            final IndexReader indexReader = frame.getIndexReader(columnIndex, IndexReader.DIR_BACKWARD);
-
-                            final long keyBaseAddress = indexReader.getKeyBaseAddress();
-                            final long keyMemorySize = indexReader.getKeyMemorySize();
-                            indexKeyPages += touchMemory(pageSize, keyBaseAddress, keyMemorySize);
-
-                            final long valueBaseAddress = indexReader.getValueBaseAddress();
-                            final long valueMemorySize = indexReader.getValueMemorySize();
-                            indexValuePages += touchMemory(pageSize, valueBaseAddress, valueMemorySize);
-                        }
+            try {
+                if (recordCursorFactory instanceof BatchRecordCursorFactory batch) {
+                    try (BatchExecution.Frames frames = batch.openFrames(executionContext)) {
+                        touchFrames(frames.getPageFrameCursor(), batch.getMetadata());
+                    }
+                } else {
+                    try (PageFrameCursor pageFrameCursor = recordCursorFactory.getPageFrameCursor(executionContext, ORDER_ASC)) {
+                        touchFrames(pageFrameCursor, recordCursorFactory.getMetadata());
                     }
                 }
             } catch (SqlException e) {

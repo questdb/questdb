@@ -48,7 +48,12 @@ public abstract sealed class LogicalPlan implements PlanFactSource
     private boolean isPhysicalFrozen;
     private RowCopy outputCopy;
     private int position = -1;
+    private RowOrder rowOrder = RowOrder.REQUIRED;
     private PlanStage stage;
+
+    void ownNames() {
+        output.ownNames();
+    }
 
     @Override
     public void clear() {
@@ -58,6 +63,7 @@ public abstract sealed class LogicalPlan implements PlanFactSource
         output.clearAndTrim();
         outputCopy = null;
         position = -1;
+        rowOrder = RowOrder.REQUIRED;
         stage = null;
     }
 
@@ -102,6 +108,13 @@ public abstract sealed class LogicalPlan implements PlanFactSource
 
     public int getPosition() {
         return position;
+    }
+
+    /**
+     * What the consumers of the plan require of the order of its rows, as order planning records it.
+     */
+    public RowOrder getRowOrder() {
+        return rowOrder;
     }
 
     /**
@@ -198,6 +211,11 @@ public abstract sealed class LogicalPlan implements PlanFactSource
         this.position = position;
     }
 
+    public void setRowOrder(RowOrder rowOrder) {
+        checkRewritable("LogicalPlan.setRowOrder");
+        this.rowOrder = rowOrder;
+    }
+
     public void setStage(PlanStage stage) {
         this.stage = stage;
         isPhysicalFrozen = false;
@@ -220,6 +238,7 @@ public abstract sealed class LogicalPlan implements PlanFactSource
         visitor.output("output", output);
         visitor.fact("outputCopy", outputCopy);
         visitor.fact("position", position);
+        visitor.fact("rowOrder", rowOrder);
     }
 
     /**

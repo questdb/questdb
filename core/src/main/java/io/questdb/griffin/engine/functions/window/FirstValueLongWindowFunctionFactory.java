@@ -69,7 +69,7 @@ import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
 // Returns value evaluated at the row that is the first row of the window frame.
-public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     public static final ArrayColumnTypes FIRST_VALUE_COLUMN_TYPES;
     public static final ArrayColumnTypes FIRST_VALUE_COLUMN_TYPES_LV;
@@ -209,7 +209,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            liveView ? FIRST_VALUE_COLUMN_TYPES_LV : FIRST_VALUE_COLUMN_TYPES
+                            liveView ? FIRST_VALUE_COLUMN_TYPES_LV : FIRST_VALUE_COLUMN_TYPES, false, !liveView
                     );
 
                     return new FirstNotNullValueOverUnboundedPartitionRowsFrameFunction(
@@ -234,7 +234,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                             configuration,
                             partitionByKeyTypes,
                             liveView ? FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES_LV
-                                    : FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES
+                                    : FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES, false, !liveView
                     );
 
                     final int initialBufferSize = configuration.getSqlWindowInitialRangeBufferSize();
@@ -267,7 +267,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            liveView ? FIRST_VALUE_COLUMN_TYPES_LV : FIRST_VALUE_COLUMN_TYPES
+                            liveView ? FIRST_VALUE_COLUMN_TYPES_LV : FIRST_VALUE_COLUMN_TYPES, false, !liveView
                     );
 
                     return new FirstNotNullValueOverUnboundedPartitionRowsFrameFunction(
@@ -308,7 +308,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                                 configuration,
                                 partitionByKeyTypes,
                                 liveView ? FIRST_NOT_NULL_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES_LV
-                                        : FIRST_NOT_NULL_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES
+                                        : FIRST_NOT_NULL_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES, false, !liveView
                         );
                         mem = Vm.getCARWInstance(
                                 configuration.getSqlWindowStorePageSize(),
@@ -338,12 +338,11 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
         } else { // no partition key
             if (framingMode == WindowExpression.FRAMING_RANGE) {
                 if (windowContext.isWholePartitionFrame()) {
-                    return new FirstNotNullValueOverWholeResultSetFunction(args.get(0));
+                    return new FirstNotNullValueOverWholeResultSetFunction(args.get(0), false);
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     // same as for rows because calculation stops at current rows even if there are 'equal' following rows
-                    // if lower bound is unbounded then it's the same as over ()
-                    return new FirstNotNullValueOverWholeResultSetFunction(args.get(0));
+                    return new FirstNotNullValueOverWholeResultSetFunction(args.get(0), true);
                 } // range between [unbounded | x] preceding and [y preceding | current row]
                 else {
                     if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
@@ -364,7 +363,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 // between unbounded preceding and [current row | unbounded following]
                 if (windowContext.isWholePartitionFrame() || rowsLo == Long.MIN_VALUE && rowsHi == 0) {
-                    return new FirstNotNullValueOverWholeResultSetFunction(args.get(0));
+                    return new FirstNotNullValueOverWholeResultSetFunction(args.get(0), rowsHi == 0);
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {
                     return new FirstValueOverCurrentRowFunction(args.get(0), true);
@@ -440,7 +439,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            liveView ? FIRST_VALUE_COLUMN_TYPES_LV : FIRST_VALUE_COLUMN_TYPES
+                            liveView ? FIRST_VALUE_COLUMN_TYPES_LV : FIRST_VALUE_COLUMN_TYPES, false, !liveView
                     );
 
                     //same as for rows because calculation stops at current rows even if there are 'equal' following rows
@@ -466,7 +465,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                             configuration,
                             partitionByKeyTypes,
                             liveView ? FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES_LV
-                                    : FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES
+                                    : FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES, false, !liveView
                     );
 
                     final int initialBufferSize = configuration.getSqlWindowInitialRangeBufferSize();
@@ -499,7 +498,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            liveView ? FIRST_VALUE_COLUMN_TYPES_LV : FIRST_VALUE_COLUMN_TYPES
+                            liveView ? FIRST_VALUE_COLUMN_TYPES_LV : FIRST_VALUE_COLUMN_TYPES, false, !liveView
                     );
 
                     return new FirstValueOverUnboundedPartitionRowsFrameFunction(
@@ -540,7 +539,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                                 configuration,
                                 partitionByKeyTypes,
                                 liveView ? FIRST_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES_LV
-                                        : FIRST_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES
+                                        : FIRST_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES, false, !liveView
                         );
                         mem = Vm.getCARWInstance(
                                 configuration.getSqlWindowStorePageSize(),
@@ -797,7 +796,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
+            MapValue mapValue = key.findValue();
 
             long startOffset;
             long size;
@@ -805,11 +804,9 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
             long firstIdx;
             long timestamp = record.getTimestamp(timestampIndex);
 
-            if (mapValue.isNew()) {
-                if (tombstoneValueIndex >= 0) {
-                    mapValue.putByte(tombstoneValueIndex, (byte) 0);
-                }
+            if (mapValue == null) {
                 long d = arg.getLong(record);
+                mapValue = AbstractWindowFunctionFactory.newPartitionValue(key, tombstoneValueIndex);
                 capacity = initialBufferSize;
                 startOffset = memory.appendAddressFor(capacity * RECORD_SIZE) - memory.getPageAddress(0);
                 firstIdx = 0;
@@ -938,8 +935,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
 
         @Override
         public long restoreCheckpointState(LiveViewStatePageReader source, long offset, MapValue value) {
-            // Logical-ring image: only the bounded-lo frame reaches a live view, so
-            // firstIdx carries no capture flag and the ring rebases onto index 0.
+            // Both the bounded ring and the single unbounded capture restore at index zero.
             final long size = source.getLong(offset);
             offset += Long.BYTES;
             final long capacity = WindowFunction.restoredRingCapacity(size, initialBufferSize);
@@ -969,7 +965,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
             final long startOffset = value.getLong(0);
             final long size = value.getLong(1);
             final long capacity = value.getLong(2);
-            final long firstIdx = value.getLong(3);
+            final long firstIdx = FirstValueWindowFunctionFactoryHelper.firstNonNullRangeCheckpointIndex(value, frameLoBounded);
             sink.putScalarState(0L, size);
             for (long i = 0; i < size; i++) {
                 final long rec = startOffset + ((firstIdx + i) % capacity) * RECORD_SIZE;
@@ -982,7 +978,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
             final long startOffset = value.getLong(0);
             final long size = value.getLong(1);
             final long capacity = value.getLong(2);
-            final long firstIdx = value.getLong(3);
+            final long firstIdx = FirstValueWindowFunctionFactoryHelper.firstNonNullRangeCheckpointIndex(value, frameLoBounded);
             sink.putLong(size);
             for (long i = 0; i < size; i++) {
                 final long rec = startOffset + ((firstIdx + i) % capacity) * RECORD_SIZE;
@@ -1059,7 +1055,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                 }
                 loIdx = 0;
                 startOffset = memory.appendAddressFor((long) bufferSize * Long.BYTES) - memory.getPageAddress(0);
-                value.putLong(1, startOffset);
+                FirstValueWindowFunctionFactoryHelper.initFirstNotNullRows(value, startOffset);
                 for (int i = 0; i < bufferSize; i++) {
                     memory.putLong(startOffset + (long) i * Long.BYTES, Numbers.LONG_NULL);
                 }
@@ -1246,6 +1242,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                 return;
             }
 
+            long d = arg.getLong(record);
             long idx = firstIdx;
             boolean findNewFirstValue = false;
             // find new bottom border of range frame and remove unneeded elements
@@ -1263,7 +1260,6 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
                 }
             }
             firstIdx = idx;
-            long d = arg.getLong(record);
             if (d != Numbers.LONG_NULL) {
                 if (size == capacity) { //buffer full
                     long newAddress = memory.appendAddressFor(capacity * RECORD_SIZE);
@@ -1574,18 +1570,25 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
         }
     }
 
-    // handles:
-    // first_value() ignore nulls over () - empty clause, no partition by no order by, no frame == default frame
-    // first_value() ignore nulls over (rows between unbounded preceding and current row); there's no partition by.
+    // handles, without partition by:
+    // first_value() ignore nulls over () and over (rows between unbounded preceding and unbounded following): the first
+    // non-null value of the whole result set, in two passes
+    // first_value() ignore nulls over (rows | range between unbounded preceding and current row): the first non-null
+    // value up to the current row, in one
     public static class FirstNotNullValueOverWholeResultSetFunction extends FirstValueOverWholeResultSetFunction {
+        private final boolean isUpToCurrentRow;
 
         /**
-         * Construct a first_value implementation that returns the first non-null LONG over the whole result set.
+         * Construct a first_value implementation that returns the first non-null LONG over the whole result set, or
+         * over the rows up to the current one.
          *
-         * @param arg source function that produces the LONG values to inspect; nulls produced by this function are ignored
+         * @param arg              source function that produces the LONG values to inspect; nulls produced by this
+         *                         function are ignored
+         * @param isUpToCurrentRow whether the frame ends at the current row rather than at the last row
          */
-        public FirstNotNullValueOverWholeResultSetFunction(Function arg) {
+        public FirstNotNullValueOverWholeResultSetFunction(Function arg, boolean isUpToCurrentRow) {
             super(arg);
+            this.isUpToCurrentRow = isUpToCurrentRow;
         }
 
         /**
@@ -1608,13 +1611,11 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
         }
 
         /**
-         * Indicates this window function requires two evaluation passes.
-         *
-         * @return WindowFunction.TWO_PASS to signal a two-pass (pass1 then pass2) execution model.
+         * One pass for a frame up to the current row, two for the whole result set.
          */
         @Override
         public int getPassCount() {
-            return WindowFunction.TWO_PASS;
+            return isUpToCurrentRow ? WindowFunction.ZERO_PASS : WindowFunction.TWO_PASS;
         }
 
         /**
@@ -1628,23 +1629,13 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
         }
 
         /**
-         * First pass consumer that captures the first non-null long value seen.
-         * <p>
-         * If a non-null long is read from the supplied record and no value has been
-         * recorded yet, stores that value and marks the function as having found a
-         * value. Subsequent calls are no-ops once a value has been found.
-         * <p>
-         * This method intentionally ignores records whose `arg.getLong(record)` returns
-         * {@code Numbers.LONG_NULL}.
+         * Captures the first non-null long value seen and, for a frame up to the current row, writes it to the row.
          */
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
-            if (!found) {
-                long d = arg.getLong(record);
-                if (d != Numbers.LONG_NULL) {
-                    this.value = d;
-                    this.found = true;
-                }
+            computeNext(record);
+            if (isUpToCurrentRow) {
+                Unsafe.putLong(spi.getAddress(recordOffset, columnIndex), value);
             }
         }
 
@@ -1809,11 +1800,11 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
+            MapValue value = key.findValue();
 
-            if (value.isNew()) {
+            if (value == null) {
                 firstValue = arg.getLong(record);
-                value.putLong(0, firstValue);
+                key.createValue().putLong(0, firstValue);
             } else {
                 firstValue = value.getLong(0);
             }
@@ -1868,7 +1859,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
 
     // Handles first_value() over (partition by x order by ts range between y preceding and [z preceding | current row])
     // Removable cumulative aggregation with timestamp & value stored in resizable ring buffers
-    public static class FirstValueOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction implements WindowLongFunction {
+    public static class FirstValueOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowLongFunction {
 
         protected static final int RECORD_SIZE = Long.BYTES + Long.BYTES;
         // Retained for the live-view frontier sweep, which sizes both of its scratch
@@ -1881,7 +1872,6 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
         protected final int initialBufferSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
         protected final long maxDiff;
         // holds resizable ring buffers
         protected final MemoryARW memory;
@@ -1917,23 +1907,8 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
             frameIncludesCurrentValue = rangeHi == 0;
 
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 5;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 5 : -1;
         }
 
         /**
@@ -1983,7 +1958,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
         protected Map newCompactionScratch() {
             // Outside live-view mode the layout copies were never taken, and nothing calls the
             // sweep either; keep the opt-out rather than dereference a null layout.
-            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes) : null;
+            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES_LV) : null;
         }
 
         /**
@@ -2007,7 +1982,6 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             long frameSize;
             long startOffset;
@@ -2017,6 +1991,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
 
             long timestamp = record.getTimestamp(timestampIndex);
             long d = arg.getLong(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -2165,9 +2140,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES.getColumnCount();
+            return (liveView ? FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES_LV : FIRST_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -2358,24 +2331,8 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
          * `OVER (partition by ... range between {maxDiff} preceding and {minDiff} preceding|current row)` clause.
          */
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(')');
-            if (isIgnoreNulls()) {
-                sink.val(" ignore nulls");
-            }
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            sink.val(maxDiff);
-            sink.val(" preceding and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, maxDiff, minDiff == 0, minDiff, null, isIgnoreNulls());
         }
 
         /**
@@ -2419,7 +2376,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
 
     // handles first_value() over (partition by x [order by o] rows between y and z)
     // removable cumulative aggregation
-    public static class FirstValueOverPartitionRowsFrameFunction extends BasePartitionedWindowFunction implements WindowLongFunction {
+    public static class FirstValueOverPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowLongFunction {
 
         //number of values we need to keep to compute over frame
         // (can be bigger than frame because we've to buffer values between rowsHi and current row )
@@ -2429,7 +2386,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
         protected final int frameSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        protected final ArrayColumnTypes mapValueTypes;
+        private final int checkpointKeyStartIndex;
         // holds fixed-size ring buffers of long values
         protected final MemoryARW memory;
         protected long firstValue;
@@ -2476,23 +2433,9 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
             this.frameIncludesCurrentValue = rowsHi == 0;
             this.memory = memory;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = valueTypesLv.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(valueTypesLv.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = longSlotCount;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? longSlotCount : -1;
+            checkpointKeyStartIndex = liveView ? valueTypesLv.getColumnCount() : FIRST_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES.getColumnCount();
         }
 
         @Override
@@ -2511,12 +2454,12 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
 
             long loIdx;//current index of lo frame value ('oldest')
             long startOffset;
             long count;
             long d = arg.getLong(record);
+            MapValue value = key.createValue();
 
             if (value.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -2583,9 +2526,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : FIRST_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES.getColumnCount();
+            return checkpointKeyStartIndex;
         }
 
         @Override
@@ -2694,24 +2635,8 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(')');
-            if (isIgnoreNulls()) {
-                sink.val(" ignore nulls");
-            }
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between ");
-            sink.val(bufferSize);
-            sink.val(" preceding and ");
-            if (frameIncludesCurrentValue) {
-                sink.val("current row");
-            } else {
-                sink.val(bufferSize + 1 - frameSize).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), false, bufferSize, frameIncludesCurrentValue, bufferSize + 1 - frameSize, null, isIgnoreNulls());
         }
 
         @Override
@@ -3255,14 +3180,11 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
     // Handles:
     // - first_value(a) over (partition by x rows between unbounded preceding and [current row | x preceding ])
     // - first_value(a) over (partition by x order by ts range between unbounded preceding and [current row | x preceding])
-    static class FirstValueOverUnboundedPartitionRowsFrameFunction extends BasePartitionedWindowFunction implements WindowLongFunction {
+    static class FirstValueOverUnboundedPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowLongFunction {
 
         protected final CairoConfiguration configuration;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        // Full value layout (including tombstone slot) for the
-        // newCompactionScratch Map. Null outside live-view mode.
-        protected final ArrayColumnTypes mapValueTypes;
         // Value-slot index of the per-partition tombstone byte; -1 outside LV.
         protected long value;
         // The captured value's and the flag's slots in the group's fused map value, or -1 when
@@ -3275,26 +3197,13 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
             super(map, partitionByRecord, partitionBySink, arg);
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = FIRST_VALUE_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(FIRST_VALUE_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 2;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 2 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? FIRST_VALUE_COLUMN_TYPES_LV : null);
         }
 
         /**
@@ -3331,16 +3240,12 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
-
-            if (mapValue.isNew() && tombstoneValueIndex >= 0) {
-                mapValue.putByte(tombstoneValueIndex, (byte) 0);
-            }
-            // The "initialized" byte only exists in the live-view layout, where
-            // resetPartition clears it to re-arm a partition the anchor has retired.
-            // Outside a live view resetPartition never runs, so isNew() alone decides.
-            if (mapValue.isNew() || (liveView && mapValue.getByte(1) == 0)) {
+            MapValue mapValue = key.findValue();
+            if (mapValue == null || (liveView && mapValue.getByte(1) == 0)) {
                 long d = arg.getLong(record);
+                if (mapValue == null) {
+                    mapValue = AbstractWindowFunctionFactory.newPartitionValue(key, tombstoneValueIndex);
+                }
                 mapValue.putLong(0, d);
                 if (liveView) {
                     mapValue.putByte(1, (byte) 1);
@@ -3378,9 +3283,7 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : FIRST_VALUE_COLUMN_TYPES.getColumnCount();
+            return (liveView ? FIRST_VALUE_COLUMN_TYPES_LV : FIRST_VALUE_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -3465,16 +3368,8 @@ public class FirstValueLongWindowFunctionFactory extends AbstractWindowFunctionF
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(')');
-            if (isIgnoreNulls()) {
-                sink.val(" ignore nulls");
-            }
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.runningFirst(getName(), isIgnoreNulls(), false);
         }
 
         @Override

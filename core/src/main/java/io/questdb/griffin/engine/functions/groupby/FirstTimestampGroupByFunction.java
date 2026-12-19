@@ -64,8 +64,8 @@ public class FirstTimestampGroupByFunction extends TimestampFunction implements 
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         mapValue.putLong(valueIndex + 1, arg.getTimestamp(record));
+        mapValue.putLong(valueIndex, rowId);
     }
 
     @Override
@@ -159,6 +159,11 @@ public class FirstTimestampGroupByFunction extends TimestampFunction implements 
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

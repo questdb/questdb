@@ -1,0 +1,513 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.cairo.read;
+
+import io.questdb.log.Log;
+import io.questdb.log.LogFactory;
+import io.questdb.mp.CarrierIdentity;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
+
+/**
+ * A few dedicated threads that execute blocking positional file reads and other blocking file work, see
+ * {@link FileTask}, so that a query driver running on a fiber can submit a read, yield, and get woken by the
+ * {@link FileReadListener} instead of blocking its carrier. The workers run nothing but the work and its completion.
+ * <p>
+ * Each owner, the execution of a scan, queues its work in a {@link FileReadQueue} of its own, see
+ * {@link #acquireQueue()}, and the workers take one read or task at a time from the queues that have work waiting, in
+ * turn, so that the reads of one query do not wait for the backlog of another. A queue whose work occupies half the
+ * workers yields to the queues below that: the workers serve it only when none of those has work waiting, so that a
+ * query that has work in flight on every worker leaves the next free worker to another query. A queue and the reads and
+ * tasks it holds form intrusive lists, so a submit allocates nothing, and a cancel takes back a read or task no worker
+ * has started, wherever it waits. The lists sit behind a plain monitor rather than a {@code java.util.concurrent} lock:
+ * drivers submit from inside raw continuation bodies, where those locks can lose track of their owner (see
+ * {@code DelayHeap}). Idle workers wait on the monitor.
+ * <p>
+ * Without workers, or once {@link #close()} has started, a submit executes the work and its completion on the calling
+ * thread.
+ */
+public final class FileReadPool implements QuietCloseable {
+    // a worker thread's name is this prefix followed by the worker's index
+    public static final String WORKER_NAME_PREFIX = "questdb-file-read-";
+    private static final Log LOG = LogFactory.getLog(FileReadPool.class);
+    // the queue of the reads submitted to the pool itself
+    private final FileReadQueue defaultQueue;
+    private final FilesFacade ff;
+    // the work of a queue the workers run at once at which the queue yields to the queues below it
+    private final int inFlightLimit;
+    private final Object lock = new Object();
+    private final ObjList<FileReadQueue> spareQueues = new ObjList<>();
+    private final ObjList<Thread> workers;
+    // the callers that wait for the pool to run and hold no work, see awaitIdle
+    private int idleWaiterCount;
+    private boolean isQueueOpen;
+    // the queues with work waiting below the limit, in the order the workers serve them
+    private FileReadQueue readyHead;
+    private FileReadQueue readyTail;
+    // see setReleaseObserver
+    private volatile @Nullable ColumnWindow.ReleaseObserver releaseObserver;
+    // the workers that took work whose completion has not returned yet
+    private int runningWorkerCount;
+    // see setTaskReleaseObserver
+    private volatile @Nullable FileTask.ReleaseObserver taskReleaseObserver;
+    // the queues with work waiting at the limit, which the workers serve when no queue is ready
+    private FileReadQueue yieldingHead;
+    private FileReadQueue yieldingTail;
+
+    public FileReadPool(FilesFacade ff, int workerCount) {
+        if (workerCount < 0) {
+            throw new IllegalArgumentException("workerCount must be >= 0, got " + workerCount);
+        }
+        this.ff = ff;
+        this.workers = new ObjList<>(workerCount);
+        this.inFlightLimit = Math.max(1, workerCount / 2);
+        this.defaultQueue = new FileReadQueue(this);
+        this.isQueueOpen = workerCount > 0;
+        for (int i = 0; i < workerCount; i++) {
+            final Worker worker = new Worker();
+            final Thread thread = new Thread(worker::run, WORKER_NAME_PREFIX + i);
+            thread.setDaemon(true);
+            workers.add(thread);
+        }
+        try {
+            for (int i = 0; i < workerCount; i++) {
+                workers.getQuick(i).start();
+            }
+        } catch (Throwable th) {
+            close();
+            throw th;
+        }
+    }
+
+    /**
+     * A queue of the caller's own, which keeps its work apart from that of the other queues; its close returns it to the
+     * pool, which hands it out again.
+     */
+    public FileReadQueue acquireQueue() {
+        synchronized (lock) {
+            if (spareQueues.size() > 0) {
+                return spareQueues.popLast();
+            }
+        }
+        return new FileReadQueue(this);
+    }
+
+    /**
+     * Waits until the pool runs and holds no work, see {@link #isIdle()}, for at most {@code timeoutMillis}; false when
+     * the time passed first.
+     */
+    @TestOnly
+    public boolean awaitIdle(long timeoutMillis) {
+        final long deadline = System.currentTimeMillis() + timeoutMillis;
+        synchronized (lock) {
+            idleWaiterCount++;
+            try {
+                while (!isIdle0()) {
+                    final long remaining = deadline - System.currentTimeMillis();
+                    if (remaining <= 0) {
+                        return false;
+                    }
+                    lock.wait(remaining);
+                }
+                return true;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            } finally {
+                idleWaiterCount--;
+            }
+        }
+    }
+
+    /**
+     * Takes {@code read}, which the pool's own queue holds, back from the queue when no worker has started it: the read
+     * then never executes and its listener never runs, and the caller owns the read again. False when the read is not
+     * queued: a worker executes or has executed it, or the pool executed it on the thread that submitted it.
+     */
+    public boolean cancel(FileRead read) {
+        return cancel(defaultQueue, read);
+    }
+
+    /**
+     * Executes every read and task submitted before the call, runs its completion, and then stops the workers. Work
+     * submitted after the call starts runs on the submitting thread. Idempotent. Called from a completion, it does not
+     * wait for the worker that runs that completion, which drains what is left of the queues once the completion
+     * returns.
+     */
+    @Override
+    public void close() {
+        synchronized (lock) {
+            isQueueOpen = false;
+            lock.notifyAll();
+        }
+        final Thread current = Thread.currentThread();
+        boolean isInterrupted = false;
+        for (int i = 0, n = workers.size(); i < n; i++) {
+            final Thread worker = workers.getQuick(i);
+            while (worker != current && worker.isAlive()) {
+                try {
+                    worker.join();
+                } catch (InterruptedException e) {
+                    isInterrupted = true;
+                }
+            }
+        }
+        if (isInterrupted) {
+            current.interrupt();
+        }
+    }
+
+    public int getWorkerCount() {
+        return workers.size();
+    }
+
+    /**
+     * Whether the pool runs and holds no work: every read and task submitted before has executed and its completion has
+     * returned, so that what the completions release, such as the files of a partition that a released window handed to
+     * its reads, see {@link ColumnWindow#release}, or that a running open closes, see {@link IoPartition#release()}, is
+     * released.
+     */
+    @TestOnly
+    public boolean isIdle() {
+        synchronized (lock) {
+            return isIdle0();
+        }
+    }
+
+    /**
+     * Test hook that learns of each window that reads through the pool and is released with reads in flight, see
+     * {@link ColumnWindow#release}, and of its reads settling, so a test can tell when every such window has been
+     * freed; null removes it.
+     */
+    @TestOnly
+    public void setReleaseObserver(@Nullable ColumnWindow.ReleaseObserver observer) {
+        releaseObserver = observer;
+    }
+
+    /**
+     * Test hook that learns of each task that its owner let go of while it runs, see {@link IoPartition#release()} and
+     * {@link IoTableReader#clear()}, and of the task settling as it completes, so a test can tell when every such task
+     * has let go of what it held; null removes it.
+     */
+    @TestOnly
+    public void setTaskReleaseObserver(@Nullable FileTask.ReleaseObserver observer) {
+        taskReleaseObserver = observer;
+    }
+
+    /**
+     * Queues the read for a worker in the pool's own queue and returns without waiting for it, see
+     * {@link FileReadQueue#submit(FileRead)}. Without workers, or once {@link #close()} has started, executes the read
+     * and runs its listener before returning. Allocates nothing either way.
+     */
+    public void submit(FileRead read) {
+        submit(defaultQueue, read);
+    }
+
+    boolean cancel(FileReadQueue queue, FileRead read) {
+        synchronized (lock) {
+            if (!queue.isQueued(read)) {
+                return false;
+            }
+            queue.unlink(read);
+            read.isPending = false;
+            unlinkIfIdle(queue);
+            return true;
+        }
+    }
+
+    boolean cancel(FileReadQueue queue, FileTask task) {
+        synchronized (lock) {
+            if (!queue.isQueued(task)) {
+                return false;
+            }
+            queue.unlink(task);
+            unlinkIfIdle(queue);
+        }
+        task.settle();
+        return true;
+    }
+
+    @Nullable ColumnWindow.ReleaseObserver getReleaseObserver() {
+        return releaseObserver;
+    }
+
+    @Nullable FileTask.ReleaseObserver getTaskReleaseObserver() {
+        return taskReleaseObserver;
+    }
+
+    /**
+     * Takes back {@code queue}, which holds no queued work: at once when no worker runs work of it, or else as the last
+     * such work completes, see {@link #settle}.
+     */
+    void releaseQueue(FileReadQueue queue) {
+        assert queue != defaultQueue : "the pool's own queue released";
+        synchronized (lock) {
+            assert !queue.hasWork() : "file read queue released while it has work";
+            assert !queue.isReleased : "file read queue released twice";
+            if (queue.inFlight == 0) {
+                spareQueues.add(queue);
+            } else {
+                queue.isReleased = true;
+            }
+        }
+    }
+
+    void submit(FileReadQueue queue, FileRead read) {
+        assert !read.isPending : "file read resubmitted before its listener ran";
+        read.isPending = true;
+        synchronized (lock) {
+            if (isQueueOpen) {
+                queue.push(read);
+                offer(queue);
+                return;
+            }
+        }
+        executeRead(read);
+        completeRead(read);
+    }
+
+    void submit(FileReadQueue queue, FileTask task) {
+        task.submitted();
+        synchronized (lock) {
+            if (isQueueOpen) {
+                queue.push(task);
+                offer(queue);
+                return;
+            }
+        }
+        executeTask(task);
+        completeTask(task);
+    }
+
+    private static void completeRead(FileRead read) {
+        final FileReadListener listener = read.getListener();
+        read.isPending = false;
+        try {
+            listener.onReadComplete(read);
+        } catch (Throwable th) {
+            LOG.critical().$("file read listener failed [fd=").$(read.getFd()).$(", offset=").$(read.getOffset()).$(", error=").$(th).I$();
+        }
+    }
+
+    private static void completeTask(FileTask task) {
+        task.settle();
+        try {
+            task.complete();
+        } catch (Throwable th) {
+            LOG.critical().$("file task completion failed [error=").$(th).I$();
+        }
+    }
+
+    private static void executeTask(FileTask task) {
+        try {
+            task.execute();
+        } catch (Throwable th) {
+            LOG.critical().$("file task failed [error=").$(th).I$();
+        }
+    }
+
+    private void executeRead(FileRead read) {
+        final long fd = read.getFd();
+        final long offset = read.getOffset();
+        try {
+            final long result = ff.read(fd, read.getAddress(), read.getLength(), offset);
+            read.setOutcome(result, result < 0 ? ff.errno() : 0);
+        } catch (Throwable th) {
+            read.setOutcome(-1, ff.errno());
+            LOG.critical().$("file read failed [fd=").$(fd).$(", offset=").$(offset).$(", error=").$(th).I$();
+        }
+    }
+
+    private boolean isIdle0() {
+        return runningWorkerCount == 0 && readyHead == null && yieldingHead == null;
+    }
+
+    /**
+     * Appends the queue to the list its work in flight puts it in: the ready queues below the limit, the yielding ones at
+     * it.
+     */
+    private void link(FileReadQueue queue) {
+        assert queue.list == FileReadQueue.LIST_NONE;
+        if (queue.inFlight < inFlightLimit) {
+            queue.list = FileReadQueue.LIST_READY;
+            queue.previousQueue = readyTail;
+            if (readyTail == null) {
+                readyHead = queue;
+            } else {
+                readyTail.nextQueue = queue;
+            }
+            readyTail = queue;
+        } else {
+            queue.list = FileReadQueue.LIST_YIELDING;
+            queue.previousQueue = yieldingTail;
+            if (yieldingTail == null) {
+                yieldingHead = queue;
+            } else {
+                yieldingTail.nextQueue = queue;
+            }
+            yieldingTail = queue;
+        }
+    }
+
+    /**
+     * Makes the workers serve {@code queue}, which holds the work just submitted, and wakes one of them.
+     */
+    private void offer(FileReadQueue queue) {
+        if (queue.list == FileReadQueue.LIST_NONE) {
+            link(queue);
+        }
+        lock.notify();
+    }
+
+    /**
+     * Counts down the work in flight of {@code queue}, whose worker ran one read or task of it, which moves the queue to
+     * the ready ones once it falls below the limit, or takes back a queue its owner released once its last work
+     * completed. The pool touches the queue no more for that work: the completion, which runs after it, lets the owner
+     * close the queue.
+     */
+    private void settle(FileReadQueue queue) {
+        synchronized (lock) {
+            final int inFlight = --queue.inFlight;
+            if (inFlight < inFlightLimit && queue.list == FileReadQueue.LIST_YIELDING) {
+                unlink(queue);
+                link(queue);
+            } else if (inFlight == 0 && queue.isReleased) {
+                queue.isReleased = false;
+                spareQueues.add(queue);
+            }
+        }
+    }
+
+    /**
+     * Takes the next read or task for {@code worker}, whose completion of the work it took before returned: the first of
+     * the first ready queue, or of the first yielding queue when no queue is ready, which then goes to the back of its
+     * list when it has more. False once the pool closed and no work waits.
+     */
+    private boolean take(Worker worker) {
+        synchronized (lock) {
+            if (worker.isRunning) {
+                // the completion of the worker's last work returned
+                worker.isRunning = false;
+                if (--runningWorkerCount == 0 && idleWaiterCount > 0 && isIdle0()) {
+                    lock.notifyAll();
+                }
+            }
+            FileReadQueue queue;
+            while ((queue = readyHead != null ? readyHead : yieldingHead) == null) {
+                if (!isQueueOpen) {
+                    return false;
+                }
+                try {
+                    lock.wait();
+                } catch (InterruptedException ignore) {
+                    // only close() stops a worker: a worker that left on an interrupt would strand the queued work
+                }
+            }
+            unlink(queue);
+            final FileTask task = queue.pollTask();
+            worker.queue = queue;
+            worker.task = task;
+            worker.read = task == null ? queue.pollRead() : null;
+            worker.isRunning = true;
+            runningWorkerCount++;
+            queue.inFlight++;
+            if (queue.hasWork()) {
+                link(queue);
+            }
+            return true;
+        }
+    }
+
+    private void unlink(FileReadQueue queue) {
+        final FileReadQueue next = queue.nextQueue;
+        final FileReadQueue previous = queue.previousQueue;
+        final boolean isReady = queue.list == FileReadQueue.LIST_READY;
+        assert isReady || queue.list == FileReadQueue.LIST_YIELDING;
+        if (previous != null) {
+            previous.nextQueue = next;
+        } else if (isReady) {
+            readyHead = next;
+        } else {
+            yieldingHead = next;
+        }
+        if (next != null) {
+            next.previousQueue = previous;
+        } else if (isReady) {
+            readyTail = previous;
+        } else {
+            yieldingTail = previous;
+        }
+        queue.nextQueue = null;
+        queue.previousQueue = null;
+        queue.list = FileReadQueue.LIST_NONE;
+    }
+
+    private void unlinkIfIdle(FileReadQueue queue) {
+        if (!queue.hasWork()) {
+            unlink(queue);
+        }
+    }
+
+    /**
+     * A worker thread: it runs one read or task at a time, settles it with its queue, and then runs its completion.
+     */
+    private final class Worker {
+        // whether the worker took work whose completion has not returned yet
+        private boolean isRunning;
+        private FileReadQueue queue;
+        private FileRead read;
+        private FileTask task;
+
+        private void run() {
+            // as on Worker and TimerShards threads, a carrier identity keeps the CarrierLocal and FiberLocal state that a
+            // completion touches in a carrier row rather than in the per-Thread fallback meant for foreign threads
+            CarrierIdentity.bind();
+            try {
+                while (take(this)) {
+                    final FileReadQueue queue = this.queue;
+                    final FileRead read = this.read;
+                    final FileTask task = this.task;
+                    this.queue = null;
+                    this.read = null;
+                    this.task = null;
+                    if (task != null) {
+                        executeTask(task);
+                        settle(queue);
+                        completeTask(task);
+                    } else {
+                        executeRead(read);
+                        settle(queue);
+                        completeRead(read);
+                    }
+                }
+            } finally {
+                CarrierIdentity.unbind();
+            }
+        }
+    }
+}

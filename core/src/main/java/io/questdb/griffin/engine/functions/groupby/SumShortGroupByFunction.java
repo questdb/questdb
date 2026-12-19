@@ -41,7 +41,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.NotNull;
 
-public class SumShortGroupByFunction extends LongFunction implements GroupByFunction, UnaryFunction {
+public class SumShortGroupByFunction extends LongFunction implements GroupByFunction.OrderedBatch, UnaryFunction {
     private final Function arg;
     private final int argColumnIndex;
     private int valueIndex;
@@ -54,20 +54,15 @@ public class SumShortGroupByFunction extends LongFunction implements GroupByFunc
     @Override
     public void computeBatch(MapValue mapValue, long dataAddr, int rowCount, long startRowId) {
         if (rowCount > 0) {
-            final long batchSum = Vect.sumShort(dataAddr, rowCount);
-            final long existing = mapValue.getLong(valueIndex);
-            if (existing != Numbers.LONG_NULL) {
-                mapValue.putLong(valueIndex, existing + batchSum);
-            } else {
-                mapValue.putLong(valueIndex, batchSum);
-            }
+            mapValue.addLong(valueIndex, Vect.sumShort(dataAddr, rowCount));
+            mapValue.putBool(valueIndex + 1, true);
         }
     }
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        final short value = arg.getShort(record);
-        mapValue.putLong(valueIndex, value);
+        mapValue.putLong(valueIndex, arg.getShort(record));
+        mapValue.putBool(valueIndex + 1, true);
     }
 
     @Override
@@ -80,6 +75,7 @@ public class SumShortGroupByFunction extends LongFunction implements GroupByFunc
             long baseRowId
     ) {
         final long valueColumnOffset = mapValue.getOffset(valueIndex);
+        final long hasValueOffset = mapValue.getOffset(valueIndex + 1) - valueColumnOffset;
         // Fast path: arg is a direct short column with data on the current frame.
         // Zero page address means a column top; fall through to the record-based path.
         final long argAddr = argColumnIndex >= 0 ? record.getPageAddress(argColumnIndex) : 0;
@@ -89,8 +85,8 @@ public class SumShortGroupByFunction extends LongFunction implements GroupByFunc
                 final long rowIndex = Map.decodeBatchRowIndex(encoded);
                 final short value = Unsafe.getShort(argAddr + (rowIndex << 1));
                 final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
-                final long current = Unsafe.getLong(addr);
-                Unsafe.putLong(addr, current != Numbers.LONG_NULL ? current + value : value);
+                Unsafe.putLong(addr, Unsafe.getLong(addr) + value);
+                Unsafe.putByte(addr + hasValueOffset, (byte) 1);
             }
         } else {
             for (long i = 0; i < rowCount; i++) {
@@ -98,16 +94,16 @@ public class SumShortGroupByFunction extends LongFunction implements GroupByFunc
                 record.setRowIndex(Map.decodeBatchRowIndex(encoded));
                 final short value = arg.getShort(record);
                 final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
-                final long current = Unsafe.getLong(addr);
-                Unsafe.putLong(addr, current != Numbers.LONG_NULL ? current + value : value);
+                Unsafe.putLong(addr, Unsafe.getLong(addr) + value);
+                Unsafe.putByte(addr + hasValueOffset, (byte) 1);
             }
         }
     }
 
     @Override
     public void computeNext(MapValue mapValue, Record record, long rowId) {
-        final short value = arg.getShort(record);
-        mapValue.addLong(valueIndex, value);
+        mapValue.addLong(valueIndex, arg.getShort(record));
+        mapValue.putBool(valueIndex + 1, true);
     }
 
     @Override
@@ -122,7 +118,7 @@ public class SumShortGroupByFunction extends LongFunction implements GroupByFunc
 
     @Override
     public long getLong(Record rec) {
-        return rec.getLong(valueIndex);
+        return rec.getBool(valueIndex + 1) ? rec.getLong(valueIndex) : Numbers.LONG_NULL;
     }
 
     @Override
@@ -149,11 +145,17 @@ public class SumShortGroupByFunction extends LongFunction implements GroupByFunc
     public void initValueTypes(ArrayColumnTypes columnTypes) {
         this.valueIndex = columnTypes.getColumnCount();
         columnTypes.add(ColumnType.LONG);
+        columnTypes.add(ColumnType.BOOLEAN);
     }
 
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override
@@ -163,30 +165,21 @@ public class SumShortGroupByFunction extends LongFunction implements GroupByFunc
 
     @Override
     public void merge(MapValue destValue, MapValue srcValue) {
-        final long srcSum = srcValue.getLong(valueIndex);
-        if (srcSum != Numbers.LONG_NULL) {
-            final long destSum = destValue.getLong(valueIndex);
-            if (destSum != Numbers.LONG_NULL) {
-                destValue.putLong(valueIndex, destSum + srcSum);
-            } else {
-                destValue.putLong(valueIndex, srcSum);
-            }
+        if (srcValue.getBool(valueIndex + 1)) {
+            destValue.addLong(valueIndex, srcValue.getLong(valueIndex));
+            destValue.putBool(valueIndex + 1, true);
         }
     }
 
     @Override
     public void setLong(MapValue mapValue, long value) {
-        mapValue.putLong(valueIndex, value);
+        mapValue.putLong(valueIndex, value != Numbers.LONG_NULL ? value : 0);
+        mapValue.putBool(valueIndex + 1, value != Numbers.LONG_NULL);
     }
 
     @Override
     public void setNull(MapValue mapValue) {
-        mapValue.putLong(valueIndex, Numbers.LONG_NULL);
-    }
-
-    @Override
-    public boolean supportsBatchComputation() {
-        return true;
+        setLong(mapValue, Numbers.LONG_NULL);
     }
 
     @Override

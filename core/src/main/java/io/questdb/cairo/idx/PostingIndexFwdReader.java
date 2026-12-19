@@ -300,6 +300,15 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
 
         @Override
         public boolean hasNext() {
+            return hasNext(true);
+        }
+
+        @Override
+        protected boolean hasNextInGeneration() {
+            return hasNext(false);
+        }
+
+        private boolean hasNext(boolean advanceGeneration) {
             while (true) {
                 // Serve from constant-delta stream (bitWidth=0 block)
                 if (constantDeltaRemaining > 0) {
@@ -374,7 +383,7 @@ public class PostingIndexFwdReader extends AbstractPostingIndexReader {
                 }
 
                 // Advance to next generation
-                if (!advanceToNextRelevantGen()) {
+                if (!advanceGeneration || !advanceToNextRelevantGen()) {
                     return false;
                 }
             }

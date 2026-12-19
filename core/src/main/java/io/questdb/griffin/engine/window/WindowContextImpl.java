@@ -31,6 +31,7 @@ import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.engine.functions.window.FollowingRowsFrame;
 import io.questdb.griffin.model.WindowExpression;
 import io.questdb.std.Mutable;
 import io.questdb.std.Transient;
@@ -59,6 +60,11 @@ public class WindowContextImpl implements WindowContext, Mutable {
     private long rowsLo;
     private int rowsLoExprPos;
     private int rowsLoKindPos;
+    private boolean savedIsPartitioned;
+    private VirtualRecord savedPartitionByRecord;
+    private RecordSink savedPartitionBySink;
+    private long savedRowsHi;
+    private long savedRowsLo;
     private int timestampIndex;
     private int timestampType;
 
@@ -125,6 +131,17 @@ public class WindowContextImpl implements WindowContext, Mutable {
         return SqlException.$(rowsHiKindPos, "frame end supports _number_ PRECEDING and CURRENT ROW only");
     }
 
+    /**
+     * Rejects a ROWS frame bound of more rows than {@link #MAX_ROWS_FRAME_BOUND}, at the bound's own position: the
+     * functions keep the rows of a frame in rings of int indexes.
+     */
+    public static void checkRowsBound(long bound, int position, CharSequence boundName) throws SqlException {
+        if (bound > MAX_ROWS_FRAME_BOUND || bound < -MAX_ROWS_FRAME_BOUND) {
+            throw SqlException.$(position, "frame ").put(boundName).put(" exceeds maximum supported size [rows=")
+                    // a literal of Long.MAX_VALUE PRECEDING arrives as Long.MIN_VALUE
+                    .put(bound == Long.MIN_VALUE ? Long.MAX_VALUE : Math.abs(bound)).put(", max=").put(MAX_ROWS_FRAME_BOUND).put(']');
+        }
+    }
     @Override
     public void clear() {
         this.empty = true;
@@ -337,6 +354,15 @@ public class WindowContextImpl implements WindowContext, Mutable {
         final long convertedRowsHi = rowsHiUint != 0 && ColumnType.isTimestamp(timestampType)
                 ? toTimestampUnits(timestampType, rowsHi, rowsHiUint, rowsHiExprPos, "end")
                 : rowsHi;
+        // a frame that ends before it starts holds no row, whatever its bounds count
+        if (framingMode == WindowExpression.FRAMING_ROWS && rowsHi >= rowsLo) {
+            if (rowsLo != Long.MIN_VALUE && rowsLo <= 0) {
+                checkRowsBound(rowsLo, rowsLoExprPos, "start");
+            }
+            if (rowsHi != Long.MAX_VALUE && (rowsHi <= 0 || !liveView && FollowingRowsFrame.isFollowingRows(framingMode, rowsLo, rowsHi, exclusionKind))) {
+                checkRowsBound(rowsHi, rowsHiExprPos, "end");
+            }
+        }
         this.empty = false;
         this.isPartitioned = isPartitioned;
         this.partitionByRecord = partitionByRecord;
@@ -363,8 +389,34 @@ public class WindowContextImpl implements WindowContext, Mutable {
         this.timestampType = timestampType;
     }
 
+    @Override
+    public void restoreFrame() {
+        isPartitioned = savedIsPartitioned;
+        partitionByRecord = savedPartitionByRecord;
+        partitionBySink = savedPartitionBySink;
+        rowsLo = savedRowsLo;
+        rowsHi = savedRowsHi;
+        savedPartitionByRecord = null;
+        savedPartitionBySink = null;
+    }
+
     public void setLiveView(boolean liveView) {
         this.liveView = liveView;
+    }
+
+    @Override
+    public void shiftFrame(long rowsLo) {
+        assert framingMode == WindowExpression.FRAMING_ROWS && exclusionKind == WindowExpression.EXCLUDE_NO_OTHERS;
+        savedIsPartitioned = isPartitioned;
+        savedPartitionByRecord = partitionByRecord;
+        savedPartitionBySink = partitionBySink;
+        savedRowsLo = this.rowsLo;
+        savedRowsHi = rowsHi;
+        isPartitioned = false;
+        partitionByRecord = null;
+        partitionBySink = null;
+        this.rowsLo = rowsLo;
+        rowsHi = 0;
     }
 
     @Override

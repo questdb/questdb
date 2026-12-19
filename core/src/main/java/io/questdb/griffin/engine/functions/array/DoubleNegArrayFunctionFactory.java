@@ -44,6 +44,24 @@ import io.questdb.std.Transient;
 public class DoubleNegArrayFunctionFactory implements FunctionFactory {
     private static final String OPERATOR_NAME = "-";
 
+    public static ArrayView negate(ArrayView arr, DirectArray array) {
+        if (arr.isNull()) {
+            array.ofNull();
+            return array;
+        }
+
+        final var memory = array.copyShapeAndStartMemoryA(arr);
+        if (arr.isVanilla()) {
+            FlatArrayView flatView = arr.flatView();
+            for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
+                memory.putDouble(-flatView.getDoubleAtAbsIndex(i));
+            }
+        } else {
+            Func.calculateRecursive(arr, 0, 0, memory);
+        }
+        return array;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return argTypes.getQuick(0);
@@ -94,22 +112,7 @@ public class DoubleNegArrayFunctionFactory implements FunctionFactory {
 
         @Override
         public ArrayView getArray(Record rec) {
-            ArrayView arr = arrayArg.getArray(rec);
-            if (arr.isNull()) {
-                array.ofNull();
-                return array;
-            }
-
-            final var memory = array.copyShapeAndStartMemoryA(arr);
-            if (arr.isVanilla()) {
-                FlatArrayView flatView = arr.flatView();
-                for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
-                    memory.putDouble(-flatView.getDoubleAtAbsIndex(i));
-                }
-            } else {
-                calculateRecursive(arr, 0, 0, memory);
-            }
-            return array;
+            return negate(arrayArg.getArray(rec), array);
         }
 
         public String getName() {

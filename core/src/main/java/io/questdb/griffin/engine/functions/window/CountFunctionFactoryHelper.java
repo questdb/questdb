@@ -78,6 +78,7 @@ public class CountFunctionFactoryHelper {
     public static final ArrayColumnTypes COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES;
     public static final ArrayColumnTypes COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES_LV;
     static final String COUNT_NAME = "count";
+    private static final LiveViewWindowFunctionPlan.Renderer RUNNING_PLAN = LiveViewWindowFunctionPlan.running(COUNT_NAME);
 
     static Function newCountWindowFunction(AbstractWindowFunctionFactory factory,
                                            int position,
@@ -122,92 +123,15 @@ public class CountFunctionFactoryHelper {
                     );
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
-                    final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(
-                            configuration,
-                            partitionByKeyTypes,
-                            liveView ? CountFunctionFactoryHelper.COUNT_COLUMN_TYPES_LV
-                                    : CountFunctionFactoryHelper.COUNT_COLUMN_TYPES
-                    );
-
-                    // same as for rows because calculation stops at current rows even if there are 'equal' following rows
-                    return new CountOverUnboundedPartitionRowsFrameFunction(
-                            map,
-                            partitionByRecord,
-                            partitionBySink,
-                            args.get(0),
-                            isRecordNotNull,
-                            partitionByKeyTypes,
-                            liveView,
-                            configuration
-                    );
+                    return newRunningCounter(configuration, windowContext, args.get(0), isRecordNotNull);
                 } // range between [unbounded | x] preceding and [x preceding | current row], except unbounded preceding to current row
                 else {
-                    if (windowContext.isOrdered() && !windowContext.isOrderedByDesignatedTimestamp()) {
-                        throw SqlException.$(windowContext.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
-                    }
-
-                    int timestampIndex = windowContext.getTimestampIndex();
-
-                    final boolean liveView = windowContext.isLiveView();
-                    Map map = null;
-                    MemoryARW mem = null;
-                    try {
-                        map = MapFactory.createUnorderedMap(
-                                configuration,
-                                partitionByKeyTypes,
-                                liveView ? CountFunctionFactoryHelper.COUNT_OVER_PARTITION_RANGE_COLUMN_TYPES_LV
-                                        : CountFunctionFactoryHelper.COUNT_OVER_PARTITION_RANGE_COLUMN_TYPES
-                        );
-                        mem = Vm.getCARWInstance(
-                                configuration.getSqlWindowStorePageSize(),
-                                configuration.getSqlWindowStoreMaxPages(),
-                                MemoryTag.NATIVE_CIRCULAR_BUFFER
-                        );
-
-                        // moving count over range between timestamp - rowsLo and timestamp + rowsHi (inclusive)
-                        return new CountOverPartitionRangeFrameFunction(
-                                map,
-                                partitionByRecord,
-                                partitionBySink,
-                                rowsLo,
-                                rowsHi,
-                                mem,
-                                configuration.getSqlWindowInitialRangeBufferSize(),
-                                timestampIndex,
-                                args.get(0),
-                                isRecordNotNull,
-                                partitionByKeyTypes,
-                                liveView,
-                                configuration
-                        );
-                    } catch (Throwable th) {
-                        Misc.free(map);
-                        Misc.free(mem);
-                        throw th;
-                    }
+                    return newPartitionRangeCounter(configuration, windowContext, args.get(0), isRecordNotNull);
                 }
             } else if (framingMode == WindowExpression.FRAMING_ROWS) {
                 // between unbounded preceding and current row
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
-                    final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(
-                            configuration,
-                            partitionByKeyTypes,
-                            liveView ? CountFunctionFactoryHelper.COUNT_COLUMN_TYPES_LV
-                                    : CountFunctionFactoryHelper.COUNT_COLUMN_TYPES
-                    );
-
-                    return new CountOverUnboundedPartitionRowsFrameFunction(
-                            map,
-                            partitionByRecord,
-                            partitionBySink,
-                            args.get(0),
-                            isRecordNotNull,
-                            partitionByKeyTypes,
-                            liveView,
-                            configuration
-                    );
+                    return newRunningCounter(configuration, windowContext, args.get(0), isRecordNotNull);
                 } // between current row and current row
                 else if (rowsLo == 0 && rowsHi == 0) {
                     CairoException.rethrowCleanupFailure(Misc.freeObjListBestEffort(null, partitionByRecord.getFunctions()));
@@ -232,15 +156,17 @@ public class CountFunctionFactoryHelper {
                 else {
                     final boolean liveView = windowContext.isLiveView();
                     Map map = null;
+                    MemoryARW mem = null;
                     try {
                         map = MapFactory.createUnorderedMap(
                                 configuration,
                                 partitionByKeyTypes,
                                 liveView
                                         ? CountFunctionFactoryHelper.COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES_LV
-                                        : CountFunctionFactoryHelper.COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES
+                                        : CountFunctionFactoryHelper.COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES,
+                                false, !liveView
                         );
-                        MemoryARW mem = Vm.getCARWInstance(
+                        mem = Vm.getCARWInstance(
                                 configuration.getSqlWindowStorePageSize(),
                                 configuration.getSqlWindowStoreMaxPages(),
                                 MemoryTag.NATIVE_CIRCULAR_BUFFER
@@ -259,7 +185,8 @@ public class CountFunctionFactoryHelper {
                                 liveView
                         );
                     } catch (Throwable th) {
-                        Misc.free(map);
+                        Misc.free(map, th);
+                        Misc.free(mem, th);
                         throw th;
                     }
                 }
@@ -319,6 +246,39 @@ public class CountFunctionFactoryHelper {
         }
 
         throw SqlException.$(position, "function not implemented for given window parameters");
+    }
+
+    static CountOverPartitionRangeFrameFunction newPartitionRangeCounter(
+            CairoConfiguration configuration, WindowContext context, @Nullable Function arg, IsRecordNotNull isRecordNotNull
+    ) throws SqlException {
+        if (context.isOrdered() && !context.isOrderedByDesignatedTimestamp()) {
+            throw SqlException.$(context.getOrderByPos(), "RANGE is supported only for queries ordered by designated timestamp");
+        }
+        final boolean liveView = context.isLiveView();
+        final ColumnTypes keys = context.getPartitionByKeyTypes();
+        final Map map = MapFactory.createUnorderedMap(configuration, keys,
+                liveView ? COUNT_OVER_PARTITION_RANGE_COLUMN_TYPES_LV : COUNT_OVER_PARTITION_RANGE_COLUMN_TYPES, false, !liveView);
+        MemoryARW memory = null;
+        try {
+            memory = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(), configuration.getSqlWindowStoreMaxPages(), MemoryTag.NATIVE_CIRCULAR_BUFFER);
+            return new CountOverPartitionRangeFrameFunction(map, context.getPartitionByRecord(), context.getPartitionBySink(), context.getRowsLo(),
+                    context.getRowsHi(), memory, configuration.getSqlWindowInitialRangeBufferSize(), context.getTimestampIndex(), arg, isRecordNotNull,
+                    keys, liveView, configuration);
+        } catch (Throwable th) {
+            Misc.free(map, th);
+            Misc.free(memory, th);
+            throw th;
+        }
+    }
+
+    static CountOverUnboundedPartitionRowsFrameFunction newRunningCounter(
+            CairoConfiguration configuration, WindowContext context, @Nullable Function arg, IsRecordNotNull isRecordNotNull
+    ) {
+        final boolean liveView = context.isLiveView();
+        final ColumnTypes keys = context.getPartitionByKeyTypes();
+        final Map map = MapFactory.createUnorderedMap(configuration, keys, liveView ? COUNT_COLUMN_TYPES_LV : COUNT_COLUMN_TYPES, false, !liveView);
+        return new CountOverUnboundedPartitionRowsFrameFunction(map, context.getPartitionByRecord(), context.getPartitionBySink(),
+                arg, isRecordNotNull, keys, liveView, configuration);
     }
 
     @FunctionalInterface
@@ -431,13 +391,14 @@ public class CountFunctionFactoryHelper {
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
+            final boolean isNotNull = isNotNullFunc.isNotNull(arg, record);
             MapValue value = key.createValue();
             long count = 0;
             if (!value.isNew()) {
                 count = value.getLong(0);
             }
 
-            if (isNotNullFunc.isNotNull(arg, record)) {
+            if (isNotNull) {
                 count++;
             }
 
@@ -511,7 +472,7 @@ public class CountFunctionFactoryHelper {
     }
 
     // Handles count(arg) over (partition by x order by ts range between [unbounded | y] preceding and [z preceding | current row])
-    public static class CountOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction implements WindowLongFunction {
+    public static class CountOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowLongFunction {
 
         private static final int RECORD_SIZE = Long.BYTES;
         // Retained for the live-view frontier sweep, which sizes both of its scratch
@@ -524,7 +485,6 @@ public class CountFunctionFactoryHelper {
         private final IsRecordNotNull isNotNullFunc;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final long maxDiff;
         private final MemoryARW memory;
         private final AbstractWindowFunctionFactory.RingBufferDesc memoryDesc = new AbstractWindowFunctionFactory.RingBufferDesc();
@@ -573,15 +533,9 @@ public class CountFunctionFactoryHelper {
                     keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
                 }
                 this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = COUNT_OVER_PARTITION_RANGE_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(COUNT_OVER_PARTITION_RANGE_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
                 this.tombstoneValueIndex = 5;
             } else {
                 this.keyColumnTypes = null;
-                this.mapValueTypes = null;
                 this.tombstoneValueIndex = -1;
             }
         }
@@ -764,7 +718,7 @@ public class CountFunctionFactoryHelper {
         protected Map newCompactionScratch() {
             // Outside live-view mode the layout copies were never taken, and nothing calls the
             // sweep either; keep the opt-out rather than dereference a null layout.
-            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes) : null;
+            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, COUNT_OVER_PARTITION_RANGE_COLUMN_TYPES_LV) : null;
         }
 
         @Override
@@ -786,6 +740,7 @@ public class CountFunctionFactoryHelper {
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
+            final boolean isNotNull = isNotNullFunc.isNotNull(arg, record);
             MapValue mapValue = key.createValue();
             long frameSize;
             long startOffset;
@@ -802,7 +757,7 @@ public class CountFunctionFactoryHelper {
                 startOffset = memory.appendAddressFor(capacity * RECORD_SIZE) - memory.getPageAddress(0);
                 firstIdx = 0;
 
-                if (isNotNullFunc.isNotNull(arg, record)) {
+                if (isNotNull) {
                     memory.putLong(startOffset, timestamp);
                     if (frameIncludesCurrentValue) {
                         frameSize = 1;
@@ -840,7 +795,7 @@ public class CountFunctionFactoryHelper {
                     firstIdx = idx;
                 }
 
-                if (isNotNullFunc.isNotNull(arg, record)) {
+                if (isNotNull) {
                     if (size == capacity) { // buffer full
                         memoryDesc.reset(capacity, startOffset, size, firstIdx, freeList);
                         AbstractWindowFunctionFactory.expandRingBuffer(memory, memoryDesc, RECORD_SIZE);
@@ -929,8 +884,8 @@ public class CountFunctionFactoryHelper {
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return liveView
+                    ? COUNT_OVER_PARTITION_RANGE_COLUMN_TYPES_LV.getColumnCount()
                     : COUNT_OVER_PARTITION_RANGE_COLUMN_TYPES.getColumnCount();
         }
 
@@ -1130,29 +1085,8 @@ public class CountFunctionFactoryHelper {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            if (arg != null) {
-                sink.val('(').val(arg).val(')');
-            } else {
-                sink.val("(*)");
-            }
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(COUNT_NAME, true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff);
         }
 
         @Override
@@ -1189,7 +1123,7 @@ public class CountFunctionFactoryHelper {
     }
 
     // handles count(arg) over (partition by x [order by o] rows between y and z)
-    public static class CountOverPartitionRowsFrameFunction extends BasePartitionedWindowFunction implements WindowLongFunction {
+    public static class CountOverPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowLongFunction {
 
         //number of values we need to keep to compute over frame
         // (can be bigger than frame because we've to buffer values between rowsHi and current row )
@@ -1216,7 +1150,6 @@ public class CountFunctionFactoryHelper {
         private final MemoryARW memory;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         protected long count;
         // The two ring slots of the group's fused map value, or -1 when this function owns its
         // state. Installed by bindWindowStateSlots and cleared the same way.
@@ -1259,15 +1192,9 @@ public class CountFunctionFactoryHelper {
                     keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
                 }
                 this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
                 this.tombstoneValueIndex = 3;
             } else {
                 this.keyColumnTypes = null;
-                this.mapValueTypes = null;
                 this.tombstoneValueIndex = -1;
             }
         }
@@ -1367,12 +1294,12 @@ public class CountFunctionFactoryHelper {
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
+            boolean isNotNull = isRecordNotNull.isNotNull(arg, record);
             MapValue value = key.createValue();
 
             long count = 0;
             long loIdx;//current index of lo frame value ('oldest')
             long startOffset;
-            boolean isNotNull = isRecordNotNull.isNotNull(arg, record);
 
             if (value.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -1448,8 +1375,8 @@ public class CountFunctionFactoryHelper {
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return liveView
+                    ? COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES_LV.getColumnCount()
                     : COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES.getColumnCount();
         }
 
@@ -1560,30 +1487,9 @@ public class CountFunctionFactoryHelper {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            if (arg != null) {
-                sink.val('(').val(arg).val(')');
-            } else {
-                sink.val("*");
-            }
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-
-            sink.val(" rows between ");
-            if (frameLoBounded) {
-                sink.val(bufferSize);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (frameIncludesCurrentValue) {
-                sink.val("current row");
-            } else {
-                sink.val(bufferSize - frameSize).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            // The scalar ROWS plan displays the gap between its ring and its frame.
+            return LiveViewWindowFunctionPlan.ring(COUNT_NAME, false, frameLoBounded ? bufferSize : Long.MIN_VALUE, frameIncludesCurrentValue, bufferSize - frameSize);
         }
 
         @Override
@@ -1966,16 +1872,11 @@ public class CountFunctionFactoryHelper {
 
     // count(arg) over (partition by x order by ts range between unbounded preceding and current row)
 // Doesn't require ts buffering.
-    static class CountOverUnboundedPartitionRowsFrameFunction extends BasePartitionedWindowFunction implements WindowLongFunction {
+    static class CountOverUnboundedPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.PartitionedLongValue implements WindowLongFunction {
         private final CairoConfiguration configuration;
         private final IsRecordNotNull isRecordNotNull;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        // Full value layout (including tombstone slot) for the
-        // newCompactionScratch() scratch Map used by the frontier sweep. Null
-        // outside live-view mode.
-        private final ArrayColumnTypes mapValueTypes;
-        // Value-slot index of the per-partition tombstone byte; -1 outside LV.
         private long count;
         // True while the plan bound this call onto a row-count component, which happens
         // only for a count over the window's own partition key. It changes what the bound
@@ -2003,22 +1904,12 @@ public class CountFunctionFactoryHelper {
             for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
                 this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
             }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = COUNT_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(COUNT_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 1;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.tombstoneValueIndex = liveView ? 1 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? COUNT_COLUMN_TYPES_LV : null);
         }
 
         /**
@@ -2053,6 +1944,7 @@ public class CountFunctionFactoryHelper {
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
+            final boolean isNotNull = isRecordNotNull.isNotNull(arg, record);
             MapValue value = key.createValue();
             long count = 0;
             if (!value.isNew()) {
@@ -2060,7 +1952,7 @@ public class CountFunctionFactoryHelper {
             } else if (tombstoneValueIndex >= 0) {
                 value.putByte(tombstoneValueIndex, (byte) 0);
             }
-            if (isRecordNotNull.isNotNull(arg, record)) {
+            if (isNotNull) {
                 count++;
             }
             this.count = count;
@@ -2113,8 +2005,8 @@ public class CountFunctionFactoryHelper {
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
+            return liveView
+                    ? COUNT_COLUMN_TYPES_LV.getColumnCount()
                     : COUNT_COLUMN_TYPES.getColumnCount();
         }
 
@@ -2225,18 +2117,10 @@ public class CountFunctionFactoryHelper {
                     && LiveViewSnapshotKeyCodec.isAllTypesSupported(keyColumnTypes);
         }
 
+
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            if (arg != null) {
-                sink.val('(').val(arg).val(')');
-            } else {
-                sink.val("(*)");
-            }
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return RUNNING_PLAN;
         }
 
         @Override
@@ -2294,13 +2178,7 @@ public class CountFunctionFactoryHelper {
 
         @Override
         public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            if (arg != null) {
-                sink.val('(').val(arg).val(')');
-            } else {
-                sink.val("(*)");
-            }
-            sink.val(" over (rows between unbounded preceding and current row)");
+            RUNNING_PLAN.toPlan(sink, arg, null, null);
         }
 
         @Override
@@ -2380,9 +2258,7 @@ public class CountFunctionFactoryHelper {
         COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES.add(ColumnType.LONG);  // position of current oldest element
         COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES.add(ColumnType.LONG);  // start offset of native array
 
-        COUNT_COLUMN_TYPES_LV = new ArrayColumnTypes();
-        COUNT_COLUMN_TYPES_LV.add(ColumnType.LONG);  // count(*) currentSize
-        COUNT_COLUMN_TYPES_LV.add(ColumnType.BYTE);  // tombstone (anchor-driven compaction)
+        COUNT_COLUMN_TYPES_LV = BasePartitionedWindowFunction.LONG_WITH_TOMBSTONE;
 
         COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES_LV = new ArrayColumnTypes();
         COUNT_OVER_PARTITION_ROWS_COLUMN_TYPES_LV.add(ColumnType.LONG);  // count

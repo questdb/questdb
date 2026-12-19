@@ -70,13 +70,52 @@ public class QuoteIdentFunctionFactory implements FunctionFactory {
                 Misc.freeObjList(args);
                 return StrConstant.NULL;
             } else {
-                StringSink quotedVal = QuoteIdentFunction.quote(Misc.getThreadLocalSink(), val);
+                StringSink quotedVal = quote(Misc.getThreadLocalSink(), val);
                 final Function result = new StrConstant(quotedVal.toString());
                 Misc.freeObjList(args);
                 return result;
             }
         }
         return new QuoteIdentFunction(arg);
+    }
+
+    public static StringSink quote(StringSink sink, CharSequence str) {
+        if (str == null) {
+            return null;
+        }
+
+        sink.clear();
+
+        boolean needsQuoting = false;
+        int len = str.length();
+        for (int i = 0; i < len; i++) {
+            char c = str.charAt(i);
+
+            if (!(Character.isLetter(c) ||
+                    Character.isDigit(c) ||
+                    c == '_' ||
+                    c == '$')) {
+                needsQuoting = true;
+                break;
+            }
+        }
+
+        if (!needsQuoting) {
+            sink.put(str);
+        } else {
+            sink.put('"');
+            for (int i = 0; i < len; i++) {
+                char c = str.charAt(i);
+                if (c != '"') {
+                    sink.put(c);
+                } else {
+                    sink.put('"').put('"');
+                }
+            }
+            sink.put('"');
+        }
+
+        return sink;
     }
 
     static class QuoteIdentFunction extends StrFunction implements UnaryFunction {
@@ -111,45 +150,6 @@ public class QuoteIdentFunctionFactory implements FunctionFactory {
         @Override
         public boolean isThreadSafe() {
             return false;
-        }
-
-        private static StringSink quote(StringSink sink, CharSequence str) {
-            if (str == null) {
-                return null;
-            }
-
-            sink.clear();
-
-            boolean needsQuoting = false;
-            int len = str.length();
-            for (int i = 0; i < len; i++) {
-                char c = str.charAt(i);
-
-                if (!(Character.isLetter(c) ||
-                        Character.isDigit(c) ||
-                        c == '_' ||
-                        c == '$')) {
-                    needsQuoting = true;
-                    break;
-                }
-            }
-
-            if (!needsQuoting) {
-                sink.put(str);
-            } else {
-                sink.put('"');
-                for (int i = 0; i < len; i++) {
-                    char c = str.charAt(i);
-                    if (c != '"') {
-                        sink.put(c);
-                    } else {
-                        sink.put('"').put('"');
-                    }
-                }
-                sink.put('"');
-            }
-
-            return sink;
         }
     }
 }

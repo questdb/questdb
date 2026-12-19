@@ -1,0 +1,289 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.batch;
+
+import io.questdb.Metrics;
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.BatchTestHooks;
+import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.ReadPathPolicy;
+import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetVersion;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.Chars;
+import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.CustomisableRunnable;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
+import org.junit.Assert;
+import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+/**
+ * The batch engine chooses how each scan of a plan reads its table through {@link ReadPathPolicy}: through the mapped
+ * page frames of the table, or with explicit reads of its column files. Each shape below reaches one reason of the
+ * policy, and the test asserts the path and the reason of every scan each execution of the plan builds, as the test
+ * hook of the builds reports them, against the paths the policy specifies: the scans of the plan's first execution,
+ * which its generation builds, and those of an execution the plan builds for a concurrent cursor. A scan that some
+ * code built other than from its read path would go unreported, or would report a path it does not read in. EXPLAIN
+ * shows each explicit read, the scans of the segments read the column files exactly where an explicit read is
+ * reported, and the rows are legacy's.
+ */
+public class ReadPathPolicyTest extends AbstractCairoTest {
+    private static final String EXPLICIT = "EXPLICIT READ_MODE";
+
+    @Test
+    public void testExplicitReadModeChoosesThePathOfEachScan() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
+        assertReadPaths(true);
+    }
+
+    @Test
+    public void testMappedReadModeMapsEveryScan() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "mmap");
+        assertReadPaths(false);
+    }
+
+    /**
+     * Asserts that an execution of {@code sql} builds the scans of {@code expected}, in any order, each the path and
+     * the reason the policy chose for a scan; see {@link #assertReadPaths(boolean)}.
+     */
+    private static void assertReadPaths(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql, String... expected)
+            throws Exception {
+        assertReadPaths(engine, compiler, context, sql, false, expected);
+    }
+
+    /**
+     * As {@link #assertReadPaths(CairoEngine, SqlCompiler, SqlExecutionContext, String, String...)}, for a shape whose
+     * scan reads through an index with {@code isIndexRead}, which may choose to scan the frames instead as it opens.
+     */
+    private static void assertReadPaths(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context, String sql, boolean isIndexRead,
+                                        String... expected) throws Exception {
+        final List<String> built = Collections.synchronizedList(new ArrayList<>());
+        final List<String> expectedBuilds = sorted(expected);
+        int explicitCount = 0;
+        for (String read : expected) {
+            explicitCount += read.equals(EXPLICIT) ? 1 : 0;
+        }
+        final StringSink rows = new StringSink();
+        context.setQueryEngine(QueryEngine.LEGACY);
+        TestUtils.printSql(compiler, context, sql, rows);
+        engine.getBatchTestHooks().setCompileObserver(new Builds(built));
+        context.setQueryEngine(QueryEngine.BATCH);
+        try {
+            final StringSink plan = new StringSink();
+            TestUtils.printSql(compiler, context, "EXPLAIN " + sql, plan);
+            Assert.assertEquals(sql + '\n' + plan, explicitCount, count(plan, "read: io"));
+            built.clear();
+            try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory()) {
+                Assert.assertEquals(sql + ": first execution", expectedBuilds, sorted(built));
+                built.clear();
+                try (
+                        RecordCursor first = factory.getCursor(context);
+                        RecordCursor concurrent = factory.getCursor(context)
+                ) {
+                    Assert.assertEquals(sql + ": concurrent execution", expectedBuilds, sorted(built));
+                    TestUtils.assertCursor(rows, first, factory.getMetadata(), true, new StringSink());
+                    if (!isIndexRead) {
+                        Assert.assertFalse(sql, first.isUsingIndex());
+                    }
+                    TestUtils.assertCursor(rows, concurrent, factory.getMetadata(), true, new StringSink());
+                    // the evidence of the latest execution, the concurrent cursor's
+                    final ExchangeEvidence evidence = new ExchangeEvidence();
+                    ((BatchRecordCursorFactory) factory.getBaseFactory()).readExchangeEvidence(evidence);
+                    if (explicitCount > 0) {
+                        Assert.assertTrue(sql + " reads the column files", evidence.getDecodeWindows() > 0);
+                    } else {
+                        Assert.assertEquals(sql + " reads no column file", 0, evidence.getReadBytes());
+                    }
+                }
+            }
+        } finally {
+            engine.getBatchTestHooks().setCompileObserver(null);
+            context.setQueryEngine(QueryEngine.LEGACY);
+        }
+    }
+
+    private static int count(CharSequence text, String part) {
+        int count = 0;
+        for (int i = Chars.indexOf(text, 0, text.length(), part); i >= 0; i = Chars.indexOf(text, i + part.length(), text.length(), part)) {
+            count++;
+        }
+        return count;
+    }
+
+    private static void runParallel(CustomisableRunnable runnable) throws Exception {
+        assertMemoryLeak(() -> executeWithPool(new TestWorkerPool("read-path", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST), runnable));
+    }
+
+    private static List<String> sorted(String... reads) {
+        final List<String> list = new ArrayList<>(List.of(reads));
+        Collections.sort(list);
+        return list;
+    }
+
+    private static List<String> sorted(List<String> reads) {
+        final List<String> list;
+        synchronized (reads) {
+            list = new ArrayList<>(reads);
+        }
+        Collections.sort(list);
+        return list;
+    }
+
+    private static void writeParquet(CairoEngine engine, String table, String file) throws Exception {
+        if (inputRoot == null) {
+            inputRoot = temp.newFolder().getAbsolutePath();
+        }
+        try (Path path = new Path(); PartitionDescriptor descriptor = new PartitionDescriptor(); TableReader reader = engine.getReader(table)) {
+            PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
+            PartitionEncoder.encodeWithOptions(descriptor, path.of(inputRoot).concat(file), ParquetCompression.COMPRESSION_UNCOMPRESSED,
+                    true, false, 0, 0, ParquetVersion.PARQUET_VERSION_V1, 0.0);
+        }
+    }
+
+    /**
+     * Asserts the paths of the scans of each shape, which read explicitly where {@code isExplicitReadMode} and nothing
+     * requires the frames of a scan, and map every scan otherwise, for the reason that the read mode decides it.
+     */
+    private void assertReadPaths(boolean isExplicitReadMode) throws Exception {
+        runParallel((engine, compiler, context) -> {
+            engine.execute("""
+                    CREATE TABLE t AS (
+                        SELECT rnd_symbol('k1', 'k2', 'k3') s, x a, 'v' || x v, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(10_000)
+                    ), INDEX(s) TIMESTAMP(ts) PARTITION BY HOUR""", context);
+            engine.execute("CREATE TABLE u AS (SELECT x b, (x * 7_000_000)::TIMESTAMP ts FROM long_sequence(1_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            engine.execute("CREATE TABLE p AS (SELECT x a, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(10_000)) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            engine.execute("ALTER TABLE p CONVERT PARTITION TO PARQUET LIST '1970-01-01T00'", context);
+            engine.execute("CREATE TABLE waiting (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL", context);
+            engine.execute("CREATE TABLE e AS (SELECT x, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(1_000))", context);
+            writeParquet(engine, "e", "e.parquet");
+            context.getBindVariableService().clear();
+            context.getBindVariableService().setTimestamp("lo", 3_600_000_000L);
+            final String explicit = isExplicitReadMode ? EXPLICIT : "MAPPED READ_MODE";
+            final String mapped = "MAPPED READ_MODE";
+
+            assertReadPaths(engine, compiler, context, "SELECT a FROM t", explicit);
+            assertReadPaths(engine, compiler, context, "SELECT a FROM t WHERE ts IN '1970-01-01T01'", explicit);
+            assertReadPaths(engine, compiler, context, "SELECT a FROM t WHERE ts >= :lo", explicit);
+            assertReadPaths(engine, compiler, context, "SELECT a FROM t WHERE s = 'k1'", true, isExplicitReadMode ? "MAPPED INDEX_READ" : mapped);
+            // the drivers of a latest read through the index evaluate the residual on the candidates the index selects
+            assertReadPaths(engine, compiler, context, "SELECT s, a, ts FROM t WHERE s IN ('k1', 'k2') AND a % 3 = 0 LATEST ON ts PARTITION BY s", true,
+                    isExplicitReadMode ? "MAPPED INDEX_READ" : mapped);
+            assertReadPaths(engine, compiler, context, "SELECT a FROM p", isExplicitReadMode ? "MAPPED PARQUET_PARTITIONS" : mapped);
+            assertReadPaths(engine, compiler, context, "SELECT a FROM t WHERE ts > CASE WHEN wait_wal_table('waiting') THEN 10::TIMESTAMP END",
+                    isExplicitReadMode ? "MAPPED WAITING_INTERVALS" : mapped);
+            // first and last order their values by the table row of each row, which the drivers report from frames
+            assertReadPaths(engine, compiler, context, "SELECT first(a), last(a) FROM t", isExplicitReadMode ? "MAPPED FRAME_ROWS" : mapped);
+            // the first observation anchors the grid of every driver
+            assertReadPaths(engine, compiler, context, "SELECT ts, sum(a) FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION",
+                    isExplicitReadMode ? "MAPPED SAMPLE_ANCHOR" : mapped);
+            // the sort of a scan from the last row to the first breaks the ties of its keys by the row ids of the frames,
+            // after the segment chose the read of the scan, and the late read of the filter's
+            assertReadPaths(engine, compiler, context, "SELECT a, ts FROM (SELECT a, ts FROM t ORDER BY ts DESC LIMIT 5_000) ORDER BY a % 7, a",
+                    isExplicitReadMode ? "MAPPED SCAN_FRAMES" : mapped);
+            assertReadPaths(engine, compiler, context, "SELECT a, ts FROM (SELECT a, ts FROM t WHERE a > 5 ORDER BY ts DESC LIMIT 5_000) ORDER BY a % 7, a",
+                    isExplicitReadMode ? "MAPPED SCAN_FRAMES" : mapped);
+            // touch() faults in the pages of the frames of its sub-query
+            assertReadPaths(engine, compiler, context, "SELECT touch(SELECT a, ts FROM t)", isExplicitReadMode ? "MAPPED PAGE_FRAME_CONSUMER" : mapped);
+            // the drivers of the ASOF join read the frames of the master, and its lookup those of its table
+            final String joinFrames = isExplicitReadMode ? "MAPPED JOIN_FRAMES" : mapped;
+            assertReadPaths(engine, compiler, context, "SELECT t.a, u.b FROM t ASOF JOIN u", joinFrames, joinFrames);
+            // the drivers of a parallel WINDOW JOIN read the master as a segment does, and the slave's frames themselves
+            assertReadPaths(engine, compiler, context, "SELECT t.a, sum(u.b) s FROM t WINDOW JOIN u RANGE BETWEEN 10 seconds PRECEDING AND CURRENT ROW",
+                    explicit, joinFrames);
+            // and so do the drivers of a parallel HORIZON JOIN, which look up the frames of the slave themselves
+            assertReadPaths(engine, compiler, context, "SELECT t.a, h.offset, u.b FROM t HORIZON JOIN u RANGE FROM -30s TO 0s STEP 30s AS h", explicit, joinFrames);
+            assertReadPaths(engine, compiler, context, "SELECT x FROM read_parquet('e.parquet')", isExplicitReadMode ? "MAPPED FUNCTION_FRAMES" : mapped);
+
+            engine.getBatchTestHooks().setIntervalTemplatesDeclined(true);
+            try {
+                assertReadPaths(engine, compiler, context, "SELECT a FROM t WHERE ts >= :lo", isExplicitReadMode ? "MAPPED SINGLE_BUILD_INTERVALS" : mapped);
+            } finally {
+                engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
+            }
+            context.setPartitionFormatChangeTolerated(true);
+            try {
+                assertReadPaths(engine, compiler, context, "SELECT a FROM t", isExplicitReadMode ? "MAPPED FORMAT_CHANGE_TOLERATED" : mapped);
+            } finally {
+                context.setPartitionFormatChangeTolerated(false);
+            }
+
+            // an UPDATE writes the rows that the row ids of the frames of its scan name
+            final List<String> built = Collections.synchronizedList(new ArrayList<>());
+            engine.getBatchTestHooks().setCompileObserver(new Builds(built));
+            context.setQueryEngine(QueryEngine.BATCH);
+            try {
+                engine.execute("UPDATE u SET b = b + 1_000 WHERE b > 500", context);
+            } finally {
+                engine.getBatchTestHooks().setCompileObserver(null);
+                context.setQueryEngine(QueryEngine.LEGACY);
+            }
+            Assert.assertEquals(sorted(isExplicitReadMode ? "MAPPED ROW_IDS" : mapped), sorted(built));
+            final StringSink updated = new StringSink();
+            TestUtils.printSql(compiler, context, "SELECT count(), min(b), max(b) FROM u WHERE b > 1_000", updated);
+            TestUtils.assertEquals("count\tmin\tmax\n500\t1501\t2000\n", updated);
+        });
+    }
+
+    /**
+     * Records the path and the reason of each scan that a build of an execution builds, see
+     * {@link BatchTestHooks.CompileObserver#onScanBuild}.
+     */
+    private record Builds(List<String> built) implements BatchTestHooks.CompileObserver {
+
+        @Override
+        public void onGenerate() {
+        }
+
+        @Override
+        public void onJitCompile() {
+        }
+
+        @Override
+        public void onJitSerialize() {
+        }
+
+        @Override
+        public void onScanBuild(ReadPathPolicy.Path path, ReadPathPolicy.Reason reason) {
+            built.add(path.name() + ' ' + reason.name());
+        }
+    }
+}

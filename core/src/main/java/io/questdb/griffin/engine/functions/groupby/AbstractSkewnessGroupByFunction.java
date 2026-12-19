@@ -104,6 +104,11 @@ public abstract class AbstractSkewnessGroupByFunction extends DoubleFunction imp
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public void merge(MapValue destValue, MapValue srcValue) {
         long nB = srcValue.getLong(valueIndex + 3);
         if (nB == 0) {

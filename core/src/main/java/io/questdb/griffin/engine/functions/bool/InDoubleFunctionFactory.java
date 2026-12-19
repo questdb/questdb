@@ -222,7 +222,7 @@ public class InDoubleFunctionFactory implements MembershipFunctionFactory {
         return hasNull;
     }
 
-    private static double parseValue(IntList argPositions, Function func, int i) throws SqlException {
+    public static double parseValue(IntList argPositions, Function func, int i) throws SqlException {
         double val;
         switch (ColumnType.tagOf(func.getType())) {
             case ColumnType.BYTE:

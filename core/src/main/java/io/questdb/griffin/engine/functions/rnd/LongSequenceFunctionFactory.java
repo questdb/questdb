@@ -26,6 +26,7 @@ package io.questdb.griffin.engine.functions.rnd;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
@@ -40,7 +41,15 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchRuntime;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.ColumnBuffer;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.engine.functions.table.TableFunctionArguments;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.IntList;
@@ -140,27 +149,39 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
         throw SqlException.position(position).put("invalid arguments");
     }
 
-    private static class LongSequenceCursorFactory extends AbstractRecordCursorFactory {
+    private static class LongSequenceCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
+        protected final TableFunctionArguments countArgument;
         private final Function countFunc;
         private final LongSequenceRecordCursor cursor = new LongSequenceRecordCursor();
 
         public LongSequenceCursorFactory(RecordMetadata metadata, Function countFunc) {
             super(metadata);
             this.countFunc = countFunc;
+            this.countArgument = new TableFunctionArguments(countFunc);
             if (countFunc.isConstant()) {
-                cursor.of(countFunc.getLong(null));
+                // a constant count of a type that has no LONG value, such as DOUBLE, fails the call here
+                cursor.of(count());
             }
         }
 
         @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("long_sequence").detail("count", arguments.getQuick(0));
+        }
+
+        @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-            countFunc.init(null, executionContext);
-            cursor.of(countFunc.getLong(null));
+            cursor.of(openCount(executionContext));
             cursor.circuitBreaker = executionContext.getCircuitBreaker();
             cursor.toTop();
+            seed(executionContext);
             return cursor;
         }
 
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new LongSequenceBatchSource(this, columnIndexes);
+        }
         @Override
         public int getOrderedColumnIndex() {
             return 0;
@@ -183,7 +204,7 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
             sink.meta("count");
             // a runtime-constant count, such as a scalar sub-query, takes its value when the cursor opens
             if (countFunc.isConstant()) {
-                sink.val(cursor.recordCount);
+                sink.val(count());
             } else {
                 sink.val(countFunc);
             }
@@ -192,6 +213,27 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
         @Override
         protected void _close() {
             Misc.free(countFunc);
+        }
+
+        long openCount(SqlExecutionContext executionContext) throws SqlException {
+            try (var ignored = countArgument.open(executionContext)) {
+                return count();
+            }
+        }
+
+        void seed(SqlExecutionContext executionContext) throws SqlException {
+        }
+
+        /**
+         * Closes the arguments that the waiting step of a batch open evaluated, see {@link TableFunctionArguments#open}.
+         */
+        @Nullable Throwable closeArguments(@Nullable Throwable failure) {
+            return countArgument.release(failure);
+        }
+
+        // a negative count produces no rows
+        private long count() {
+            return Math.max(0L, countFunc.getLong(null));
         }
     }
 
@@ -273,12 +315,13 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
         }
 
         void of(long recordCount) {
-            this.recordCount = Math.max(0L, recordCount);
+            this.recordCount = recordCount;
         }
     }
 
     private static class SeedingLongSequenceCursorFactory extends LongSequenceCursorFactory {
         private final Rnd rnd = new Rnd();
+        private final TableFunctionArguments seedArguments;
         private final Function seedHiFunc;
         private final Function seedLoFunc;
         // a constant seed, read when the call binds, as a constant count is
@@ -287,6 +330,7 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
 
         public SeedingLongSequenceCursorFactory(RecordMetadata metadata, Function countFunc, Function seedLoFunc, Function seedHiFunc) {
             super(metadata, countFunc);
+            this.seedArguments = new TableFunctionArguments(seedLoFunc, seedHiFunc);
             this.seedLoFunc = seedLoFunc;
             this.seedHiFunc = seedHiFunc;
             if (seedLoFunc.isConstant()) {
@@ -297,13 +341,21 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
             }
         }
 
+        @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return super.explain(arguments).detail("seed", arguments.getQuick(1) + ", " + arguments.getQuick(2));
+        }
+
         // The rnd seeds are reset on every open, so even downstream seeded rnd_* draws are reproducible.
         @Override
-        public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-            final RecordCursor cursor = super.getCursor(executionContext);
-            rnd.reset(seed(seedLoFunc, seedLo, executionContext), seed(seedHiFunc, seedHi, executionContext));
+        void seed(SqlExecutionContext executionContext) throws SqlException {
+            try (var ignored = seedArguments.open(executionContext)) {
+                rnd.reset(
+                        seedLoFunc.isConstant() ? seedLo : seedLoFunc.getLong(null),
+                        seedHiFunc.isConstant() ? seedHi : seedHiFunc.getLong(null)
+                );
+            }
             executionContext.setRandom(rnd);
-            return cursor;
         }
 
         @Override
@@ -316,18 +368,14 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        protected void _close() {
-            super._close();
-            Misc.free(seedLoFunc);
-            Misc.free(seedHiFunc);
+        @Nullable Throwable closeArguments(@Nullable Throwable failure) {
+            return seedArguments.release(super.closeArguments(failure));
         }
 
-        private static long seed(Function seedFunc, long constantSeed, SqlExecutionContext executionContext) throws SqlException {
-            if (seedFunc.isConstant()) {
-                return constantSeed;
-            }
-            seedFunc.init(null, executionContext);
-            return seedFunc.getLong(null);
+        @Override
+        protected void _close() {
+            final Throwable failure = countArgument.closeFunctions(null);
+            CairoException.rethrowCleanupFailure(seedArguments.closeFunctions(failure));
         }
 
         private static void seedToPlan(PlanSink sink, Function seedFunc, long constantSeed) {
@@ -343,5 +391,72 @@ public class LongSequenceFunctionFactory implements FunctionFactory {
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
         metadata.add(new TableColumnMetadata("x", ColumnType.LONG));
         METADATA = metadata;
+    }
+
+    private static final class LongSequenceBatchSource implements BatchSource {
+        private final BatchView batch;
+        private final LongSequenceCursorFactory factory;
+        private final boolean isXRead;
+        private long count;
+        private long next;
+
+        private LongSequenceBatchSource(LongSequenceCursorFactory factory, IntList columnIndexes) {
+            assert columnIndexes.size() == 0 || columnIndexes.size() == 1 && columnIndexes.getQuick(0) == 0;
+            this.factory = factory;
+            this.isXRead = columnIndexes.size() > 0;
+            this.batch = new BatchView(columnIndexes.size());
+        }
+
+        @Override
+        public void close() {
+            Misc.free(batch);
+            Misc.free(factory);
+        }
+
+        @Override
+        public @Nullable BatchView next() {
+            final int rowCount = (int) Math.min(BatchRuntime.BATCH_ROW_COUNT, count - next);
+            if (rowCount == 0) {
+                return null;
+            }
+            if (isXRead) {
+                final ColumnBuffer buffer = batch.getBuffer(0, ColumnType.LONG);
+                buffer.clear();
+                for (int i = 1; i <= rowCount; i++) {
+                    buffer.appendLong(next + i);
+                }
+                buffer.publish(batch.getColumn(0), null);
+            }
+            batch.setRowCount(rowCount);
+            next += rowCount;
+            return batch;
+        }
+
+        /**
+         * Evaluates the arguments in a step of the open that can suspend at their waits.
+         */
+        @Override
+        public void beginOpen(BatchOpen open) throws SqlException {
+            batch.open(open.getExecutionContext().getMemoryTracker());
+            next = 0;
+            open.await(this::evaluateArguments);
+        }
+
+        @Override
+        public @Nullable Throwable release(@Nullable Throwable failure) {
+            return batch.release(factory.closeArguments(failure));
+        }
+
+        private void evaluateArguments(BatchOpen open) throws SqlException {
+            final SqlExecutionContext executionContext = open.getExecutionContext();
+            count = factory.openCount(executionContext);
+            factory.seed(executionContext);
+            CairoException.rethrowCleanupFailure(factory.closeArguments(null));
+        }
+
+        @Override
+        public long reportedSize() {
+            return count;
+        }
     }
 }

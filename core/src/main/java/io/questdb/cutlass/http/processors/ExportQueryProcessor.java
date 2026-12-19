@@ -42,6 +42,8 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cutlass.QueryHostUnavailableException;
+import io.questdb.cutlass.SelectCache;
 import io.questdb.cutlass.http.ActiveConnectionTracker;
 import io.questdb.cutlass.http.HttpChunkedResponse;
 import io.questdb.cutlass.http.HttpConnectionContext;
@@ -57,10 +59,13 @@ import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.cutlass.text.CopyExportContext;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
@@ -100,6 +105,8 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_DESC;
 import static io.questdb.cairo.sql.RecordCursorFactory.SCAN_DIRECTION_BACKWARD;
 import static io.questdb.cutlass.http.HttpConstants.*;
 import static io.questdb.griffin.model.ExportModel.COPY_FORMAT_PARQUET;
+import static java.net.HttpURLConnection.HTTP_BAD_REQUEST;
+import static java.net.HttpURLConnection.HTTP_UNAVAILABLE;
 
 public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHandler, Closeable {
     static final int QUERY_DONE = 1;
@@ -159,6 +166,10 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             ExportQueryProcessorState state
     ) throws PeerDisconnectedException, PeerIsSlowToReadException, ServerDisconnectException {
         try {
+            if (context.deferQuery(engine)) {
+                state.handoff = QueryHandoff.EXECUTE;
+                throw PeerIsSlowToReadException.INSTANCE;
+            }
             boolean isExpRequest = isExpUrl(context.getRequestHeader().getUrl());
 
             NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
@@ -173,7 +184,8 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                     circuitBreaker.of(context.getFd())
             );
             sqlExecutionContext.initNow();
-            state.recordCursorFactory = context.getSelectCache().poll(state.getSelectCacheKey(sqlExecutionContext));
+            sqlExecutionContext.setQueryEngine(context.getRequestQueryEngine(engine));
+            state.recordCursorFactory = SelectCache.poll(context.getSelectCache(), state.getSelectCacheKey(sqlExecutionContext));
             if (state.recordCursorFactory == null) {
                 try (SqlCompiler compiler = engine.getSqlCompiler()) {
                     CompiledQuery cc = compile(compiler, state, sqlExecutionContext);
@@ -239,7 +251,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                                             state.pageFrameCursor = pageFrameCursorFactory.getPageFrameCursor(sqlExecutionContext, ORDER_ASC);
                                         }
                                     }
-                                    case CURSOR_BASED ->
+                                    case BATCH_COLUMNS, CURSOR_BASED ->
                                             state.cursor = state.recordCursorFactory.getCursor(sqlExecutionContext);
                                     case TEMP_TABLE -> {
                                         // No cursor needed; createOp will re-execute the query
@@ -257,14 +269,17 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                                 }
                             } else {
                                 state.cursor = state.recordCursorFactory.getCursor(sqlExecutionContext);
+                                state.resultBatch = ResultBatch.ofNetworkCursor(state.cursor);
                             }
                             runQuery = false;
                         } catch (TableReferenceOutOfDateException e) {
+                            final RecordCursorFactory outOfDate = state.recordCursorFactory;
+                            state.recordCursorFactory = null;
+                            SelectCache.release(context.getSelectCache(), state.getSelectCacheReturnKey(), outOfDate, false);
                             if (retries == maxSqlRecompileAttempts) {
                                 throw SqlException.$(0, e.getFlyweightMessage());
                             }
                             info(state).$safe(e.getFlyweightMessage()).$();
-                            state.recordCursorFactory = Misc.free(state.recordCursorFactory);
                             CompiledQuery cc;
                             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                                 cc = compile(compiler, state, sqlExecutionContext);
@@ -275,6 +290,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                                     throw SqlException.$(0, "/exp endpoint only accepts SELECT");
                                 }
                                 state.recordCursorFactory = cc.getRecordCursorFactory();
+                                state.setQueryCacheable(cc.isCacheable());
                             }
                             if (isParquet) {
                                 // The recompiled plan's page frames are read ascending, and a plan that scans backward
@@ -292,6 +308,10 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         VirtualRecordCursorFactory vf = (VirtualRecordCursorFactory) unwrapped;
                         state.pageFrameCursor.setScanProfile(ReaderScanProfile.SEQUENTIAL_EVICT);
                         state.materializer.setUpPageFrameBacked(vf, state.pageFrameCursor, sqlExecutionContext);
+                    } else if (isParquet && state.parquetExportMode == ParquetExportMode.BATCH_COLUMNS) {
+                        state.descending = state.recordCursorFactory.getScanDirection() == SCAN_DIRECTION_BACKWARD;
+                        final BatchRecordCursorFactory factory = (BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(state.recordCursorFactory);
+                        state.materializer.setUpBatch(factory, ResultBatch.ofNetworkCursor(state.cursor), sqlExecutionContext.getMemoryTracker());
                     } else if (isParquet && state.parquetExportMode == ParquetExportMode.CURSOR_BASED) {
                         // The cursor writer marks the designated timestamp in the order of the plan it streams, which
                         // can be a recompiled one.
@@ -363,7 +383,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
     @Override
     public void parkRequest(HttpConnectionContext context, boolean pausedQuery) {
         ExportQueryProcessorState state = LV.get(context);
-        if (state != null) {
+        if (state != null && state.handoff == null) {
             state.pausedQuery = pausedQuery;
             SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
             state.rnd = sqlExecutionContext.getRandom();
@@ -378,6 +398,16 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         try {
             final ExportQueryProcessorState state = LV.get(context);
             if (state != null) {
+                if (state.handoff == QueryHandoff.EXECUTE) {
+                    state.handoff = null;
+                    execute(context, state);
+                    return;
+                }
+                if (state.hasActiveSqlExecutionWork() && context.deferQuery(engine)) {
+                    state.handoff = QueryHandoff.RESUME;
+                    throw PeerIsSlowToReadException.INSTANCE;
+                }
+                state.handoff = null;
                 // with() resets all per-execution bindings, including the query owner. It is valid
                 // only after parkRequest() has unmounted the owner. The initial execution context was
                 // already configured before beginSqlExecutionOwner(), so resetting it there would
@@ -394,6 +424,9 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                 state.resumeSqlExecutionOwner();
             }
             doResumeSend(context);
+        } catch (QueryHostUnavailableException e) {
+            internalError(context.getChunkedResponse(), context.getLastRequestBytesSent(), e, LV.get(context));
+            readyForNextRequest(context);
         } catch (CairoError | CairoException e) {
             // this is something we didn't expect
             // log the exception and disconnect
@@ -405,19 +438,26 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         }
     }
 
-    // compiles the query with the variables the client declared, see QueryVariablesParameter, and qualifies the
-    // state's select cache key by it
+    /**
+     * Compiles the query of the request with the variables the client declared, see {@link QueryVariablesParameter},
+     * and qualifies the state's select cache key by it. The Parquet export reads the page frames of a plan's scan where
+     * it can, see {@link ParquetExportMode#determineExportMode}, so the plan maps them rather than read the column
+     * files explicitly.
+     */
     private static CompiledQuery compile(
             SqlCompiler compiler,
             ExportQueryProcessorState state,
             SqlExecutionContextImpl sqlExecutionContext
     ) throws SqlException {
+        final boolean wasPageFrameRead = sqlExecutionContext.isPageFrameRead();
+        sqlExecutionContext.setPageFrameRead(state.isPageFrameRead());
         sqlExecutionContext.setQueryVariables(state.getQueryVariables(), state.sqlText);
         final CompiledQuery cq;
         try {
             cq = compiler.compile(state.sqlText, sqlExecutionContext);
         } finally {
             sqlExecutionContext.setQueryVariables(null, null);
+            sqlExecutionContext.setPageFrameRead(wasPageFrameRead);
         }
         state.ofCompiled(cq);
         return cq;
@@ -434,7 +474,6 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         }
         return false;
     }
-
     private static boolean isExpUrl(Utf8Sequence tok) {
         if (tok.size() != 4) {
             return false;
@@ -850,12 +889,15 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         exporter.setupPageFrameBackedExport(pfc, mat, matData);
                         state.pageFrameCursor = null;
                     }
-                    case CURSOR_BASED -> {
+                    case BATCH_COLUMNS, CURSOR_BASED -> {
                         RecordCursor cur = state.cursor;
                         HybridColumnMaterializer mat = state.materializer;
                         DirectLongList matData = state.materializerColumnData;
-                        RecordMetadata adjustedMeta = mat.getAdjustedMetadata();
-                        state.task.getStreamPartitionParquetExporter().setUp(adjustedMeta);
+                        if (mat.hasBatch()) {
+                            state.task.getStreamPartitionParquetExporter().setUpBatch(mat);
+                        } else {
+                            state.task.getStreamPartitionParquetExporter().setUp(mat.getAdjustedMetadata());
+                        }
                         exporter.setupCursorBasedExport(cur, mat, matData);
                         state.cursor = null;
                     }
@@ -865,7 +907,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                 }
                 state.serialExporterInit = true;
                 process(exporter, state, sqlExecutionContext);
-            } catch (PeerIsSlowToReadException e) {
+            } catch (PeerIsSlowToReadException | QueryPendingException e) {
                 cleanup = false;
                 throw e;
             } finally {
@@ -943,6 +985,8 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         } catch (SqlException | CairoException e) {
                             sendException(response, e.getPosition(), e.getFlyweightMessage(), state);
                             break OUT;
+                        } catch (QueryPendingException e) {
+                            throw PeerIsSlowToReadException.INSTANCE;
                         } catch (PeerIsSlowToReadException | PeerDisconnectedException e) {
                             throw e;
                         } catch (Throwable e) {
@@ -1002,7 +1046,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                         break;
 
                     case QUERY_SETUP_FIRST_RECORD:
-                        state.hasNext = state.cursor.hasNext();
+                        state.hasNext = state.advanceCsvRow();
                         // Advance queryState before calling header(). Why?
                         // header() call may fail, but it durably populates the headers, even if sending
                         // them fails. Header sending resumes prior to this loop, in `resumeResponseSend()` call.
@@ -1033,11 +1077,16 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                             // check if cursor has any records
                             Record record = state.cursor.getRecord();
                             while (true) {
-                                if (state.hasNext || state.cursor.hasNext()) {
+                                if (state.hasNext || state.advanceCsvRow()) {
                                     state.hasNext = false;
                                     state.count++;
 
                                     if (state.countRows && state.count > state.stop) {
+                                        if (state.resultBatch != null) {
+                                            final int rows = state.resultBatch.remaining();
+                                            state.resultBatch.skip(rows);
+                                            state.count += rows;
+                                        }
                                         continue;
                                     }
 
@@ -1080,12 +1129,15 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
                     case QUERY_SUFFIX:
                         // close cursor before returning complete response
                         // this will guarantee that by the time client reads the response fully the table will be released
+                        state.resultBatch = null;
                         state.cursor = Misc.free(state.cursor);
                         sendDone(response, state);
                         break OUT;
                     default:
                         break OUT;
                 }
+            } catch (QueryPendingException e) {
+                throw PeerIsSlowToReadException.INSTANCE;
             } catch (NoSpaceLeftInResponseBufferException ignored) {
                 if (response.resetToBookmark()) {
                     response.sendChunk(false);
@@ -1127,7 +1179,7 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             // Give up and close the connection.
             throw ServerDisconnectException.INSTANCE;
         }
-        sendException(response, 0, e.getMessage(), state);
+        sendException(response, 0, e.getMessage(), state, e instanceof QueryHostUnavailableException ? HTTP_UNAVAILABLE : HTTP_BAD_REQUEST);
     }
 
     private void logInternalError(Throwable e, ExportQueryProcessorState state) {
@@ -1471,6 +1523,16 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
             CharSequence errorMessage,
             ExportQueryProcessorState state
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
+        sendException(response, errorPosition, errorMessage, state, HTTP_BAD_REQUEST);
+    }
+
+    private void sendException(
+            HttpChunkedResponse response,
+            int errorPosition,
+            CharSequence errorMessage,
+            ExportQueryProcessorState state,
+            int statusCode
+    ) throws PeerDisconnectedException, PeerIsSlowToReadException {
         if (state.parquetFileOffset > 0 || state.getHttpConnectionContext().getLastRequestBytesSent() > 0) {
             // We already sent a partial response to the client.
             // Give up and close the connection.
@@ -1482,14 +1544,22 @@ public class ExportQueryProcessor implements HttpRequestProcessor, HttpRequestHa
         }
 
         state.storeError(errorPosition, errorMessage);
-        sendStoredError(response, state);
+        sendStoredError(response, state, statusCode);
     }
 
     private void sendStoredError(
             HttpChunkedResponse response,
             ExportQueryProcessorState state
     ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-        response.status(400, CONTENT_TYPE_JSON);
+        sendStoredError(response, state, HTTP_BAD_REQUEST);
+    }
+
+    private void sendStoredError(
+            HttpChunkedResponse response,
+            ExportQueryProcessorState state,
+            int statusCode
+    ) throws PeerDisconnectedException, PeerIsSlowToReadException {
+        response.status(statusCode, CONTENT_TYPE_JSON);
         response.headers().setKeepAlive(configuration.getKeepAliveHeader());
         response.sendHeader();
         state.resumeError(response);

@@ -31,9 +31,15 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.SingleValueRecordCursor;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 
-public class ShowStandardConformingStringsCursorFactory extends AbstractRecordCursorFactory {
+public class ShowStandardConformingStringsCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     private final static GenericRecordMetadata METADATA = new GenericRecordMetadata();
     private static final StringValueRecord RECORD = new StringValueRecord("on");
     private final SingleValueRecordCursor cursor = new SingleValueRecordCursor(RECORD);
@@ -43,8 +49,18 @@ public class ShowStandardConformingStringsCursorFactory extends AbstractRecordCu
     }
 
     @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("show").detail("parameter", "standard_conforming_strings");
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) {
         return cursor.of(executionContext.getCircuitBreaker());
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override

@@ -32,6 +32,7 @@ import io.questdb.cutlass.auth.SocketAuthenticator;
 import io.questdb.cutlass.auth.UsernamePasswordMatcher;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.network.NoSpaceLeftInResponseBufferException;
@@ -294,6 +295,52 @@ public class PGCleartextPasswordAuthenticator implements SocketAuthenticator {
         responseSink.putInt(circuitBreaker.getSecret());
     }
 
+    private boolean parseOptions(String options) {
+        boolean expectSetting = false;
+        StringBuilder word = new StringBuilder();
+        for (int i = 0, n = options.length(); i < n; ) {
+            while (i < n && Character.isWhitespace(options.charAt(i))) {
+                i++;
+            }
+            word.setLength(0);
+            while (i < n && !Character.isWhitespace(options.charAt(i))) {
+                char c = options.charAt(i++);
+                if (c == '\\' && i < n) {
+                    c = options.charAt(i++);
+                }
+                word.append(c);
+            }
+            String option = word.toString();
+            if (!expectSetting) {
+                if (!option.startsWith("-c")) {
+                    continue;
+                }
+                if (option.length() == 2) {
+                    expectSetting = true;
+                    continue;
+                }
+                option = option.substring(2);
+            }
+            expectSetting = false;
+            if (option.startsWith("query_engine=")) {
+                QueryEngine engine = QueryEngine.of(option.substring("query_engine=".length()));
+                if (engine == null) {
+                    return false;
+                }
+                optionsListener.setQueryEngine(engine);
+            } else if (option.equals("query_engine")) {
+                return false;
+            } else if (option.startsWith("statement_timeout=")) {
+                try {
+                    optionsListener.setSqlTimeout(Numbers.parseLong(option.substring("statement_timeout=".length())));
+                } catch (NumericException e) {
+                    LOG.info().$("invalid startup option [option=").$safe(option).I$();
+                }
+            }
+        }
+        return true;
+    }
+
     private void prepareErrorResponse(CharSequence errorMessage) {
         sink.put(MESSAGE_TYPE_ERROR_RESPONSE);
         long addr = sink.skip();
@@ -469,29 +516,14 @@ public class PGCleartextPasswordAuthenticator implements SocketAuthenticator {
                 e.put(dus.of(valueLo, valueHi, false));
                 this.username = e.toImmutable();
             }
-            boolean parsed = true;
-            if (PGKeywords.isOptions(nameLo, nameHi - nameLo)) {
-                if (PGKeywords.startsWithTimeoutOption(valueLo, valueHi - valueLo)) {
-                    try {
-                        dus.of(valueLo + 21, valueHi, false);
-                        long statementTimeout = Numbers.parseLong(dus);
-                        optionsListener.setSqlTimeout(statementTimeout);
-                    } catch (NumericException ex) {
-                        parsed = false;
-                    }
-                } else {
-                    parsed = false;
-                }
+            if (PGKeywords.isOptions(nameLo, nameHi - nameLo) && !parseOptions(dus.of(valueLo, valueHi, false).toString())) {
+                prepareErrorResponse("invalid query_engine, expected legacy or batch");
+                state = State.WRITE_AND_AUTH_FAILURE;
+                return;
             }
-            if (parsed) {
-                LOG.debug().$("property [name=").$(dus.of(nameLo, nameHi, false))
-                        .$(", value=").$(dus.of(valueLo, valueHi, false))
-                        .$(']').$();
-            } else {
-                LOG.info().$("invalid property [name=").$safe(dus.of(nameLo, nameHi, false))
-                        .$(", value=").$(dus.of(valueLo, valueHi, false))
-                        .$(']').$();
-            }
+            LOG.debug().$("property [name=").$(dus.of(nameLo, nameHi, false))
+                    .$(", value=").$(dus.of(valueLo, valueHi, false))
+                    .$(']').$();
         }
         characterStore.clear();
         recvBufReadPos = msgLimit;

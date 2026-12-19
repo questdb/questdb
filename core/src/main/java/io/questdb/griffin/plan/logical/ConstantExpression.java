@@ -32,6 +32,7 @@ import io.questdb.cairo.NanosTimestampDriver;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.engine.functions.constants.StringArrayConstant;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
@@ -81,6 +82,11 @@ public final class ConstantExpression extends BoundExpression {
         sink.put('\'');
     }
 
+    void ownNames() {
+        if (value instanceof CharSequence text) {
+            value = text.toString();
+        }
+    }
     @Override
     public void clear() {
         super.clear();
@@ -449,6 +455,9 @@ public final class ConstantExpression extends BoundExpression {
         };
     }
 
+    public StringArrayConstant getStringArrayValue() {
+        return (StringArrayConstant) value;
+    }
     public String getStrValue() {
         return (String) value;
     }
@@ -834,6 +843,12 @@ public final class ConstantExpression extends BoundExpression {
     public ConstantExpression ofShort(short value, int position) {
         configure(ColumnType.SHORT, position, CONSTANT | STABLE_WITHIN_EXECUTION);
         longValue = value;
+        return this;
+    }
+
+    public ConstantExpression ofStringArray(StringArrayConstant value, int position) {
+        configure(ColumnType.ARRAY_STRING, position, CONSTANT | STABLE_WITHIN_EXECUTION);
+        this.value = value;
         return this;
     }
 

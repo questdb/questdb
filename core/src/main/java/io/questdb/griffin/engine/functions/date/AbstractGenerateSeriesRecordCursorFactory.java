@@ -25,6 +25,8 @@
 package io.questdb.griffin.engine.functions.date;
 
 import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
@@ -32,14 +34,24 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchRuntime;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.ColumnBuffer;
+import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.engine.functions.table.TableFunctionArguments;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
-
+import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Abstract base class for generate_series record cursor factories.
  */
-public abstract class AbstractGenerateSeriesRecordCursorFactory extends AbstractRecordCursorFactory {
+public abstract class AbstractGenerateSeriesRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
+    protected final TableFunctionArguments arguments;
     /**
      * The end function for the series.
      */
@@ -81,6 +93,7 @@ public abstract class AbstractGenerateSeriesRecordCursorFactory extends Abstract
             throw SqlException.$(argPositions.getQuick(2), "step argument must be a non-null constant or bind variable constant");
         }
 
+        this.arguments = new TableFunctionArguments(startFunc, endFunc, stepFunc);
         this.startFunc = startFunc;
         this.endFunc = endFunc;
         this.stepFunc = stepFunc;
@@ -109,6 +122,14 @@ public abstract class AbstractGenerateSeriesRecordCursorFactory extends Abstract
     }
 
     @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        final ExplainNode node = new ExplainNode("Function Scan").table("generate_series")
+                .detail("start", arguments.getQuick(0))
+                .detail("end", arguments.getQuick(1));
+        return arguments.size() > 2 ? node.detail("step", arguments.getQuick(2)) : node;
+    }
+
+    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return true;
     }
@@ -124,56 +145,162 @@ public abstract class AbstractGenerateSeriesRecordCursorFactory extends Abstract
     // The factory owns its arguments, and a runtime constant one, such as a sub-query, holds native memory.
     @Override
     protected void _close() {
-        Misc.free(startFunc);
-        Misc.free(endFunc);
-        Misc.free(stepFunc);
+        CairoException.rethrowCleanupFailure(arguments.closeFunctions(null));
     }
 
     /**
      * Abstract base class for generate_series record cursors.
      */
     public abstract static class AbstractGenerateSeriesRecordCursor implements NoRandomAccessRecordCursor {
-        /**
-         * The end function for the series.
-         */
-        public final Function endFunc;
-        /**
-         * The start function for the series.
-         */
-        public final Function startFunc;
-        /**
-         * The step function for the series.
-         */
-        public final Function stepFunc;
         protected SqlExecutionCircuitBreaker circuitBreaker;
 
+        @Override
+        public void close() {
+        }
+
+        public void of(SqlExecutionContext executionContext) {
+            circuitBreaker = executionContext.getCircuitBreaker();
+            toTop();
+        }
+    }
+
+    /**
+     * The rows start + step * i, for i from 0 below size, of a series whose step has a constant width. The record
+     * cursors and the batch sources walk it alike.
+     */
+    static final class ArithmeticSeries {
+        // Rows already handed out. The walk counts rather than comparing value with end: neither end of the series is
+        // bounds-checked, so every arithmetic position, toTop()'s start - step included, can run off the end of the
+        // long range, and a comparison cannot tell a wrapped value from an in-range one.
+        long rowIndex;
+        long size;
+        long start;
+        long step;
+        long value;
+
+        boolean next() {
+            if (rowIndex >= size) {
+                return false;
+            }
+            value = valueAt(rowIndex++);
+            return true;
+        }
+
+        void of(long start, long end, long step, int stepPosition) throws SqlException {
+            if (step == 0) {
+                throw SqlException.$(stepPosition, "step cannot be zero");
+            }
+            of(start, end, step, step > 0);
+        }
+
         /**
-         * Constructs a new generate series record cursor.
-         *
-         * @param startFunc the start function
-         * @param endFunc   the end function
-         * @param stepFunc  the step function
+         * Swaps the ends when the step runs against them, so that they bound a range.
          */
-        public AbstractGenerateSeriesRecordCursor(Function startFunc, Function endFunc, Function stepFunc) {
-            this.startFunc = startFunc;
-            this.endFunc = endFunc;
-            this.stepFunc = stepFunc;
+        void of(long start, long end, long step, boolean isAscending) {
+            if (start <= end && !isAscending || start >= end && isAscending) {
+                final long temp = start;
+                start = end;
+                end = temp;
+            }
+            // The span between the ends can need the 64th bit, so subtract in the direction that cannot go negative
+            // and divide the result as unsigned. Math.abs(step) is likewise the step's magnitude read unsigned, which
+            // is what a step of Long.MIN_VALUE needs. Saturate on the +1 rather than wrapping: a count no long can
+            // hold must not come back as a negative row count.
+            final long steps = Long.divideUnsigned(end >= start ? end - start : start - end, Math.abs(step));
+            this.size = steps < 0 || steps == Long.MAX_VALUE ? Long.MAX_VALUE : steps + 1;
+            this.start = start;
+            this.step = step;
+            toTop();
+        }
+
+        void toTop() {
+            rowIndex = 0;
+            value = valueAt(-1);
+        }
+
+        /**
+         * Every row of the series fits in a long even when the span between the ends does not. The multiply may wrap
+         * on the way there; two's complement carries it back, so the sum is exact for every row the size admits.
+         */
+        long valueAt(long index) {
+            return start + step * index;
+        }
+    }
+
+    /**
+     * Produces the rows of a series in batches, walking the series as the record cursor of its variant does.
+     */
+    abstract static class SeriesBatchSource implements BatchSource {
+        private final BatchView batch;
+        private final AbstractGenerateSeriesRecordCursorFactory factory;
+        private final int type;
+        private boolean isExhausted;
+
+        SeriesBatchSource(AbstractGenerateSeriesRecordCursorFactory factory, IntList columnIndexes) {
+            assert columnIndexes.size() == 0 || columnIndexes.size() == 1 && columnIndexes.getQuick(0) == 0;
+            this.factory = factory;
+            this.type = columnIndexes.size() > 0 ? factory.getMetadata().getColumnType(0) : ColumnType.UNDEFINED;
+            this.batch = new BatchView(columnIndexes.size());
         }
 
         @Override
         public void close() {
-            // of() initializes the functions, so close() releases what their init() built
-            startFunc.cursorClosed();
-            endFunc.cursorClosed();
-            stepFunc.cursorClosed();
+            Misc.free(batch);
+            Misc.free(factory);
         }
 
-        public void of(SqlExecutionContext executionContext) throws SqlException {
-            circuitBreaker = executionContext.getCircuitBreaker();
-            startFunc.init(null, executionContext);
-            endFunc.init(null, executionContext);
-            stepFunc.init(null, executionContext);
+        @Override
+        public @Nullable BatchView next() {
+            if (isExhausted) {
+                return null;
+            }
+            final ColumnBuffer buffer = type != ColumnType.UNDEFINED ? batch.getBuffer(0, type) : null;
+            if (buffer != null) {
+                buffer.clear();
+            }
+            int rowCount = 0;
+            while (rowCount < BatchRuntime.BATCH_ROW_COUNT && nextRow()) {
+                if (buffer != null) {
+                    append(buffer);
+                }
+                rowCount++;
+            }
+            // a walk past its end may wrap back into the range, so it is not asked again
+            isExhausted = rowCount < BatchRuntime.BATCH_ROW_COUNT;
+            if (rowCount == 0) {
+                return null;
+            }
+            if (buffer != null) {
+                buffer.publish(batch.getColumn(0), null);
+            }
+            batch.setRowCount(rowCount);
+            return batch;
         }
 
+        /**
+         * Evaluates the arguments in a step of the open that can suspend at their waits.
+         */
+        @Override
+        public void beginOpen(BatchOpen open) throws SqlException {
+            batch.open(open.getExecutionContext().getMemoryTracker());
+            isExhausted = false;
+            open.await(this::evaluateArguments);
+        }
+
+        @Override
+        public @Nullable Throwable release(@Nullable Throwable failure) {
+            return batch.release(factory.arguments.release(failure));
+        }
+
+        abstract void append(ColumnBuffer buffer);
+
+        abstract boolean nextRow();
+
+        abstract void openSeries(SqlExecutionContext executionContext) throws SqlException;
+
+        private void evaluateArguments(BatchOpen open) throws SqlException {
+            openSeries(open.getExecutionContext());
+            factory.arguments.close();
+        }
     }
 }

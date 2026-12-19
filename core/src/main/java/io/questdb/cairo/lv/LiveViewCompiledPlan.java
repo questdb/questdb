@@ -24,13 +24,18 @@
 
 package io.questdb.cairo.lv;
 
+import io.questdb.cairo.AbstractRecordCursorFactory;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.LiveViewInputProjection;
+import io.questdb.griffin.batch.LiveViewWalInput;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
@@ -39,8 +44,9 @@ import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
 import io.questdb.griffin.engine.window.CachedWindowLightRecordCursorFactory;
 import io.questdb.griffin.engine.window.CachedWindowRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -55,7 +61,7 @@ import org.jetbrains.annotations.Nullable;
  * <pre>
  * [VirtualRecordCursorFactory]           output projection, or
  * [SelectedRecordCursorFactory]          output mapping
- * WindowRecordCursorFactory
+ * IncrementalWindowFactory
  *   [VirtualRecordCursorFactory]         input projection
  *     [SelectedRecordCursorFactory]      input mapping
  *       [filter factory]                 residual WHERE
@@ -109,14 +115,15 @@ public final class LiveViewCompiledPlan {
     private final ProjectingRecordCursor outputProjectionCursor;
     private final PageFrameRecordCursorFactory pageFrameFactory;
     private final RecordCursorFactory root;
-    private final WindowRecordCursorFactory windowFactory;
+    private final LiveViewWalInput walInput;
+    private final IncrementalWindowFactory windowFactory;
     private RecordToRowCopier copier;
 
     private LiveViewCompiledPlan(
             RecordCursorFactory root,
             VirtualRecordCursorFactory outputProjection,
             SelectedRecordCursorFactory outputMapping,
-            WindowRecordCursorFactory windowFactory,
+            IncrementalWindowFactory windowFactory,
             VirtualRecordCursorFactory inputProjection,
             SelectedRecordCursorFactory inputMapping,
             RecordCursorFactory filterFactory,
@@ -131,15 +138,18 @@ public final class LiveViewCompiledPlan {
         this.inputMapping = inputMapping;
         this.filterFactory = filterFactory;
         this.pageFrameFactory = pageFrameFactory;
+        this.walInput = windowFactory instanceof BatchLiveViewWindowFactory batch
+                ? batch.getInputProjection().getWalInput() : null;
         this.baseMetadataSnapshot = baseMetadataSnapshot;
         // The adapters borrow the compiled factories' functions and cross index, so they
         // are bound to this plan's lifetime and cannot be shared across views. A view
         // with no projection allocates none of them, which is every view that existed
         // before the projections were admitted.
-        this.outputProjectionCursor = projectingCursor(outputProjection);
+        final boolean batch = windowFactory instanceof BatchLiveViewWindowFactory;
+        this.outputProjectionCursor = batch ? null : projectingCursor(outputProjection);
         this.outputMappingCursor = mappingCursor(outputMapping);
-        this.inputProjectionCursor = projectingCursor(inputProjection);
-        this.inputMappingCursor = mappingCursor(inputMapping);
+        this.inputProjectionCursor = batch ? null : projectingCursor(inputProjection);
+        this.inputMappingCursor = batch ? null : mappingCursor(inputMapping);
     }
 
     /**
@@ -166,7 +176,7 @@ public final class LiveViewCompiledPlan {
         // tracking; unwrap it (and any other transparent wrapper that exposes
         // getBaseFactory()) so we reason about the actual query shape.
         RecordCursorFactory root = factory;
-        while (root instanceof QueryProgress) {
+        while (root instanceof QueryProgress || root instanceof BatchOutput) {
             root = root.getBaseFactory();
         }
 
@@ -187,7 +197,7 @@ public final class LiveViewCompiledPlan {
         }
 
         rejectCachedWindow(node, position);
-        if (!(node instanceof WindowRecordCursorFactory windowFactory)) {
+        if (!(node instanceof IncrementalWindowFactory windowFactory)) {
             if (containsWindowFactory(node)) {
                 throw SqlException.$(position, "live view select must be a plain windowed scan of the base table; ")
                         .put(describe(node)).put(" is not supported yet");
@@ -239,7 +249,7 @@ public final class LiveViewCompiledPlan {
      * filter, both projections, the window factory's functions and the checkpoint key
      * projector's key functions. Each scan initializes them again when it binds its cursors,
      * through {@link FilteringRecordCursor#of}, {@link #wrapWindowInput},
-     * {@link WindowRecordCursorFactory#getIncrementalCursor}, {@link #wrapWindowOutput} and
+     * {@link IncrementalWindowFactory#getIncrementalCursor}, {@link #wrapWindowOutput} and
      * {@link LiveViewCheckpointKeyProjector#initKeyFunctions}, so the refresh job calls this
      * once at the end of each turn. A window function's cursorClosed() releases only its
      * argument functions, which {@link WindowFunction#initPartitionBy} initializes again,
@@ -294,11 +304,19 @@ public final class LiveViewCompiledPlan {
         return root.getMetadata();
     }
 
+    public @Nullable LiveViewInputProjection getBatchInputProjection() {
+        return windowFactory instanceof BatchLiveViewWindowFactory batch ? batch.getInputProjection() : null;
+    }
+
+    public @Nullable LiveViewWalInput getWalInput() {
+        return walInput;
+    }
+
     public PageFrameRecordCursorFactory getPageFrameFactory() {
         return pageFrameFactory;
     }
 
-    public @NotNull WindowRecordCursorFactory getWindowFactory() {
+    public @NotNull IncrementalWindowFactory getWindowFactory() {
         return windowFactory;
     }
 
@@ -420,7 +438,15 @@ public final class LiveViewCompiledPlan {
      * across cycles and closes on its own terms.
      */
     public RecordCursor wrapWindowOutput(RecordCursor windowCursor, SqlExecutionContext executionContext) throws SqlException {
-        if (outputProjectionCursor != null) {
+        return wrapWindowOutput(windowCursor, executionContext, 0, Numbers.LONG_NULL);
+    }
+
+    public RecordCursor wrapWindowOutput(RecordCursor windowCursor, SqlExecutionContext executionContext, long skipWriteRows, long emitFloor) throws SqlException {
+        if (outputProjection != null) {
+            if (windowCursor instanceof BatchLiveViewWindow window) {
+                window.project(executionContext, skipWriteRows, emitFloor);
+                return window;
+            }
             outputProjectionCursor.of(windowCursor, executionContext);
             return outputProjectionCursor;
         }
@@ -440,9 +466,103 @@ public final class LiveViewCompiledPlan {
         return baseMetadataSnapshot;
     }
 
+    public static final class Filter extends AbstractRecordCursorFactory {
+        private final RecordCursorFactory base;
+        private final Function predicate;
+
+        public Filter(RecordCursorFactory base, Function predicate) {
+            super(base.getMetadata());
+            this.base = base;
+            this.predicate = predicate;
+        }
+
+        @Override
+        public RecordCursorFactory getBaseFactory() {
+            return base;
+        }
+
+        @Override
+        public RecordCursor getCursor(SqlExecutionContext context) {
+            throw new UnsupportedOperationException("live view filter is bound to a refresh input");
+        }
+
+        @Override
+        public Function getFilter() {
+            return predicate;
+        }
+
+        @Override
+        public int getScanDirection() {
+            return base.getScanDirection();
+        }
+
+        @Override
+        public boolean recordCursorSupportsRandomAccess() {
+            return false;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.type("Batch Filter").attr("filter").val(predicate).child(base);
+        }
+
+        @Override
+        protected void _close() {
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(Misc.freeBestEffort(null, predicate), base));
+        }
+    }
+
+    public static final class BatchOutput extends AbstractRecordCursorFactory {
+        private final RecordCursorFactory definition;
+        private final BatchLiveViewWindowFactory stage;
+
+        public BatchOutput(RecordCursorFactory definition, BatchLiveViewWindowFactory stage) {
+            super(definition.getMetadata());
+            this.definition = definition;
+            this.stage = stage;
+        }
+
+        @Override
+        public RecordCursorFactory getBaseFactory() {
+            return definition;
+        }
+
+        @Override
+        public RecordCursor getCursor(SqlExecutionContext context) throws SqlException {
+            final RecordCursor cursor = stage.getCursor(context);
+            try {
+                stage.getBatchWindow().project(context, 0, Numbers.LONG_NULL);
+                return cursor;
+            } catch (Throwable th) {
+                Misc.free(cursor, th);
+                throw th;
+            }
+        }
+
+        @Override
+        public int getScanDirection() {
+            return stage.getScanDirection();
+        }
+
+        @Override
+        public boolean recordCursorSupportsRandomAccess() {
+            return false;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.type("Batch Projection").optAttr("functions", ((VirtualRecordCursorFactory) definition).getFunctions(), true).child(stage);
+        }
+
+        @Override
+        protected void _close() {
+            Misc.free(definition);
+        }
+    }
+
     private static boolean containsWindowFactory(RecordCursorFactory factory) {
         for (RecordCursorFactory f = factory; f != null; f = f.getBaseFactory()) {
-            if (f instanceof WindowRecordCursorFactory
+            if (f instanceof IncrementalWindowFactory
                     || f instanceof CachedWindowRecordCursorFactory
                     || f instanceof CachedWindowLightRecordCursorFactory) {
                 return true;
@@ -495,6 +615,11 @@ public final class LiveViewCompiledPlan {
         );
     }
 
+    public static SqlException nonIncrementalWindow(int position) {
+        return SqlException.$(position, "live view select may only use window functions that support incremental refresh; " +
+                "this query requires caching or multi-pass evaluation");
+    }
+
     /**
      * The planner picks a cached factory whenever any window function needs multi-pass
      * evaluation (e.g. lead, percentile). The LIGHT variant is chosen for
@@ -507,8 +632,7 @@ public final class LiveViewCompiledPlan {
      */
     private static void rejectCachedWindow(RecordCursorFactory node, int position) throws SqlException {
         if (node instanceof CachedWindowRecordCursorFactory || node instanceof CachedWindowLightRecordCursorFactory) {
-            throw SqlException.$(position, "live view select may only use window functions that support incremental refresh; " +
-                    "this query requires caching or multi-pass evaluation");
+            throw nonIncrementalWindow(position);
         }
     }
 

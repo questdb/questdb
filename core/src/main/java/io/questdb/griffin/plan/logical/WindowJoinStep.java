@@ -27,6 +27,7 @@ package io.questdb.griffin.plan.logical;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.window.WindowContextImpl;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -63,6 +64,13 @@ public final class WindowJoinStep implements PlanFactSource {
     private LogicalPlan slave;
     private CharSequence slaveAlias;
     private int slaveSymbolKeyColumnId = -1;
+
+    void ownNames() {
+        masterScope.ownNames();
+        scope.ownNames();
+        masterAlias = Chars.toString(masterAlias);
+        slaveAlias = Chars.toString(slaveAlias);
+    }
 
     @Override
     public void clear() {

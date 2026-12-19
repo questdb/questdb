@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.std.Chars;
 import io.questdb.std.IntIntHashMap;
@@ -40,7 +41,8 @@ import java.util.Objects;
  * Compilation-owned column descriptions aligned with stable logical IDs.
  * Names, qualifiers and nested schemas are borrowed immutable descriptions for this compilation;
  * copying or clearing a schema does not mutate them. Executable factories must export
- * independently owned metadata and names before compilation storage is reused.
+ * independently owned metadata and names before compilation storage is reused. A schema of a plan the compilation
+ * detaches is frozen, see {@link #ownNames()}: every execution of the plan reads it, and nothing may change it.
  */
 public final class OutputSchema implements Mutable {
     public static final int COLUMN_AMBIGUOUS = -2;
@@ -69,6 +71,7 @@ public final class OutputSchema implements Mutable {
     private final NameIndex nameIndex = new NameIndex(false);
     private int idIndexedCount;
     private int idScanCount;
+    private boolean isFrozen;
     private int nameScopeHi;
     private int nameScopeLo;
     // created by the first qualified lookup that needs it, as most schemas never serve one
@@ -84,6 +87,7 @@ public final class OutputSchema implements Mutable {
     }
 
     public OutputSchema add(int columnId, CharSequence name, int type, OutputSchema metadata, boolean isVisible, CharSequence qualifier) {
+        checkMutable();
         if (columnId < 0) {
             throw new IllegalArgumentException("negative logical column ID");
         }
@@ -132,11 +136,23 @@ public final class OutputSchema implements Mutable {
     }
 
     /**
-     * Appends column {@code index} of {@code metadata} under {@code columnId}, visible, with its name, type and
-     * symbol-table capability.
+     * Appends column {@code index} of {@code metadata} under {@code columnId}, visible, with its name, type,
+     * nested fields and symbol-table capability.
      */
     public void addColumnFrom(RecordMetadata metadata, int index, int columnId) {
-        add(columnId, metadata.getColumnName(index), metadata.getColumnType(index), true);
+        final int type = metadata.getColumnType(index);
+        OutputSchema fields = null;
+        if (ColumnType.tagOf(type) == ColumnType.RECORD) {
+            final RecordMetadata nested = metadata.getMetadata(index);
+            if (nested != null) {
+                fields = new OutputSchema();
+                for (int i = 0, n = nested.getColumnCount(); i < n; i++) {
+                    fields.addColumnFrom(nested, i, i);
+                }
+                fields.setTimestampIndex(nested.getTimestampIndex());
+            }
+        }
+        add(columnId, metadata.getColumnName(index), type, fields, true);
         setSymbolTableStatic(getColumnCount() - 1, metadata.isSymbolTableStatic(index));
     }
 
@@ -209,6 +225,7 @@ public final class OutputSchema implements Mutable {
 
     @Override
     public void clear() {
+        checkMutable();
         columnIds.clear();
         truncate(columnMetadata, 0);
         truncate(columnNames, 0);
@@ -239,6 +256,7 @@ public final class OutputSchema implements Mutable {
     }
 
     public void clearAndTrim(int maxRetainedCapacity) {
+        checkMutable();
         if (columnIds.capacity() > maxRetainedCapacity) {
             columnIds.restoreInitialCapacity();
             columnMetadata.restoreInitialCapacity();
@@ -253,7 +271,43 @@ public final class OutputSchema implements Mutable {
         clear();
     }
 
+    static void ownNames(ObjList<CharSequence> names) {
+        for (int i = 0, n = names.size(); i < n; i++) {
+            names.setQuick(i, Chars.toString(names.getQuick(i)));
+        }
+    }
+
+    /**
+     * Owns the names of the schema of a plan the compilation detaches, and freezes the schema: the lookup indexes a wide
+     * schema builds as it is read are built now, so that concurrent readers change nothing, and every later change
+     * fails.
+     */
+    void ownNames() {
+        if (isFrozen) {
+            return;
+        }
+        ownNames(columnNames);
+        ownNames(columnQualifiers);
+        for (int i = 0, n = columnMetadata.size(); i < n; i++) {
+            final OutputSchema metadata = columnMetadata.getQuick(i);
+            if (metadata != null) {
+                final OutputSchema owned = new OutputSchema();
+                owned.copyFrom(metadata);
+                owned.ownNames();
+                columnMetadata.setQuick(i, owned);
+            }
+        }
+        if (columnIds.size() >= ID_INDEX_MIN_COLUMNS) {
+            indexIds();
+        }
+        if (columnNames.size() >= NAME_INDEX_MIN_COLUMNS) {
+            nameIndex.extend();
+            qualifiedNameIndex().extend();
+        }
+        isFrozen = true;
+    }
     public void copyFrom(OutputSchema that) {
+        checkMutable();
         if (that != this) {
             clear();
             columnIds.addAll(that.columnIds);
@@ -267,13 +321,20 @@ public final class OutputSchema implements Mutable {
     }
 
     /**
+     * Freezes a schema that no detached plan holds, such as one that a description of a batch plan builds for its
+     * executions to read, as {@link #ownNames()} freezes the schemas of a detached plan.
+     */
+    public void freeze() {
+        ownNames();
+    }
+
+    /**
      * Returns how many columns the schema holds before its storage grows.
      */
     @TestOnly
     public int getCapacity() {
         return columnIds.capacity();
     }
-
     public int getColumnCount() {
         return columnIds.size();
     }
@@ -331,8 +392,9 @@ public final class OutputSchema implements Mutable {
         int index = -1;
         int indexRank = Integer.MAX_VALUE;
         boolean isAmbiguous = false;
-        final NameIndex names = qualifier == null ? nameIndex : qualifiedNameIndex();
-        if (names.isWorthwhile()) {
+        final NameIndex names = qualifier == null ? nameIndex
+                : columnNames.size() >= NAME_INDEX_MIN_COLUMNS ? qualifiedNameIndex() : null;
+        if (names != null && names.isWorthwhile()) {
             // the chain leads from the last column of the name to the first
             for (int i = names.find(qualifier, qualifierLo, qualifierHi, name, lo, hi); i > -1 && !(isAmbiguous && indexRank == 0); i = names.getPrevious(i)) {
                 final int rank = nameRank(i);
@@ -472,11 +534,13 @@ public final class OutputSchema implements Mutable {
      * A compiler-protected name (dotted, or an operator token) that enclosing queries cannot reference.
      */
     public void protectName(int index) {
+        checkMutable();
         invalidateNameIndex(index);
         columnFlags.setQuick(index, columnFlags.getQuick(index) | NAME_PROTECTED);
     }
 
     public void remove(int index) {
+        checkMutable();
         invalidateIdIndex(index);
         invalidateNameIndex(index);
         columnIds.removeIndex(index);
@@ -498,6 +562,7 @@ public final class OutputSchema implements Mutable {
      * nothing.
      */
     public void retain(IntList indexes) {
+        checkMutable();
         final int count = getColumnCount();
         final int n = indexes.size();
         if (n == count) {
@@ -533,6 +598,7 @@ public final class OutputSchema implements Mutable {
     }
 
     public void setColumnId(int index, int columnId) {
+        checkMutable();
         if (columnId < 0) {
             throw new IllegalArgumentException("negative logical column ID");
         }
@@ -541,12 +607,14 @@ public final class OutputSchema implements Mutable {
     }
 
     public void setColumnName(int index, CharSequence name, CharSequence qualifier) {
+        checkMutable();
         invalidateNameIndex(index);
         columnNames.setQuick(index, name);
         columnQualifiers.setQuick(index, qualifier);
     }
 
     public void setColumnType(int index, int type) {
+        checkMutable();
         columnTypes.setQuick(index, type);
     }
 
@@ -563,6 +631,7 @@ public final class OutputSchema implements Mutable {
     }
 
     public void setSymbolTableStatic(int index, boolean isStatic) {
+        checkMutable();
         final int flags = columnFlags.getQuick(index);
         columnFlags.setQuick(index, isStatic ? flags | SYMBOL_TABLE_STATIC : flags & ~SYMBOL_TABLE_STATIC);
     }
@@ -571,10 +640,12 @@ public final class OutputSchema implements Mutable {
      * Designates the column with the id, or none when the schema does not list it.
      */
     public void setTimestampColumnId(int columnId) {
+        checkMutable();
         timestampIndex = getColumnIndexById(columnId);
     }
 
     public void setTimestampIndex(int index) {
+        checkMutable();
         if (index < -1 || index >= getColumnCount()) {
             throw new IndexOutOfBoundsException("timestamp column index: " + index);
         }
@@ -590,12 +661,21 @@ public final class OutputSchema implements Mutable {
         list.setPos(size);
     }
 
+    private void checkMutable() {
+        if (isFrozen) {
+            throw new IllegalStateException("output schema of a detached plan is frozen");
+        }
+    }
+
     /**
      * Extends the id index over the columns appended since the last lookup, rebuilding it after an invalidation;
      * an id keeps its first index.
      */
     private void indexIds() {
         final int count = columnIds.size();
+        if (idIndexedCount == count) {
+            return;
+        }
         if (idIndexedCount == 0) {
             idIndexes.clear();
         }

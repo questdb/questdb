@@ -1600,6 +1600,9 @@ public abstract class AbstractHistogram extends AbstractHistogramBase implements
     }
 
     private void handleRecordException(final long count, final long value, Exception ex) {
+        if (ex instanceof CairoException error && error.isOutOfMemory()) {
+            throw error;
+        }
         if (!autoResize) {
             throw CairoException.nonCritical().put("value ").put(value)
                     .put(" outside of histogram covered range. Caused by: ").put(ex.getMessage());

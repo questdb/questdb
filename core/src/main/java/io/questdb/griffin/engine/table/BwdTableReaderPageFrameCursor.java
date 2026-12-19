@@ -489,7 +489,7 @@ public class BwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         // so a frame is cut at piece boundaries and carries that piece's SHIFT - the term that turns a partition row.
         long pieceShift = 0;
         if (reader.getTxFile().isPartitionComposite(reenterPartitionIndex)) {
-            final PartitionGeometry geometry = reader.getGeometry();
+            final PartitionGeometry geometry = reader.getGeometry(reenterPartitionIndex);
             final int piece = geometry.findPieceByRow(reenterPartitionIndex, partitionHi - 1);
             pieceShift = geometry.getPieceShift(reenterPartitionIndex, piece);
             final long pieceLo = geometry.getPieceCumulativeLo(reenterPartitionIndex, piece);

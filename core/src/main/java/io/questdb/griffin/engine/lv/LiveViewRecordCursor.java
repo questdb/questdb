@@ -421,18 +421,8 @@ public class LiveViewRecordCursor implements RecordCursor {
     }
 
     /**
-     * Releases a disk-only cursor's tier slot pin once {@link
-     * LiveViewRecordCursorFactory#getCursor} has committed to returning this cursor. A
-     * version-fence miss keeps the slot pinned through {@link #of} so getCursor's {@link
-     * #isSlotNewerThanDisk()} staleness retry can read it; getCursor calls this only for a
-     * cursor whose slot is NOT newer than the disk snapshot, which the retry can never
-     * re-examine, so a {@code ROUTING_DISK_ONLY} cursor there never touches the slot again -
-     * no serving path reads it in that mode - and the global pin lease and per-slot rc are
-     * pure cost. A slot-newer fence miss keeps its pin (the retry's signal). Mirrors {@link
-     * LiveViewRecordCursorFactory}'s frame path, which releases the pin on every non-routing
-     * outcome: sustained concurrent disk-only reads straddling a tier swap would otherwise
-     * pin BOTH slots, failing the refresh worker's publishToInMemoryTier and forcing an
-     * emergency flush of the lead every cycle. A routing cursor keeps its pin until close().
+     * Releases a disk-only read's slot after the factory has finished checking the version fence.
+     * The cursor keeps its original disk reader and its disk symbol tables until close.
      */
     void releaseSlotPinIfDiskOnly() {
         if (routingMode == ROUTING_DISK_ONLY && pinnedSlot != null) {

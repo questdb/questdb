@@ -36,6 +36,7 @@ import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FallibleFunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
@@ -48,6 +49,8 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+
+import java.util.function.LongSupplier;
 
 public class BuildArrayFunctionFactory implements FallibleFunctionFactory {
 
@@ -76,28 +79,32 @@ public class BuildArrayFunctionFactory implements FallibleFunctionFactory {
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        int argCount = args == null ? 0 : args.size();
+        final Function count = args == null || args.size() == 0 ? null : args.getQuick(0);
+        final Shape shape = resolve(position, args == null ? new IntList(0) : ResultTypes.argTypes(args), argPositions,
+                count != null && count.isConstant() ? () -> count.getLong(null) : null);
+        return new BuildArrayFunc(configuration, new ObjList<>(args), argPositions.getQuick(1), shape, position);
+    }
+
+    public static Shape resolve(int position, IntList types, IntList argPositions, LongSupplier count) throws SqlException {
+        int argCount = types.size();
         if (argCount < 3) {
             throw SqlException.$(position, "array_build requires at least 3 arguments: nArrays, size, filler(s)");
         }
 
-        // arg 0: nArrays (constant long)
-        Function nArraysFunc = args.getQuick(0);
         int nArraysPos = argPositions.getQuick(0);
-        if (!ColumnType.isSameOrBuiltInWideningCast(nArraysFunc.getType(), ColumnType.LONG)) {
+        if (!ColumnType.isSameOrBuiltInWideningCast(types.getQuick(0), ColumnType.LONG)) {
             throw SqlException.$(nArraysPos, "nArrays must be an integer");
         }
-        if (!nArraysFunc.isConstant()) {
+        if (count == null) {
             throw SqlException.$(nArraysPos, "nArrays must be a constant");
         }
-        long nArraysLong = nArraysFunc.getLong(null);
+        long nArraysLong = count.getAsLong();
         if (nArraysLong < 1 || nArraysLong > ArrayView.DIM_MAX_LEN) {
             throw SqlException.$(nArraysPos, "nArrays out of range [nArrays=").put(nArraysLong)
                     .put(", max=").put(ArrayView.DIM_MAX_LEN).put(']');
         }
         int nArrays = (int) nArraysLong;
 
-        // validate arg count: 1 (nArrays) + 1 (size) + nArrays (fillers) = 2 + nArrays
         int expectedArgCount = 2 + nArrays;
         if (argCount != expectedArgCount) {
             throw SqlException.$(position, "array_build with nArrays=").put(nArrays)
@@ -105,10 +112,8 @@ public class BuildArrayFunctionFactory implements FallibleFunctionFactory {
                     .put(" arguments, got ").put(argCount);
         }
 
-        // arg 1: size (int/long or DOUBLE[])
-        Function sizeFunc = args.getQuick(1);
         int sizePos = argPositions.getQuick(1);
-        int sizeType = sizeFunc.getType();
+        int sizeType = types.getQuick(1);
         boolean sizeIsArray = ColumnType.isArray(sizeType);
         if (sizeIsArray) {
             int sizeDims = ColumnType.decodeWeakArrayDimensionality(sizeType);
@@ -119,16 +124,11 @@ public class BuildArrayFunctionFactory implements FallibleFunctionFactory {
             throw SqlException.$(sizePos, "size must be an integer or a DOUBLE[] array");
         }
 
-        // args 2..2+nArrays-1: fillers
-        ObjList<Function> allArgs = new ObjList<>(args);
-        IntList allArgPositions = new IntList(argPositions);
-
         boolean[] fillerIsArray = new boolean[nArrays];
         for (int i = 0; i < nArrays; i++) {
             int argIndex = 2 + i;
-            Function fillerFunc = args.getQuick(argIndex);
             int fillerPos = argPositions.getQuick(argIndex);
-            int fillerType = fillerFunc.getType();
+            int fillerType = types.getQuick(argIndex);
             if (ColumnType.isArray(fillerType)) {
                 int fillerDims = ColumnType.decodeWeakArrayDimensionality(fillerType);
                 if (fillerDims != 1 || ColumnType.decodeArrayElementType(fillerType) != ColumnType.DOUBLE) {
@@ -141,16 +141,7 @@ public class BuildArrayFunctionFactory implements FallibleFunctionFactory {
         }
 
         int returnType = ColumnType.encodeArrayType(ColumnType.DOUBLE, nArrays == 1 ? 1 : 2);
-        return new BuildArrayFunc(
-                configuration,
-                allArgs,
-                allArgPositions,
-                nArrays,
-                sizeIsArray,
-                fillerIsArray,
-                returnType,
-                position
-        );
+        return new Shape(nArrays, sizeIsArray, fillerIsArray, returnType);
     }
 
     @Override
@@ -225,35 +216,130 @@ public class BuildArrayFunctionFactory implements FallibleFunctionFactory {
         return ColumnType.encodeArrayType(ColumnType.DOUBLE, nArrays == 1 ? 1 : 2);
     }
 
-    private static class BuildArrayFunc extends ArrayFunction implements MultiArgFunction {
-        private final @NotNull IntList argPositions;
-        private final @NotNull ObjList<Function> args;
-        private DirectArray array;
+    public static final class Shape {
         private final boolean[] fillerIsArray;
         private final int nArrays;
-        private final int position;
         private final boolean sizeIsArray;
+        private final int type;
+
+        private Shape(int nArrays, boolean sizeIsArray, boolean[] fillerIsArray, int type) {
+            this.nArrays = nArrays;
+            this.sizeIsArray = sizeIsArray;
+            this.fillerIsArray = fillerIsArray;
+            this.type = type;
+        }
+
+        public ArrayView build(DirectArray array, Inputs input, Record record, int sizePos, int position) {
+            return BuildArrayFunctionFactory.build(array, type, nArrays, sizeIsArray, fillerIsArray, input, record, sizePos, position);
+        }
+    }
+
+    public interface Inputs {
+        ArrayView array(int index, Record record);
+        long size(Record record);
+        double value(int index, Record record);
+    }
+
+    private static ArrayView build(DirectArray array, int type, int nArrays, boolean sizeIsArray, boolean[] fillerIsArray,
+                                   Inputs input, Record rec, int sizePos, int position) {
+        // evaluate size
+        int size;
+        if (sizeIsArray) {
+            ArrayView sizeArr = input.array(1, rec);
+            if (sizeArr.isNull()) {
+                array.ofNull();
+                return array;
+            }
+            size = sizeArr.getCardinality();
+            if (size > ArrayView.DIM_MAX_LEN) {
+                throw CairoException.nonCritical().position(sizePos)
+                        .put("size exceeds maximum [size=").put(size)
+                        .put(", max=").put(ArrayView.DIM_MAX_LEN).put(']');
+            }
+        } else {
+            long sizeLong = input.size(rec);
+            if (sizeLong == Numbers.LONG_NULL) {
+                array.ofNull();
+                return array;
+            }
+            if (sizeLong < 0) {
+                throw CairoException.nonCritical().position(sizePos)
+                        .put("size must not be negative [size=").put(sizeLong).put(']');
+            }
+            if (sizeLong > ArrayView.DIM_MAX_LEN) {
+                throw CairoException.nonCritical().position(sizePos)
+                        .put("size exceeds maximum [size=").put(sizeLong)
+                        .put(", max=").put(ArrayView.DIM_MAX_LEN).put(']');
+            }
+            size = (int) sizeLong;
+        }
+
+        // set up shape (setType reinitializes the shape list after a prior ofNull)
+        array.setType(type);
+        if (nArrays == 1) {
+            array.setDimLen(0, size);
+        } else {
+            array.setDimLen(0, nArrays);
+            array.setDimLen(1, size);
+        }
+        array.applyShape(position);
+
+        // populate data
+        MemoryA mem = array.startMemoryA();
+        for (int i = 0; i < nArrays; i++) {
+            if (fillerIsArray[i]) {
+                ArrayView src = input.array(i + 2, rec);
+                if (src.isNull()) {
+                    for (int j = 0; j < size; j++) {
+                        mem.putDouble(Double.NaN);
+                    }
+                } else {
+                    int srcLen = src.getCardinality();
+                    if (srcLen == size) {
+                        // bulk copy when sizes match
+                        src.appendDataToMem(mem);
+                    } else {
+                        int copyLen = Math.min(srcLen, size);
+                        for (int j = 0; j < copyLen; j++) {
+                            mem.putDouble(src.getDouble(j));
+                        }
+                        for (int j = copyLen; j < size; j++) {
+                            mem.putDouble(Double.NaN);
+                        }
+                    }
+                }
+            } else {
+                double val = input.value(i + 2, rec);
+                for (int j = 0; j < size; j++) {
+                    mem.putDouble(val);
+                }
+            }
+        }
+        return array;
+    }
+
+    private static class BuildArrayFunc extends ArrayFunction implements MultiArgFunction, Inputs {
+        private final int sizePos;
+        private final Shape shape;
+        private final @NotNull ObjList<Function> args;
+        private DirectArray array;
+        private final int position;
 
         BuildArrayFunc(
                 CairoConfiguration configuration,
                 @NotNull ObjList<Function> args,
-                @NotNull IntList argPositions,
-                int nArrays,
-                boolean sizeIsArray,
-                boolean[] fillerIsArray,
-                int returnType,
+                int sizePos,
+                Shape shape,
                 int position
         ) {
             try {
                 this.args = args;
-                this.argPositions = argPositions;
-                this.nArrays = nArrays;
-                this.sizeIsArray = sizeIsArray;
-                this.fillerIsArray = fillerIsArray;
-                this.type = returnType;
+                this.sizePos = sizePos;
+                this.shape = shape;
+                this.type = shape.type;
                 this.position = position;
                 this.array = new DirectArray(configuration);
-                this.array.setType(returnType);
+                this.array.setType(shape.type);
             } catch (Throwable th) {
                 close();
                 throw th;
@@ -266,6 +352,21 @@ public class BuildArrayFunctionFactory implements FallibleFunctionFactory {
         }
 
         @Override
+        public ArrayView array(int index, Record record) {
+            return args.getQuick(index).getArray(record);
+        }
+
+        @Override
+        public long size(Record record) {
+            return args.getQuick(1).getLong(record);
+        }
+
+        @Override
+        public double value(int index, Record record) {
+            return args.getQuick(index).getDouble(record);
+        }
+
+        @Override
         public void close() {
             array = Misc.free(array);
             MultiArgFunction.super.close();
@@ -273,84 +374,7 @@ public class BuildArrayFunctionFactory implements FallibleFunctionFactory {
 
         @Override
         public ArrayView getArray(Record rec) {
-            Function sizeFunc = args.getQuick(1);
-            int sizePos = argPositions.getQuick(1);
-
-            // evaluate size
-            int size;
-            if (sizeIsArray) {
-                ArrayView sizeArr = sizeFunc.getArray(rec);
-                if (sizeArr.isNull()) {
-                    array.ofNull();
-                    return array;
-                }
-                size = sizeArr.getCardinality();
-                if (size > ArrayView.DIM_MAX_LEN) {
-                    throw CairoException.nonCritical().position(sizePos)
-                            .put("size exceeds maximum [size=").put(size)
-                            .put(", max=").put(ArrayView.DIM_MAX_LEN).put(']');
-                }
-            } else {
-                long sizeLong = sizeFunc.getLong(rec);
-                if (sizeLong == Numbers.LONG_NULL) {
-                    array.ofNull();
-                    return array;
-                }
-                if (sizeLong < 0) {
-                    throw CairoException.nonCritical().position(sizePos)
-                            .put("size must not be negative [size=").put(sizeLong).put(']');
-                }
-                if (sizeLong > ArrayView.DIM_MAX_LEN) {
-                    throw CairoException.nonCritical().position(sizePos)
-                            .put("size exceeds maximum [size=").put(sizeLong)
-                            .put(", max=").put(ArrayView.DIM_MAX_LEN).put(']');
-                }
-                size = (int) sizeLong;
-            }
-
-            // set up shape (setType reinitializes the shape list after a prior ofNull)
-            array.setType(type);
-            if (nArrays == 1) {
-                array.setDimLen(0, size);
-            } else {
-                array.setDimLen(0, nArrays);
-                array.setDimLen(1, size);
-            }
-            array.applyShape(position);
-
-            // populate data
-            MemoryA mem = array.startMemoryA();
-            for (int i = 0; i < nArrays; i++) {
-                Function fillerFunc = args.getQuick(2 + i);
-                if (fillerIsArray[i]) {
-                    ArrayView src = fillerFunc.getArray(rec);
-                    if (src.isNull()) {
-                        for (int j = 0; j < size; j++) {
-                            mem.putDouble(Double.NaN);
-                        }
-                    } else {
-                        int srcLen = src.getCardinality();
-                        if (srcLen == size) {
-                            // bulk copy when sizes match
-                            src.appendDataToMem(mem);
-                        } else {
-                            int copyLen = Math.min(srcLen, size);
-                            for (int j = 0; j < copyLen; j++) {
-                                mem.putDouble(src.getDouble(j));
-                            }
-                            for (int j = copyLen; j < size; j++) {
-                                mem.putDouble(Double.NaN);
-                            }
-                        }
-                    }
-                } else {
-                    double val = fillerFunc.getDouble(rec);
-                    for (int j = 0; j < size; j++) {
-                        mem.putDouble(val);
-                    }
-                }
-            }
-            return array;
+            return shape.build(array, this, rec, sizePos, position);
         }
 
         @Override

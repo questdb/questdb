@@ -25,7 +25,10 @@
 package io.questdb.test.griffin.engine.functions.catalogue;
 
 import io.questdb.PropertyKey;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.test.AbstractCairoTest;
+import org.junit.Assert;
 import org.junit.Test;
 
 public class SimulateWarningsFunctionTest extends AbstractCairoTest {
@@ -75,10 +78,19 @@ public class SimulateWarningsFunctionTest extends AbstractCairoTest {
     public void testSimulateWarningsEnabled() throws Exception {
         node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
 
-        assertMemoryLeak(() -> assertQuery("select simulate_warnings('DISK FULL', 'Test warning!')")
-                .noLeakCheck()
-                .expectSize()
-                .returns("simulate_warnings\n" +
-                        "true\n"));
+        assertMemoryLeak(() -> {
+            try (var context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+                for (QueryEngine mode : QueryEngine.values()) {
+                    context.setQueryEngine(mode);
+                    try (var factory = select("select simulate_warnings('DISK FULL', 'Test warning!')", context);
+                         var cursor = factory.getCursor(context)) {
+                        Assert.assertEquals(1, cursor.size());
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertTrue(cursor.getRecord().getBool(0));
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                }
+            }
+        });
     }
 }

@@ -465,7 +465,7 @@ public class ShortGroupByFunctionBatchTest extends AbstractGroupByFunctionBatchT
         assertMemoryLeak(() -> {
             SumShortGroupByFunction function = new SumShortGroupByFunction(ShortColumn.newInstance(COLUMN_INDEX));
             try (SimpleMapValue value = prepare(function)) {
-                value.putLong(0, 55);
+                function.setLong(value, 55);
 
                 function.computeBatch(value, 0, 0, 0);
 

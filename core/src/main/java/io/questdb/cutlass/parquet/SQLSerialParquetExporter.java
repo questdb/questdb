@@ -46,6 +46,8 @@ import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.engine.ops.CreateTableOperationImpl;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
@@ -160,7 +162,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
         try {
             ParquetExportMode exportMode = task.getExportMode();
             switch (exportMode) {
-                case DIRECT_PAGE_FRAME, PAGE_FRAME_BACKED, CURSOR_BASED -> {
+                case BATCH_COLUMNS, DIRECT_PAGE_FRAME, PAGE_FRAME_BACKED, CURSOR_BASED -> {
                     // Streaming export: the mode was determined upstream in
                     // CopyExportFactory so we avoid an extra query compilation.
                     if (processStreamingExport(exportMode, entry) != ParquetExportMode.TEMP_TABLE) {
@@ -626,6 +628,10 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
         boolean isPageFrameBacked = mode == ParquetExportMode.PAGE_FRAME_BACKED;
         if (isPageFrameBacked) {
             exporter.setUp(streamBuffers.getAdjustedMetadata(), pfc, streamBuffers.getBaseColumnMap());
+        } else if (mode == ParquetExportMode.BATCH_COLUMNS) {
+            streamBuffers.setUpBatch((BatchRecordCursorFactory) factory, ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
+            task.setDescending(factory.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD);
+            exporter.setUpBatch(streamBuffers);
         } else {
             if (factory instanceof VirtualRecordCursorFactory vf) {
                 streamBuffers.setUpCursorBacked(vf, cursor);
@@ -721,7 +727,7 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                                     streamBuffers.setUpPageFrameBacked(vf, pfc, sqlExecutionContext);
                                 }
                             }
-                            case CURSOR_BASED -> cursor = factory.getCursor(sqlExecutionContext);
+                            case BATCH_COLUMNS, CURSOR_BASED -> cursor = factory.getCursor(sqlExecutionContext);
                             default -> throw new UnsupportedOperationException("unexpected mode: " + mode);
                         }
                         break;
@@ -773,16 +779,23 @@ public class SQLSerialParquetExporter extends BaseParquetExporter implements Clo
                         exporter.finishExport();
                         numOfFiles = 1;
                     }
-                    case PAGE_FRAME_BACKED, CURSOR_BASED ->
+                    case BATCH_COLUMNS, PAGE_FRAME_BACKED, CURSOR_BASED ->
                             processHybridExport(baseFactory, mode, pfc, cursor, exporter, phase);
+                    default -> throw new UnsupportedOperationException("unexpected mode: " + mode);
                 }
             } finally {
+                // In BATCH_COLUMNS mode the writer may hold pointers into batch buffers owned by
+                // the cursor, so clear the writer before clearing streamBuffers and closing the cursor.
                 // The decoded Parquet frames charge the export's memory tracker, which the job
                 // recycles once the export ends: free them first, so a cursor that fails to close
                 // cannot leave them charged. A failed export's writer still points at them, but
                 // only to drop its frames. The cursors close before the export counts as a
                 // success, so a close failure fails the export and removes its temp file.
-                Throwable cleanupFailure = Misc.clearBestEffort(null, streamBuffers);
+                Throwable cleanupFailure = null;
+                if (mode == ParquetExportMode.BATCH_COLUMNS) {
+                    cleanupFailure = Misc.clearBestEffort(cleanupFailure, exporter);
+                }
+                cleanupFailure = Misc.clearBestEffort(cleanupFailure, streamBuffers);
                 cleanupFailure = Misc.freeBestEffort(cleanupFailure, pfc);
                 cleanupFailure = Misc.freeBestEffort(cleanupFailure, cursor);
                 CairoException.rethrowCleanupFailure(cleanupFailure);

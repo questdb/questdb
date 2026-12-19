@@ -32,6 +32,7 @@ import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.VirtualRecord;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.window.WindowContext;
@@ -130,6 +131,11 @@ public record SqlExecutionContextStub(CairoEngine engine) implements SqlExecutio
     @Override
     public int getJitMode() {
         return 0;
+    }
+
+    @Override
+    public QueryEngine getQueryEngine() {
+        return QueryEngine.LEGACY;
     }
 
     @Override
@@ -349,6 +355,10 @@ public record SqlExecutionContextStub(CairoEngine engine) implements SqlExecutio
 
     @Override
     public void setJitMode(int jitMode) {
+    }
+
+    @Override
+    public void setQueryEngine(QueryEngine queryEngine) {
     }
 
     @Override

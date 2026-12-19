@@ -67,6 +67,10 @@ public class VirtualFunctionRecord implements ColumnTypes, Record, QuietCloseabl
         return baseRecord;
     }
 
+    public Record getFunctionInput() {
+        return internalJoinRecord;
+    }
+
     @Override
     public BinarySequence getBin(int col) {
         return getFunction(col).getBin(internalJoinRecord);

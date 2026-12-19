@@ -71,6 +71,17 @@ public class GroupByLongLongHashMap {
         return ptr != 0 ? Unsafe.getInt(ptr) : 0;
     }
 
+    /**
+     * Gives the buffer of the map back to the allocator, which frees it as far as it frees any buffer, and points the
+     * flyweight at no map.
+     */
+    public void free() {
+        if (ptr != 0) {
+            allocator.free(ptr, HEADER_SIZE + 16L * capacity());
+            ptr = 0;
+        }
+    }
+
     public long get(long key) {
         return getAt(keyIndex(key));
     }

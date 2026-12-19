@@ -25,8 +25,17 @@
 package io.questdb.cairo.idx;
 
 import io.questdb.cairo.sql.RowCursor;
+import io.questdb.std.DirectIntList;
 
 public interface CoveringRowCursor extends RowCursor, CoveringIndexCursor {
+
+    /** Reads a contiguous run of sidecar ordinals within one generation, returning its relative row ids in cursor order. */
+    int readRun(DirectIntList rowIds, int maxRows);
+
+    /** Lowest address of the current run in a fixed-width column, or zero when the column needs a point read. */
+    long getFixedRunAddress(int includeIdx, int type);
+
+    void positionInRun(int row);
 
     long seekToLast();
 }

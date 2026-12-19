@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.MetadataCacheWriter;
 import io.questdb.cairo.MicrosTimestampDriver;
@@ -43,11 +44,16 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cutlass.parquet.CopyExportRequestJob;
+import io.questdb.cutlass.parquet.HybridColumnMaterializer;
 import io.questdb.cutlass.parquet.ParquetExportMode;
 import io.questdb.cutlass.text.CopyExportContext;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.ColumnView;
+import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.table.CoveringIndexRecordCursorFactory;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
@@ -62,7 +68,11 @@ import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.LongHashSet;
+import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjHashSet;
@@ -3951,6 +3961,212 @@ public class CopyExportTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testParquetBatchReleasesPinsOnSourceError() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table b as (select x, x::timestamp ts from long_sequence(5000)) timestamp(ts) partition by day");
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L * 1024 * 1024);
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory f = select("select x * 7 z, (case when x = 3000 then 1000 else 1 end)::decimal(2,0) d from b");
+                 RecordCursor cursor = f.getCursor(sqlExecutionContext);
+                 HybridColumnMaterializer materializer = new HybridColumnMaterializer();
+                 DirectLongList frame = new DirectLongList(14, MemoryTag.NATIVE_PARQUET_EXPORTER)) {
+                final MemoryTracker tracker = sqlExecutionContext.getMemoryTracker();
+                Assert.assertNotNull(tracker);
+                materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(f), ResultBatch.of(cursor), tracker);
+                Assert.assertTrue(materializer.buildColumnDataFromBatch(frame, 100000) > 0);
+                ImplicitCastException failure = Assert.assertThrows(ImplicitCastException.class, () -> {
+                    while (materializer.buildColumnDataFromBatch(frame, 100000) != 0) {
+                    }
+                });
+                TestUtils.assertContains(failure.getFlyweightMessage(), "inconvertible value");
+                // the failure leaves the execution and its tracker with the consumer, which frees its buffers and
+                // then closes the cursor; the close ends the execution
+                Assert.assertSame(tracker, sqlExecutionContext.getMemoryTracker());
+                materializer.clear();
+                cursor.close();
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+                Assert.assertEquals(0, tracker.getUsed());
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
+        });
+    }
+
+    @Test
+    public void testParquetBatchDescriptorRetryKeepsRandomValues() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table export_rows as (select x from long_sequence(20))");
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            final Rnd expected = new Rnd(31, 51);
+            final Rnd actual = new Rnd(31, 51);
+            sqlExecutionContext.setRandom(actual);
+            try (RecordCursorFactory factory = select("select rnd_long() a, x from export_rows");
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                 HybridColumnMaterializer materializer = new HybridColumnMaterializer();
+                 FailingDescriptor descriptor = new FailingDescriptor()) {
+                final ResultBatch source = ResultBatch.of(cursor);
+                materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), source, sqlExecutionContext.getMemoryTracker());
+                descriptor.untilFailure = 14;
+                Assert.assertThrows(IllegalStateException.class, () -> materializer.buildColumnDataFromBatch(descriptor, 5));
+                Assert.assertEquals(20, source.remaining());
+                int rows = 0;
+                for (int limit : new int[]{2, 1, 4, 3}) {
+                    Assert.assertEquals(limit, materializer.buildColumnDataFromBatch(descriptor, limit));
+                    for (int i = 0; i < limit; i++) {
+                        Assert.assertEquals(expected.nextLong(), Unsafe.getLong(descriptor.get(1) + (long) i * Long.BYTES));
+                        Assert.assertEquals(++rows, Unsafe.getLong(descriptor.get(8) + (long) i * Long.BYTES));
+                    }
+                }
+                Assert.assertEquals(expected.getSeed0(), actual.getSeed0());
+                Assert.assertEquals(expected.getSeed1(), actual.getSeed1());
+            } finally {
+                sqlExecutionContext.setRandom(null);
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
+        });
+    }
+
+    @Test
+    public void testParquetBatchPassThroughPagesOutliveTheirPartitionUntilTheFlush() throws Exception {
+        // The exporter keeps the page addresses of pass-through columns until it flushes the row group. The scan has
+        // moved to the next partition and the first partition has been dropped by then; its pages still hold its rows.
+        // COPY compiles its query asking for page frames, which map the column files whatever the batch read mode.
+        for (String mode : new String[]{"mmap", "io"}) {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+            assertMemoryLeak(() -> {
+                execute("create table pass_pages as (select x, (x * 3_600_000_000L)::timestamp ts from long_sequence(47)) timestamp(ts) partition by day bypass wal");
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                // without the frame request the scan reads the column files the way the read mode says
+                final StringSink plan = new StringSink();
+                printSql("EXPLAIN select x, ts from pass_pages", plan);
+                Assert.assertEquals(plan.toString(), "io".equals(mode), Chars.contains(plan, "read: io"));
+                try (RecordCursorFactory factory = selectPageFrames("select x, ts from pass_pages");
+                     RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                     HybridColumnMaterializer materializer = new HybridColumnMaterializer();
+                     DirectLongList first = new DirectLongList(14, MemoryTag.NATIVE_PARQUET_EXPORTER);
+                     DirectLongList second = new DirectLongList(14, MemoryTag.NATIVE_PARQUET_EXPORTER)) {
+                    materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), ResultBatch.of(cursor), sqlExecutionContext.getMemoryTracker());
+                    Assert.assertNotNull(mode, materializer.getBatchFrames());
+                    Assert.assertEquals(23, materializer.buildColumnDataFromBatch(first, 1_000));
+                    Assert.assertEquals(24, materializer.buildColumnDataFromBatch(second, 1_000));
+                    execute("alter table pass_pages drop partition list '1970-01-01'");
+                    for (int i = 0; i < 23; i++) {
+                        Assert.assertEquals(i + 1, Unsafe.getLong(first.get(1) + (long) i * Long.BYTES));
+                        Assert.assertEquals((i + 1) * 3_600_000_000L, Unsafe.getLong(first.get(8) + (long) i * Long.BYTES));
+                    }
+                    for (int i = 0; i < 24; i++) {
+                        Assert.assertEquals(i + 24, Unsafe.getLong(second.get(1) + (long) i * Long.BYTES));
+                    }
+                    Assert.assertEquals(0, materializer.buildColumnDataFromBatch(second, 1_000));
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+                assertQuery("select count() from pass_pages").noRandomAccess().expectSize().returns("count\n24\n");
+                execute("drop table pass_pages");
+            });
+        }
+    }
+
+    @Test
+    public void testParquetBatchDescriptorFailurePreservesPreviousFrameAndSourcePosition() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table descriptor_source as (select x, 'name ' || x s, x::timestamp ts from long_sequence(8000)) timestamp(ts) partition by day bypass wal");
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = select("select x * 3 z, x, s from descriptor_source where x % 2 = 0");
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                 HybridColumnMaterializer materializer = new HybridColumnMaterializer();
+                 FailingDescriptor descriptor = new FailingDescriptor()) {
+                final ResultBatch source = ResultBatch.of(cursor);
+                materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(factory), source, sqlExecutionContext.getMemoryTracker());
+                Assert.assertEquals(7, materializer.buildColumnDataFromBatch(descriptor, 7));
+                final long previous = descriptor.get(1);
+                final int remaining = source.remaining();
+                for (int field = 1; field <= 21; field++) {
+                    descriptor.untilFailure = field;
+                    final IllegalStateException failure = Assert.assertThrows(IllegalStateException.class,
+                            () -> materializer.buildColumnDataFromBatch(descriptor, 3));
+                    Assert.assertEquals("partial descriptor", failure.getMessage());
+                    Assert.assertEquals(0, descriptor.size());
+                    Assert.assertEquals(remaining, source.remaining());
+                    Assert.assertEquals(6, Unsafe.getLong(previous));
+                }
+                Assert.assertEquals(3, materializer.buildColumnDataFromBatch(descriptor, 3));
+                Assert.assertEquals(48, Unsafe.getLong(descriptor.get(1)));
+                Assert.assertEquals(16, Unsafe.getLong(descriptor.get(8)));
+                Assert.assertEquals(6, Unsafe.getLong(previous));
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
+        });
+    }
+
+    @Test
+    public void testParquetBatchEncoderBorrowsStableColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table b as (select x, ('v' || x)::varchar v, x::timestamp ts from long_sequence(16000)) timestamp(ts) partition by day");
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory f = select("select x, x * 3 z, v from b");
+                 RecordCursor cursor = f.getCursor(sqlExecutionContext);
+                 HybridColumnMaterializer materializer = new HybridColumnMaterializer();
+                 DirectLongList frame = new DirectLongList(21, MemoryTag.NATIVE_PARQUET_EXPORTER)) {
+                final ResultBatch batch = ResultBatch.of(cursor);
+                materializer.setUpBatch((BatchRecordCursorFactory) ParquetExportMode.unwrapFactory(f), batch, sqlExecutionContext.getMemoryTracker());
+                Assert.assertTrue(batch.ensureRows());
+                final long stored = batch.contiguousAddress(0, 3);
+                final long computed = batch.contiguousAddress(1, 3);
+                final ColumnView varchar = batch.denseColumn(2);
+                final long aux = varchar.getAuxAddress();
+                final int count = batch.remaining();
+                Assert.assertTrue(count > 10);
+                Assert.assertEquals(10, materializer.buildColumnDataFromBatch(frame, 10));
+                Assert.assertEquals(stored, frame.get(1));
+                Assert.assertEquals(computed, frame.get(8));
+                Assert.assertEquals(aux, frame.get(17));
+                Assert.assertEquals(count - 10, materializer.buildColumnDataFromBatch(frame, count));
+                Assert.assertEquals(stored + 80, frame.get(1));
+                Assert.assertEquals(computed + 80, frame.get(8));
+                Assert.assertEquals(aux + 160, frame.get(17));
+                int rows = count;
+                while (batch.ensureRows()) {
+                    rows += materializer.buildColumnDataFromBatch(frame, Long.MAX_VALUE);
+                }
+                Assert.assertEquals(16000, rows);
+                Assert.assertEquals(1, Unsafe.getLong(stored));
+                Assert.assertEquals(3, Unsafe.getLong(computed));
+                Assert.assertEquals(3L * count, Unsafe.getLong(computed + (count - 1L) * 8));
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
+        });
+    }
+
+    @Test
+    public void testCopyParquetBatchColumns() throws Exception {
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
+            execute("create table b as (select x, ('key' || x % 5)::symbol s, ('value' || x)::varchar v, "
+                    + "timestamp_sequence(0, 1) ts from long_sequence(8000)) timestamp(ts) partition by day");
+            final String query = "select ts, x * 3 z, s, v from b";
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                try (RecordCursorFactory factory = select(query)) {
+                    Assert.assertEquals(ParquetExportMode.BATCH_COLUMNS, ParquetExportMode.determineExportMode(factory, false, sqlExecutionContext));
+                }
+                testCopyExport(() -> runAndFetchCopyExportID("copy (" + query + ") to 'batch_columns' with format parquet row_group_size 3001", sqlExecutionContext),
+                        () -> {
+                            final StringSink expected = new StringSink();
+                            final StringSink actual = new StringSink();
+                            TestUtils.printSql(engine, sqlExecutionContext, query, expected);
+                            TestUtils.printSql(engine, sqlExecutionContext, "read_parquet('batch_columns.parquet')", actual);
+                            TestUtils.assertEquals(expected, actual);
+                        });
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
+        });
+    }
+
+    @Test
     public void testCopyParquetWithAsyncMonitoringLargeDataset() throws Exception {
         CopyExportRunnable statement = () -> {
             execute("create table large_dataset (id int, data string)");
@@ -4576,6 +4792,41 @@ public class CopyExportTest extends AbstractCairoTest {
 
             testCopyExport(stmt, test);
         });
+    }
+
+    @Test
+    public void testCopyQueryReadsPartitionConvertedToParquetBeforeTheExportRuns() throws Exception {
+        // the export runs the plan COPY compiled in a context that tolerates partition-format changes, and never
+        // compiles it again: a partition converted to Parquet before the export runs reads through the plan's frames,
+        // which COPY maps whatever the read mode, and the COPY compile restores the requests of its caller
+        for (String mode : new String[]{"mmap", "io"}) {
+            setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, mode);
+            assertMemoryLeak(() -> {
+                execute("TRUNCATE TABLE IF EXISTS \"" + configuration.getSystemTableNamePrefix() + "copy_export_log\"");
+                execute("CREATE TABLE t AS (SELECT x, (x * 3_600_000_000)::TIMESTAMP ts FROM long_sequence(100)) TIMESTAMP(ts) PARTITION BY DAY");
+                final String query = "SELECT x, ts FROM t WHERE x % 2 = 0";
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                sqlExecutionContext.setPageFrameRead(true);
+                try {
+                    runAndFetchCopyExportID("COPY (" + query + ") TO 'converted_" + mode + "' WITH FORMAT parquet", sqlExecutionContext);
+                    Assert.assertTrue(sqlExecutionContext.isPageFrameRead());
+                    Assert.assertFalse(sqlExecutionContext.isPartitionFormatChangeTolerated());
+                } finally {
+                    sqlExecutionContext.setPageFrameRead(false);
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+                execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+                try (CopyExportRequestJob job = new CopyExportRequestJob(engine)) {
+                    Assert.assertTrue("the queued export must be picked up", job.run());
+                }
+                assertQuery("SELECT status FROM \"" + configuration.getSystemTableNamePrefix() + "copy_export_log\" LIMIT -1")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("status\nfinished\n");
+                assertParquetMatchesQuery(query, exportRoot + File.separator + "converted_" + mode + ".parquet", "ts");
+                execute("DROP TABLE t");
+            });
+        }
     }
 
     @Test
@@ -8580,6 +8831,19 @@ public class CopyExportTest extends AbstractCairoTest {
         }
     }
 
+    /**
+     * Compiles {@code sql} as COPY does, asking for the page frames of the plan's scan, which maps the column files
+     * whatever the batch read mode.
+     */
+    private static RecordCursorFactory selectPageFrames(String sql) throws SqlException {
+        sqlExecutionContext.setPageFrameRead(true);
+        try {
+            return select(sql);
+        } finally {
+            sqlExecutionContext.setPageFrameRead(false);
+        }
+    }
+
     // Runs the COPY on this thread and returns the id of the export it queued, which no job runs yet.
     private static String queueCopy(String copySql) throws SqlException {
         try (RecordCursorFactory factory = select(copySql)) {
@@ -8651,7 +8915,6 @@ public class CopyExportTest extends AbstractCairoTest {
         Arrays.sort(lines, 1, lines.length);
         return String.join("\n", lines);
     }
-
     private synchronized static void testCopyExport(CopyExportRunnable statement, CopyExportRunnable test, boolean blocked, int waitCount) throws Exception {
         testCopyExport(statement, test, blocked, waitCount, null);
     }
@@ -9703,4 +9966,19 @@ public class CopyExportTest extends AbstractCairoTest {
         exceptionTypesToCatch.add(AssertionError.class);
     }
 
+    private static final class FailingDescriptor extends DirectLongList {
+        int untilFailure = -1;
+
+        FailingDescriptor() {
+            super(21, MemoryTag.NATIVE_PARQUET_EXPORTER);
+        }
+
+        @Override
+        public void add(long value) {
+            super.add(value);
+            if (untilFailure > 0 && --untilFailure == 0) {
+                throw new IllegalStateException("partial descriptor");
+            }
+        }
+    }
 }

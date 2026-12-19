@@ -640,7 +640,7 @@ final class AccessPathPlanning implements Mutable {
         }
         scan.clearAccessPath();
         scan.setDepth(depth);
-        scan.setIntervalScan(predicate != null ? intervals.getIntervalScan() : ScanPlan.IntervalScan.NONE, intervals.getStaticIntervals());
+        scan.setIntervalScan(predicate != null ? intervals.getIntervalScan() : ScanPlan.IntervalScan.NONE, intervals.getStaticIntervals(), predicate);
         scan.setAccessPath(ScanPlan.AccessPath.POSTING_DISTINCT, null);
         scan.setIndex(key.getColumnId(), ScanPlan.IndexRead.INDEX);
         return true;
@@ -721,6 +721,7 @@ final class AccessPathPlanning implements Mutable {
         final boolean isSequencedUpdate = scan.isSequencedUpdate();
         final boolean isLiveView = scan.getTableToken().isLiveView();
         BoundExpression residual = null;
+        BoundExpression intervalPredicate = null;
         SymbolKeyExtractor latestKeys = null;
         FunctionExpression within = null;
         boolean hasExtractor = predicate != null;
@@ -732,6 +733,7 @@ final class AccessPathPlanning implements Mutable {
             if (timestampIndex >= 0) {
                 intervals.analyse(predicate, scan.getNativeTimestampColumnId(), output.getColumnType(timestampIndex), depth, context.getRewriter());
                 residual = intervals.getResidual();
+                intervalPredicate = predicate;
             } else {
                 intervals.of(timestampType);
                 residual = predicate;
@@ -766,7 +768,7 @@ final class AccessPathPlanning implements Mutable {
             return;
         }
         final boolean hasModel = hasExtractor && intervals.hasIntervalFilters();
-        scan.setIntervalScan(hasExtractor ? intervals.getIntervalScan() : ScanPlan.IntervalScan.NONE, intervals.getStaticIntervals());
+        scan.setIntervalScan(hasExtractor ? intervals.getIntervalScan() : ScanPlan.IntervalScan.NONE, intervals.getStaticIntervals(), intervalPredicate);
         table = context.getTableAccessInfo(scan);
         scan.setHasDelta(table.hasDelta());
         tableColumnIndexes.clear();
@@ -945,7 +947,7 @@ final class AccessPathPlanning implements Mutable {
             walk(aggregate.getChild(), operatorPlanning.requiresInputTimestamp(aggregate, 0, isTimestampRequired));
             return;
         }
-        planScanSubqueries(aggregate.getChild(), PlanToFactoryRules.postingDistinctScan(aggregate));
+        planScanSubqueries(aggregate.getChild(), LogicalPlans.postingDistinctScan(aggregate));
     }
 
     private void walkGuardedRead(GuardedReadPlan read, boolean isTimestampRequired) throws SqlException {
@@ -1002,7 +1004,7 @@ final class AccessPathPlanning implements Mutable {
 
     private void walkLatestBy(LatestByPlan latest, boolean isTimestampRequired) throws SqlException {
         final LogicalPlan input = latest.getChild();
-        final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
+        final ScanPlan scan = LogicalPlans.latestByScan(latest);
         final boolean isInputTimestampRequired = operatorPlanning.requiresInputTimestamp(latest, 0, isTimestampRequired);
         if (scan != null) {
             planScan(scan, input instanceof FilterPlan filter ? filter.getPredicate() : null, latest, isInputTimestampRequired);

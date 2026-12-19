@@ -528,6 +528,41 @@ public class ExpressionParser {
     private int parseOverExpr(GenericLexer lexer, ExpressionParserListener listener, SqlParserCallback sqlParserCallback, LowerCaseCharSequenceObjHashMap<ExpressionNode> decls, ExpressionNode node, int localParamCount, int argStackDepth, int prevBranch) throws SqlException {
         CharSequence nextTok = SqlUtil.fetchNext(lexer);
 
+        if (nextTok != null && Chars.equalsIgnoreCase("filter", nextTok)) {
+            int filterPosition = lexer.lastTokenPosition();
+            CharSequence opening = SqlUtil.fetchNext(lexer);
+            if (opening == null || !Chars.equals(opening, '(')) {
+                lexer.goToPosition(filterPosition);
+                return argStackDepth;
+            }
+            CharSequence where = SqlUtil.fetchNext(lexer);
+            if (where == null || !SqlKeywords.isWhereKeyword(where)) {
+                throw SqlException.$(lexer.lastTokenPosition(), "'where' expected");
+            }
+            CharSequence first = SqlUtil.fetchNext(lexer);
+            if (first == null || Chars.equals(first, ')')) {
+                throw SqlException.$(lexer.lastTokenPosition(), "filter condition expected");
+            }
+            lexer.unparseLast();
+            parseNestedExpr(lexer, listener, sqlParserCallback, decls);
+            CharSequence closing = SqlUtil.fetchNext(lexer);
+            if (closing == null || !Chars.equals(closing, ')')) {
+                throw SqlException.$(lexer.lastTokenPosition(), "')' expected");
+            }
+            final CharSequence over = SqlUtil.fetchNext(lexer);
+            if (over != null && SqlKeywords.isOverKeyword(over)) {
+                throw SqlException.$(lexer.lastTokenPosition(), "FILTER is not supported for window functions");
+            }
+            if (over != null) {
+                lexer.unparseLast();
+            }
+            node.paramCount = localParamCount + Math.max(0, node.paramCount - 1) + 1;
+            node.type = ExpressionNode.FUNCTION;
+            node.hasAggregateFilter = true;
+            opStack.pop();
+            return onNode(listener, node, argStackDepth + 1, prevBranch);
+        }
+
         // Check for IGNORE NULLS or RESPECT NULLS before OVER
         boolean ignoreNulls = false;
         int nullsDescPos = 0;
@@ -683,18 +718,6 @@ public class ExpressionParser {
             @Nullable LowerCaseCharSequenceObjHashMap<ExpressionNode> decls,
             boolean subQueryAllowed
     ) throws SqlException {
-        // Save stack bottoms - we need to isolate the inner parseExpr from the outer context
-        // This prevents the inner parseExpr from seeing/popping items from the outer expression
-        // (e.g., a CASE node that belongs to the outer expression)
-        int savedOpStackBottom = opStack.getBottom();
-        opStack.setBottom(opStack.sizeRaw());
-
-        int savedParamCountStackBottom = paramCountStack.bottom();
-        paramCountStack.setBottom(paramCountStack.sizeRaw());
-
-        int savedArgStackDepthStackBottom = argStackDepthStack.bottom();
-        argStackDepthStack.setBottom(argStackDepthStack.sizeRaw());
-
         final boolean isNested = isWindowExprTreeBuilderInUse;
         final WindowExprTreeBuilder builder = isNested
                 ? new WindowExprTreeBuilder(maxExpressionDepth)
@@ -703,10 +726,31 @@ public class ExpressionParser {
         try {
             builder.reset();
             builder.subQueryAllowed = subQueryAllowed;
-            parseExpr(lexer, builder, sqlParserCallback, decls);
+            parseNestedExpr(lexer, builder, sqlParserCallback, decls);
             return builder.getResult();
         } finally {
             isWindowExprTreeBuilderInUse = isNested;
+        }
+    }
+
+    private void parseNestedExpr(
+            GenericLexer lexer,
+            ExpressionParserListener listener,
+            SqlParserCallback sqlParserCallback,
+            @Nullable LowerCaseCharSequenceObjHashMap<ExpressionNode> decls
+    ) throws SqlException {
+        // Save stack bottoms - we need to isolate the inner parseExpr from the outer context
+        // This prevents the inner parseExpr from seeing/popping items from the outer expression
+        // (e.g., a CASE node that belongs to the outer expression)
+        int savedOpStackBottom = opStack.getBottom();
+        int savedParamCountStackBottom = paramCountStack.bottom();
+        int savedArgStackDepthStackBottom = argStackDepthStack.bottom();
+        opStack.setBottom(opStack.sizeRaw());
+        paramCountStack.setBottom(paramCountStack.sizeRaw());
+        argStackDepthStack.setBottom(argStackDepthStack.sizeRaw());
+        try {
+            parseExpr(lexer, listener, sqlParserCallback, decls);
+        } finally {
             // Restore stack bottoms. On an error unwind the inner parseExpr's catch already cleared
             // these stacks (bottom=0), so a saved bottom raised by an enclosing lambda frame can
             // exceed the emptied stack; clamp to avoid a masking IllegalStateException that would hide

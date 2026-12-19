@@ -64,6 +64,11 @@ public final class LatestByPlan extends ForwardingPlan {
         return isTimestampOrderInherited;
     }
 
+    public boolean ordersWinnersByKey() {
+        final Algorithm algorithm = getAlgorithm();
+        return algorithm == Algorithm.LIGHT || algorithm == Algorithm.ASCENDING_LIGHT;
+    }
+
     public LatestByPlan of(LogicalPlan input, int timestampColumnId, int position) {
         configure(input, position);
         this.timestampColumnId = timestampColumnId;

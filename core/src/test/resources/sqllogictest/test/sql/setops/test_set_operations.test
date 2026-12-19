@@ -1,0 +1,208 @@
+# name: test/sql/setops/test_set_operations.test
+# description: UNION, UNION ALL, EXCEPT, INTERSECT and the ALL forms
+# group: [setops]
+#
+# QuestDB differs from PostgreSQL and DuckDB where a query below says so:
+# - EXCEPT ALL keeps each left row whose tuple the right input does not hold, and INTERSECT ALL each left row whose
+#   tuple it holds: a kept tuple occurs as often as in the left input, not max(L - R, 0) or min(L, R) times.
+# - Without ORDER BY, rows come in the order of their first occurrence, left branch first; the queries here sort.
+
+statement ok
+CREATE TABLE a (k INT, v VARCHAR);
+
+statement ok
+INSERT INTO a VALUES (1, 'p'), (1, 'p'), (1, 'p'), (NULL, NULL), (NULL, NULL), (2, ''), (3, 'q');
+
+statement ok
+CREATE TABLE b (k INT, v VARCHAR);
+
+statement ok
+INSERT INTO b VALUES (1, 'p'), (NULL, NULL), (2, ''), (2, ''), (4, 'r');
+
+statement ok
+CREATE TABLE e (k INT, v VARCHAR);
+
+# NULLs compare equal in set operations
+query IT rowsort
+SELECT k, v FROM a UNION SELECT k, v FROM b
+----
+1	p
+2	(empty)
+3	q
+4	r
+NULL	NULL
+
+query IT rowsort
+SELECT k, v FROM a UNION ALL SELECT k, v FROM b
+----
+1	p
+1	p
+1	p
+1	p
+2	(empty)
+2	(empty)
+2	(empty)
+3	q
+4	r
+NULL	NULL
+NULL	NULL
+NULL	NULL
+
+query IT rowsort
+SELECT k, v FROM a EXCEPT SELECT k, v FROM b
+----
+3	q
+
+query IT rowsort
+SELECT k, v FROM a INTERSECT SELECT k, v FROM b
+----
+1	p
+2	(empty)
+NULL	NULL
+
+# PostgreSQL and DuckDB: (1, p) twice, (NULL, NULL) once and (3, q)
+query IT rowsort
+SELECT k, v FROM a EXCEPT ALL SELECT k, v FROM b
+----
+3	q
+
+# PostgreSQL and DuckDB: (1, p), (NULL, NULL) and (2, '') once each
+query IT rowsort
+SELECT k, v FROM a INTERSECT ALL SELECT k, v FROM b
+----
+1	p
+1	p
+1	p
+2	(empty)
+NULL	NULL
+NULL	NULL
+
+query IT rowsort
+SELECT k, v FROM b EXCEPT SELECT k, v FROM a
+----
+4	r
+
+# PostgreSQL and DuckDB: (2, '') once and (4, r)
+query IT rowsort
+SELECT k, v FROM b EXCEPT ALL SELECT k, v FROM a
+----
+4	r
+
+# PostgreSQL and DuckDB: (1, p), (NULL, NULL) and (2, '') once each
+query IT rowsort
+SELECT k, v FROM b INTERSECT ALL SELECT k, v FROM a
+----
+1	p
+2	(empty)
+2	(empty)
+NULL	NULL
+
+# an empty input
+query IT rowsort
+SELECT k, v FROM a EXCEPT SELECT k, v FROM e
+----
+1	p
+2	(empty)
+3	q
+NULL	NULL
+
+# PostgreSQL and DuckDB agree here: no right row cancels a left one
+query IT rowsort
+SELECT k, v FROM a EXCEPT ALL SELECT k, v FROM e
+----
+1	p
+1	p
+1	p
+2	(empty)
+3	q
+NULL	NULL
+NULL	NULL
+
+query IT rowsort
+SELECT k, v FROM a INTERSECT SELECT k, v FROM e
+----
+
+query IT rowsort
+SELECT k, v FROM e UNION SELECT k, v FROM b
+----
+1	p
+2	(empty)
+4	r
+NULL	NULL
+
+# chains, grouped explicitly
+query I rowsort
+(SELECT k FROM a UNION SELECT k FROM b) EXCEPT SELECT k FROM b WHERE k = 4
+----
+1
+2
+3
+NULL
+
+query I rowsort
+SELECT k FROM a EXCEPT (SELECT k FROM b INTERSECT SELECT k FROM a WHERE k < 2)
+----
+2
+3
+NULL
+
+# the branches widen to a common type: INT and DOUBLE to DOUBLE
+query R rowsort
+SELECT k FROM a UNION SELECT 1.5 FROM b
+----
+1.000000
+1.500000
+2.000000
+3.000000
+NULL
+
+# a NULL literal takes the type of the other branch
+query IT rowsort
+SELECT 5, NULL FROM a WHERE k = 3 UNION ALL SELECT k, v FROM b WHERE k = 4
+----
+4	r
+5	NULL
+
+query I
+SELECT count(*) FROM (SELECT k, v FROM a UNION SELECT k, v FROM b)
+----
+5
+
+query IT
+SELECT * FROM (SELECT k, v FROM a UNION SELECT k, v FROM b) WHERE k IS NOT NULL ORDER BY k LIMIT 3
+----
+1	p
+2	(empty)
+3	q
+
+# SYMBOL columns of different tables compare by value
+statement ok
+CREATE TABLE sa (s SYMBOL);
+
+statement ok
+INSERT INTO sa VALUES ('x'), ('y'), (NULL), ('x');
+
+statement ok
+CREATE TABLE sb (s SYMBOL);
+
+statement ok
+INSERT INTO sb VALUES ('z'), ('y'), (NULL);
+
+query T rowsort
+SELECT s FROM sa UNION SELECT s FROM sb
+----
+NULL
+x
+y
+z
+
+query T rowsort
+SELECT s FROM sa INTERSECT SELECT s FROM sb
+----
+NULL
+y
+
+query T rowsort
+SELECT s FROM sa EXCEPT SELECT s FROM sb
+----
+x

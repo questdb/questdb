@@ -43,16 +43,24 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchExpressionCompiler;
+import io.questdb.griffin.batch.BatchKernelFactory;
+import io.questdb.griffin.batch.FixedWidthKernel;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.Chars;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.ReadOnlyObjList;
 import io.questdb.std.Unsafe;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TestUtils.CursorFunctionFactory;
 import org.junit.Assert;
 
 /**
@@ -68,10 +76,11 @@ import org.junit.Assert;
  * {@link #assertMetadataFaultSweep} fails each {@code getColumnType()} call a compilation makes, one
  * at a time; {@link #assertCompileOomSweep} covers the constructors that do allocate.
  * {@code owned_long} fails its own lifecycle on demand: {@link #assertLongInstantiationFaultSweep} fails
- * each instantiation a compilation makes, and {@link #assertCursorFails} runs a query whose
- * {@code owned_long} fails {@code init()} or its value read.
+ * each instantiation a compilation makes, {@link #failLongCompilation} fails a batch compilation of its kernel, and
+ * {@link #assertCursorFails} runs a query whose {@code owned_long} fails {@code init()} or its value read.
  */
 final class OwnershipFixture implements AutoCloseable {
+    static final String LONG_COMPILATION_FAULT = "owned_long compilation fault";
     private static final String LONG_FUNCTION = "owned_long";
     private static final String LONG_INSTANTIATION_FAULT = "owned_long instantiation fault";
     private static final int OOM_SWEEP_SLACK_MAX = 16 * 1024 * 1024;
@@ -83,10 +92,13 @@ final class OwnershipFixture implements AutoCloseable {
     private final ObjList<TrackingFactory> tables = new ObjList<>();
     private int columnTypeCalls;
     private int failingColumnTypeCall = -1;
+    private int failingLongCompilation = -1;
     private int failingLongInstantiation = -1;
     private boolean isLongInstantiationFaultRaised;
     private boolean isLongRuntimeConstant = true;
     private RuntimeException longCloseFailure;
+    private int longCompilations;
+    private int longCloseFailureSkipCount;
     private RuntimeException longInitFailure;
     private int longInstantiations;
     private RuntimeException longReadFailure;
@@ -101,15 +113,10 @@ final class OwnershipFixture implements AutoCloseable {
      */
     OwnershipFixture(FunctionFactoryCache functionFactoryCache) {
         this.functionFactoryCache = functionFactoryCache;
-        register(new FunctionFactory() {
+        register(new CursorFunctionFactory() {
             @Override
             public String getSignature() {
                 return TABLE_FUNCTION + "(i)";
-            }
-
-            @Override
-            public boolean isCursor() {
-                return true;
             }
 
             @Override
@@ -120,7 +127,23 @@ final class OwnershipFixture implements AutoCloseable {
                 return new CursorFunction(factory);
             }
         }, TABLE_FUNCTION);
-        register(new FunctionFactory() {
+        register(new BatchKernelFactory<FixedWidthKernel>() {
+            @Override
+            public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments, boolean negated) throws SqlException {
+                if (++longCompilations == failingLongCompilation) {
+                    throw SqlException.$(position, LONG_COMPILATION_FAULT);
+                }
+                final FixedWidthKernel inputValue = compiler.value(arguments.getQuick(0), input);
+                final TrackingLong owner = track(LongConstant.ZERO);
+                compiler.register(owner);
+                return row -> {
+                    if (owner.readFailure != null) {
+                        throw owner.readFailure;
+                    }
+                    return inputValue.get(row);
+                };
+            }
+
             @Override
             public Constness getConstness() {
                 return isLongRuntimeConstant ? Constness.RUNTIME_CONSTANT : Constness.ROW;
@@ -139,12 +162,16 @@ final class OwnershipFixture implements AutoCloseable {
             @Override
             public Function newInstance(int position, ObjList<Function> args, IntList argPositions,
                                         CairoConfiguration configuration, SqlExecutionContext context) {
+                return track(args.getQuick(0));
+            }
+
+            private TrackingLong track(Function arg) {
                 if (++longInstantiations == failingLongInstantiation) {
                     isLongInstantiationFaultRaised = true;
                     throw new RuntimeException(LONG_INSTANTIATION_FAULT);
                 }
-                final TrackingLong function = new TrackingLong(args.getQuick(0));
-                function.closeFailure = longCloseFailure;
+                final TrackingLong function = new TrackingLong(arg);
+                function.closeFailure = longInstantiations > longCloseFailureSkipCount ? longCloseFailure : null;
                 function.initFailure = longInitFailure;
                 function.readFailure = longReadFailure;
                 function.isRuntimeConstant = isLongRuntimeConstant;
@@ -337,7 +364,16 @@ final class OwnershipFixture implements AutoCloseable {
     }
 
     void failLongClose(RuntimeException failure) {
+        failLongClose(failure, 0);
+    }
+
+    /**
+     * Arms {@code failure} on the {@code owned_long} instantiations after the first {@code skipCount} since the last
+     * {@link #reset()}, so that copies a compilation makes and discards before them close cleanly.
+     */
+    void failLongClose(RuntimeException failure, int skipCount) {
         longCloseFailure = failure;
+        longCloseFailureSkipCount = skipCount;
     }
 
     /**
@@ -350,6 +386,14 @@ final class OwnershipFixture implements AutoCloseable {
                 function.closeFailure = failure;
             }
         }
+    }
+
+    /**
+     * Fails the {@code call}-th batch compilation of an {@code owned_long} kernel since the last {@link #reset()}
+     * with an {@link SqlException} at the call's position; -1 disarms the failure.
+     */
+    void failLongCompilation(int call) {
+        failingLongCompilation = call;
     }
 
     void failLongInit(RuntimeException failure) {
@@ -376,12 +420,27 @@ final class OwnershipFixture implements AutoCloseable {
         tables.clear();
         longs.clear();
         columnTypeCalls = 0;
+        longCompilations = 0;
         longInstantiations = 0;
         isLongInstantiationFaultRaised = false;
     }
 
     int tableCount() {
         return tables.size();
+    }
+
+    int tableCursorOpens() {
+        int opens = 0;
+        for (int i = 0; i < tables.size(); i++) {
+            opens += tables.getQuick(i).cursorOpens;
+        }
+        return opens;
+    }
+
+    void assertNoTableCursorOpened() {
+        for (int i = 0; i < tables.size(); i++) {
+            Assert.assertEquals(0, tables.getQuick(i).cursorOpens);
+        }
     }
 
     /**
@@ -473,6 +532,7 @@ final class OwnershipFixture implements AutoCloseable {
         private final boolean isTimestampOrdered;
         private final int scanDirection;
         private int closeCount;
+        private int cursorOpens;
 
         private TrackingFactory(OwnershipFixture fixture, TableSpec spec) {
             final GenericRecordMetadata metadata = new GenericRecordMetadata() {
@@ -504,6 +564,7 @@ final class OwnershipFixture implements AutoCloseable {
 
         @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+            cursorOpens++;
             return delegate.getCursor(executionContext);
         }
 

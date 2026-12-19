@@ -25,11 +25,13 @@
 package io.questdb.cutlass.pgwire;
 
 import io.questdb.Metrics;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberRuntime;
-import io.questdb.mp.continuation.FiberTask;
+import io.questdb.cutlass.SqlConnectionFiberTask;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.SuspensionScope;
 import io.questdb.mp.continuation.TimerShards;
@@ -47,12 +49,13 @@ import static io.questdb.network.IODispatcher.*;
 /**
  * One PG connection's resumable work, reified for a pooled fiber. Each fd event the
  * dispatch job receives for the connection becomes one step: {@code runStep()} calls
- * the existing {@link PGConnectionContext#handleClientOperation(int)} unchanged and
+ * {@link PGConnectionContext#handleClientOperation(int)} and
  * translates its outcome into the task contract. A wait function deep inside query
  * execution (wait_wal_table / sleep) freezes the fiber mid-step and resumes it
  * transparently; the socket-level exceptions keep their current meaning:
  * <ul>
- *   <li>normal return / {@code PeerIsSlowToWriteException} -&gt; park, re-arm READ;</li>
+ *   <li>a buffered query message hands the next step to the query host;</li>
+ *   <li>otherwise normal return / {@code PeerIsSlowToWriteException} -&gt; park, re-arm READ;</li>
  *   <li>{@code PeerIsSlowToReadException} -&gt; park, re-arm WRITE;</li>
  *   <li>disconnect-class outcomes -&gt; step returns done.</li>
  * </ul>
@@ -64,7 +67,7 @@ import static io.questdb.network.IODispatcher.*;
  * connection incarnation finds the gate terminal (after a disconnect) and reopens it
  * at launch.
  */
-public final class PGConnectionFiberTask extends FiberTask {
+public final class PGConnectionFiberTask extends SqlConnectionFiberTask<PGConnectionContext> {
     private static final long EVENT_ACTION_MASK = 3;
     private static final int EVENT_READ = 1;
     private static final long EVENT_READY = 4;
@@ -75,12 +78,9 @@ public final class PGConnectionFiberTask extends FiberTask {
     private static final long MAX_EVENT_INCARNATION = Long.MAX_VALUE >>> EVENT_SHIFT;
     private static final int NO_DISCONNECT = -1;
     private static final long STAGED_EVENT_OFFSET = Unsafe.getFieldOffset(PGConnectionFiberTask.class, "stagedEvent");
-    private final PGConnectionContext context;
-    private final IODispatcher<PGConnectionContext> dispatcher;
     private final Metrics metrics;
     private final TimerShards timerShards;
     private int disconnectReason = NO_DISCONNECT;
-    private boolean isRearmed;
     private int nextOperation = IOOperation.READ;
     @SuppressWarnings("FieldMayBeFinal")
     private volatile long stagedEvent;
@@ -91,8 +91,7 @@ public final class PGConnectionFiberTask extends FiberTask {
             Metrics metrics,
             TimerShards timerShards
     ) {
-        this.context = context;
-        this.dispatcher = dispatcher;
+        super(context, dispatcher);
         this.metrics = metrics;
         this.timerShards = timerShards;
     }
@@ -127,6 +126,15 @@ public final class PGConnectionFiberTask extends FiberTask {
             throw incarnationOutOfRangeArgument(incarnation);
         }
         stagedEvent = (incarnation << EVENT_SHIFT) | EVENT_READ | EVENT_READY;
+    }
+
+    boolean deferQueryProcessing(CairoEngine engine) {
+        if (deferQuery(engine)) {
+            assert stagedEvent == 0;
+            stagedEvent = (getIncarnation() << EVENT_SHIFT) | EVENT_WRITE | EVENT_READY;
+            return true;
+        }
+        return false;
     }
 
     private LaunchResult launchEvent(
@@ -273,6 +281,7 @@ public final class PGConnectionFiberTask extends FiberTask {
 
     @Override
     protected void onAbandoned() {
+        clearTaskWait();
         stagedEvent = 0;
         disconnectReason = DISCONNECT_REASON_SERVER_SHUTDOWN;
     }
@@ -294,6 +303,9 @@ public final class PGConnectionFiberTask extends FiberTask {
 
     @Override
     protected void onParked() {
+        if (armTaskWait()) {
+            return;
+        }
         isRearmed = true;
         dispatcher.registerChannel(context, nextOperation);
     }
@@ -313,7 +325,7 @@ public final class PGConnectionFiberTask extends FiberTask {
         } catch (PeerIsSlowToWriteException e) {
             nextOperation = IOOperation.READ;
             return false;
-        } catch (PeerIsSlowToReadException e) {
+        } catch (PeerIsSlowToReadException | QueryPendingException e) {
             nextOperation = IOOperation.WRITE;
             return false;
         } catch (PeerDisconnectedException e) {

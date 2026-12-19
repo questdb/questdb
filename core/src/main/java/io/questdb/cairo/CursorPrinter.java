@@ -142,8 +142,8 @@ public class CursorPrinter {
             case ColumnType.LONG128:
                 // fall through
             case ColumnType.UUID:
-                long hi = record.getLong128Hi(columnIndex);
                 long lo = record.getLong128Lo(columnIndex);
+                long hi = record.getLong128Hi(columnIndex);
                 if (!Uuid.isNull(lo, hi)) {
                     Uuid uuid = new Uuid(lo, hi);
                     uuid.toSink(sink);

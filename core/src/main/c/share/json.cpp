@@ -22,6 +22,8 @@
  *
  ******************************************************************************/
 
+#include <algorithm>
+#include <cassert>
 #include <jni.h>
 #include <simdjson.h>
 #include <limits>
@@ -32,7 +34,7 @@ static_assert(
         simdjson::SIMDJSON_VERSION_MINOR == 9 &&
         simdjson::SIMDJSON_VERSION_REVISION == 4,
         "You've upgraded the simdjson dependency. "
-        "Ensure that the error codes in JsonError are up to date, "
+        "Check SimdJsonError and SimdJsonParser.getMemorySizeBound(), "
         "then update this expected version static assert.");
 
 // See `JsonResult.java` for the `Unsafe` access to the fields.
@@ -600,7 +602,9 @@ static void extract_for_column_bulk(
         const column_desc_t &desc,
         column_result_t &cr,
         bool json_is_ascii,
-        questdb_byte_sink_t *string_sink
+        questdb_byte_sink_t *string_sink,
+        int64_t *required_capacity,
+        int64_t &measured_size
 ) {
     const bool is_string_col = (desc.column_type == qdb_col::VARCHAR || desc.column_type == qdb_col::TIMESTAMP);
 
@@ -609,7 +613,16 @@ static void extract_for_column_bulk(
         return;
     }
 
-    // Ensure the shared sink has room for this column's max value size.
+    const bool measure = required_capacity && (*required_capacity > 0 || string_sink->hi - string_sink->ptr < desc.max_size);
+    if (measure) {
+        if (*required_capacity == 0) {
+            measured_size = string_sink->ptr - string_sink->lo;
+        }
+        *required_capacity = std::max(*required_capacity, measured_size + desc.max_size);
+        // The remaining values fit individually in the sink while we measure their combined capacity.
+        assert(string_sink->hi - string_sink->lo >= desc.max_size);
+        string_sink->ptr = string_sink->lo;
+    }
     auto booked = questdb_byte_sink_book(string_sink, desc.max_size);
     if (booked == nullptr) [[unlikely]] {
         cr = {0, static_cast<int32_t>(simdjson::error_code::MEMALLOC), 0, 0, 0};
@@ -639,11 +652,17 @@ static void extract_for_column_bulk(
         const size_t length = (string_sink->ptr - string_sink->lo) - offset;
         cr.value = (static_cast<int64_t>(offset) << 32) | static_cast<int64_t>(length & 0xFFFFFFFF);
     }
+    if (measure) {
+        measured_size += string_sink->ptr - string_sink->lo;
+    }
 }
 
 // Shared extraction loop used by both extractAllArrayElements and
 // queryAndExtractArray. Iterates array elements and populates the
-// pre-sized results matrix.
+// pre-sized results matrix. When required_capacity is not null and the
+// string values outgrow string_sink, the loop stops keeping them, stores
+// the sink capacity all of them need in *required_capacity, and the caller
+// grows the sink and extracts again; it reads zero there when they fit.
 static void extract_array_elements(
         simdjson::ondemand::array arr,
         bool is_object_array,
@@ -652,8 +671,10 @@ static void extract_array_elements(
         jint column_count,
         jint element_count,
         bool json_is_ascii,
-        questdb_byte_sink_t *string_sink
+        questdb_byte_sink_t *string_sink,
+        int64_t *required_capacity
 ) {
+    int64_t measured_size = 0;
     jint elem_idx = 0;
     for (auto element : arr) {
         if (elem_idx >= element_count) break;
@@ -681,7 +702,7 @@ static void extract_array_elements(
                         if (key.length() == static_cast<size_t>(descs[j].field_name_len) &&
                             std::memcmp(key.data(), descs[j].field_name, key.length()) == 0) {
                             auto field_val = field.value();
-                            extract_for_column_bulk(field_val, descs[j], row[j], json_is_ascii, string_sink);
+                            extract_for_column_bulk(field_val, descs[j], row[j], json_is_ascii, string_sink, required_capacity, measured_size);
                             found_count++;
                             break;
                         }
@@ -689,7 +710,7 @@ static void extract_array_elements(
                 }
             }
         } else {
-            extract_for_column_bulk(element, descs[0], row[0], json_is_ascii, string_sink);
+            extract_for_column_bulk(element, descs[0], row[0], json_is_ascii, string_sink, required_capacity, measured_size);
         }
 
         elem_idx++;
@@ -1002,7 +1023,7 @@ Java_io_questdb_std_json_SimdJsonParser_queryPointerDouble0__JJJJJJJ(
 // matrix. String data (VARCHAR/TIMESTAMP) goes into the shared string_sink with
 // packed (offset << 32 | length) stored in each column_result_t::value.
 JNIEXPORT void JNICALL
-Java_io_questdb_std_json_SimdJsonParser_extractAllArrayElements0__JJJJZZJJJJJ(
+Java_io_questdb_std_json_SimdJsonParser_extractAllArrayElements0__JJJJZZJJJJJJ(
         JNIEnv * /*env*/,
         jclass /*cl*/,
         simdjson::ondemand::parser *parser,
@@ -1015,7 +1036,8 @@ Java_io_questdb_std_json_SimdJsonParser_extractAllArrayElements0__JJJJZZJJJJJ(
         column_result_t *results,
         jlong column_count_arg,
         jlong element_count_arg,
-        questdb_byte_sink_t *string_sink
+        questdb_byte_sink_t *string_sink,
+        int64_t *required_capacity
 ) {
     const auto column_count = static_cast<jint>(column_count_arg);
     const auto element_count = static_cast<jint>(element_count_arg);
@@ -1041,7 +1063,7 @@ Java_io_questdb_std_json_SimdJsonParser_extractAllArrayElements0__JJJJZZJJJJJ(
         return;
     }
 
-    extract_array_elements(arr.value_unsafe(), is_object_array, descs, results, column_count, element_count, json_is_ascii, string_sink);
+    extract_array_elements(arr.value_unsafe(), is_object_array, descs, results, column_count, element_count, json_is_ascii, string_sink, required_capacity);
 }
 
 // Combined: queries array info and extracts all elements in a single parse.
@@ -1053,7 +1075,7 @@ Java_io_questdb_std_json_SimdJsonParser_extractAllArrayElements0__JJJJZZJJJJJ(
 //   < 0: negated element count, extraction skipped (caller must grow buffer and retry)
 //     0: empty/invalid array (check result->error)
 JNIEXPORT jint JNICALL
-Java_io_questdb_std_json_SimdJsonParser_queryAndExtractArray0__JJJJZJJJJJJ(
+Java_io_questdb_std_json_SimdJsonParser_queryAndExtractArray0__JJJJZJJJJJJJ(
         JNIEnv * /*env*/,
         jclass /*cl*/,
         simdjson::ondemand::parser *parser,
@@ -1066,7 +1088,8 @@ Java_io_questdb_std_json_SimdJsonParser_queryAndExtractArray0__JJJJZJJJJJJ(
         column_result_t *results,
         jlong column_count_arg,
         jlong results_capacity_arg,
-        questdb_byte_sink_t *string_sink
+        questdb_byte_sink_t *string_sink,
+        int64_t *required_capacity
 ) {
     const auto column_count = static_cast<jint>(column_count_arg);
     const auto results_capacity = static_cast<jint>(results_capacity_arg);
@@ -1126,7 +1149,7 @@ Java_io_questdb_std_json_SimdJsonParser_queryAndExtractArray0__JJJJZJJJJJJ(
         return 0;
     }
 
-    extract_array_elements(arr2.value_unsafe(), is_object_array, descs, results, column_count, element_count, json_is_ascii, string_sink);
+    extract_array_elements(arr2.value_unsafe(), is_object_array, descs, results, column_count, element_count, json_is_ascii, string_sink, required_capacity);
 
     return element_count;
 }

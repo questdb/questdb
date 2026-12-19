@@ -166,7 +166,7 @@ public class ReplaceVarcharFunctionFactory implements FallibleFunctionFactory {
     }
 
     // if result is null, return null; otherwise return sink
-    static <T extends Utf8Sink> @Nullable T replace(
+    public static <T extends Utf8Sink> @Nullable T replace(
             @NotNull Utf8Sequence value, Utf8Sequence lookFor, Utf8Sequence replaceWith, T sink, int maxSize
     ) throws CairoException {
         int valueSize = value.size();

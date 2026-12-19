@@ -26,6 +26,7 @@ package io.questdb.test.griffin.fuzz.clauses;
 
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
+import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.griffin.fuzz.FuzzNames;
 import io.questdb.test.griffin.fuzz.FuzzSource;
 import io.questdb.test.griffin.fuzz.FuzzTable;
@@ -35,9 +36,11 @@ import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.expr.FuzzExpr;
 
+import java.time.LocalDate;
+
 /**
  * Single-table {@code SELECT [DISTINCT] expr[, expr]* FROM t [WHERE p]
- * [ORDER BY key[, key]* [ASC|DESC]] [LIMIT N]}. Projection entries are
+ * [ORDER BY key[, key]* [ASC|DESC]] [LIMIT [-]N]}. Projection entries are
  * typed expressions produced by {@link ExpressionGenerator}. A
  * {@code SELECT *} shape is still emitted occasionally for wildcard
  * coverage. ORDER BY prefers projection aliases when they exist; when
@@ -52,8 +55,31 @@ import io.questdb.test.griffin.fuzz.expr.FuzzExpr;
  * {@link io.questdb.test.griffin.fuzz.clauses.PostingClause} emits to
  * drive the posting index. The ts-fallback ORDER BY is suppressed under
  * DISTINCT since DISTINCT forbids ordering by a non-projected column.
+ * <p>
+ * Over a source with a designated timestamp, a query sometimes also reads an
+ * interval of it, a conjunct the planner turns into the interval of the table
+ * scan: a day, a range or a half-open bound, at row timestamps and between
+ * them. A negative LIMIT reads the last rows, which a scan claims from its end.
+ * <p>
+ * A query over a source with a designated timestamp also sometimes selects rows by their position, with a conjunct
+ * over the timestamp that the planner keeps as a filter: rows spread apart, every row whose timestamp is a multiple of
+ * a period, or clustered, the run of rows of some hours of each day. A scan that reads the column files explicitly
+ * reads the timestamp first, and the other columns of the rows such a filter keeps after it.
  */
 public final class SimpleClause {
+    // The days past FuzzConfig.TS_START that interval bounds fall in: the rows of every fuzz table and some past them.
+    private static final int INTERVAL_DAYS = 4;
+    // One query over a source with a designated timestamp in this many reads an interval of it.
+    private static final int INTERVAL_ONE_IN_N = 4;
+    // Interval bounds fall on this grid: every other point is a row timestamp of the default fuzz tables, the rest
+    // fall between rows.
+    private static final int INTERVAL_STEP_MINUTES = 15;
+    private static final int INTERVAL_STEPS = INTERVAL_DAYS * 24 * 60 / INTERVAL_STEP_MINUTES;
+    // One query over a source with a designated timestamp in this many selects rows by their position.
+    private static final int SELECTION_ONE_IN_N = 4;
+    // The periods, in microseconds, whose multiples the timestamps of the rows a spread selection keeps are: two hours,
+    // six hours and a day.
+    private static final long[] SELECTION_PERIODS = {7_200_000_000L, 21_600_000_000L, 86_400_000_000L};
 
     private SimpleClause() {
     }
@@ -78,7 +104,16 @@ public final class SimpleClause {
             sql.put(' ').put(alias);
         }
 
-        PredicateGenerator.appendWhere(sql, rnd, table.getColumns(), qualifier, 2, ctx, injectFaultFn);
+        boolean hasWhere = PredicateGenerator.appendWhere(sql, rnd, table.getColumns(), qualifier, 2, ctx, injectFaultFn);
+        if (table.getTsColumnName() != null && rnd.nextInt(INTERVAL_ONE_IN_N) == 0) {
+            sql.put(hasWhere ? " AND " : " WHERE ");
+            appendInterval(sql, rnd, qualifier, table.getTsColumnName());
+            hasWhere = true;
+        }
+        if (table.getTsColumnName() != null && rnd.nextInt(SELECTION_ONE_IN_N) == 0) {
+            sql.put(hasWhere ? " AND " : " WHERE ");
+            appendSelection(sql, rnd, qualifier, table.getTsColumnName());
+        }
 
         if (rnd.nextBoolean()) {
             appendOrderBy(sql, rnd, table, qualifier, numAliases, distinct);
@@ -90,7 +125,7 @@ public final class SimpleClause {
         // safe to compare row-for-row vs. row-count-only.
         boolean hasLimit = rnd.nextBoolean();
         if (hasLimit) {
-            sql.put(" LIMIT ").put(1 + rnd.nextInt(50));
+            sql.put(" LIMIT ").put(rnd.nextInt(3) == 0 ? -(1 + rnd.nextInt(50)) : 1 + rnd.nextInt(50));
         }
         return new GeneratedQuery(sql.toString(), !hasLimit);
     }
@@ -104,6 +139,37 @@ public final class SimpleClause {
         }
     }
 
+    private static void appendInterval(StringSink sink, Rnd rnd, String qualifier, String tsColumn) {
+        if (qualifier != null) {
+            sink.put(qualifier).put('.');
+        }
+        sink.put(tsColumn);
+        switch (rnd.nextInt(4)) {
+            case 0 -> sink.put(" IN '").put(LocalDate.parse(FuzzConfig.TS_START).plusDays(rnd.nextInt(INTERVAL_DAYS)).toString()).put('\'');
+            case 1 -> {
+                final int a = rnd.nextInt(INTERVAL_STEPS);
+                final int b = rnd.nextInt(INTERVAL_STEPS);
+                sink.put(" BETWEEN ");
+                appendIntervalBound(sink, Math.min(a, b));
+                sink.put(" AND ");
+                appendIntervalBound(sink, Math.max(a, b));
+            }
+            case 2 -> {
+                sink.put(rnd.nextBoolean() ? " >= " : " > ");
+                appendIntervalBound(sink, rnd.nextInt(INTERVAL_STEPS));
+            }
+            default -> {
+                sink.put(rnd.nextBoolean() ? " < " : " <= ");
+                appendIntervalBound(sink, rnd.nextInt(INTERVAL_STEPS));
+            }
+        }
+    }
+
+    // The timestamp literal of point step of the interval grid.
+    private static void appendIntervalBound(StringSink sink, int step) {
+        sink.put('\'').put(LocalDate.parse(FuzzConfig.TS_START).atStartOfDay().plusMinutes((long) step * INTERVAL_STEP_MINUTES).toString())
+                .put(":00.000000Z'");
+    }
     private static void appendOrderBy(
             StringSink sink,
             Rnd rnd,
@@ -193,5 +259,21 @@ public final class SimpleClause {
             }
         }
         return useColAliases ? n : 0;
+    }
+
+    private static void appendSelection(StringSink sink, Rnd rnd, String qualifier, String tsColumn) {
+        if (rnd.nextBoolean()) {
+            sink.put("hour(");
+            if (qualifier != null) {
+                sink.put(qualifier).put('.');
+            }
+            final int hour = rnd.nextInt(24);
+            sink.put(tsColumn).put(") BETWEEN ").put(hour).put(" AND ").put(Math.min(23, hour + rnd.nextInt(4)));
+        } else {
+            if (qualifier != null) {
+                sink.put(qualifier).put('.');
+            }
+            sink.put(tsColumn).put("::LONG % ").put(SELECTION_PERIODS[rnd.nextInt(SELECTION_PERIODS.length)]).put(" = 0");
+        }
     }
 }

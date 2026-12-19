@@ -28,6 +28,7 @@ import io.questdb.cairo.SymbolMapReaderImpl;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.regex.AbstractLikeSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.regex.SymbolKeySet;
@@ -146,8 +147,13 @@ public class LikeSymbolFunctionFactoryTest extends AbstractCairoTest {
                     assertBoundLike(factory, "sym\nalpha\nalto\n");
                     planSink.clear();
                     factory.toPlan(planSink);
-                    TestUtils.assertContains(planSink.getSink(), "Async Filter workers: 1");
-                    TestUtils.assertContains(planSink.getSink(), "[state-shared]");
+                    if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                        TestUtils.assertContains(planSink.getSink(), "Table Scan table: x workers: 1");
+                        TestUtils.assertContains(planSink.getSink(), "filter: sym LIKE $1");
+                    } else {
+                        TestUtils.assertContains(planSink.getSink(), "Async Filter workers: 1");
+                        TestUtils.assertContains(planSink.getSink(), "[state-shared]");
+                    }
 
                     execute("TRUNCATE TABLE x");
                     execute("INSERT INTO x VALUES ('amber'), ('delta'), ('alder'), ('foxtrot')");

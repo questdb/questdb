@@ -738,6 +738,9 @@ final class AggregateBinder implements Mutable {
     private BoundExpression bindGroupingCall(
             ExpressionNode call, QueryModel model, QueryModel source, GroupingPlan aggregate, OutputSchema aggregateScope, SqlExecutionContext executionContext
     ) throws SqlException {
+        if (call.hasAggregateFilter) {
+            throw SqlException.$(call.position, "FILTER requires an aggregate function");
+        }
         if (!aggregate.hasGroupingSets()) {
             throw groupingCallOutsideGroupingSets(call);
         }

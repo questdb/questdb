@@ -52,6 +52,7 @@ public class AvgDecimalRescaleGroupByFunctionFactory implements AvgAggregate {
      * @throws SqlException at the scale's position when the scale is negative or above the maximum scale, or the
      *                      rescaled precision is below 1 or above the maximum precision
      */
+
     public static int getRescaledType(int argType, Function scale, int scalePosition) throws SqlException {
         return getRescaledType(argType, scale.getInt(null), scalePosition);
     }

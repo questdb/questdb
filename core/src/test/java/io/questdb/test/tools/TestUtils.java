@@ -71,6 +71,7 @@ import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cutlass.http.client.HttpClient;
 import io.questdb.cutlass.text.CopyImportRequestJob;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlCompiler;
@@ -132,6 +133,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
+import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QuestDBTestNode;
 import io.questdb.test.TestTimestampType;
 import io.questdb.test.cairo.TableModel;
@@ -1908,7 +1910,7 @@ public final class TestUtils {
         final int workerCount = pool != null ? pool.getWorkerCount() : 1;
         final BindVariableServiceImpl bindVariableService = new BindVariableServiceImpl(configuration);
         try (
-                final CairoEngine engine = new CairoEngine(configuration);
+                final CairoEngine engine = AbstractCairoTest.newEngine(configuration);
                 final SqlCompiler compiler = engine.getSqlCompiler();
                 final SqlExecutionContext sqlExecutionContext = createSqlExecutionCtx(engine, bindVariableService, workerCount)
         ) {
@@ -3014,6 +3016,8 @@ public final class TestUtils {
                 columnType = metadataExpected.getColumnType(i);
                 int tagType = ColumnType.tagOf(columnType);
                 switch (tagType) {
+                    case ColumnType.NULL:
+                        break;
                     case ColumnType.DATE:
                         Assert.assertEquals(rr.getDate(i), lr.getDate(i));
                         break;
@@ -3114,6 +3118,12 @@ public final class TestUtils {
                         Assert.assertEquals(expected.getHl(), actual.getHl());
                         break;
                     }
+                    case ColumnType.INTERVAL:
+                        Assert.assertEquals(rr.getInterval(i), lr.getInterval(i));
+                        break;
+                    case ColumnType.ARRAY_STRING:
+                        assertEquals(rr.getStrA(i), lr.getStrA(i));
+                        break;
                     default:
                         // Unknown record type.
                         assert false;
@@ -3703,6 +3713,13 @@ public final class TestUtils {
         return DriverManager.getConnection(getPgConnectionUri(pgPort), properties);
     }
 
+    public interface CursorFunctionFactory extends FunctionFactory {
+        @Override
+        default boolean isCursor() {
+            return true;
+        }
+    }
+
     /**
      * Spreads a clock reading over all 64 bits of a seed: returns the first value of SplitMix64 seeded with it. Rnd
      * carries the bits of its seeds into the high bits of its values slowly, so Rnds seeded with close raw readings,
@@ -3714,7 +3731,6 @@ public final class TestUtils {
         z = (z ^ (z >>> 27)) * 0x94d049bb133111ebL;
         return z ^ (z >>> 31);
     }
-
     public interface CheckedIntFunction {
         int get() throws Throwable;
     }

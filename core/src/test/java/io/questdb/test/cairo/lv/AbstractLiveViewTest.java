@@ -51,6 +51,7 @@ import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshSqlExecutionContext;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -60,8 +61,11 @@ import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.batch.BatchExecution;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.lv.LiveViewPageFrameCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -73,11 +77,15 @@ import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
 import io.questdb.std.ObjList;
 import io.questdb.std.Os;
+import io.questdb.std.Rows;
 import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.datetime.nanotime.NanosFormatUtils;
+import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -92,12 +100,12 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongPredicate;
-
 /**
  * Shared driver helpers for the live view tests. Every test in this package advances a live view by
  * hand-driving a {@link LiveViewRefreshJob} rather than running a worker pool, so each of them needs
@@ -329,12 +337,44 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
      */
     protected static void assertModeBEngaged(String viewName) throws SqlException {
         try (RecordCursorFactory factory = select("SELECT * FROM " + viewName)) {
-            final RecordCursorFactory lvFactory = liveViewFactoryOf(factory);
-            try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) lvFactory.getCursor(sqlExecutionContext)) {
-                println(lvFactory.getMetadata(), cursor, new StringSink());
+            RecordCursorFactory f = factory;
+            while (f != null && !(f instanceof LiveViewRecordCursorFactory) && !(f instanceof BatchRecordCursorFactory)) {
+                f = f.getBaseFactory();
+            }
+            if (f instanceof BatchRecordCursorFactory batch) {
+                Assert.assertTrue("Mode B must serve in-memory rows", batchTierRows(batch, false) > 0);
+                return;
+            }
+            Assert.assertNotNull("expected a LiveViewRecordCursorFactory in the plan", f);
+            try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) f.getCursor(sqlExecutionContext)) {
+                println(f.getMetadata(), cursor, new StringSink());
                 Assert.assertTrue("read-back must route through Mode B", cursor.isRoutingEligible());
                 Assert.assertTrue("Mode B must serve in-mem rows", cursor.inMemRowsServed() > 0);
             }
+        }
+    }
+
+    protected static long batchTierRows(BatchRecordCursorFactory batch, boolean leadOnly) throws SqlException {
+        Assert.assertTrue(batch.hasFrameRows());
+        try (BatchExecution.Frames frames = batch.openFrames(sqlExecutionContext)) {
+            Assert.assertTrue("read-back must route through the tier", frames.getPageFrameCursor() instanceof LiveViewPageFrameCursor);
+            final LiveViewPageFrameCursor cursor = (LiveViewPageFrameCursor) frames.getPageFrameCursor();
+            final long diskRows = cursor.getTableReader().size();
+            long total = 0;
+            long tier = 0;
+            PageFrame frame;
+            while ((frame = cursor.next()) != null) {
+                final long rows = frame.getPartitionHi() - frame.getPartitionLo();
+                total += rows;
+                if (frame.getPartitionIndex() == Rows.MAX_SAFE_PARTITION_INDEX) {
+                    tier += rows;
+                }
+            }
+            if (leadOnly) {
+                Assert.assertTrue("Mode A must expose the unflushed lead", cursor.hasLeadFrames());
+                return total - diskRows;
+            }
+            return tier;
         }
     }
 
@@ -1858,6 +1898,45 @@ public abstract class AbstractLiveViewTest extends AbstractCairoTest {
                     .concat(instance.getLiveViewToken())
                     .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME);
             LiveViewCheckpointLifecycle.retireTimeline(engine.getConfiguration(), p, null, true);
+        }
+    }
+
+    static final class FailingOutputAllocation extends TestFilesFacadeImpl {
+        private final AtomicBoolean armed = new AtomicBoolean();
+        private final AtomicBoolean failed = new AtomicBoolean();
+        private final Set<Long> outputFiles = ConcurrentHashMap.newKeySet();
+
+        @Override
+        public boolean allocate(long fd, long bytes) {
+            if (bytes > 16_384 && outputFiles.contains(fd) && armed.compareAndSet(true, false)) {
+                failed.set(true);
+                return false;
+            }
+            return super.allocate(fd, bytes);
+        }
+
+        void arm() {
+            failed.set(false);
+            armed.set(true);
+        }
+
+        @Override
+        public boolean close(long fd) {
+            outputFiles.remove(fd);
+            return super.close(fd);
+        }
+
+        boolean failed() {
+            return failed.get();
+        }
+
+        @Override
+        public long openRW(LPSZ file, int opts) {
+            final long fd = super.openRW(file, opts);
+            if (fd >= 0 && Utf8s.containsAscii(file, "/lv~") && Utf8s.containsAscii(file, "/wal") && Utf8s.endsWithAscii(file, "/label.d")) {
+                outputFiles.add(fd);
+            }
+            return fd;
         }
     }
 

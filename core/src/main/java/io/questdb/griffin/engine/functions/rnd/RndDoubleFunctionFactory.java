@@ -29,7 +29,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
@@ -37,7 +36,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
-public class RndDoubleFunctionFactory implements FunctionFactory {
+public class RndDoubleFunctionFactory implements RndFunctionFactory {
 
     static final String SIGNATURE = "rnd_double()";
 
@@ -62,32 +61,27 @@ public class RndDoubleFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+    public Primitive newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return new RndDoubleFunction();
     }
 
-    private static class RndDoubleFunction extends DoubleFunction implements Function {
+    private static class RndDoubleFunction extends DoubleFunction implements Primitive {
 
         private Rnd rnd;
 
         @Override
         public double getDouble(Record rec) {
-            return rnd.nextDouble();
+            return Double.longBitsToDouble(nextBits(rnd));
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
+            return Double.doubleToRawLongBits(rnd.nextDouble());
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

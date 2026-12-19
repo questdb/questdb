@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.groupby;
 
+
 public class SkewnessGroupByFunctionFactory extends SkewnessSampleGroupByFunctionFactory {
     @Override
     public String getSignature() {

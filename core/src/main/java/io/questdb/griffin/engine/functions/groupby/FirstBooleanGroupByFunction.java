@@ -63,8 +63,8 @@ public class FirstBooleanGroupByFunction extends BooleanFunction implements Grou
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         mapValue.putBool(valueIndex + 1, arg.getBool(record));
+        mapValue.putLong(valueIndex, rowId);
     }
 
     @Override
@@ -160,6 +160,11 @@ public class FirstBooleanGroupByFunction extends BooleanFunction implements Grou
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

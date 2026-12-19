@@ -38,6 +38,10 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.str.SizePrettyFunctionFactory;
 import io.questdb.std.Chars;
@@ -871,7 +875,7 @@ public class GlobFilesFunctionFactory implements FunctionFactory {
         }
     }
 
-    static class GlobFilesCursorFactory extends AbstractRecordCursorFactory {
+    static class GlobFilesCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         private final GlobFilesRecordCursor cursor;
         private final Utf8Sequence glob;
         private final boolean isOutsideCopyInputRoot;
@@ -881,6 +885,11 @@ public class GlobFilesFunctionFactory implements FunctionFactory {
             this.glob = glob;
             this.isOutsideCopyInputRoot = isOutsideCopyInputRoot;
             cursor = new GlobFilesRecordCursor(configuration.getFilesFacade(), configuration.getSqlCopyInputRoot(), glob, globOffsets);
+        }
+
+        @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("glob").detail("pattern", arguments.getQuick(0));
         }
 
         @Override
@@ -895,6 +904,11 @@ public class GlobFilesFunctionFactory implements FunctionFactory {
             cursor.circuitBreaker = executionContext.getCircuitBreaker();
             cursor.toTop();
             return cursor;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

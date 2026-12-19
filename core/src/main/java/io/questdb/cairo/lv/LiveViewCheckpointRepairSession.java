@@ -29,7 +29,6 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.LongList;
@@ -111,7 +110,7 @@ public final class LiveViewCheckpointRepairSession implements QuietCloseable {
     // The compiled factory whose window functions the replay is standing part-way
     // through. Identity only - the session never calls it - so a later turn can refuse
     // a runtime that drifted out from under the candidate. See getWindowFactory().
-    private final WindowRecordCursorFactory windowFactory;
+    private final IncrementalWindowFactory windowFactory;
     private LiveViewWindow anchorWindow;
     private long appendedRows;
     private TableReader baseReader;
@@ -138,7 +137,7 @@ public final class LiveViewCheckpointRepairSession implements QuietCloseable {
     public LiveViewCheckpointRepairSession(
             @NotNull CairoConfiguration configuration,
             @NotNull LiveViewRefreshJob owner,
-            @NotNull WindowRecordCursorFactory windowFactory
+            @NotNull IncrementalWindowFactory windowFactory
     ) {
         this.owner = owner;
         this.windowFactory = windowFactory;
@@ -497,7 +496,7 @@ public final class LiveViewCheckpointRepairSession implements QuietCloseable {
      * rebuilt since the capture, or at an operator who declined the isolated runtime
      * mid-repair, and must abandon the candidate rather than continue in it.
      */
-    public WindowRecordCursorFactory getWindowFactory() {
+    public IncrementalWindowFactory getWindowFactory() {
         return windowFactory;
     }
 

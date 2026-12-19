@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.Chars;
 import io.questdb.std.ObjectFactory;
 
 /**
@@ -39,6 +40,9 @@ public final class BindVariableExpression extends BoundExpression {
         configure(dataType, getPosition(), getFunctionFlags());
     }
 
+    void ownNames() {
+        name = Chars.toString(name);
+    }
     @Override
     public void clear() {
         super.clear();

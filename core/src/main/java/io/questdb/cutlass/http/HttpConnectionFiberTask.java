@@ -24,12 +24,13 @@
 
 package io.questdb.cutlass.http;
 
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cutlass.SqlConnectionFiberTask;
 import io.questdb.cutlass.http.ex.RetryFailedOperationException;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.continuation.Fiber;
 import io.questdb.mp.continuation.FiberRuntime;
-import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.network.HeartBeatException;
 import io.questdb.network.IODispatcher;
@@ -68,11 +69,11 @@ import org.jetbrains.annotations.TestOnly;
  * the step calls the existing {@link HttpConnectionContext#tryRerun} unchanged.
  * The task itself is the {@link RescheduleContext} the step passes down.
  */
-public final class HttpConnectionFiberTask extends FiberTask implements RescheduleContext {
-    private static final int ACTION_HEARTBEAT = 3;
+public final class HttpConnectionFiberTask extends SqlConnectionFiberTask<HttpConnectionContext> implements RescheduleContext {
+    private static final int ACTION_HEARTBEAT = IOOperation.HEARTBEAT;
     private static final int ACTION_NONE = 0;
-    private static final int ACTION_READ = 1;
-    private static final int ACTION_WRITE = 2;
+    private static final int ACTION_READ = IOOperation.READ;
+    private static final int ACTION_WRITE = IOOperation.WRITE;
     private static final long EVENT_ACTION_MASK = 3;
     private static final int EVENT_READ = 1;
     private static final long EVENT_READY = 4;
@@ -83,13 +84,11 @@ public final class HttpConnectionFiberTask extends FiberTask implements Reschedu
     private static final long MAX_EVENT_INCARNATION = Long.MAX_VALUE >>> EVENT_SHIFT;
     private static final long STAGED_EVENT_OFFSET = Unsafe.getFieldOffset(HttpConnectionFiberTask.class, "stagedEvent");
     private final @Nullable Runnable beforeLaunchFailureSignalForTesting;
-    private final HttpConnectionContext context;
-    private final IODispatcher<HttpConnectionContext> dispatcher;
     private final WaitProcessor rescheduleContext;
     private final HttpServer.HttpRequestProcessorSelectorPool selectorPool;
     private int disconnectReason = IODispatcher.DISCONNECT_REASON_UNKNOWN_OPERATION;
     private boolean isDisconnectPending;
-    private boolean isRearmed;
+    private boolean readForQueryAdmission;
     private boolean isRescheduleNextAttempt;
     private boolean isReschedulePending;
     private int nextAction = ACTION_NONE;
@@ -113,9 +112,8 @@ public final class HttpConnectionFiberTask extends FiberTask implements Reschedu
             WaitProcessor rescheduleContext,
             @Nullable Runnable beforeLaunchFailureSignalForTesting
     ) {
+        super(context, dispatcher);
         this.beforeLaunchFailureSignalForTesting = beforeLaunchFailureSignalForTesting;
-        this.context = context;
-        this.dispatcher = dispatcher;
         this.selectorPool = selectorPool;
         this.rescheduleContext = rescheduleContext;
     }
@@ -317,7 +315,7 @@ public final class HttpConnectionFiberTask extends FiberTask implements Reschedu
             tryReopen();
             final int eventAction = switch (operation) {
                 case IOOperation.READ -> EVENT_READ;
-                case IOOperation.WRITE -> EVENT_WRITE;
+                case IOOperation.WRITE, IOOperation.WRITE_WITH_READ -> EVENT_WRITE;
                 default -> throw unsupportedOperation(operation);
             };
             return launchEvent(
@@ -394,11 +392,23 @@ public final class HttpConnectionFiberTask extends FiberTask implements Reschedu
         }
     }
 
+    boolean deferQueryWrite(CairoEngine engine, boolean readWhileWaiting) {
+        if (!deferQuery(engine, readWhileWaiting)) {
+            return false;
+        }
+        readForQueryAdmission = isQueryAdmissionPending();
+        if (!readForQueryAdmission) {
+            assert stagedEvent == 0;
+            stagedEvent = (getIncarnation() << EVENT_SHIFT) | EVENT_WRITE | EVENT_READY;
+        }
+        return true;
+    }
+
     LaunchResult launch(FiberRuntime runtime, int operation) {
         tryReopen();
         final int eventAction = switch (operation) {
             case IOOperation.READ -> EVENT_READ;
-            case IOOperation.WRITE -> EVENT_WRITE;
+            case IOOperation.WRITE, IOOperation.WRITE_WITH_READ -> EVENT_WRITE;
             default -> throw unsupportedOperation(operation);
         };
         return launchEvent(runtime, null, 0, getIncarnation(), eventAction, false);
@@ -423,6 +433,7 @@ public final class HttpConnectionFiberTask extends FiberTask implements Reschedu
 
     @Override
     protected void onAbandoned() {
+        clearTaskWait();
         abortPreparedReschedule();
         stagedEvent = 0;
         if (!isDisconnectPending) {
@@ -473,6 +484,9 @@ public final class HttpConnectionFiberTask extends FiberTask implements Reschedu
 
     @Override
     protected void onParked() {
+        if (armTaskWait()) {
+            return;
+        }
         if (preparedRescheduleCursor > -1) {
             final long cursor = preparedRescheduleCursor;
             preparedRescheduleCursor = -1;
@@ -487,27 +501,16 @@ public final class HttpConnectionFiberTask extends FiberTask implements Reschedu
             }
             return;
         }
-        switch (nextAction) {
-            case ACTION_READ -> {
-                isRearmed = true;
-                dispatcher.registerChannel(context, IOOperation.READ);
-            }
-            case ACTION_WRITE -> {
-                isRearmed = true;
-                dispatcher.registerChannel(context, IOOperation.WRITE);
-            }
-            case ACTION_HEARTBEAT -> {
-                isRearmed = true;
-                dispatcher.registerChannel(context, IOOperation.HEARTBEAT);
-            }
-            default -> {
-            }
+        if (nextAction != ACTION_NONE) {
+            isRearmed = true;
+            dispatcher.registerChannel(context, nextAction);
         }
     }
 
     @Override
     protected boolean runStep() {
         final int eventAction = takeEvent();
+        readForQueryAdmission = false;
         assert preparedRescheduleCursor == -1;
         disconnectReason = IODispatcher.DISCONNECT_REASON_UNKNOWN_OPERATION;
         isDisconnectPending = false;
@@ -534,7 +537,7 @@ public final class HttpConnectionFiberTask extends FiberTask implements Reschedu
             nextAction = ACTION_HEARTBEAT;
             return false;
         } catch (PeerIsSlowToReadException e) {
-            nextAction = ACTION_WRITE;
+            nextAction = readForQueryAdmission && isQueryAdmissionPending() ? ACTION_READ : context.getWriteInterest(selector);
             return false;
         } catch (PeerIsSlowToWriteException e) {
             nextAction = ACTION_READ;

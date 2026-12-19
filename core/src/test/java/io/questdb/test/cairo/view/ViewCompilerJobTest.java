@@ -39,8 +39,10 @@ import io.questdb.cairo.view.ViewCompilerTask;
 import io.questdb.cairo.view.ViewState;
 import io.questdb.cairo.view.ViewStateStore;
 import io.questdb.cairo.view.ViewStateStoreImpl;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.std.Chars;
 import io.questdb.std.ConcurrentHashMap;
 import io.questdb.std.Numbers;
@@ -201,6 +203,44 @@ public class ViewCompilerJobTest extends AbstractViewTest {
         readerBorrowCountingThread = null;
         readerBorrowsOfT.set(0);
         super.tearDown();
+    }
+
+    @Test
+    public void testPivotReadsUseRequestEngineThenBackgroundDefault() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table pivot_input (cat varchar, v int)");
+            execute("insert into pivot_input values ('a', 2), ('b', 4)");
+            execute("create view pivot_view as (select * from pivot_input pivot (sum(v) for cat in (select cat from pivot_input where test_latched_counter())))");
+            drainViewQueue();
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            final QueryEngine configured = engine.getConfiguration().getSqlQueryEngine();
+            final AtomicInteger scalarReads = new AtomicInteger();
+            final TestLatchedCounterFunctionFactory.Callback callback = new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public void onScalarGet() {
+                    scalarReads.incrementAndGet();
+                }
+            };
+            try {
+                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    TestLatchedCounterFunctionFactory.reset(callback);
+                    scalarReads.set(0);
+                    sqlExecutionContext.setQueryEngine(mode);
+                    execute("compile view pivot_view");
+                    Assert.assertTrue(TestLatchedCounterFunctionFactory.getCount() >= 2);
+                    Assert.assertEquals(mode == QueryEngine.LEGACY, scalarReads.get() > 0);
+
+                    TestLatchedCounterFunctionFactory.reset(callback);
+                    scalarReads.set(0);
+                    drainViewQueue();
+                    Assert.assertTrue(TestLatchedCounterFunctionFactory.getCount() >= 2);
+                    Assert.assertEquals(configured == QueryEngine.LEGACY, scalarReads.get() > 0);
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+                sqlExecutionContext.setQueryEngine(previous);
+            }
+        });
     }
 
     @Test
@@ -460,6 +500,32 @@ public class ViewCompilerJobTest extends AbstractViewTest {
             assertViewState("race_v");
             assertViewColumns("race_v", "a:INT, b:INT, c:INT");
             assertNothingBusy();
+        });
+    }
+
+    @Test
+    public void testCompileAndReadComputedSymbolViewUnderBatchDefault() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (ts TIMESTAMP, a INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES (0, 11), (1, 7)");
+            drainWalQueue();
+            createView("v", "SELECT a::SYMBOL s FROM t");
+            engine.enqueueCompileView(engine.verifyTableName("v"));
+            drainViewQueue();
+            assertViewState("v");
+            assertViewColumns("v", "s:SYMBOL");
+            try (var context = TestUtils.createSqlExecutionCtx(engine)) {
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (var factory = engine.select("SELECT s FROM v ORDER BY s", context); var cursor = factory.getCursor(context)) {
+                    Assert.assertEquals(ColumnType.SYMBOL, factory.getMetadata().getColumnType(0));
+                    Assert.assertTrue(cursor.hasNext());
+                    TestUtils.assertEquals("11", cursor.getRecord().getSymA(0));
+                    Assert.assertTrue(cursor.hasNext());
+                    TestUtils.assertEquals("7", cursor.getRecord().getSymA(0));
+                    Assert.assertFalse(cursor.hasNext());
+                }
+            }
         });
     }
 

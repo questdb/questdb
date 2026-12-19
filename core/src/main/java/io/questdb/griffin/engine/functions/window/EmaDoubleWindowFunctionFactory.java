@@ -75,7 +75,7 @@ import io.questdb.std.Unsafe;
  * <p>
  * Note: ORDER BY is required and custom framing is not allowed.
  */
-public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     // Column types for partition-based functions: ema, prevTimestamp, hasValue
     static final ArrayColumnTypes EMA_COLUMN_TYPES;
@@ -239,7 +239,9 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             Map map = MapFactory.createUnorderedMap(
                     configuration,
                     partitionByKeyTypes,
-                    liveView ? EMA_COLUMN_TYPES_LV : EMA_COLUMN_TYPES
+                    liveView ? EMA_COLUMN_TYPES_LV : EMA_COLUMN_TYPES,
+                    false,
+                    !liveView
             );
 
             if (mode == MODE_TIME_WEIGHTED) {
@@ -294,7 +296,7 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
     /**
      * Parse time unit and return tau in native timestamp precision (micros or nanos).
      */
-    private static long parseTimeUnit(CharSequence kind, double value, int position, TimestampDriver driver) throws SqlException {
+    public static long parseTimeUnit(CharSequence kind, double value, int position, TimestampDriver driver) throws SqlException {
         long tau;
         if (SqlKeywords.isMicrosecondKeyword(kind) || SqlKeywords.isMicrosecondsKeyword(kind)) {
             tau = driver.fromMicros((long) value);
@@ -320,14 +322,13 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
     }
 
     // EMA with fixed alpha, with partition by
-    static class EmaOverPartitionFunction extends BasePartitionedWindowFunction implements WindowDoubleFunction {
+    static class EmaOverPartitionFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowDoubleFunction {
 
         private final double alpha;
         private final CairoConfiguration configuration;
         private final ArrayColumnTypes keyColumnTypes;
         private final String kindStr;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final double paramValue;
         private double ema;
 
@@ -349,28 +350,13 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             this.paramValue = paramValue;
             this.liveView = liveView;
             this.configuration = configuration;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = EMA_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(EMA_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 3;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 3 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? EMA_COLUMN_TYPES_LV : null);
         }
 
         @Override
@@ -383,9 +369,9 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
 
             double d = arg.getDouble(record);
+            MapValue value = key.createValue();
 
             if (value.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -453,9 +439,7 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : EMA_COLUMN_TYPES.getColumnCount();
+            return (liveView ? EMA_COLUMN_TYPES_LV : EMA_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -527,13 +511,8 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(", '").val(kindStr).val("', ").val(paramValue).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.exponential(NAME, kindStr, paramValue);
         }
 
         @Override
@@ -544,13 +523,12 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
     }
 
     // Time-weighted EMA with partition by
-    static class EmaTimeWeightedOverPartitionFunction extends BasePartitionedWindowFunction implements WindowDoubleFunction {
+    static class EmaTimeWeightedOverPartitionFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowDoubleFunction {
 
         private final CairoConfiguration configuration;
         private final ArrayColumnTypes keyColumnTypes;
         private final String kindStr;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final double paramValue;
         private final long tau;
         private final int timestampIndex;
@@ -576,28 +554,13 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             this.paramValue = paramValue;
             this.liveView = liveView;
             this.configuration = configuration;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = EMA_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(EMA_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 3;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 3 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? EMA_COLUMN_TYPES_LV : null);
         }
 
         @Override
@@ -610,9 +573,9 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
 
             double d = arg.getDouble(record);
+            MapValue value = key.createValue();
             long timestamp = record.getTimestamp(timestampIndex);
 
             if (value.isNew()) {
@@ -693,9 +656,7 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : EMA_COLUMN_TYPES.getColumnCount();
+            return (liveView ? EMA_COLUMN_TYPES_LV : EMA_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -767,13 +728,8 @@ public class EmaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(", '").val(kindStr).val("', ").val(paramValue).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.exponential(NAME, kindStr, paramValue);
         }
 
         @Override

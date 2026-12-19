@@ -505,7 +505,7 @@ public class FwdTableReaderPageFrameCursor implements TablePageFrameCursor {
         // those files.
         long pieceShift = 0;
         if (reader.getTxFile().isPartitionComposite(reenterPartitionIndex)) {
-            final PartitionGeometry geometry = reader.getGeometry();
+            final PartitionGeometry geometry = reader.getGeometry(reenterPartitionIndex);
             final int piece = geometry.findPieceByRow(reenterPartitionIndex, partitionLo);
             pieceShift = geometry.getPieceShift(reenterPartitionIndex, piece);
             final long pieceHi = geometry.getPieceCumulativeLo(reenterPartitionIndex, piece)

@@ -83,7 +83,7 @@ import io.questdb.std.Unsafe;
  * <p>
  * Note: ORDER BY is required and custom framing is not allowed.
  */
-public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     // Mode constants
     private static final int MODE_ALPHA = 0;
@@ -247,7 +247,9 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
             Map map = MapFactory.createUnorderedMap(
                     configuration,
                     partitionByKeyTypes,
-                    liveView ? VWEMA_COLUMN_TYPES_LV : VWEMA_COLUMN_TYPES
+                    liveView ? VWEMA_COLUMN_TYPES_LV : VWEMA_COLUMN_TYPES,
+                    false,
+                    !liveView
             );
 
             if (mode == MODE_TIME_WEIGHTED) {
@@ -259,7 +261,7 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
                         volumeArg,
                         windowContext.getTimestampIndex(),
                         tau,
-                        kind,
+                        kind.toString(),
                         paramValue,
                         partitionByKeyTypes,
                         liveView,
@@ -308,7 +310,7 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
      * Note: Fractional values are truncated to integers for all time units.
      * For example, avg(price, 'hour', 2.7, volume) uses tau for 2 hours, not 2.7 hours.
      */
-    private static long parseTimeUnit(CharSequence kind, double value, int position, TimestampDriver driver) throws SqlException {
+    public static long parseTimeUnit(CharSequence kind, double value, int position, TimestampDriver driver) throws SqlException {
         if (SqlKeywords.isMicrosecondKeyword(kind) || SqlKeywords.isMicrosecondsKeyword(kind)) {
             return driver.fromMicros((long) value);
         } else if (SqlKeywords.isMillisecondKeyword(kind) || SqlKeywords.isMillisecondsKeyword(kind)) {
@@ -329,14 +331,13 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
     }
 
     // VWEMA with fixed alpha, with partition by
-    static class VwemaOverPartitionFunction extends BasePartitionedWindowFunction implements WindowDoubleFunction {
+    static class VwemaOverPartitionFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowDoubleFunction {
 
         private final double alpha;
         private final CairoConfiguration configuration;
         private final ArrayColumnTypes keyColumnTypes;
         private final String kindStr;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final double paramValue;
         private final Function volumeArg;
         private double vwema;
@@ -361,34 +362,18 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
             this.paramValue = paramValue;
             this.liveView = liveView;
             this.configuration = configuration;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = VWEMA_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(VWEMA_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 4;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 4 : -1;
         }
 
         @Override
-        public void close() {
-            super.close();
-            volumeArg.close();
+        protected Function secondPlanArgument() {
+            return volumeArg;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? VWEMA_COLUMN_TYPES_LV : null);
         }
 
         @Override
@@ -402,10 +387,10 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             double price = arg.getDouble(record);
             double volume = volumeArg.getDouble(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -495,9 +480,7 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : VWEMA_COLUMN_TYPES.getColumnCount();
+            return (liveView ? VWEMA_COLUMN_TYPES_LV : VWEMA_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -587,13 +570,8 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(", '").val(kindStr).val("', ").val(paramValue).val(", ").val(volumeArg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.exponential(NAME, kindStr, paramValue);
         }
 
         @Override
@@ -726,13 +704,12 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
     }
 
     // Time-weighted VWEMA with partition by
-    static class VwemaTimeWeightedOverPartitionFunction extends BasePartitionedWindowFunction implements WindowDoubleFunction {
+    static class VwemaTimeWeightedOverPartitionFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowDoubleFunction {
 
         private final CairoConfiguration configuration;
         private final ArrayColumnTypes keyColumnTypes;
         private final CharSequence kindStr;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final double paramValue;
         private final long tau;
         private final int timestampIndex;
@@ -761,34 +738,18 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
             this.paramValue = paramValue;
             this.liveView = liveView;
             this.configuration = configuration;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = VWEMA_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(VWEMA_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 4;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 4 : -1;
         }
 
         @Override
-        public void close() {
-            super.close();
-            volumeArg.close();
+        protected Function secondPlanArgument() {
+            return volumeArg;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? VWEMA_COLUMN_TYPES_LV : null);
         }
 
         @Override
@@ -802,10 +763,10 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             double price = arg.getDouble(record);
             double volume = volumeArg.getDouble(record);
+            MapValue mapValue = key.createValue();
             long timestamp = record.getTimestamp(timestampIndex);
 
             if (mapValue.isNew()) {
@@ -906,9 +867,7 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : VWEMA_COLUMN_TYPES.getColumnCount();
+            return (liveView ? VWEMA_COLUMN_TYPES_LV : VWEMA_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -998,13 +957,8 @@ public class VwemaDoubleWindowFunctionFactory extends AbstractWindowFunctionFact
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(", '").val(kindStr).val("', ").val(paramValue).val(", ").val(volumeArg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.exponential(NAME, kindStr, paramValue);
         }
 
         @Override

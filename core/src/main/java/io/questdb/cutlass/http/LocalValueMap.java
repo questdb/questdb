@@ -24,6 +24,7 @@
 
 package io.questdb.cutlass.http;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 
@@ -54,23 +55,31 @@ public class LocalValueMap implements Closeable, Mutable {
 
     @Override
     public void close() {
+        Throwable failure = null;
         for (int i = 0, n = table.length; i < n; i++) {
             Entry e = table[i];
             if (e != null) {
-                e.value = Misc.freeIfCloseable(e.value);
-                e.k = null;
+                table[i] = null;
+                failure = Misc.freeIfCloseableBestEffort(failure, e.value);
             }
-            table[i] = null;
         }
+        size = 0;
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void disconnect() {
+        Throwable failure = null;
         for (int i = 0, n = table.length; i < n; i++) {
             Entry e = table[i];
-            if (e != null && e.value instanceof ConnectionAware) {
-                ((ConnectionAware) e.value).onDisconnected();
+            if (e != null && e.value instanceof ConnectionAware connectionAware) {
+                try {
+                    connectionAware.onDisconnected();
+                } catch (Throwable th) {
+                    failure = Misc.foldCleanupFailure(failure, th);
+                }
             }
         }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @SuppressWarnings("unchecked")

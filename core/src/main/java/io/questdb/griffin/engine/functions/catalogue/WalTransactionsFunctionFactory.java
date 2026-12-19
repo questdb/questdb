@@ -46,8 +46,12 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -160,7 +164,7 @@ public class WalTransactionsFunctionFactory implements FunctionFactory {
                 : executionContext.getSecurityContext().isWalTableVisible(tableToken);
     }
 
-    private static class WalTransactionsCursorFactory extends AbstractRecordCursorFactory {
+    private static class WalTransactionsCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         private final TableListRecordCursor cursor;
         private final TableSequencerCursorHolder cursorHolder = new TableSequencerCursorHolder();
         private final int tableNamePosition;
@@ -173,6 +177,11 @@ public class WalTransactionsFunctionFactory implements FunctionFactory {
             this.tableNamePosition = tableNamePosition;
             this.view = view;
             this.cursor = new TableListRecordCursor(ColumnType.getTimestampDriver(timestampType));
+        }
+
+        @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("wal_transactions").detail("of", tableToken.getTableName());
         }
 
         @Override
@@ -216,6 +225,11 @@ public class WalTransactionsFunctionFactory implements FunctionFactory {
             }
             cursor.circuitBreaker = executionContext.getCircuitBreaker();
             return cursor;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

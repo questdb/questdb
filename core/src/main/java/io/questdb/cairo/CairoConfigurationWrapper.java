@@ -31,11 +31,13 @@ import io.questdb.FactoryProvider;
 import io.questdb.Metrics;
 import io.questdb.TelemetryConfiguration;
 import io.questdb.VolumeDefinitions;
+import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.sql.PartitionFrameDecoder;
 import io.questdb.cairo.sql.PartitionFrameStateFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.qwp.codec.QwpServerInfoProvider;
 import io.questdb.cutlass.text.TextConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.ObjHashSet;
@@ -141,6 +143,36 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public @NotNull String getAttachPartitionSuffix() {
         return getDelegate().getAttachPartitionSuffix();
+    }
+
+    @Override
+    public double getBatchReadLateFractionLimit() {
+        return getDelegate().getBatchReadLateFractionLimit();
+    }
+
+    @Override
+    public long getBatchReadLateGapBytes() {
+        return getDelegate().getBatchReadLateGapBytes();
+    }
+
+    @Override
+    public int getBatchReadLocatorOpenPartitions() {
+        return getDelegate().getBatchReadLocatorOpenPartitions();
+    }
+
+    @Override
+    public ColumnReadMode getBatchReadMode() {
+        return getDelegate().getBatchReadMode();
+    }
+
+    @Override
+    public long getBatchReadWindowByteLimit() {
+        return getDelegate().getBatchReadWindowByteLimit();
+    }
+
+    @Override
+    public int getBatchReadWorkerCount() {
+        return getDelegate().getBatchReadWorkerCount();
     }
 
     @Override
@@ -1440,6 +1472,11 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     }
 
     @Override
+    public QueryEngine getSqlQueryEngine() {
+        return getDelegate().getSqlQueryEngine();
+    }
+
+    @Override
     public int getSqlJoinContextPoolCapacity() {
         return getDelegate().getSqlJoinContextPoolCapacity();
     }
@@ -1987,6 +2024,16 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
     @Override
     public boolean isAllPartitionOperationsAllowed() {
         return getDelegate().isAllPartitionOperationsAllowed();
+    }
+
+    @Override
+    public boolean isBatchReadDirectIoEnabled() {
+        return getDelegate().isBatchReadDirectIoEnabled();
+    }
+
+    @Override
+    public boolean isBatchReadLateMaterializationEnabled() {
+        return getDelegate().isBatchReadLateMaterializationEnabled();
     }
 
     @Override

@@ -63,7 +63,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-public class MultiPercentileDiscDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class MultiPercentileDiscDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     private static final ArrayColumnTypes COLUMN_TYPES = new ArrayColumnTypes();
     private static final String NAME = "percentile_disc";

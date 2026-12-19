@@ -68,8 +68,8 @@ public class IODispatcherLinux<C extends IOContext<C>> extends AbstractIODispatc
     }
 
     private int epollOp(int operation, C context) {
-        int op = operation == IOOperation.READ ? EpollAccessor.EPOLLIN : EpollAccessor.EPOLLOUT;
-        if (context.getSocket().wantsTlsRead()) {
+        int op = (operation & IOOperation.WRITE) != 0 ? EpollAccessor.EPOLLOUT : 0;
+        if ((operation & IOOperation.READ) != 0 || context.getSocket().wantsTlsRead()) {
             op |= EpollAccessor.EPOLLIN;
         }
         if (context.getSocket().wantsTlsWrite()) {
@@ -96,7 +96,7 @@ public class IODispatcherLinux<C extends IOContext<C>> extends AbstractIODispatc
         final boolean readyForWrite = (epoll.getEvent() & EpollAccessor.EPOLLOUT) > 0;
         final boolean readyForRead = !readyForWrite || (epoll.getEvent() & EpollAccessor.EPOLLIN) > 0;
 
-        if ((requestedOp == IOOperation.WRITE && readyForWrite) || (requestedOp == IOOperation.READ && readyForRead)) {
+        if (((requestedOp & IOOperation.WRITE) != 0 && readyForWrite) || ((requestedOp & IOOperation.READ) != 0 && readyForRead)) {
             // If the socket is also ready for another operation type, do it.
             if (context.getSocket().tlsIO(tlsIOFlags(requestedOp, readyForRead, readyForWrite)) < 0) {
                 doDisconnect(context, DISCONNECT_SRC_TLS_ERROR);
@@ -206,8 +206,8 @@ public class IODispatcherLinux<C extends IOContext<C>> extends AbstractIODispatc
                     pendingHeartbeats.deleteRow(heartbeatRow);
                 }
             } else {
-                if (requestedOperation == IOOperation.READ && context.getSocket().isMorePlaintextBuffered()) {
-                    publishOperation(IOOperation.READ, context);
+                if ((requestedOperation & IOOperation.READ) != 0 && context.getSocket().isMorePlaintextBuffered()) {
+                    publishOperation(requestedOperation, context);
                     continue;
                 }
 
@@ -225,6 +225,11 @@ public class IODispatcherLinux<C extends IOContext<C>> extends AbstractIODispatc
                 pending.set(opRow, context);
             }
 
+            armReadWakeup(context, operation, opId);
+            if (context.epollDetached) {
+                epollCmd = EpollAccessor.EPOLL_CTL_ADD;
+                context.epollDetached = false;
+            }
             // we re-arm epoll globally, in that even when we disconnect
             // because we have to remove FD from epoll
             if (epoll.control(fd, opId, epollCmd, epollOp(operation, context)) < 0) {
@@ -241,6 +246,16 @@ public class IODispatcherLinux<C extends IOContext<C>> extends AbstractIODispatc
                     .$(", err=").$(nf.errno())
                     .I$();
         }
+    }
+
+    @Override
+    protected boolean disarmSocketRead(C context) {
+        if (epoll.control(context.getFd(), 0, EpollAccessor.EPOLL_CTL_DEL, 0) < 0) {
+            LOG.error().$("could not disarm software read [fd=").$(context.getFd()).$(", errno=").$(nf.errno()).I$();
+            return false;
+        }
+        context.epollDetached = true;
+        return true;
     }
 
     @Override
@@ -311,7 +326,8 @@ public class IODispatcherLinux<C extends IOContext<C>> extends AbstractIODispatc
             useful = true;
         }
 
-        return processRegistrations(timestamp) || useful;
+        useful |= processRegistrations(timestamp);
+        return processReadWakeups() || useful;
     }
 
     @Override

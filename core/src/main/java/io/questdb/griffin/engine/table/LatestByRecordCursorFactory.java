@@ -30,65 +30,97 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.EntityColumnFilter;
+import io.questdb.cairo.RecordChain;
 import io.questdb.cairo.RecordSink;
+import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapValue;
+import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.Vect;
 import org.jetbrains.annotations.NotNull;
 
 /**
- * Used only in the latest by over sub-query case.
+ * LATEST BY over a sub-query: reads the input once and copies each row, reading each of its values once, so the
+ * winners hold the values they were chosen with even when reading the input again would compute others. It emits the
+ * winners in input order. The copies of rows that do not win go once they outnumber the winners.
  */
 public class LatestByRecordCursorFactory extends AbstractRecordCursorFactory {
 
-    private static final int RECORD_INDEX_VALUE_IDX = 0;
+    private static final int CHAIN_OFFSET_VALUE_IDX = 0;
+    private static final int MIN_COMPACTED_ROWS = 1024;
     private static final int TIMESTAMP_VALUE_IDX = 1;
 
-    private final RecordSink recordSink;
-    private final long rowIndexesInitialCapacity;
+    private final long rowOffsetsInitialCapacity;
     private RecordCursorFactory base;
     private LatestByRecordCursor cursor;
-    private DirectLongList rowIndexes;
+    private DirectLongList rowOffsets;
+    private DirectLongList spareOffsets;
 
     public LatestByRecordCursorFactory(
             @NotNull CairoConfiguration configuration,
             @NotNull RecordCursorFactory base,
-            @NotNull RecordSink recordSink,
-            @NotNull ColumnTypes columnTypes,
+            @NotNull RecordSink keySink,
+            @NotNull ColumnTypes keyTypes,
+            int timestampIndex
+    ) {
+        this(configuration, base, keySink, createRowSink(configuration, base), keyTypes, timestampIndex);
+    }
+
+    /**
+     * {@code keySink} copies the keys of a row into a map of {@code keyTypes}; {@code rowSink} copies the whole row.
+     */
+    public LatestByRecordCursorFactory(
+            @NotNull CairoConfiguration configuration,
+            @NotNull RecordCursorFactory base,
+            @NotNull RecordSink keySink,
+            @NotNull RecordSink rowSink,
+            @NotNull ColumnTypes keyTypes,
             int timestampIndex
     ) {
         super(base.getMetadata());
         this.base = base;
-        this.recordSink = recordSink;
         Map latestByMap = null;
+        RecordChain rows = null;
+        RecordChain spareRows = null;
         try {
             ArrayColumnTypes mapValueTypes = new ArrayColumnTypes();
-            mapValueTypes.add(RECORD_INDEX_VALUE_IDX, ColumnType.LONG);
+            mapValueTypes.add(CHAIN_OFFSET_VALUE_IDX, ColumnType.LONG);
             mapValueTypes.add(TIMESTAMP_VALUE_IDX, base.getMetadata().getColumnType(timestampIndex));
             // openOnInit=false: the cursor binds the per-query tracker and reopens the map in of(),
             // so the first allocation is charged to the per-query counter.
-            latestByMap = MapFactory.createOrderedMap(configuration, columnTypes, mapValueTypes, false);
-            this.cursor = new LatestByRecordCursor(latestByMap, timestampIndex);
-            latestByMap = null; // cursor owns the map now
-            this.rowIndexesInitialCapacity = configuration.getSqlLatestByRowCount();
-            // keepClosed=true: rowIndexes is allocated lazily on the first reopen() under the bound tracker.
-            this.rowIndexes = new DirectLongList(rowIndexesInitialCapacity, MemoryTag.NATIVE_LATEST_BY_LONG_LIST, true);
+            latestByMap = MapFactory.createOrderedMap(configuration, keyTypes, mapValueTypes, false);
+            rows = newChain(configuration, base.getMetadata(), rowSink);
+            spareRows = newChain(configuration, base.getMetadata(), rowSink);
+            this.cursor = new LatestByRecordCursor(latestByMap, rows, spareRows, keySink, timestampIndex);
+            latestByMap = null; // cursor owns the map and the chains now
+            rows = null;
+            spareRows = null;
+            this.rowOffsetsInitialCapacity = configuration.getSqlLatestByRowCount();
+            // keepClosed=true: the lists are allocated lazily on the first reopen() under the bound tracker.
+            this.rowOffsets = new DirectLongList(rowOffsetsInitialCapacity, MemoryTag.NATIVE_LATEST_BY_LONG_LIST, true);
+            this.spareOffsets = new DirectLongList(rowOffsetsInitialCapacity, MemoryTag.NATIVE_LATEST_BY_LONG_LIST, true);
         } catch (Throwable th) {
             Misc.free(latestByMap);
+            Misc.free(rows);
+            Misc.free(spareRows);
             close();
             throw th;
         }
@@ -103,7 +135,7 @@ public class LatestByRecordCursorFactory extends AbstractRecordCursorFactory {
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         final RecordCursor baseCursor = base.getCursor(executionContext);
         try {
-            cursor.of(baseCursor, recordSink, rowIndexes, rowIndexesInitialCapacity, executionContext.getCircuitBreaker(), executionContext.getMemoryTracker());
+            cursor.of(baseCursor, rowOffsets, spareOffsets, executionContext.getCircuitBreaker(), executionContext.getMemoryTracker());
             return cursor;
         } catch (Throwable th) {
             cursor.close();
@@ -117,13 +149,18 @@ public class LatestByRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public boolean isRewindRecomputing() {
+        return false;
+    }
+
+    @Override
     public boolean isStableAcrossRewinds() {
         return base.isStableAcrossRewinds();
     }
 
     @Override
     public boolean recordCursorSupportsRandomAccess() {
-        return base.recordCursorSupportsRandomAccess();
+        return false;
     }
 
     @Override
@@ -142,39 +179,70 @@ public class LatestByRecordCursorFactory extends AbstractRecordCursorFactory {
         return base.usesIndex();
     }
 
+    private static RecordSink createRowSink(CairoConfiguration configuration, RecordCursorFactory base) {
+        try {
+            final RecordMetadata metadata = base.getMetadata();
+            final EntityColumnFilter filter = new EntityColumnFilter();
+            filter.of(metadata.getColumnCount());
+            return RecordSinkFactory.getInstance(configuration, new BytecodeAssembler(), metadata, filter);
+        } catch (Throwable th) {
+            Misc.free(base, th);
+            throw th;
+        }
+    }
+
+    private static RecordChain newChain(CairoConfiguration configuration, ColumnTypes columnTypes, RecordSink rowSink) {
+        return new RecordChain(
+                columnTypes,
+                rowSink,
+                configuration.getSqlHashJoinLightValuePageSize(),
+                configuration.getSqlHashJoinValuePageSize(),
+                configuration.getSqlHashJoinValueMaxPages()
+        );
+    }
+
     @Override
     protected void _close() {
         final RecordCursorFactory base = this.base;
         this.base = null;
         final LatestByRecordCursor cursor = this.cursor;
         this.cursor = null;
-        final DirectLongList rowIndexes = this.rowIndexes;
-        this.rowIndexes = null;
-        Throwable failure = Misc.freeBestEffort(null, rowIndexes);
+        final DirectLongList rowOffsets = this.rowOffsets;
+        this.rowOffsets = null;
+        final DirectLongList spareOffsets = this.spareOffsets;
+        this.spareOffsets = null;
+        Throwable failure = Misc.freeBestEffort(null, rowOffsets);
+        failure = Misc.freeBestEffort(failure, spareOffsets);
         failure = Misc.freeBestEffort(failure, cursor);
         failure = Misc.freeBestEffort(failure, base);
         CairoException.rethrowCleanupFailure(failure);
     }
 
-    private static class LatestByRecordCursor implements RecordCursor {
-
-        // contains <[latest_by columns...], [row index, timestamp column]> pairs
+    private static class LatestByRecordCursor implements NoRandomAccessRecordCursor {
+        // contains <[latest_by columns...], [chain offset of the copied row, timestamp column]> pairs
         private final Map latestByMap;
+        private final RecordSink keySink;
+        private final Record record;
+        private final RecordChain rows;
+        private final RecordChain spareRows;
         private final int timestampIndex;
         private RecordCursor baseCursor;
-        private Record baseRecord;
         private SqlExecutionCircuitBreaker circuitBreaker;
-        private long index = 0;
+        private long compactionThreshold;
         private boolean isMapBuilt;
         private boolean isOpen;
-        private RecordSink recordSink;
-        private DirectLongList rowIndexes;
-        private long rowIndexesCapacityThreshold;
-        private long rowIndexesPos = 0;
+        private long rowCount;
+        private DirectLongList rowOffsets;
+        private long rowOffsetsPos;
+        private DirectLongList spareOffsets;
 
-        public LatestByRecordCursor(Map latestByMap, int timestampIndex) {
+        public LatestByRecordCursor(Map latestByMap, RecordChain rows, RecordChain spareRows, RecordSink keySink, int timestampIndex) {
             this.latestByMap = latestByMap;
+            this.rows = rows;
+            this.spareRows = spareRows;
+            this.keySink = keySink;
             this.timestampIndex = timestampIndex;
+            this.record = rows.getRecord();
             this.isOpen = true;
         }
 
@@ -183,21 +251,19 @@ public class LatestByRecordCursorFactory extends AbstractRecordCursorFactory {
             if (isOpen) {
                 isOpen = false;
                 baseCursor = Misc.free(baseCursor);
-                // Free rowIndexes (and the map) here, under the per-query tracker bound in of(),
+                // Free the lists, the chains and the map here, under the per-query tracker bound in of(),
                 // so the next cursor reallocates from zero against its own tracker.
-                Misc.free(rowIndexes);
+                Misc.free(rowOffsets);
+                Misc.free(spareOffsets);
+                rows.close();
+                spareRows.close();
                 latestByMap.close();
             }
         }
 
         @Override
         public Record getRecord() {
-            return baseRecord;
-        }
-
-        @Override
-        public Record getRecordB() {
-            return baseCursor.getRecordB();
+            return record;
         }
 
         @Override
@@ -209,23 +275,13 @@ public class LatestByRecordCursorFactory extends AbstractRecordCursorFactory {
         public boolean hasNext() {
             if (!isMapBuilt) {
                 buildMap();
-                toTop();
                 isMapBuilt = true;
             }
-
-            if (rowIndexesPos == rowIndexes.size()) {
+            if (rowOffsetsPos == rowOffsets.size()) {
                 return false;
             }
-
-            final long nextIndex = rowIndexes.get(rowIndexesPos);
-            while (baseCursor.hasNext()) {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                if (index++ == nextIndex) {
-                    rowIndexesPos++;
-                    return true;
-                }
-            }
-            return false;
+            rows.recordAt(record, rowOffsets.get(rowOffsetsPos++));
+            return true;
         }
 
         @Override
@@ -235,28 +291,33 @@ public class LatestByRecordCursorFactory extends AbstractRecordCursorFactory {
 
         public void of(
                 RecordCursor baseCursor,
-                RecordSink recordSink,
-                DirectLongList rowIndexes,
-                long rowIndexesCapacityThreshold,
+                DirectLongList rowOffsets,
+                DirectLongList spareOffsets,
                 SqlExecutionCircuitBreaker circuitBreaker,
                 MemoryTracker memoryTracker
         ) {
             this.baseCursor = baseCursor;
-            baseRecord = baseCursor.getRecord();
             isOpen = true;
-            // Bind the per-query tracker before (re)allocating either the map (dominant allocator,
-            // one entry per distinct key) or the rowIndexes list, so both are charged to the
-            // per-query counter and freed against it at close.
+            // Bind the per-query tracker before (re)allocating the map, the chains and the lists, so all of them
+            // are charged to the per-query counter and freed against it at close.
             latestByMap.setMemoryTracker(memoryTracker);
             latestByMap.reopen();
-            this.recordSink = recordSink;
-            this.rowIndexes = rowIndexes;
-            rowIndexes.setMemoryTracker(memoryTracker);
-            rowIndexes.reopen();
+            rows.setMemoryTracker(memoryTracker);
+            rows.clear();
+            spareRows.setMemoryTracker(memoryTracker);
+            spareRows.clear();
+            rows.setSymbolTableResolver(baseCursor);
+            spareRows.setSymbolTableResolver(baseCursor);
+            this.rowOffsets = rowOffsets;
+            rowOffsets.setMemoryTracker(memoryTracker);
+            rowOffsets.reopen();
+            this.spareOffsets = spareOffsets;
+            spareOffsets.setMemoryTracker(memoryTracker);
+            spareOffsets.reopen();
             this.circuitBreaker = circuitBreaker;
-            this.rowIndexesCapacityThreshold = rowIndexesCapacityThreshold;
-            rowIndexesPos = 0;
-            index = 0;
+            rowOffsetsPos = 0;
+            rowCount = 0;
+            compactionThreshold = MIN_COMPACTED_ROWS;
             isMapBuilt = false;
         }
 
@@ -266,61 +327,79 @@ public class LatestByRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         @Override
-        public void recordAt(Record record, long atRowId) {
-            baseCursor.recordAt(record, atRowId);
-        }
-
-        @Override
         public long size() {
-            return isMapBuilt ? rowIndexes.size() : -1;
+            return isMapBuilt ? rowOffsets.size() : -1;
         }
 
         @Override
         public void toTop() {
-            baseCursor.toTop();
-            index = 0;
-            rowIndexesPos = 0;
+            rowOffsetsPos = 0;
         }
 
         private void buildMap() {
             final Record baseRecord = baseCursor.getRecord();
             while (baseCursor.hasNext()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-
+                // The key and the timestamp come from the copy, which reads every value of the row once.
+                final long offset = rows.put(baseRecord, -1);
+                rows.recordAt(record, offset);
                 final MapKey key = latestByMap.withKey();
-                recordSink.copy(baseRecord, key);
+                keySink.copy(record, key);
                 final MapValue value = key.createValue();
-
-                if (value.isNew()) {
-                    value.putLong(RECORD_INDEX_VALUE_IDX, index);
-                    value.putTimestamp(TIMESTAMP_VALUE_IDX, baseRecord.getTimestamp(timestampIndex));
-                } else {
-                    long prevTimestamp = value.getTimestamp(TIMESTAMP_VALUE_IDX);
-                    long newTimestamp = baseRecord.getTimestamp(timestampIndex);
-                    if (newTimestamp >= prevTimestamp) {
-                        value.putLong(RECORD_INDEX_VALUE_IDX, index);
-                        value.putTimestamp(TIMESTAMP_VALUE_IDX, newTimestamp);
-                    }
+                final long timestamp = record.getTimestamp(timestampIndex);
+                if (value.isNew() || timestamp >= value.getTimestamp(TIMESTAMP_VALUE_IDX)) {
+                    value.putLong(CHAIN_OFFSET_VALUE_IDX, offset);
+                    value.putTimestamp(TIMESTAMP_VALUE_IDX, timestamp);
                 }
-
-                index++;
+                if (++rowCount == compactionThreshold) {
+                    compact();
+                }
             }
+            collectWinners(rowOffsets);
+            // the chain offsets grow with the input, so their order is the input order of the winners
+            rowOffsets.sortAsUnsigned();
+            // Map is no longer needed, deallocate native memory.
+            latestByMap.close();
+        }
 
-            // Copy row indexes into the long list.
-            try (final RecordCursor mapCursor = latestByMap.getCursor()) {
+        private void collectWinners(DirectLongList offsets) {
+            offsets.clear();
+            try (RecordCursor mapCursor = latestByMap.getCursor()) {
                 final MapRecord mapRecord = (MapRecord) mapCursor.getRecord();
                 while (mapCursor.hasNext()) {
                     circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
-                    final MapValue value = mapRecord.getValue();
-                    final long rowId = value.getLong(RECORD_INDEX_VALUE_IDX);
-                    rowIndexes.add(rowId);
+                    offsets.add(mapRecord.getValue().getLong(CHAIN_OFFSET_VALUE_IDX));
                 }
             }
+        }
 
-            // Sort the indexes, so that we can use them when iterating the base cursor.
-            rowIndexes.sortAsUnsigned();
-            // Map is no longer needed, deallocate native memory.
-            latestByMap.close();
+        // Drops the copies of rows that do not win: copies the winners, in input order, to the spare chain and back.
+        private void compact() {
+            collectWinners(rowOffsets);
+            rowOffsets.sortAsUnsigned();
+            spareRows.clear();
+            spareOffsets.clear();
+            for (long i = 0, n = rowOffsets.size(); i < n; i++) {
+                rows.recordAt(record, rowOffsets.get(i));
+                spareOffsets.add(spareRows.put(record, -1));
+            }
+            rows.clear();
+            final Record spareRecord = spareRows.getRecord();
+            for (long i = 0, n = spareOffsets.size(); i < n; i++) {
+                spareRows.recordAt(spareRecord, spareOffsets.get(i));
+                spareOffsets.set(i, rows.put(spareRecord, -1));
+            }
+            spareRows.clear();
+            try (RecordCursor mapCursor = latestByMap.getCursor()) {
+                final MapRecord mapRecord = (MapRecord) mapCursor.getRecord();
+                while (mapCursor.hasNext()) {
+                    final MapValue value = mapRecord.getValue();
+                    final long index = rowOffsets.binarySearch(value.getLong(CHAIN_OFFSET_VALUE_IDX), Vect.BIN_SEARCH_SCAN_UP);
+                    value.putLong(CHAIN_OFFSET_VALUE_IDX, spareOffsets.get(index));
+                }
+            }
+            rowCount = rowOffsets.size();
+            compactionThreshold = Math.max(MIN_COMPACTED_ROWS, 2 * rowCount);
         }
     }
 }

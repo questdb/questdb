@@ -36,6 +36,10 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.IntList;
@@ -72,11 +76,21 @@ public class TestTableReferenceOutOfDateFunctionFactory implements FunctionFacto
         return new CursorFunction(new TestTableReferenceOutOfDateCursorFactory(METADATA));
     }
 
-    private static class TestTableReferenceOutOfDateCursorFactory extends AbstractRecordCursorFactory {
+    private static class TestTableReferenceOutOfDateCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         private DirectIntList mem = new DirectIntList(42, MemoryTag.NATIVE_DEFAULT);
 
         public TestTableReferenceOutOfDateCursorFactory(RecordMetadata metadata) {
             super(metadata);
+        }
+
+        @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table(SIGNATURE);
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

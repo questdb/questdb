@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.engine.functions.rnd;
 
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
@@ -32,7 +31,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.std.Rnd;
 
-class RndStrFunction extends StrFunction implements Function {
+class RndStrFunction extends StrFunction implements RndFunctionFactory.Utf16 {
     private final int lo;
     private final int nullRate;
     private final int range;
@@ -46,6 +45,16 @@ class RndStrFunction extends StrFunction implements Function {
 
     @Override
     public CharSequence getStrA(Record rec) {
+        return nextString(rnd, false);
+    }
+
+    @Override
+    public CharSequence getStrB(Record rec) {
+        return nextString(rnd, true);
+    }
+
+    @Override
+    public CharSequence nextString(Rnd rnd, boolean secondary) {
         if ((rnd.nextInt() % nullRate) == 1) {
             return null;
         }
@@ -53,23 +62,8 @@ class RndStrFunction extends StrFunction implements Function {
     }
 
     @Override
-    public CharSequence getStrB(Record rec) {
-        return getStrA(rec);
-    }
-
-    @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
         this.rnd = executionContext.getRandom();
-    }
-
-    @Override
-    public boolean isNonDeterministic() {
-        return true;
-    }
-
-    @Override
-    public boolean isRandom() {
-        return true;
     }
 
     @Override

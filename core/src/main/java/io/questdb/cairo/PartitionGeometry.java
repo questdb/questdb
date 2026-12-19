@@ -80,6 +80,7 @@ public class PartitionGeometry implements Closeable, Mutable {
     private final LongList resolved = new LongList();
     private final LongList scratch = new LongList();
     private int dirtyCount;
+    private int frozenPartition = NO_PARTITION;
     private int pendingRec = NO_PARTITION;
     private FilesFacade ff;
     private PartitionGeometryFile geometryFile;
@@ -940,6 +941,20 @@ public class PartitionGeometry implements Closeable, Mutable {
         return slot;
     }
 
+    PartitionGeometry snapshot(int partitionIndex) {
+        final int slot = resolveInternal(partitionIndex);
+        assert slot >= 0;
+        final int first = (int) resolved.getQuick(slot + RES_PIECE_LO);
+        final int count = (int) resolved.getQuick(slot + RES_PIECE_COUNT);
+        final PartitionGeometry snapshot = new PartitionGeometry();
+        snapshot.frozenPartition = partitionIndex;
+        snapshot.txReader = txReader;
+        snapshot.resolved.add(resolved, slot, slot + LONGS_PER_RESOLVED);
+        snapshot.resolved.setQuick(RES_PIECE_LO, 0);
+        snapshot.pieces.add(pieces, first, first + count * LONGS_PER_PIECE);
+        return snapshot;
+    }
+
     private void resetCommittedRecord(int slot) {
         resolved.setQuick(slot + RES_COMMITTED_RECORD_SIZE, 0);
         resolved.setQuick(slot + RES_GEOMETRY_REF, -1L);
@@ -947,12 +962,15 @@ public class PartitionGeometry implements Closeable, Mutable {
         resolved.setQuick(slot + RES_SEQ_TXN, -1L);
         resolved.setQuick(slot + RES_GEOMETRY_VERSION, txReader.getGeometryVersion());
     }
-
     /**
      * Finds the resolved slot for {@code partitionIndex}, reading {@code _geometry} when it is not resident at the
      * record's current {@code geometryRef}.
      */
     private int resolveInternal(int partitionIndex) {
+        if (frozenPartition != NO_PARTITION) {
+            assert frozenPartition == partitionIndex;
+            return 0;
+        }
         if (!txReader.isPartitionComposite(partitionIndex)) {
             return -1;
         }

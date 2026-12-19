@@ -70,7 +70,7 @@ import org.jetbrains.annotations.Nullable;
  *
  * @see <a href="https://en.wikipedia.org/wiki/Kahan_summation_algorithm">Kahan summation algorithm</a>
  */
-public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     // Column types for partition-based functions: sum, compensation, count
     private static final ArrayColumnTypes KSUM_COLUMN_TYPES;
@@ -83,6 +83,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
     // tombstone slot appended for anchor-driven compaction.
     private static final ArrayColumnTypes KSUM_OVER_PARTITION_ROWS_COLUMN_TYPES_LV;
     private static final String NAME = "ksum";
+    private static final LiveViewWindowFunctionPlan.Renderer RUNNING_PLAN = LiveViewWindowFunctionPlan.running(NAME);
     private static final String SIGNATURE = NAME + "(D)";
 
     @Override
@@ -161,7 +162,9 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            liveView ? KSUM_COLUMN_TYPES_LV : KSUM_COLUMN_TYPES
+                            liveView ? KSUM_COLUMN_TYPES_LV : KSUM_COLUMN_TYPES,
+                            false,
+                            !liveView
                     );
 
                     return new KSumOverUnboundedPartitionRowsFrameFunction(
@@ -219,7 +222,9 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            liveView ? KSUM_COLUMN_TYPES_LV : KSUM_COLUMN_TYPES
+                            liveView ? KSUM_COLUMN_TYPES_LV : KSUM_COLUMN_TYPES,
+                            false,
+                            !liveView
                     );
 
                     return new KSumOverUnboundedPartitionRowsFrameFunction(
@@ -260,7 +265,9 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                                 configuration,
                                 partitionByKeyTypes,
                                 liveView ? KSUM_OVER_PARTITION_ROWS_COLUMN_TYPES_LV
-                                        : KSUM_OVER_PARTITION_ROWS_COLUMN_TYPES
+                                        : KSUM_OVER_PARTITION_ROWS_COLUMN_TYPES,
+                                false,
+                                !liveView
                         );
                         mem = Vm.getCARWInstance(
                                 configuration.getSqlWindowStorePageSize(),
@@ -523,7 +530,6 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             double sum;
             double c;
@@ -535,6 +541,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
 
             long timestamp = record.getTimestamp(timestampIndex);
             double d = arg.getDouble(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 capacity = initialBufferSize;
@@ -742,7 +749,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
     }
 
     // handles ksum() over (partition by x [order by o] rows between y and z)
-    public static class KSumOverPartitionRowsFrameFunction extends BasePartitionedWindowFunction implements WindowDoubleFunction {
+    public static class KSumOverPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowDoubleFunction {
 
         private final int bufferSize;
         private final boolean frameIncludesCurrentValue;
@@ -751,7 +758,6 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
         private final MemoryARW memory;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private double sum;
 
         public KSumOverPartitionRowsFrameFunction(
@@ -780,23 +786,8 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
 
             this.memory = memory;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = KSUM_OVER_PARTITION_ROWS_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(KSUM_OVER_PARTITION_ROWS_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 5;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 5 : -1;
         }
 
         @Override
@@ -817,7 +808,6 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
 
             long count;
             double sum;
@@ -825,6 +815,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
             long loIdx;
             long startOffset;
             double d = arg.getDouble(record);
+            MapValue value = key.createValue();
 
             if (value.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -920,9 +911,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : KSUM_OVER_PARTITION_ROWS_COLUMN_TYPES.getColumnCount();
+            return (liveView ? KSUM_OVER_PARTITION_ROWS_COLUMN_TYPES_LV : KSUM_OVER_PARTITION_ROWS_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -1032,25 +1021,8 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between ");
-            if (frameLoBounded) {
-                sink.val(bufferSize);
-            } else {
-                sink.val("unbounded");
-            }
-            sink.val(" preceding and ");
-            if (frameIncludesCurrentValue) {
-                sink.val("current row");
-            } else {
-                sink.val(bufferSize - frameSize).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(NAME, false, frameLoBounded ? bufferSize : Long.MIN_VALUE, frameIncludesCurrentValue, bufferSize - frameSize);
         }
 
         @Override
@@ -1441,15 +1413,11 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
     }
 
     // Handles ksum() over (partition by x rows between unbounded preceding and current row)
-    static class KSumOverUnboundedPartitionRowsFrameFunction extends BasePartitionedWindowFunction implements WindowDoubleFunction {
+    static class KSumOverUnboundedPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowDoubleFunction {
 
         private final CairoConfiguration configuration;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        // Full value layout (including tombstone slot) for the
-        // newCompactionScratch() scratch Map used by the frontier sweep. Null
-        // outside live-view mode.
-        private final ArrayColumnTypes mapValueTypes;
         // Value-slot index of the per-partition tombstone byte; -1 outside LV.
         private double sum;
         // The compensation term's slot in the group's fused map value, or -1 when this
@@ -1471,26 +1439,13 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
             super(map, partitionByRecord, partitionBySink, arg);
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = KSUM_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(KSUM_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 3;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 3 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? KSUM_COLUMN_TYPES_LV : null);
         }
 
         /**
@@ -1532,6 +1487,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
+            double d = arg.getDouble(record);
             MapValue value = key.createValue();
 
             double sum;
@@ -1551,7 +1507,6 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
                 count = value.getLong(2);
             }
 
-            double d = arg.getDouble(record);
             if (Numbers.isFinite(d)) {
                 // Kahan addition
                 double y = d - c;
@@ -1594,9 +1549,7 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : KSUM_COLUMN_TYPES.getColumnCount();
+            return (liveView ? KSUM_COLUMN_TYPES_LV : KSUM_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -1696,13 +1649,8 @@ public class KSumDoubleWindowFunctionFactory extends AbstractWindowFunctionFacto
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(NAME);
-            sink.val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return RUNNING_PLAN;
         }
 
         @Override

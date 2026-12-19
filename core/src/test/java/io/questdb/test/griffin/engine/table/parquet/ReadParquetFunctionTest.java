@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.table.ParquetRowGroupFilter;
@@ -44,7 +45,7 @@ import io.questdb.griffin.engine.table.parquet.ParquetFileDecoder;
 import io.questdb.griffin.engine.table.parquet.ParquetVersion;
 import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
 import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
-import io.questdb.std.DirectLongList;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.MemoryTag;
@@ -99,6 +100,7 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                     " CAST(x AS INT) AS id," +
                     " CAST('val_' || x AS VARCHAR) AS name," +
                     " rnd_uuid4() AS uid," +
+                    " (CASE WHEN x = 7 THEN 'A' WHEN x % 2 = 0 THEN '0' ELSE 'Z' END)::SYMBOL AS k," +
                     " timestamp_sequence(0, 1_000_000) AS ts" +
                     " FROM long_sequence(" + rows + "))");
 
@@ -106,13 +108,14 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                     Path path = new Path();
                     PartitionDescriptor partitionDescriptor = new PartitionDescriptor();
                     TableReader reader = engine.getReader("x");
-                    DirectLongList bloomFilterColumnIndexes = new DirectLongList(3, MemoryTag.NATIVE_DEFAULT)
+                    DirectIntList bloomFilterColumnIndexes = new DirectIntList(4, MemoryTag.NATIVE_DEFAULT)
             ) {
                 path.of(root).concat("x.parquet");
                 PartitionEncoder.populateFromTableReader(reader, partitionDescriptor, 0);
                 bloomFilterColumnIndexes.add(0);
                 bloomFilterColumnIndexes.add(1);
                 bloomFilterColumnIndexes.add(2);
+                bloomFilterColumnIndexes.add(3);
 
                 PartitionEncoder.encodeWithOptions(
                         partitionDescriptor,
@@ -132,6 +135,23 @@ public class ReadParquetFunctionTest extends AbstractCairoTest {
                         -1L
                 );
                 Assert.assertTrue(Files.exists(path.$()));
+                // Every row group's min/max spans A and B. Only the first group's bloom contains A.
+                final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+                try {
+                    for (QueryEngine mode : QueryEngine.values()) {
+                        sqlExecutionContext.setQueryEngine(mode);
+                        ParquetRowGroupFilter.resetRowGroupsSkipped();
+                        try (RecordCursorFactory factory = select("SELECT id FROM read_parquet('x.parquet') WHERE k IN ('A','B')");
+                             RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(7, cursor.getRecord().getInt(0));
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                        Assert.assertEquals(4, ParquetRowGroupFilter.getRowGroupsSkipped());
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(previous);
+                }
                 ParquetRowGroupFilter.resetRowGroupsSkipped();
                 assertQuery("SELECT id FROM read_parquet('x.parquet') WHERE id = -999")
                         .noLeakCheck()

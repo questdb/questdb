@@ -649,6 +649,14 @@ public interface TimestampDriver {
 
     boolean inInterval(long value, int intervalType, Interval interval);
 
+    default boolean isEndOfMonth(long timestamp) {
+        return timestamp != Numbers.LONG_NULL && getDayOfMonth(timestamp) == getDaysPerMonth(timestamp);
+    }
+
+    default boolean isLeapYear(long timestamp) {
+        return timestamp != Numbers.LONG_NULL && CommonUtils.isLeapYear(getYear(timestamp));
+    }
+
     /**
      * Whether a timestamp of another type, or a DATE, equals a value of the driver's precision, which
      * {@link #ceilFrom} then returns.

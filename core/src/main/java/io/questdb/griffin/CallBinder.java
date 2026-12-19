@@ -112,6 +112,7 @@ public interface CallBinder {
      * {@link #bindCall(CharSequence, int, int, OutputSchema, SqlExecutionContext)}.
      */
     ObjList<BoundExpression> getCallArguments();
+    boolean hasIntrinsicIntegerCall(CharSequence name, BoundExpression left, BoundExpression right);
 
     /**
      * Returns true when {@code call}'s factory still accepts its current arguments and resolves the same

@@ -58,6 +58,9 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
     private int secret;
     private int testCount;
     private long timeout;
+    // the breaker whose timer, timeout and clock the timeout checks read: this one, or the one a copy follows, see
+    // followTimer()
+    private NetworkSqlExecutionCircuitBreaker timer = this;
 
     public NetworkSqlExecutionCircuitBreaker(CairoEngine engine, @NotNull SqlExecutionCircuitBreakerConfiguration configuration) {
         this.configuration = configuration;
@@ -101,8 +104,8 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public boolean checkIfTripped() {
-        final long now = clock.getTicks();
-        if (now - timeout > powerUpTime) {
+        final long now = timer.clock.getTicks();
+        if (now - timer.timeout > timer.powerUpTime) {
             return true;
         }
         if (cancellationBinding.isCancelled() || engine.isClosing()) {
@@ -113,8 +116,8 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public boolean checkIfTrippedNoThrottle() {
-        final long now = clock.getTicks();
-        if (now - timeout > powerUpTime) {
+        final long now = timer.clock.getTicks();
+        if (now - timer.timeout > timer.powerUpTime) {
             return true;
         }
         if (cancellationBinding.isCancelled() || engine.isClosing()) {
@@ -134,6 +137,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
     }
 
     public void clear() {
+        timer = this;
         secret = -1;
         powerUpTime = Long.MAX_VALUE;
         testCount = 0;
@@ -157,6 +161,17 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
         fd = -1;
     }
 
+    /**
+     * Has the timeout checks of this breaker read the timer of {@code source}, as its protocol resets it, with the
+     * timeout and the clock of {@code source}, in place of its own, while this breaker keeps its own cancellation and
+     * connection checks: a copy that checks a query under the query's own cancellation, on behalf of the connection
+     * whose breaker {@code source} is, times out when the connection's checks of the query would. A null
+     * {@code source} returns the checks to this breaker's own timer.
+     */
+    public void followTimer(@Nullable NetworkSqlExecutionCircuitBreaker source) {
+        timer = source != null ? source.timer : this;
+    }
+
     @Override
     public AtomicBoolean getCancelledFlag() {
         return cancellationBinding.getFlag();
@@ -173,14 +188,14 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public long getRemainingTimeoutMillis() {
-        if (!isTimerSet() || timeout == Long.MAX_VALUE) {
+        if (!isTimerSet() || timer.timeout == Long.MAX_VALUE) {
             return Long.MAX_VALUE;
         }
         if (isCancelled()) {
             return 0;
         }
-        final long elapsed = Math.max(0, clock.getTicks() - powerUpTime);
-        return Math.max(0, timeout - elapsed);
+        final long elapsed = Math.max(0, timer.clock.getTicks() - timer.powerUpTime);
+        return Math.max(0, timer.timeout - elapsed);
     }
 
     public int getSecret() {
@@ -189,7 +204,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public int getState() {
-        return getState(powerUpTime, fd);
+        return getState(timer.powerUpTime, fd);
     }
 
     @Override
@@ -200,8 +215,8 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
         if (isCancelled()) {
             return STATE_CANCELLED;
         }
-        final long now = clock.getTicks();
-        if (now - timeout > millis) {
+        final long now = timer.clock.getTicks();
+        if (now - timer.timeout > millis) {
             return STATE_TIMEOUT;
         }
         if (cancellationBinding.isCancelled() || engine.isClosing()) {
@@ -233,7 +248,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public long getTimeout() {
-        return timeout;
+        return timer.timeout;
     }
 
     public boolean isCancelled() {
@@ -247,7 +262,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public boolean isTimerSet() {
-        return powerUpTime < Long.MAX_VALUE;
+        return timer.powerUpTime < Long.MAX_VALUE;
     }
 
     public NetworkSqlExecutionCircuitBreaker of(long fd) {
@@ -337,7 +352,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public void statefulThrowExceptionIfTrippedNoThrottle() {
-        final long now = clock.getTicks();
+        final long now = timer.clock.getTicks();
         testCount = 0;
         testTimeout(now);
         testCancelled();
@@ -349,7 +364,7 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
 
     @Override
     public void statefulThrowExceptionIfTrippedTimeThrottled() {
-        final long now = clock.getTicks();
+        final long now = timer.clock.getTicks();
         // Cancellation and timeout are cheap (no syscall) and must run every call so the query stays
         // promptly cancellable even at a per-frame, nested-loop-re-scanned call site.
         testTimeout(now);
@@ -406,12 +421,12 @@ public class NetworkSqlExecutionCircuitBreaker implements SqlExecutionCircuitBre
     }
 
     private void testTimeout(long now) {
-        long runtime = now - powerUpTime;
-        if (runtime > timeout) {
+        long runtime = now - timer.powerUpTime;
+        if (runtime > timer.timeout) {
             if (isCancelled()) {
                 throw CairoException.queryCancelled(fd);
             } else {
-                throw CairoException.queryTimedOut(fd, runtime, timeout);
+                throw CairoException.queryTimedOut(fd, runtime, timer.timeout);
             }
         }
     }

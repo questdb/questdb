@@ -326,6 +326,10 @@ public abstract class AbstractCairoTest extends AbstractTest {
         }
     }
 
+    public static CairoEngine newEngine(CairoConfiguration configuration) {
+        return new CairoEngine(configuration);
+    }
+
     public static void println(RecordCursorFactory factory, RecordCursor cursor) {
         println(factory.getMetadata(), cursor);
     }
@@ -477,6 +481,8 @@ public abstract class AbstractCairoTest extends AbstractTest {
         memoryUsage = -1;
         forEachNode(QuestDBTestNode::setUpGriffin);
         sqlExecutionContext.reset();
+        // a seeded long_sequence() hands the context its generator, which would otherwise outlive the test
+        sqlExecutionContext.setRandom(null);
         // The execution context outlives a test method, and setJitMode() is not part of
         // reset(). A test that switches the mode and then fails leaves it switched for every
         // test that runs after it, which surfaces as "JIT was not enabled" on an unrelated
@@ -536,7 +542,7 @@ public abstract class AbstractCairoTest extends AbstractTest {
     }
 
     private static TestCairoEngineFactory getEngineFactory() {
-        return engineFactory != null ? engineFactory : CairoEngine::new;
+        return engineFactory != null ? engineFactory : AbstractCairoTest::newEngine;
     }
 
     // the modification time of a file created now

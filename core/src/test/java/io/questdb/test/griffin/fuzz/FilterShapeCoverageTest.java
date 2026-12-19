@@ -25,13 +25,13 @@
 package io.questdb.test.griffin.fuzz;
 
 import io.questdb.griffin.SqlException;
-import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.griffin.fuzz.clauses.GroupByClause;
 import io.questdb.test.griffin.fuzz.clauses.SampleByClause;
 import io.questdb.test.griffin.fuzz.clauses.SetOperationClause;
+import io.questdb.test.griffin.fuzz.clauses.TemporalJoinClause;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
 import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
@@ -40,6 +40,8 @@ import io.questdb.test.griffin.fuzz.types.BooleanType;
 import io.questdb.test.griffin.fuzz.types.CharType;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
 import io.questdb.test.griffin.fuzz.types.DateType;
+import io.questdb.test.griffin.fuzz.types.DecimalType;
+import io.questdb.test.griffin.fuzz.types.DoubleType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnType;
 import io.questdb.test.griffin.fuzz.types.FuzzColumnTypes;
 import io.questdb.test.griffin.fuzz.types.IPv4Type;
@@ -47,6 +49,7 @@ import io.questdb.test.griffin.fuzz.types.IntKeyType;
 import io.questdb.test.griffin.fuzz.types.IntType;
 import io.questdb.test.griffin.fuzz.types.Long256Type;
 import io.questdb.test.griffin.fuzz.types.LongKeyType;
+import io.questdb.test.griffin.fuzz.types.ShortType;
 import io.questdb.test.griffin.fuzz.types.StringType;
 import io.questdb.test.griffin.fuzz.types.SymbolType;
 import io.questdb.test.griffin.fuzz.types.TimestampType;
@@ -55,6 +58,7 @@ import io.questdb.test.griffin.fuzz.types.VarcharKeyType;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.Arrays;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -106,6 +110,11 @@ import java.util.regex.Pattern;
  * {@link #testAllNullCaseReachesAnOperand} pins one shape that stands for no
  * JIT defect: an all-NULL CASE as an operand, which threw from every read
  * until the compiler folded it to the NULL literal.
+ * <p>
+ * {@link #testNarrowingDecimalCastFiltersALimitOverASpliceJoin} pins a WHERE
+ * whose cast fails for some rows, under a LIMIT over rows without an order:
+ * the input QueryRunner's order oracle reads fails past the rows the LIMIT
+ * keeps.
  * <p>
  * The generator is random, so each assertion runs over a large corpus rather
  * than a single draw; the seed is fixed so a failure is reproducible.
@@ -171,6 +180,9 @@ public class FilterShapeCoverageTest {
     private static final String SET_OPERATION_BIND_CORPUS = generateSetOperationBindCorpus();
     private static final String SET_OPERATION_CORPUS = generateSetOperationCorpus();
     private static final String SET_OPERATOR = " (?:UNION|EXCEPT|INTERSECT)(?: ALL)? ";
+    // Queries testNarrowingDecimalCastFiltersALimitOverASpliceJoin draws from TemporalJoinClause. The seed yields
+    // 11 of the shape in 20_000 queries, so 100_000 leave a margin; drawing them takes about a second.
+    private static final int SPLICE_CORPUS_SIZE = 100_000;
     // The start of a bind-corpus line whose set selects nothing but times and
     // NULL in every branch.
     private static final String TEMPORAL_SET = "^(?!.*SELECT (?!(?:ts|ts::DATE|ts::TIMESTAMP_NS|c_date|null) v)\\S+ v\\d?, k id)";
@@ -180,9 +192,10 @@ public class FilterShapeCoverageTest {
             "\\bv (?:(?:=|!=|<|<=|>|>=) |BETWEEN |(?:NOT )?IN \\((?:[^()\\n]*, )?):b(\\d+)::(?:STRING|VARCHAR)\\b";
     // Spellings the fuzz table factory must be able to deal out. Kept in sync
     // with FuzzColumnTypes.SINGLETONS by the deck test below.
+    // the DDL of each singleton family; the wide VARCHAR is a VARCHAR of a family of its own
     private static final String[] SINGLETON_DDLS = {
             "BOOLEAN", "BYTE", "SHORT", "CHAR", "INT", "LONG", "FLOAT", "DOUBLE",
-            "DATE", "TIMESTAMP", "STRING", "VARCHAR", "SYMBOL", "LONG256", "UUID", "IPv4"
+            "DATE", "TIMESTAMP", "STRING", "VARCHAR", "VARCHAR", "SYMBOL", "LONG256", "UUID", "IPv4"
     };
     // 8-4-4-4-12, the spelling UuidType.randomLiteral emits.
     private static final String UUID_LITERAL =
@@ -267,7 +280,7 @@ public class FilterShapeCoverageTest {
         Assert.assertEquals("deck holds one entry per registered family",
                 SINGLETON_DDLS.length + 2, deck.size());
 
-        CharSequenceHashSet dealt = new CharSequenceHashSet();
+        final ObjList<String> dealt = new ObjList<>();
         int decimals = 0;
         int arrays = 0;
         for (int i = 0, n = deck.size(); i < n; i++) {
@@ -277,14 +290,20 @@ public class FilterShapeCoverageTest {
             } else if (ddl.startsWith("DOUBLE[")) {
                 arrays++;
             } else {
-                Assert.assertTrue("type dealt twice: " + ddl, dealt.add(ddl));
+                dealt.add(ddl);
             }
         }
         Assert.assertEquals(1, decimals);
         Assert.assertEquals(1, arrays);
-        for (String ddl : SINGLETON_DDLS) {
-            Assert.assertTrue("type missing from the deck: " + ddl, dealt.contains(ddl));
+        // each singleton family once, none missing and none twice
+        final String[] expected = SINGLETON_DDLS.clone();
+        Arrays.sort(expected);
+        final String[] actual = new String[dealt.size()];
+        for (int i = 0, n = dealt.size(); i < n; i++) {
+            actual[i] = dealt.getQuick(i);
         }
+        Arrays.sort(actual);
+        Assert.assertArrayEquals(expected, actual);
     }
 
     @Test
@@ -296,8 +315,9 @@ public class FilterShapeCoverageTest {
         // FuzzTableFactory itself.
         //
         // The pair arrives late in a run. The factory deals off ONE shuffled
-        // 18-card deck per run (16 singletons plus a DECIMAL and a DOUBLE[]
-        // instance), without replacement, and refills it only when it is empty,
+        // 19-card deck per run (17 singletons plus a DECIMAL and a DOUBLE[]
+        // instance; the counts below were measured over the 18-card deck before
+        // the wide VARCHAR joined it), without replacement, and refills it only when it is empty,
         // which never happens once it is filled; only after the deck runs out
         // does dealType fall back to a with-replacement draw. A run builds 2-3
         // tables of 5..12 dealt columns each -- 21.3 columns on average against
@@ -348,6 +368,164 @@ public class FilterShapeCoverageTest {
                         + FACTORY_SWEEP_RUNS + " runs, want at least " + MIN_SAME_TYPE_PAIR_TABLES,
                 pairs[1] >= MIN_SAME_TYPE_PAIR_TABLES
         );
+    }
+
+    @Test
+    public void testGroupByDrawsTheSetAggregates() {
+        // QueryFuzzTest proves the kernels of count_distinct(), approx_count_distinct(), mode(), string_distinct_agg()
+        // and min()/max() over text only over the calls GroupByClause draws, so a generator that stops drawing one of
+        // them leaves its kernel unproved while the run stays green. mode() of a value other than a BOOLEAN breaks a
+        // tie by legacy's map slot order, which a parallel merge reorders, so its queries compare row counts only.
+        ObjList<FuzzColumn> columns = new ObjList<>();
+        columns.add(new FuzzColumn("sym", SymbolType.INSTANCE));
+        columns.add(new FuzzColumn("c_bool", BooleanType.INSTANCE));
+        columns.add(new FuzzColumn("c_int", IntType.INSTANCE));
+        columns.add(new FuzzColumn("c_str", StringType.INSTANCE));
+        columns.add(new FuzzColumn("c_vc", VarcharKeyType.INSTANCE));
+        columns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+        FuzzSource source = FuzzSource.direct(new FuzzTable("t", columns, "ts"));
+        Rnd rnd = new Rnd(0x5eed, 0x5e75);
+        Pattern modeOfBoolean = Pattern.compile("mode\\((?:t0\\.)?c_bool\\) AS a0");
+        Pattern modeOfOther = Pattern.compile("mode\\((?:t0\\.)?(?:c_int|c_str|c_vc|sym)\\) AS a0");
+        Pattern textExtreme = Pattern.compile("(?:min|max)\\((?:t0\\.)?(?:c_str|c_vc|sym)\\) AS a0");
+        int[] counts = new int[6];
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            GeneratedQuery query = GroupByClause.generate(rnd, source, null, false);
+            String sql = query.sql();
+            if (modeOfBoolean.matcher(sql).find() && !sql.contains(" LIMIT ")) {
+                Assert.assertTrue(sql, query.deterministic());
+                counts[0]++;
+            }
+            if (modeOfOther.matcher(sql).find()) {
+                Assert.assertFalse(sql, query.deterministic());
+                counts[1]++;
+            }
+            counts[2] += sql.contains("string_distinct_agg(") ? 1 : 0;
+            counts[3] += sql.contains(" count_distinct(") ? 1 : 0;
+            counts[4] += sql.contains("approx_count_distinct(") ? 1 : 0;
+            counts[5] += textExtreme.matcher(sql).find() ? 1 : 0;
+        }
+        String[] calls = {"mode() of a BOOLEAN", "mode() of another type", "string_distinct_agg()", "count_distinct()",
+                "approx_count_distinct()", "min() or max() of a text"};
+        for (int i = 0; i < calls.length; i++) {
+            Assert.assertTrue("the generator drew no " + calls[i] + " in " + CORPUS_SIZE + " queries", counts[i] > 0);
+        }
+    }
+
+    @Test
+    public void testGroupByDrawsTheHistogramAggregates() {
+        // QueryFuzzTest proves the histogram kernels of approx_median() and approx_percentile() only over the calls
+        // GroupByClause draws: over LONG and DOUBLE values, at the default precision and at each one. The range of a
+        // DOUBLE histogram follows the order of the values, so its queries compare rows only over a source whose order
+        // is stable, which a direct table is.
+        ObjList<FuzzColumn> columns = new ObjList<>();
+        columns.add(new FuzzColumn("c_int", IntType.INSTANCE));
+        columns.add(new FuzzColumn("c_str", StringType.INSTANCE));
+        columns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+        FuzzSource source = FuzzSource.direct(new FuzzTable("t", columns, "ts"));
+        Rnd rnd = new Rnd(0x5eed, 0x4d2);
+        Pattern histogram = Pattern.compile("(approx_median|approx_percentile)\\(\\(abs\\(.*\\) % 1_000_000\\)::(LONG|DOUBLE)(, 0\\.[59])?(, ([0-5]))?\\) AS a0");
+        boolean[] drawn = new boolean[2 * 2 * 7];
+        for (int i = 0; i < CORPUS_SIZE; i++) {
+            GeneratedQuery query = GroupByClause.generate(rnd, source, null, false);
+            Matcher matcher = histogram.matcher(query.sql());
+            if (matcher.find()) {
+                Assert.assertEquals(query.sql(), matcher.group(1).equals("approx_percentile"), matcher.group(3) != null);
+                if (!query.sql().contains(" LIMIT ")) {
+                    Assert.assertTrue(query.sql(), query.deterministic());
+                }
+                final int precision = matcher.group(5) == null ? 6 : Integer.parseInt(matcher.group(5));
+                drawn[((matcher.group(1).equals("approx_median") ? 0 : 1) * 2 + (matcher.group(2).equals("LONG") ? 0 : 1)) * 7 + precision] = true;
+            }
+        }
+        for (int i = 0; i < drawn.length; i++) {
+            Assert.assertTrue("the generator drew no " + (i / 14 == 0 ? "approx_median()" : "approx_percentile()") + " of a "
+                    + ((i / 7) % 2 == 0 ? "LONG" : "DOUBLE") + (i % 7 == 6 ? " at the default precision" : " at precision " + i % 7)
+                    + " in " + CORPUS_SIZE + " queries", drawn[i]);
+        }
+    }
+
+    @Test
+    public void testGroupByLeavesTheInputOrderOfAnIndexedFilterOpen() {
+        Pattern aggregate = Pattern.compile("(?:^SELECT |, )(?:arg_max|arg_min|haversine_dist_deg|string_agg|string_distinct_agg)\\(");
+        Pattern column = Pattern.compile("\\b(?:sym|c_dbl|c_int|c_str|ts)\\b");
+        Pattern function = Pattern.compile("(?:abs|length|lower|upper)\\(");
+        int[] counts = new int[7];
+        for (boolean primaryIndexed : new boolean[]{false, true}) {
+            for (boolean shadowIndexed : new boolean[]{false, true}) {
+                FuzzSource source = indexOrderSource(primaryIndexed, shadowIndexed);
+                Rnd rnd = new Rnd(0x5eed, 0x1d0);
+                for (int i = 0; i < 3 * CORPUS_SIZE; i++) {
+                    long s0 = rnd.getSeed0();
+                    long s1 = rnd.getSeed1();
+                    GeneratedQuery query = GroupByClause.generate(rnd, source, null, false);
+                    String sql = query.sql();
+                    Matcher match = aggregate.matcher(sql);
+                    if (sql.contains(" LIMIT ") || !match.find()) {
+                        continue;
+                    }
+                    String projection = sql.substring(0, match.start());
+                    if (projection.contains("bork_")) {
+                        continue;
+                    }
+                    int keyCount = 0;
+                    int rowKeys = 0;
+                    if (!projection.isEmpty()) {
+                        String[] keys = projection.substring("SELECT ".length()).split(" AS e[01](?:, |$)");
+                        keyCount = keys.length;
+                        for (String key : keys) {
+                            if (column.matcher(key).find()) {
+                                rowKeys++;
+                            }
+                        }
+                    }
+                    boolean expected = rowKeys > 0 || !sql.contains(" WHERE ") || !(primaryIndexed || shadowIndexed);
+                    Assert.assertEquals(sql, expected, query.deterministic());
+                    // Rendering the same tree with binds preserves both the oracle choice and the generator draws.
+                    Rnd bindRnd = new Rnd(s0, s1);
+                    GeneratedQuery bound = GroupByClause.generate(bindRnd, source, new BindContext(new Rnd(s0, s1), 100), false);
+                    Assert.assertEquals(bound.sql(), expected, bound.deterministic());
+                    Assert.assertEquals(rnd.getSeed0(), bindRnd.getSeed0());
+                    Assert.assertEquals(rnd.getSeed1(), bindRnd.getSeed1());
+                    if (primaryIndexed && sql.contains(" WHERE ")) {
+                        if (keyCount == 0) {
+                            counts[0]++;
+                        } else if (rowKeys == 0) {
+                            counts[1]++;
+                            if (projection.contains(")::")) {
+                                counts[2]++;
+                            }
+                            if (function.matcher(projection).find()) {
+                                counts[3]++;
+                            }
+                            if (projection.contains(" + ") || projection.contains(" - ") || projection.contains(" * ")) {
+                                counts[4]++;
+                            }
+                        } else {
+                            counts[rowKeys == keyCount ? 5 : 6]++;
+                        }
+                    }
+                }
+            }
+        }
+        String[] shapes = {"no keys", "constant keys", "constant casts", "constant functions", "constant arithmetic", "column-dependent keys", "mixed keys"};
+        for (int i = 0; i < counts.length; i++) {
+            Assert.assertTrue("no filtered order-following aggregate with " + shapes[i], counts[i] > 0);
+        }
+    }
+
+    @Test
+    public void testGroupByTracksIndexOrderThroughSubqueriesAndCtes() {
+        for (boolean primaryIndexed : new boolean[]{false, true}) {
+            FuzzSource base = indexOrderSource(primaryIndexed, !primaryIndexed);
+            assertWrappedIndexOrder(base, "SELECT * FROM t)", true, false);
+            assertWrappedIndexOrder(base, "SELECT sym AS r0", true, false);
+            assertWrappedIndexOrder(base, "SELECT c_dbl AS r0", false, false);
+            assertWrappedIndexOrder(base, "WHERE sym IS NOT NULL)", true, true);
+            assertWrappedIndexOrder(base, "WHERE sym IS NULL)", true, false);
+            assertWrappedIndexOrder(base, "WHERE c_dbl IS NOT NULL)", true, false);
+            assertWrappedIndexOrder(base, "WHERE sym IS NOT NULL LIMIT", false, false);
+        }
     }
 
     @Test
@@ -552,6 +730,46 @@ public class FilterShapeCoverageTest {
         // ordering expansions in the serializer, so one of them alone leaves
         // the other's rewind unexercised.
         assertCorpusMatches("nested IPv4 ordering comparison", nestedOrderingOver("c_ip"));
+    }
+
+    @Test
+    public void testNarrowingDecimalCastFiltersALimitOverASpliceJoin() {
+        // The shape of the order oracle's reference that fails past the rows the statement reads (seeds
+        // 513372943510416, 1795693371286): a LIMIT over a SPLICE JOIN on keys, whose rows have no order, filtered by a
+        // cast of a SHORT column to a DECIMAL too narrow for some of its values. The oracle reads the LIMIT's whole
+        // input, the cast of a row past the ones the LIMIT keeps fails, and QueryRunner compares the engines' rows with
+        // each other instead, see QueryFuzzTest#testOrderReferenceFailingPastTheLimitComparesTheEngines.
+        final ObjList<FuzzColumn> leftColumns = new ObjList<>();
+        leftColumns.add(new FuzzColumn("k", IntType.INSTANCE));
+        leftColumns.add(new FuzzColumn("c_short", ShortType.INSTANCE));
+        // a comparison of DECIMALs, which the cast fills, draws its kind from a column of the table
+        leftColumns.add(new FuzzColumn("c_dec", new DecimalType(18, 3)));
+        leftColumns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+        final ObjList<FuzzColumn> rightColumns = new ObjList<>();
+        rightColumns.add(new FuzzColumn("k", IntType.INSTANCE));
+        rightColumns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+        final FuzzTable left = new FuzzTable("l", leftColumns, "ts");
+        final FuzzTable right = new FuzzTable("r", rightColumns, "ts");
+        final Pattern limitedSplice = Pattern.compile(" SPLICE JOIN \\S+ b ON .* LIMIT \\d+$");
+        // a cast whose operand nests parentheses one deep
+        final Pattern cast = Pattern.compile("\\((?:[^()]|\\([^()]*\\))*\\)::DECIMAL\\((\\d+), (\\d+)\\)");
+        final Rnd rnd = new Rnd(0x5eed, 0x5b11ce);
+        int narrowing = 0;
+        for (int i = 0; i < SPLICE_CORPUS_SIZE; i++) {
+            final String sql = TemporalJoinClause.generate(rnd, left, right, null, false).sql();
+            final int where = sql.indexOf(" WHERE ");
+            if (where >= 0 && limitedSplice.matcher(sql).find()) {
+                final Matcher matcher = cast.matcher(sql).region(where, sql.length());
+                while (matcher.find()) {
+                    // of the SHORT column, to a DECIMAL with fewer integer digits than the five of a SHORT
+                    if (matcher.group().contains("a.c_short") && Integer.parseInt(matcher.group(1)) - Integer.parseInt(matcher.group(2)) < 5) {
+                        narrowing++;
+                        break;
+                    }
+                }
+            }
+        }
+        Assert.assertTrue("no narrowing DECIMAL cast filters a LIMIT over a SPLICE JOIN in " + SPLICE_CORPUS_SIZE + " queries", narrowing > 0);
     }
 
     @Test
@@ -768,6 +986,48 @@ public class FilterShapeCoverageTest {
         assertCorpusMatches("UUID ordering against a literal", orderingAgainstLiteral("c_uuid", UUID_LITERAL));
     }
 
+    private static void assertWrappedIndexOrder(
+            FuzzSource base,
+            String innerSql,
+            boolean exposesIndex,
+            boolean hasIndexFilter
+    ) {
+        Rnd wrappers = new Rnd(0x5eed, 0x1d0);
+        FuzzSource[] sources = null;
+        for (int i = 0; i < 512; i++) {
+            long s0 = wrappers.getSeed0();
+            long s1 = wrappers.getSeed1();
+            FuzzSource subquery = FuzzSource.subquery(wrappers, base);
+            if (subquery.getFromSql().contains(innerSql)) {
+                sources = new FuzzSource[]{subquery, FuzzSource.cte(new Rnd(s0, s1), base, 0)};
+                break;
+            }
+        }
+        Assert.assertNotNull(innerSql, sources);
+        Pattern keyless = Pattern.compile("^SELECT (?:arg_max|arg_min|haversine_dist_deg|string_agg|string_distinct_agg)\\(");
+        for (FuzzSource source : sources) {
+            String from = " AS a0 FROM " + source.getFromSql();
+            boolean[] seen = new boolean[2];
+            Rnd rnd = new Rnd(0x5eed, 0x1d0);
+            for (int i = 0; i < 512 && !(seen[0] && seen[1]); i++) {
+                GeneratedQuery query = GroupByClause.generate(rnd, source, null, false);
+                String outer = query.sql().substring(source.getPrefixSql().length());
+                int pos = outer.indexOf(from);
+                if (pos < 0 || !keyless.matcher(outer).find()) {
+                    continue;
+                }
+                String tail = outer.substring(pos + from.length());
+                if (tail.contains(" LIMIT ")) {
+                    continue;
+                }
+                boolean hasWhere = tail.contains(" WHERE ");
+                Assert.assertEquals(query.sql(), !(hasIndexFilter || (hasWhere && exposesIndex)), query.deterministic());
+                seen[hasWhere ? 1 : 0] = true;
+            }
+            Assert.assertTrue(innerSql, seen[0] && seen[1]);
+        }
+    }
+
     private static void assertCorpusMatches(String what, Pattern pattern) {
         String corpus = generateCorpus();
         Assert.assertTrue(
@@ -958,6 +1218,21 @@ public class FilterShapeCoverageTest {
                 + "|[^()\\n]+ (?:<=|>=|<|>) " + column
                 + ")\\)(?!::)";
         return Pattern.compile(inner + " (?:=|!=) |(?:=|!=) " + inner);
+    }
+
+    private static ObjList<FuzzColumn> indexOrderColumns(boolean indexed) {
+        ObjList<FuzzColumn> columns = new ObjList<>();
+        columns.add(new FuzzColumn("sym", SymbolType.INSTANCE, indexed ? new FuzzIndex(FuzzIndex.Kind.BITMAP, null) : null));
+        columns.add(new FuzzColumn("c_dbl", DoubleType.INSTANCE));
+        columns.add(new FuzzColumn("c_int", IntType.INSTANCE));
+        columns.add(new FuzzColumn("c_str", StringType.INSTANCE));
+        columns.add(new FuzzColumn("ts", TimestampType.INSTANCE));
+        return columns;
+    }
+
+    private static FuzzSource indexOrderSource(boolean primaryIndexed, boolean shadowIndexed) {
+        FuzzTable shadow = new FuzzTable("shadow", indexOrderColumns(shadowIndexed), "ts");
+        return FuzzSource.direct(new FuzzTable("t", indexOrderColumns(primaryIndexed), "ts", FuzzTableFactory.ParquetMode.NONE, null, null, shadow));
     }
 
     /**

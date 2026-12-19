@@ -25,24 +25,444 @@ package io.questdb.test.griffin;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.ArrayColumnTypes;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.IndexType;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TableColumnMetadata;
+import io.questdb.cairo.TableWriter;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.sql.VirtualRecord;
+import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionFactoryCacheBuilder;
+import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.FunctionParser;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.QueryPendingException;
+import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
+import io.questdb.griffin.engine.groupby.GroupByAllocatorFactory;
+import io.questdb.griffin.engine.groupby.SimpleMapValue;
+import io.questdb.griffin.model.QueryModel;
+import io.questdb.std.Chars;
+import io.questdb.std.IntList;
+import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.Rosti;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.Arrays;
+import java.util.Locale;
+import java.util.TreeMap;
+import java.util.TreeSet;
 
 public class GroupByTest extends AbstractCairoTest {
+
+    @Test
+    public void testAggregateFilterSyntaxAndContexts() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE af (k SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO af VALUES
+                    ('a', 1, '2024-01-01T00:00:00'), ('a', -2, '2024-01-01T01:00:00'), ('a', 3, '2024-01-01T02:00:00'),
+                    ('b', NULL, '2024-01-01T03:00:00'), ('b', -5, '2024-01-02T00:00:00'), ('c', 6, '2024-01-02T01:00:00')
+                    """);
+            // rejected input: each position points at the offending token
+            final String[][] rejected = {
+                    {"SELECT count(*) FILTER (x > 0) FROM af", "x > 0", "'where' expected"},
+                    {"SELECT count(*) FILTER (WHERE) FROM af", ") FROM", "filter condition expected"},
+                    {"SELECT count(*) FILTER (WHERE x > 0 FROM af", "FROM", "')' expected"},
+                    {"SELECT abs(x) FILTER (WHERE x > 0) FROM af", "abs", "FILTER requires an aggregate function"},
+                    {"SELECT sum(x) FILTER (WHERE x) FROM af", "x) FROM", "boolean filter condition expected"},
+                    {"SELECT count(*) FILTER (WHERE count(*) > 1) FROM af", "count(*) > 1", "Aggregate function cannot be passed as an argument"},
+                    {"SELECT x FROM af WHERE count(*) FILTER (WHERE x > 0) > 1", "count(*) FILTER", "Aggregate function cannot be passed as an argument"}
+            };
+            for (String[] r : rejected) {
+                assertException(r[0], r[0].indexOf(r[1]), r[2]);
+            }
+            // letter case, comments and nesting
+            final String[] accepted = {
+                    "SELECT count(*) FILTER (WHERE x > 0) c FROM af",
+                    "SELECT COUNT(*) Filter (Where x > 0) c FROM af",
+                    "SELECT count(*) /* a */ filter /* b */ ( /* c */ where /* d */ x > 0) c FROM af",
+                    "SELECT count(*) FILTER (WHERE ((x > 0) AND (x < 100 OR x IS NULL))) c FROM af",
+                    "SELECT (count(*) FILTER (WHERE x > 0) + 0) c FROM af"
+            };
+            for (String sql : accepted) {
+                assertQuery(sql).noLeakCheck().inferRandomAccess().sizeMayVary().returns("c\n3\n");
+            }
+            // keyed and not keyed, serial and parallel, and SAMPLE BY
+            for (int i = 0; i < 2; i++) {
+                sqlExecutionContext.setParallelGroupByEnabled(i == 0);
+                assertQuery("SELECT k, count(*) FILTER (WHERE x > 0) p, sum(x) FILTER (WHERE x < 0) n, count(*) c FROM af ORDER BY k")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("k\tp\tn\tc\na\t2\t-2\t3\nb\t0\t-5\t2\nc\t1\tnull\t1\n");
+                assertQuery("SELECT count(*) FILTER (WHERE x > 0) p, sum(x) FILTER (WHERE x < 0) n, max(x) FILTER (WHERE x > 100) m FROM af")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("p\tn\tm\n3\t-7\tnull\n");
+                assertQuery("SELECT ts, count(*) FILTER (WHERE x > 0) p, sum(x) FILTER (WHERE x < 0) n FROM af SAMPLE BY 1d")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("ts\tp\tn\n2024-01-01T00:00:00.000000Z\t2\t-2\n2024-01-02T00:00:00.000000Z\t1\t-5\n");
+            }
+        });
+    }
+
+    @Test
+    public void testAggregateFilterWithWindowFunctions() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE af (k SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO af VALUES
+                    ('a', 1, '2024-01-01T00:00:00'), ('a', -2, '2024-01-01T01:00:00'), ('a', 3, '2024-01-01T02:00:00'),
+                    ('b', NULL, '2024-01-01T03:00:00'), ('b', -5, '2024-01-02T00:00:00'), ('c', 6, '2024-01-02T01:00:00')
+                    """);
+            // PostgreSQL accepts FILTER on a window aggregate, the window functions here take no filter
+            final String[][] rejected = {
+                    {"SELECT count(*) FILTER (WHERE x > 0) OVER () FROM af", "OVER", "FILTER is not supported for window functions"},
+                    {"SELECT sum(x) FILTER (WHERE x > 0) over (PARTITION BY k) s FROM af", "over", "FILTER is not supported for window functions"},
+                    {"SELECT sum(x) FILTER (WHERE x > 0) /* c */ OVER () s FROM af", "OVER", "FILTER is not supported for window functions"},
+                    {"SELECT row_number() FILTER (WHERE x > 0) OVER () FROM af", "OVER", "FILTER is not supported for window functions"},
+                    // as in PostgreSQL, the FILTER condition of an aggregate cannot read a window function
+                    {"SELECT count(*) FILTER (WHERE row_number() OVER () > 1) FROM af", "row_number", "window functions are not allowed in FILTER"},
+                    {"SELECT count(*) FILTER (WHERE x > sum(x) OVER ()) FROM af", "sum(x) OVER", "window functions are not allowed in FILTER"},
+                    {"SELECT k, 1 + count(*) FILTER (WHERE x > lag(x) OVER (ORDER BY ts)) FROM af", "lag", "window functions are not allowed in FILTER"},
+                    {"SELECT sum(x) FILTER (WHERE x > 0 AND rank() OVER (ORDER BY ts) > 1) FROM af", "rank", "window functions are not allowed in FILTER"},
+                    {"SELECT corr(x, x) FILTER (WHERE row_number() OVER () > 1) FROM af", "row_number", "window functions are not allowed in FILTER"}
+            };
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    for (String[] r : rejected) {
+                        assertException(r[0], r[0].indexOf(r[1]), r[2]);
+                    }
+                    // an aggregate over a window keeps its FILTER: lag(x) is null, 1, -2, 3, null, -5, and x > 0 keeps
+                    // the lags null, -2 and -5
+                    assertQuery("SELECT sum(lag(x) OVER (ORDER BY ts)) FILTER (WHERE x > 0) s, count(lag(x) OVER (ORDER BY ts)) FILTER (WHERE x > 0) c FROM af")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("s\tc\n-7\t2\n");
+                    assertQuery("SELECT k, sum(lag(x) OVER (ORDER BY ts)) FILTER (WHERE x > 0) s FROM af ORDER BY k")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("k\ts\na\t-2\nb\tnull\nc\t-5\n");
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMinMaxSkipInfinityOnEveryPath() throws Exception {
+        // NaN and +/-Infinity are NULL, as Numbers.isNull() defines it, so min() and max() skip them, and -0.0 is less
+        // than 0.0, as Math.min() and Math.max() have it, so neither the order of the rows nor the merge order of the
+        // partitions changes the result. Each key spreads its rows over the days, one partition per day: c reads 0.0
+        // then -0.0 and e the reverse; d starts with +Infinity and f ends with -Infinity. SQL folds an infinite
+        // constant to NaN, so the writer stores the values.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k SYMBOL, d DOUBLE, f FLOAT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final double inf = Double.POSITIVE_INFINITY;
+            final Object[][] rows = {
+                    {"a", 5.0, 1}, {"b", -inf, 1}, {"c", 0.0, 1}, {"d", inf, 1},
+                    {"a", -inf, 2}, {"b", inf, 2}, {"c", -0.0, 2}, {"d", 7.0, 2},
+                    {"a", 3.0, 3}, {"b", Double.NaN, 3}, {"e", -0.0, 3},
+                    {"a", inf, 4}, {"e", 0.0, 4}, {"f", 2.0, 4},
+                    {"a", Double.NaN, 5}, {"f", -inf, 5}
+            };
+            try (TableWriter writer = getWriter("t")) {
+                for (Object[] r : rows) {
+                    final TableWriter.Row row = writer.newRow(MicrosTimestampDriver.floor("2024-01-0" + r[2]));
+                    row.putSym(0, (String) r[0]);
+                    row.putDouble(1, (Double) r[1]);
+                    row.putFloat(2, (float) (double) (Double) r[1]);
+                    row.append();
+                }
+                writer.commit();
+            }
+            final String keyed = """
+                    k\tlo\thi
+                    a\t3.0\t5.0
+                    b\tnull\tnull
+                    c\t-0.0\t0.0
+                    d\t7.0\t7.0
+                    e\t-0.0\t0.0
+                    f\t2.0\t2.0
+                    """;
+            final String daily = """
+                    ts\tlo\thi
+                    2024-01-01T00:00:00.000000Z\t0.0\t5.0
+                    2024-01-02T00:00:00.000000Z\t-0.0\t7.0
+                    2024-01-03T00:00:00.000000Z\t-0.0\t3.0
+                    2024-01-04T00:00:00.000000Z\t0.0\t2.0
+                    2024-01-05T00:00:00.000000Z\tnull\tnull
+                    """;
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    for (boolean isParallel : new boolean[]{true, false}) {
+                        sqlExecutionContext.setParallelGroupByEnabled(isParallel);
+                        for (String v : new String[]{"d", "f"}) {
+                            final String[] keyedQueries = {
+                                    // parallel: vectorized for DOUBLE, serial: row by row
+                                    "SELECT k, min(" + v + ") lo, max(" + v + ") hi FROM t ORDER BY k",
+                                    // parallel: a filter takes the hash map path, which reads the column in batches
+                                    "SELECT k, min(" + v + ") lo, max(" + v + ") hi FROM t WHERE length(k) > 0 ORDER BY k",
+                                    // parallel: an expression argument reads its value row by row
+                                    "SELECT k, min(" + v + " * 1) lo, max(" + v + " * 1) hi FROM t ORDER BY k",
+                                    "SELECT k, lo, hi FROM (SELECT ts, k, min(" + v + ") lo, max(" + v + ") hi FROM t SAMPLE BY 10d ALIGN TO FIRST OBSERVATION) ORDER BY k"
+                            };
+                            for (String sql : keyedQueries) {
+                                assertQuery(sql).noLeakCheck().inferRandomAccess().sizeMayVary().returns(keyed);
+                            }
+                            for (String sql : new String[]{
+                                    "SELECT min(" + v + ") lo, max(" + v + ") hi FROM t",
+                                    "SELECT min(" + v + ") lo, max(" + v + ") hi FROM t WHERE length(k) > 0",
+                                    "SELECT min(" + v + " * 1) lo, max(" + v + " * 1) hi FROM t"
+                            }) {
+                                assertQuery(sql).noLeakCheck().inferRandomAccess().sizeMayVary().returns("lo\thi\n-0.0\t7.0\n");
+                            }
+                            assertQuery("SELECT ts, min(" + v + ") lo, max(" + v + ") hi FROM t SAMPLE BY 1d")
+                                    .noLeakCheck()
+                                    .timestamp("ts")
+                                    .inferRandomAccess()
+                                    .sizeMayVary()
+                                    .returns(daily);
+                        }
+                    }
+                } finally {
+                    sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAggregatesReturnTheirDeclaredResultOverNoRows() throws Exception {
+        // A plan that skips an aggregate over an outer row without inner rows, such as a correlated LATERAL
+        // aggregate, reads what the factory declares, so the declaration must be what the function computes.
+        // Every registered aggregate runs over an empty table and returns the NULL of its type or zero, as it
+        // declares; the ones that return something else declare UNKNOWN. A call that needs constant
+        // arguments takes them after its first argument.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE e (
+                        bo BOOLEAN, bt BYTE, sh SHORT, ch CHAR, i INT, l LONG, f FLOAT, d DOUBLE, s STRING, sy SYMBOL,
+                        v VARCHAR, ts TIMESTAMP, dt DATE, u UUID, ip IPV4, l256 LONG256, g GEOHASH(4c), dec DECIMAL(18, 3),
+                        arr DOUBLE[], bin BINARY
+                    ) TIMESTAMP(ts)
+                    """);
+            final StringSink failures = new StringSink();
+            final StringSink actual = new StringSink();
+            final StringSink nullValue = new StringSink();
+            final TreeSet<String> unknown = new TreeSet<>();
+            final TreeSet<String> unsupported = new TreeSet<>();
+            for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+                if (!factory.isGroupBy()) {
+                    continue;
+                }
+                final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+                final FunctionFactory.EmptyInputResult declared = descriptor.getEmptyInputResult();
+                if (declared == FunctionFactory.EmptyInputResult.UNKNOWN) {
+                    unknown.add(factory.getSignature());
+                }
+                String sql = emptyInputQuery(descriptor, false);
+                if (sql == null) {
+                    unsupported.add(factory.getSignature());
+                    continue;
+                }
+                int type;
+                try (RecordCursorFactory cursorFactory = select(sql)) {
+                    type = cursorFactory.getMetadata().getColumnType(0);
+                } catch (SqlException | CairoException | ImplicitCastException ex) {
+                    sql = emptyInputQuery(descriptor, true);
+                    try (RecordCursorFactory cursorFactory = select(sql)) {
+                        type = cursorFactory.getMetadata().getColumnType(0);
+                    } catch (SqlException | CairoException | ImplicitCastException retry) {
+                        throw new AssertionError(sql, retry);
+                    }
+                }
+                actual.clear();
+                printSql(sql, actual);
+                nullValue.clear();
+                printSql("SELECT CAST(NULL AS " + ColumnType.nameOf(type) + ") r", nullValue);
+                final boolean isNull = Chars.equals(actual, nullValue);
+                final boolean isZero = Chars.equals(actual, "r\n0\n");
+                final boolean isDeclared = switch (declared) {
+                    case NULL -> isNull;
+                    case ZERO -> isZero;
+                    case UNKNOWN -> true;
+                };
+                if (!isDeclared) {
+                    failures.put(factory.getSignature()).put(" declares ").put(declared.name()).put(" but returns ")
+                            .put(actual.toString().substring(2).trim()).put('\n');
+                }
+            }
+            TestUtils.assertEquals("", failures);
+            // the test factories stand for aggregates that do not declare what they return
+            Assert.assertEquals(
+                    "[grouping(V), grouping_id(V), haversine_dist_deg(DDN), isOrdered(L), isOrdered(X), sum_t(D), sum_t(S), sumx(DS)]",
+                    unknown.toString()
+            );
+            Assert.assertEquals("[grouping(V), grouping_id(V)]", unsupported.toString());
+        });
+    }
+
+    @Test
+    public void testAggregatesDeclareHowTheyReadTheirArguments() throws Exception {
+        // A wait in a computed argument interrupts the update of its aggregate. The batch engine repeats the update,
+        // the arguments it computed before the wait memoized, which leaves the state right only when the update reads
+        // its arguments before it changes the state; and it may compute an argument ahead of the updates only when
+        // every update reads it. Every registered aggregate updates two groups over rows of each argument type, with
+        // row ids out of order, through computeFirst, computeNext and recomputeFirst, its computed arguments counting
+        // their reads. A factory declares isArgumentReadForEveryRow() when every update of every aggregate it builds
+        // reads every computed argument, and an aggregate declares isRestartable() when an update interrupted at any
+        // read and then repeated leaves the groups as an uninterrupted run leaves them. Every aggregate is restartable,
+        // so that a wait in its arguments suspends the query rather than waiting in place.
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE e AS (
+                        SELECT rnd_boolean() bo, rnd_byte(-3, 3) bt, rnd_short(-3, 3) sh, rnd_char() ch, rnd_int(-3, 3, 4) i,
+                            rnd_long(-3, 3, 4) l, rnd_float(4) f, rnd_double(4) d, rnd_str(1, 2, 4) s, rnd_symbol(3, 1, 1, 4) sy,
+                            rnd_varchar(1, 2, 4) v, timestamp_sequence(0, 1_000_000) ts, timestamp_sequence(0, 1_000_000)::TIMESTAMP_NS tn,
+                            rnd_date() dt, rnd_uuid4() u, rnd_ipv4('10.0.0.0/30', 4) ip, rnd_long256() l256,
+                            rnd_geohash(5) g1, rnd_geohash(15) g2, rnd_geohash(30) g4, rnd_geohash(60) g8,
+                            rnd_decimal(2, 1, 4) d8, rnd_decimal(4, 2, 4) d16, rnd_decimal(9, 3, 4) d32, rnd_decimal(18, 4, 4) d64,
+                            rnd_decimal(38, 6, 4) d128, rnd_decimal(76, 8, 4) d256, rnd_double_array(1, 4, 3) arr, rnd_bin(1, 4, 4) bin
+                        FROM long_sequence(12)
+                    ) TIMESTAMP(ts)
+                    """);
+            final StringSink failures = new StringSink();
+            final TreeSet<String> unbuilt = new TreeSet<>();
+            try (
+                    SqlCompiler compiler = engine.getSqlCompiler();
+                    RecordCursorFactory table = select("e");
+                    RecordCursor cursor = table.getCursor(sqlExecutionContext)
+            ) {
+                final ArgumentReads reads = new ArgumentReads(compiler, table.getMetadata(), cursor);
+                for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+                    if (!factory.isGroupBy()) {
+                        continue;
+                    }
+                    final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+                    final Reads read = reads.check(factory, descriptor);
+                    if (read == Reads.UNBUILT) {
+                        unbuilt.add(factory.getSignature());
+                    } else if ((read == Reads.EVERY_ROW) != descriptor.isArgumentReadForEveryRow()) {
+                        failures.put(factory.getClass().getSimpleName()).put(' ').put(factory.getSignature())
+                                .put(read == Reads.EVERY_ROW ? " reads" : " does not read")
+                                .put(" each computed argument in every update but declares otherwise\n");
+                    }
+                }
+                reads.restartFailures(failures);
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+            TestUtils.assertEquals("", failures);
+            // GROUPING() and GROUPING_ID() read the keys of the grouping sets, not arguments
+            Assert.assertEquals("[grouping(V), grouping_id(V)]", unbuilt.toString());
+        });
+    }
+
+    @Test
+    public void testAggregateArgumentDemand() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record record, int count) {
+                        Assert.assertEquals(1, count);
+                        return true;
+                    }
+                });
+                TestUtils.printSql(compiler, sqlExecutionContext,
+                        "select first(case when test_latched_counter() then 10 else 0 end) f from long_sequence(2)", sink);
+                TestUtils.assertEquals("f\n10\n", sink);
+                Assert.assertEquals(1, TestLatchedCounterFunctionFactory.getCount());
+
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record record, int count) {
+                        Assert.assertEquals(count, record.getLong(0));
+                        return true;
+                    }
+                });
+                TestUtils.printSql(compiler, sqlExecutionContext,
+                        "select sum(case when test_latched_counter() then x else 0 end) s from long_sequence(3)", sink);
+                TestUtils.assertEquals("s\n6\n", sink);
+                Assert.assertEquals(3, TestLatchedCounterFunctionFactory.getCount());
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
+    public void testAggregateFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table agg_filter(k symbol, x int, v symbol)");
+            execute("insert into agg_filter values ('a',2,'x'),('a',3,null),('a',3,'z'),('b',-1,'y')");
+            assertQuery("select k, count(*) filter(where x<0) n, count(distinct x) filter(where x>2) d, " +
+                    "first(v) filter(where x>2) f, last(v) filter(where x>2) l from agg_filter order by k")
+                    .noLeakCheck().inferRandomAccess().sizeMayVary().returns("k\tn\td\tf\tl\na\t0\t1\t\tz\nb\t1\t0\t\t\n");
+            assertQuery("select count(*) filter(where false) n, sum(x) filter(where null) s, " +
+                    "count(*) filter(where true) a, sum(x) filter(where true) b from agg_filter")
+                    .noLeakCheck().inferRandomAccess().sizeMayVary().returns("n\ts\ta\tb\n0\tnull\t4\t7\n");
+            assertQuery("select sum((case when x<0 then 1000 else x end)::decimal(2,0)::long) " +
+                    "filter(where x>0) from agg_filter").noLeakCheck().inferRandomAccess().sizeMayVary().returns("sum\n8\n");
+            assertQuery("select 2*sum(x) filter(where x>0) + sum(x) filter(where x<0) n from agg_filter")
+                    .noLeakCheck().inferRandomAccess().sizeMayVary().returns("n\n15\n");
+            assertQuery("select string_agg(v::string, ',') filter(where x>0) s from agg_filter")
+                    .noLeakCheck().inferRandomAccess().sizeMayVary().returns("s\nx,z\n");
+            assertQuery("select count(*) filter from agg_filter").noLeakCheck().inferRandomAccess().sizeMayVary()
+                    .returns("filter\n4\n");
+            assertQuery("select sum((case when x<0 then 1000 else x end)::decimal(2,0)::long) filter(where x<0) from agg_filter")
+                    .noLeakCheck().failsWith("inconvertible value");
+            assertQuery("select count(*) filter(where ) from agg_filter").noLeakCheck().failsWith("filter condition expected");
+            assertQuery("select count(*) filter(true) from agg_filter").noLeakCheck().failsWith("'where' expected");
+            assertQuery("select grouping(k) filter(where true) from agg_filter group by grouping sets ((k), ())")
+                    .noLeakCheck().failsWith("FILTER requires an aggregate function");
+            assertQuery("select abs(x) filter(where true) from agg_filter").noLeakCheck().failsWith("FILTER requires an aggregate function");
+            assertQuery("select sum(x) filter(where x) from agg_filter").noLeakCheck().failsWith("boolean filter condition expected");
+            assertQuery("select __filtered_sum(x, false) from agg_filter").noLeakCheck().failsWith("__filtered_sum");
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                TestUtils.printSql(compiler, sqlExecutionContext, "explain select sum(x) filter(where x>0) from agg_filter", sink);
+                String plan = sink.toString().toLowerCase(Locale.ROOT);
+                Assert.assertTrue(plan, plan.contains("sum(") && plan.contains("filter"));
+                Assert.assertFalse(plan, plan.contains("__filtered_"));
+            }
+        });
+    }
 
     @Test
     public void test1GroupByWithoutAggregateFunctionsReturnsUniqueKeys() throws Exception {
@@ -843,6 +1263,44 @@ public class GroupByTest extends AbstractCairoTest {
                     "group by details.date_report " +
                     "order by details.date_report";
             assertError(query, "[44] Ambiguous column [name=date_report]");
+        });
+    }
+
+    @Test
+    public void testCountDoubleTakesInfinityForNull() throws Exception {
+        // NaN and +/-Infinity are the NULL of DOUBLE (Numbers.isNull(double)): the vectorized count, which a
+        // column argument takes, serial or parallel, counts what the row-by-row count of an expression counts,
+        // and so does array_count() over a column array and over a literal
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x % 2 k, CASE x % 5 WHEN 0 THEN 1.0 WHEN 1 THEN NULL WHEN 2 THEN 'Infinity'::DOUBLE
+                            WHEN 3 THEN '-Infinity'::DOUBLE ELSE 2.0 END d
+                        FROM long_sequence(10)
+                    )
+                    """);
+            for (int i = 0; i < 4; i++) {
+                sqlExecutionContext.setParallelGroupByEnabled(i < 2);
+                final String argument = i % 2 == 0 ? "d" : "d + 0";
+                assertQuery("SELECT count(" + argument + ") c, count() n FROM t")
+                        .noLeakCheck()
+                        .expectSize()
+                        .noRandomAccess()
+                        .returns("c\tn\n4\t10\n");
+                assertQuery("SELECT k, count(" + argument + ") c FROM t ORDER BY k")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("k\tc\n0\t2\n1\t2\n");
+            }
+            execute("CREATE TABLE a AS (SELECT ARRAY[1.0, 'Infinity'::DOUBLE, NULL, '-Infinity'::DOUBLE, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0] arr FROM long_sequence(1))");
+            assertQuery("SELECT array_count(arr) c, array_count(arr[2:]) s FROM a")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("c\ts\n7\t6\n");
+            assertQuery("SELECT array_count(ARRAY[1.0, 'Infinity'::DOUBLE, NULL, '-Infinity'::DOUBLE, 2.0]) c")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("c\n2\n");
         });
     }
 
@@ -3450,6 +3908,274 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntegerSumPassesThroughLongMin() throws Exception {
+        // -9223372036854775807 + (-1) + 5 is -9223372036854775803 in 64-bit arithmetic, in every order, and the six
+        // values of both keys sum to 10 modulo 2^64: a running sum that passes through Long.MIN_VALUE, the NULL of
+        // LONG, is still a sum. Every path agrees: the
+        // vectorized aggregates, serial and parallel, keyed by INT (native maps) and by SYMBOL, and the row path
+        // of an expression argument. A group without values is NULL.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (i INT, k SYMBOL, l LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO t VALUES
+                        (1, 'a', -9_223_372_036_854_775_807, '2024-01-01T00:00:00'),
+                        (1, 'a', -1, '2024-01-01T00:00:01'),
+                        (1, 'a', 5, '2024-01-01T00:00:02'),
+                        (2, 'b', 5, '2024-01-01T00:00:03'),
+                        (2, 'b', -9_223_372_036_854_775_807, '2024-01-01T00:00:04'),
+                        (2, 'b', -1, '2024-01-01T00:00:05'),
+                        (3, 'c', NULL, '2024-01-01T00:00:06')
+                    """);
+            for (int i = 0; i < 4; i++) {
+                sqlExecutionContext.setParallelGroupByEnabled(i < 2);
+                final String argument = i % 2 == 0 ? "l" : "l + 0";
+                assertQuery("SELECT sum(" + argument + ") s FROM t WHERE i < 3")
+                        .noLeakCheck()
+                        .expectSize()
+                        .noRandomAccess()
+                        .returns("s\n10\n");
+                assertQuery("SELECT i, sum(" + argument + ") s FROM t ORDER BY i")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("i\ts\n1\t-9223372036854775803\n2\t-9223372036854775803\n3\tnull\n");
+                assertQuery("SELECT k, sum(" + argument + ") s FROM t ORDER BY k")
+                        .noLeakCheck()
+                        .expectSize()
+                        .returns("k\ts\na\t-9223372036854775803\nb\t-9223372036854775803\nc\tnull\n");
+                assertQuery("SELECT ts, sum(" + argument + ") s FROM t SAMPLE BY 3s ALIGN TO FIRST OBSERVATION")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .noRandomAccess()
+                        .returns("""
+                                ts\ts
+                                2024-01-01T00:00:00.000000Z\t-9223372036854775803
+                                2024-01-01T00:00:03.000000Z\t-9223372036854775803
+                                2024-01-01T00:00:06.000000Z\tnull
+                                """);
+            }
+        });
+    }
+
+    @Test
+    public void testKeyedVectorizedNullKeyWrapUpOfSumAndAvg() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<String> ddl = new ObjList<>();
+            final ObjList<String> queries = new ObjList<>();
+            final ObjList<String> expected = new ObjList<>();
+            nullKeyWrapUpCase(ddl, queries, expected);
+            for (int i = 0, n = ddl.size(); i < n; i++) {
+                execute(ddl.getQuick(i));
+            }
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    for (int i = 0, n = queries.size(); i < n; i++) {
+                        final String query = queries.getQuick(i);
+                        if (queryEngine == QueryEngine.LEGACY) {
+                            assertQuery(query).noLeakCheck().assertsPlanContaining("GroupBy vectorized: true");
+                            assertQuery(query).noLeakCheck().expectSize().inferRandomAccess().returns(expected.getQuick(i));
+                        } else {
+                            assertQuery(query).noLeakCheck().inferRandomAccess().returns(expected.getQuick(i));
+                        }
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testKeyedVectorizedNullKeyWrapUpOfSumAndAvgInParallel() throws Exception {
+        // four workers, each with a map of its own, which the group by merges before it wraps them up
+        assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4), (db, compiler, ctx) -> {
+            final ObjList<String> ddl = new ObjList<>();
+            final ObjList<String> queries = new ObjList<>();
+            final ObjList<String> expected = new ObjList<>();
+            nullKeyWrapUpCase(ddl, queries, expected);
+            for (int i = 0, n = ddl.size(); i < n; i++) {
+                db.execute(ddl.getQuick(i), ctx);
+            }
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(db, 4).with(ctx.getSecurityContext())) {
+                // a frame of a row, so that each worker aggregates some
+                context.changePageFrameSizes(1, 1);
+                final StringSink sink = new StringSink();
+                for (int i = 0, n = queries.size(); i < n; i++) {
+                    final String query = queries.getQuick(i);
+                    TestUtils.assertContains(TestUtils.printSqlToString(db, context, "EXPLAIN " + query, sink),
+                            "GroupBy vectorized: true workers: 4");
+                    TestUtils.assertEquals(query, expected.getQuick(i), TestUtils.printSqlToString(db, context, query, sink));
+                }
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testKeyedVectorizedShortColumnTops() throws Exception {
+        assertMemoryLeak(() -> {
+            // v SHORT, k2 and k3 added once the first day holds rows, which read v 0 and k2 and k3 NULL
+            execute("CREATE TABLE t (k SYMBOL, x INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('a', 1, '2024-01-01T00:00'), ('b', 2, '2024-01-01T01:00'), ('a', 3, '2024-01-01T02:00'), (NULL, 4, '2024-01-01T03:00')");
+            execute("ALTER TABLE t ADD COLUMN v SHORT");
+            execute("ALTER TABLE t ADD COLUMN k2 SYMBOL");
+            execute("ALTER TABLE t ADD COLUMN k3 SYMBOL");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('a', 5, '2024-01-02T00:00', 10, 'p', 'p'),
+                    ('b', 6, '2024-01-02T01:00', -20, 'q', 'q'),
+                    ('a', 7, '2024-01-02T02:00', 30, 'p', 'p'),
+                    ('c', 8, '2024-01-02T03:00', -5, 'q', NULL)""");
+            execute("INSERT INTO t VALUES ('a', 9, '2024-01-03T00:00', 5, 'q', 'q'), ('b', 10, '2024-01-03T01:00', 7, 'p', 'p')");
+            // v SHORT and k added once the first day holds rows, then rows of v all above or all below 0
+            for (String table : new String[]{"pos", "neg"}) {
+                execute("CREATE TABLE " + table + " (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO " + table + " VALUES ('2024-01-01T00:00'), ('2024-01-01T01:00')");
+                execute("ALTER TABLE " + table + " ADD COLUMN v SHORT");
+                execute("ALTER TABLE " + table + " ADD COLUMN k SYMBOL");
+            }
+            execute("INSERT INTO pos VALUES ('2024-01-02T00:00', 3, NULL), ('2024-01-02T01:00', 5, 'p')");
+            execute("INSERT INTO neg VALUES ('2024-01-02T00:00', -3, NULL), ('2024-01-02T01:00', -5, 'p')");
+            // k SYMBOL added once the first day holds rows of v below 0
+            execute("CREATE TABLE late_key (v SHORT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO late_key VALUES (-3, '2024-01-01T00:00'), (-5, '2024-01-01T01:00')");
+            execute("ALTER TABLE late_key ADD COLUMN k SYMBOL");
+            execute("INSERT INTO late_key VALUES (2, '2024-01-02T00:00', 'p')");
+            final String[][] queries = {
+                    // NULL: 0; a: 0, 0, 10, 30, 5; b: 0, -20, 7; c: -5, which max finds once sum added c
+                    {
+                            "SELECT k, sum(v), avg(v), min(v), max(v) FROM t ORDER BY k",
+                            """
+                            k\tsum\tavg\tmin\tmax
+                            \t0\t0.0\t0\t0
+                            a\t45\t9.0\t0\t30
+                            b\t-13\t-4.333333333333333\t-20\t7
+                            c\t-5\t-5.0\t-5\t-5
+                            """
+                    },
+                    // the key a column top too, whose rows the NULL key takes: NULL: 0, 0, 0, 0; p: 10, 30, 7; q: -20, -5, 5
+                    {
+                            "SELECT k2, sum(v), avg(v), min(v), max(v) FROM t ORDER BY k2",
+                            """
+                            k2\tsum\tavg\tmin\tmax
+                            \t0\t0.0\t0\t0
+                            p\t47\t15.666666666666666\t7\t30
+                            q\t-20\t-6.666666666666667\t-20\t5
+                            """
+                    },
+                    // sum alone adds the NULL key of the column tops
+                    {
+                            "SELECT k2, sum(v) FROM t ORDER BY k2",
+                            """
+                            k2\tsum
+                            \t0
+                            p\t47
+                            q\t-20
+                            """
+                    },
+                    // the NULL key of the column tops and of a NULL value: NULL: 0, 0, 0, 0, -5; p: 10, 30, 7; q: -20, 5
+                    {
+                            "SELECT k3, sum(v), avg(v), min(v), max(v) FROM t ORDER BY k3",
+                            """
+                            k3\tsum\tavg\tmin\tmax
+                            \t-5\t-1.0\t-5\t0
+                            p\t47\t15.666666666666666\t7\t30
+                            q\t-15\t-7.5\t-20\t5
+                            """
+                    },
+                    // the hour of ts, a key of its own kind: 0: 0, 10, 5; 1: 0, -20, 7; 2: 0, 30; 3: 0, -5
+                    {
+                            "SELECT hour(ts) h, sum(v), avg(v), min(v), max(v) FROM t ORDER BY h",
+                            """
+                            h\tsum\tavg\tmin\tmax
+                            0\t15\t5.0\t0\t10
+                            1\t-13\t-4.333333333333333\t-20\t7
+                            2\t30\t15.0\t0\t30
+                            3\t-5\t-2.5\t-5\t0
+                            """
+                    },
+                    // NULL: 0, 0, 3; p: 5
+                    {
+                            "SELECT k, sum(v), avg(v), min(v), max(v) FROM pos ORDER BY k",
+                            """
+                            k\tsum\tavg\tmin\tmax
+                            \t3\t1.0\t0\t3
+                            p\t5\t5.0\t5\t5
+                            """
+                    },
+                    // NULL: 0, 0, -3; p: -5
+                    {
+                            "SELECT k, sum(v), avg(v), min(v), max(v) FROM neg ORDER BY k",
+                            """
+                            k\tsum\tavg\tmin\tmax
+                            \t-3\t-1.0\t-3\t0
+                            p\t-5\t-5.0\t-5\t-5
+                            """
+                    },
+                    // the NULL key only of the column top of k, which min adds and max finds: NULL: -3, -5; p: 2
+                    {
+                            "SELECT k, min(v), max(v) FROM late_key ORDER BY k",
+                            """
+                            k\tmin\tmax
+                            \t-5\t-3
+                            p\t2\t2
+                            """
+                    }
+            };
+            for (boolean isParquet : new boolean[]{false, true}) {
+                if (isParquet) {
+                    // the first day's Parquet file holds v, NULL in each of its rows
+                    for (String table : new String[]{"t", "pos", "neg", "late_key"}) {
+                        execute("ALTER TABLE " + table + " CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                    }
+                }
+                for (QueryEngine queryEngine : QueryEngine.values()) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    try {
+                        for (String[] query : queries) {
+                            if (queryEngine == QueryEngine.LEGACY) {
+                                assertQuery(query[0]).noLeakCheck().assertsPlanContaining("GroupBy vectorized: true");
+                                // the vectorized group by knows its rows once it aggregated every frame
+                                assertQuery(query[0]).noLeakCheck().expectSize().inferRandomAccess().returns(query[1]);
+                            } else {
+                                assertQuery(query[0]).noLeakCheck().inferRandomAccess().returns(query[1]);
+                            }
+                        }
+                    } finally {
+                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testKeyedVectorizedShortColumnTopsInParallel() throws Exception {
+        assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4), (db, compiler, ctx) -> {
+            // 6_000 rows of the first day, written before v SHORT, whose rows read 0, then 2_000 rows of the next days
+            db.execute("CREATE TABLE t AS (SELECT ('k' || (x % 5))::SYMBOL k, (x * 10_000_000)::TIMESTAMP ts FROM long_sequence(6_000)) "
+                    + "TIMESTAMP(ts) PARTITION BY DAY", ctx);
+            db.execute("ALTER TABLE t ADD COLUMN v SHORT", ctx);
+            db.execute("INSERT INTO t SELECT ('k' || (x % 7))::SYMBOL, (86_400_000_000 + x * 100_000_000)::TIMESTAMP, (x % 9 - 4)::SHORT "
+                    + "FROM long_sequence(2_000)", ctx);
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(db, 4).with(ctx.getSecurityContext())) {
+                // frames of a few rows, which the four workers aggregate at once, most of them column tops; then a frame a
+                // partition, whose column top takes more than one block of zeros
+                for (int frameRows : new int[]{64, 100_000}) {
+                    context.changePageFrameSizes(Math.min(frameRows, 10_000), frameRows);
+                    for (String key : new String[]{"k", "hour(ts)"}) {
+                        final String query = "SELECT " + key + " key, sum(v) s, avg(v) a, min(v) mn, max(v) mx FROM t ORDER BY key";
+                        TestUtils.assertContains(TestUtils.printSqlToString(db, context, "EXPLAIN " + query, new StringSink()),
+                                "GroupBy vectorized: true workers: 4");
+                        // the INT values of v take the row-by-row group by, which reads the column tops as SHORT does
+                        TestUtils.assertSqlCursors(compiler, context,
+                                "SELECT " + key + " key, sum(v::INT) s, avg(v::INT) a, min(v::INT) mn, max(v::INT) mx FROM t ORDER BY key", query, LOG);
+                    }
+                }
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
     public void testImplicitGroupByFoldedColumnReadMixedWithAggregates() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE t (k INT, j INT)");
@@ -3796,7 +4522,7 @@ public class GroupByTest extends AbstractCairoTest {
                     {"SELECT DISTINCT x, current_schemas(true) c, count() n FROM t GROUP BY x", "current_schemas", "key type is not supported: text[]"},
                     {"SELECT DISTINCT current_schemas(true) c, row_number() OVER () rn FROM t", "current_schemas", "key type is not supported: text[]"},
                     {"SELECT x, row_number() OVER (PARTITION BY current_schemas(true)) rn FROM t", "current_schemas", "key type is not supported: text[]"},
-                    {"SELECT x, row_number() OVER (PARTITION BY c) rn FROM " + texts, "c)", "unsupported column type text[]"},
+                    {"SELECT x, row_number() OVER (PARTITION BY c) rn FROM " + texts, "c)", "key type is not supported: text[]"},
                     {"SELECT a.x, b.x FROM " + texts + " a JOIN " + texts + " b ON a.c = b.c", "b.c", "key type is not supported: text[]"},
                     {"SELECT a.x, b.x FROM " + texts + " a LEFT JOIN " + texts + " b ON a.c = b.c", "b.c", "key type is not supported: text[]"},
                     {"SELECT a.x, b.x FROM " + texts + " a ASOF JOIN " + texts + " b ON (c)", "c)", "key type is not supported: text[]"},
@@ -5728,5 +6454,409 @@ public class GroupByTest extends AbstractCairoTest {
                 ('20', '2020-01-01T01:00', 20),
                 ('7', '2020-01-01T02:00', 7)
                 """);
+    }
+
+    /**
+     * Fills {@code ddl} with two tables whose key k comes after rows of v of every type sum and avg read vectorized, so
+     * that their NULL key starts in the wrap-up of the aggregates; and {@code queries} and {@code expected} with sum and
+     * avg of each type after count(), whose wrap-up adds that key first. The rows before k: 3, 5, 10; after it, k 'a':
+     * 7, 9, and in the second table k NULL: 2. Plain Java computes the rows the queries return.
+     */
+    private static void nullKeyWrapUpCase(ObjList<String> ddl, ObjList<String> queries, ObjList<String> expected) {
+        final long[] topValues = {3, 5, 10};
+        final long[] aValues = {7, 9};
+        final long[] nullValues = {2};
+        for (String table : new String[]{"wrap_top", "wrap_top_null"}) {
+            final boolean hasNullRows = table.equals("wrap_top_null");
+            ddl.add("CREATE TABLE " + table + " (s SHORT, i INT, l LONG, d DOUBLE, h LONG256, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final StringBuilder insert = new StringBuilder("INSERT INTO ").append(table).append(" VALUES ");
+            for (int r = 0; r < topValues.length; r++) {
+                final long v = topValues[r];
+                insert.append(r > 0 ? ", " : "").append('(').append(v).append(", ").append(v).append(", ").append(v).append(", ").append(v)
+                        .append(".0, '0x").append(v < 16 ? "0" : "").append(Long.toHexString(v)).append("'::LONG256, '2024-01-01T0").append(r).append(":00')");
+            }
+            ddl.add(insert.toString());
+            ddl.add("ALTER TABLE " + table + " ADD COLUMN k SYMBOL");
+            insert.setLength(0);
+            insert.append("INSERT INTO ").append(table).append(" VALUES ");
+            for (int r = 0; r < aValues.length + (hasNullRows ? nullValues.length : 0); r++) {
+                final boolean isNullRow = r >= aValues.length;
+                final long v = isNullRow ? nullValues[r - aValues.length] : aValues[r];
+                insert.append(r > 0 ? ", " : "").append('(').append(v).append(", ").append(v).append(", ").append(v).append(", ").append(v)
+                        .append(".0, '0x").append(v < 16 ? "0" : "").append(Long.toHexString(v)).append("'::LONG256, '2024-01-02T0").append(r).append(":00', ")
+                        .append(isNullRow ? "NULL" : "'a'").append(')');
+            }
+            ddl.add(insert.toString());
+            long nullSum = 0;
+            long nullCount = 0;
+            for (long v : topValues) {
+                nullSum += v;
+                nullCount++;
+            }
+            if (hasNullRows) {
+                for (long v : nullValues) {
+                    nullSum += v;
+                    nullCount++;
+                }
+            }
+            long aSum = 0;
+            for (long v : aValues) {
+                aSum += v;
+            }
+            final long aCount = aValues.length;
+            final String[] functions = {"sum(s)", "sum(i)", "sum(l)", "sum(d)", "sum(h)", "ksum(d)", "nsum(d)", "avg(s)", "avg(i)", "avg(l)", "avg(d)"};
+            for (String function : functions) {
+                queries.add("SELECT k, count() c, " + function + " v FROM " + table + " ORDER BY k");
+                final String nullValue;
+                final String aValue;
+                if (function.startsWith("avg")) {
+                    nullValue = Double.toString((double) nullSum / nullCount);
+                    aValue = Double.toString((double) aSum / aCount);
+                } else if (function.endsWith("(d)")) {
+                    nullValue = Double.toString((double) nullSum);
+                    aValue = Double.toString((double) aSum);
+                } else if (function.endsWith("(h)")) {
+                    nullValue = "0x" + Long.toHexString(nullSum);
+                    aValue = "0x" + Long.toHexString(aSum);
+                } else {
+                    nullValue = Long.toString(nullSum);
+                    aValue = Long.toString(aSum);
+                }
+                expected.add("k\tc\tv\n\t" + nullCount + '\t' + nullValue + "\na\t" + aCount + '\t' + aValue + '\n');
+            }
+        }
+    }
+
+    /**
+     * The columns of the table of {@link #testAggregatesDeclareHowTheyReadTheirArguments} an argument of the type reads,
+     * one per storage width of the type, or null.
+     */
+    private static String[] argumentColumns(short tag, boolean isArray) {
+        if (isArray) {
+            return tag == ColumnType.DOUBLE ? new String[]{"arr"} : null;
+        }
+        return switch (tag) {
+            case ColumnType.TIMESTAMP -> new String[]{"ts", "tn"};
+            case ColumnType.GEOHASH -> new String[]{"g1", "g2", "g4", "g8"};
+            case ColumnType.DECIMAL -> new String[]{"d8", "d16", "d32", "d64", "d128", "d256"};
+            default -> {
+                final String column = emptyInputArgument(tag, false, false);
+                yield column == null ? null : new String[]{column};
+            }
+        };
+    }
+
+    private static String emptyInputQuery(FunctionFactoryDescriptor descriptor, boolean isTailConstant) {
+        final StringSink call = new StringSink();
+        call.put("SELECT ").put(descriptor.getName()).put('(');
+        for (int i = 0, n = descriptor.getSigArgCount(); i < n; i++) {
+            final int flags = descriptor.getArgTypeWithFlags(i);
+            final String argument = emptyInputArgument(
+                    FunctionFactoryDescriptor.toTypeTag(flags),
+                    FunctionFactoryDescriptor.isConstant(flags) || isTailConstant && i > 0,
+                    FunctionFactoryDescriptor.isArray(flags)
+            );
+            if (argument == null) {
+                return null;
+            }
+            if (i > 0) {
+                call.put(", ");
+            }
+            call.put(argument);
+        }
+        return call.put(") r FROM e").toString();
+    }
+
+    private static String emptyInputArgument(short tag, boolean isConstant, boolean isArray) {
+        if (isArray) {
+            return tag == ColumnType.DOUBLE ? (isConstant ? "ARRAY[0.5]" : "arr") : null;
+        }
+        if (isConstant) {
+            return switch (tag) {
+                case ColumnType.BOOLEAN -> "true";
+                case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> "4";
+                case ColumnType.FLOAT -> "0.5::FLOAT";
+                case ColumnType.DOUBLE -> "0.5";
+                case ColumnType.CHAR, ColumnType.STRING, ColumnType.VARCHAR -> "'4'";
+                case ColumnType.TIMESTAMP -> "'2024-01-01'::TIMESTAMP";
+                default -> null;
+            };
+        }
+        return switch (tag) {
+            case ColumnType.BOOLEAN -> "bo";
+            case ColumnType.BYTE -> "bt";
+            case ColumnType.SHORT -> "sh";
+            case ColumnType.CHAR -> "ch";
+            case ColumnType.INT -> "i";
+            case ColumnType.LONG -> "l";
+            case ColumnType.FLOAT -> "f";
+            case ColumnType.DOUBLE -> "d";
+            case ColumnType.STRING -> "s";
+            case ColumnType.SYMBOL -> "sy";
+            case ColumnType.VARCHAR -> "v";
+            case ColumnType.TIMESTAMP -> "ts";
+            case ColumnType.DATE -> "dt";
+            case ColumnType.UUID -> "u";
+            case ColumnType.IPv4 -> "ip";
+            case ColumnType.LONG256 -> "l256";
+            case ColumnType.GEOHASH -> "g";
+            case ColumnType.DECIMAL -> "dec";
+            case ColumnType.BINARY -> "bin";
+            default -> null;
+        };
+    }
+
+    private enum Reads {
+        // each update reads each computed argument
+        EVERY_ROW,
+        // the factory builds no aggregate whose arguments compute
+        NOT_COMPUTED,
+        // an update skips a computed argument
+        SOME_ROWS,
+        // the test cannot build the aggregate
+        UNBUILT
+    }
+
+    /**
+     * Updates aggregates over the rows of the table of {@link #testAggregatesDeclareHowTheyReadTheirArguments}, their
+     * computed arguments reading through {@code test_latched_counter()}, which counts the reads and interrupts the update
+     * at a chosen read as a wait does.
+     */
+    private static final class ArgumentReads implements TestLatchedCounterFunctionFactory.Callback {
+        // the steps of a run, by row number: two groups take turns with row ids out of order, then the first group
+        // recomputes its first row, as a WINDOW JOIN or a filled SAMPLE BY key does, and goes on
+        private static final int RECOMPUTED_STEP = 12;
+        private static final int[] ROWS = {4, 1, 7, 0, 9, 2, 11, 5, 3, 10, 6, 8, 5, 6, 2};
+        private final TreeMap<String, Boolean> declaredRestartable = new TreeMap<>();
+        private final TreeMap<String, Boolean> restartable = new TreeMap<>();
+        private final SqlCompiler compiler;
+        private final IntList computed = new IntList();
+        private final RecordCursor cursor;
+        private final IntList deltas = new IntList();
+        private final RecordMetadata metadata;
+        private final QueryModel model = QueryModel.FACTORY.newInstance();
+        private final StringSink output = new StringSink();
+        private final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+        private final LongList rowIds = new LongList();
+        private final StringSink uninterrupted = new StringSink();
+        private String builtClass;
+        private boolean isBuiltRestartable;
+        private int interruptAt;
+        private boolean isInterrupted;
+
+        ArgumentReads(SqlCompiler compiler, RecordMetadata metadata, RecordCursor cursor) {
+            this.compiler = compiler;
+            this.metadata = metadata;
+            this.cursor = cursor;
+            final Record record = cursor.getRecord();
+            while (cursor.hasNext()) {
+                rowIds.add(record.getRowId());
+            }
+        }
+
+        @Override
+        public boolean onGet(Record rec, int count) {
+            if (count == interruptAt && !isInterrupted) {
+                isInterrupted = true;
+                throw QueryPendingException.INSTANCE;
+            }
+            return true;
+        }
+
+        /**
+         * How the aggregates the factory builds, one for each storage width of its arguments, read their computed
+         * arguments. Records whether each aggregate class is restartable and what it declares.
+         */
+        Reads check(FunctionFactory factory, FunctionFactoryDescriptor descriptor) throws SqlException {
+            int variants = 1;
+            for (int i = 0, n = descriptor.getSigArgCount(); i < n; i++) {
+                final int flags = descriptor.getArgTypeWithFlags(i);
+                if (!FunctionFactoryDescriptor.isConstant(flags)) {
+                    final String[] columns = argumentColumns(FunctionFactoryDescriptor.toTypeTag(flags), FunctionFactoryDescriptor.isArray(flags));
+                    if (columns == null) {
+                        return Reads.UNBUILT;
+                    }
+                    variants = Math.max(variants, columns.length);
+                }
+            }
+            Reads reads = Reads.NOT_COMPUTED;
+            for (int variant = 0; variant < variants; variant++) {
+                final Reads variantReads = checkVariant(factory, descriptor, variant);
+                if (variantReads == Reads.UNBUILT) {
+                    return variantReads;
+                }
+                if (variantReads == Reads.SOME_ROWS || variantReads == Reads.EVERY_ROW && reads == Reads.NOT_COMPUTED) {
+                    reads = variantReads;
+                }
+            }
+            return reads;
+        }
+
+        /**
+         * The classes that declare isRestartable() differently from how they behave, or that are not restartable.
+         */
+        void restartFailures(StringSink failures) {
+            for (var entry : restartable.entrySet()) {
+                final boolean isDeclared = declaredRestartable.get(entry.getKey());
+                if (!entry.getValue()) {
+                    failures.put(entry.getKey()).put(" changes its state before it reads its arguments").put(isDeclared ? " but declares isRestartable()\n" : "\n");
+                } else if (!isDeclared) {
+                    failures.put(entry.getKey()).put(" reads its arguments before it changes its state but does not declare isRestartable()\n");
+                }
+            }
+        }
+
+        private @Nullable ObjList<String> arguments(FunctionFactoryDescriptor descriptor, int variant, boolean isTailConstant) {
+            final ObjList<String> arguments = new ObjList<>();
+            computed.clear();
+            for (int i = 0, n = descriptor.getSigArgCount(); i < n; i++) {
+                final int flags = descriptor.getArgTypeWithFlags(i);
+                final short tag = FunctionFactoryDescriptor.toTypeTag(flags);
+                final boolean isArray = FunctionFactoryDescriptor.isArray(flags);
+                if (FunctionFactoryDescriptor.isConstant(flags) || isTailConstant && i > 0) {
+                    final String constant = emptyInputArgument(tag, true, isArray);
+                    if (constant == null) {
+                        return null;
+                    }
+                    arguments.add(constant);
+                } else {
+                    final String[] columns = argumentColumns(tag, isArray);
+                    assert columns != null;
+                    arguments.add(columns[Math.min(variant, columns.length - 1)]);
+                    computed.add(i);
+                }
+            }
+            return arguments;
+        }
+
+        private Reads checkVariant(FunctionFactory factory, FunctionFactoryDescriptor descriptor, int variant) throws SqlException {
+            ObjList<String> arguments = arguments(descriptor, variant, false);
+            if (!run(factory, arguments, 0, 0)) {
+                // a call that needs constant arguments takes them after its first argument
+                arguments = arguments(descriptor, variant, true);
+                if (arguments == null || !run(factory, arguments, 0, 0)) {
+                    return Reads.UNBUILT;
+                }
+            }
+            // an argument that must read a column as it is, such as the designated timestamp, does not compute
+            int computedMask = 0;
+            boolean isEveryRow = true;
+            for (int i = 0, n = computed.size(); i < n; i++) {
+                final int argument = computed.getQuick(i);
+                if (run(factory, arguments, 1 << argument, 0)) {
+                    computedMask |= 1 << argument;
+                    for (int step = 0, m = deltas.size(); step < m; step++) {
+                        isEveryRow &= deltas.getQuick(step) > 0;
+                    }
+                }
+            }
+            if (computedMask == 0) {
+                return Reads.NOT_COMPUTED;
+            }
+            Assert.assertTrue(run(factory, arguments, computedMask, 0));
+            uninterrupted.clear();
+            uninterrupted.put(output);
+            final int readCount = TestLatchedCounterFunctionFactory.getCount();
+            boolean isRestartable = true;
+            for (int read = 1; read <= readCount && isRestartable; read++) {
+                Assert.assertTrue(run(factory, arguments, computedMask, read));
+                isRestartable = Chars.equals(uninterrupted, output);
+            }
+            restartable.merge(builtClass, isRestartable, Boolean::logicalAnd);
+            declaredRestartable.put(builtClass, isBuiltRestartable);
+            return isEveryRow ? Reads.EVERY_ROW : Reads.SOME_ROWS;
+        }
+
+        /**
+         * Builds an aggregate of the factory over {@code arguments}, those in {@code computedMask} computed, and updates
+         * its groups, interrupting the update at the read {@code interruptAt} once, after which the update repeats.
+         * Prints the groups to {@link #output} and the reads of each update to {@link #deltas}; false when the factory
+         * does not build the aggregate.
+         */
+        private boolean run(FunctionFactory factory, ObjList<String> arguments, int computedMask, int interruptAt) throws SqlException {
+            TestLatchedCounterFunctionFactory.reset(this);
+            this.interruptAt = interruptAt;
+            isInterrupted = false;
+            final ObjList<Function> args = new ObjList<>();
+            final IntList positions = new IntList();
+            final Function built;
+            try {
+                for (int i = 0, n = arguments.size(); i < n; i++) {
+                    final String argument = arguments.getQuick(i);
+                    model.clear();
+                    String text = argument;
+                    if ((computedMask & (1 << i)) != 0) {
+                        // CASE computes a SYMBOL as text
+                        text = "CASE WHEN test_latched_counter() THEN " + argument + " END";
+                        if (ColumnType.isSymbol(metadata.getColumnType(argument))) {
+                            text = "(" + text + ")::SYMBOL";
+                        }
+                    }
+                    args.add(parser.parseFunction(compiler.testParseExpression(text, model), metadata, sqlExecutionContext));
+                    positions.add(0);
+                }
+                built = factory.newInstance(0, args, positions, configuration, sqlExecutionContext);
+            } catch (SqlException | CairoException | ImplicitCastException | UnsupportedOperationException e) {
+                Misc.freeObjList(args);
+                return false;
+            }
+            if (!(built instanceof GroupByFunction function)) {
+                Misc.free(built);
+                return false;
+            }
+            builtClass = function.getClass().getName().substring(function.getClass().getPackageName().length() + 1);
+            isBuiltRestartable = function.isRestartable();
+            output.clear();
+            deltas.clear();
+            final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+            function.initValueTypes(valueTypes);
+            final int valueCount = Math.max(valueTypes.getColumnCount(), 1);
+            try (
+                    function;
+                    GroupByAllocator allocator = GroupByAllocatorFactory.createAllocator(configuration);
+                    SimpleMapValue first = new SimpleMapValue(valueCount);
+                    SimpleMapValue second = new SimpleMapValue(valueCount)
+            ) {
+                function.setAllocator(allocator);
+                function.init(cursor, sqlExecutionContext);
+                final Record record = cursor.getRecordB();
+                try {
+                    for (int step = 0; step < ROWS.length; step++) {
+                        final int row = ROWS[step];
+                        cursor.recordAt(record, rowIds.getQuick(row));
+                        final SimpleMapValue value = step < RECOMPUTED_STEP && (step & 1) == 1 ? second : first;
+                        final int before = TestLatchedCounterFunctionFactory.getCount();
+                        while (true) {
+                            try {
+                                if (step < 2) {
+                                    function.computeFirst(value, record, row);
+                                } else if (step == RECOMPUTED_STEP) {
+                                    function.recomputeFirst(value, record, row);
+                                } else {
+                                    function.computeNext(value, record, row);
+                                }
+                                break;
+                            } catch (QueryPendingException e) {
+                                // the update repeats, as the batch engine repeats it after the wait
+                            }
+                        }
+                        deltas.add(TestLatchedCounterFunctionFactory.getCount() - before);
+                    }
+                    final GenericRecordMetadata outputMetadata = new GenericRecordMetadata();
+                    outputMetadata.add(new TableColumnMetadata("r", function.getType(), IndexType.NONE, 0, false, null));
+                    final ObjList<Function> outputs = new ObjList<>();
+                    outputs.add(function);
+                    final VirtualRecord group = new VirtualRecord(outputs);
+                    group.of(first);
+                    CursorPrinter.printColumn(group, outputMetadata, 0, output);
+                    output.put('\t');
+                    group.of(second);
+                    CursorPrinter.printColumn(group, outputMetadata, 0, output);
+                } catch (CairoException | ImplicitCastException e) {
+                    output.put("error: ").put(e.getMessage());
+                }
+            }
+            return true;
+        }
     }
 }

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.date;
 
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
@@ -92,9 +93,13 @@ public abstract class AbstractDayIntervalWithTimezoneFunction extends AbstractDa
      * @return the calculated interval
      */
     protected Interval calculateInterval(long now, CharSequence tz) {
+        return calculateInterval(timestampDriver, now, shiftFromToday(), tz, interval);
+    }
+
+    public static Interval calculateInterval(TimestampDriver timestampDriver, long now, int shift, CharSequence tz, Interval interval) {
         if (tz == null) {
             // no timezone, default to UTC
-            final long start = timestampDriver.startOfDay(now, shiftFromToday());
+            final long start = timestampDriver.startOfDay(now, shift);
             final long end = timestampDriver.endOfDay(start);
             return interval.of(start, end);
         }
@@ -105,7 +110,7 @@ public abstract class AbstractDayIntervalWithTimezoneFunction extends AbstractDa
                 // the timezone is in numeric offset format
                 final long offset = timestampDriver.fromMinutes(Numbers.decodeLowInt(l));
                 final long nowWithTz = now + offset;
-                final long startWithTz = timestampDriver.startOfDay(nowWithTz, shiftFromToday());
+                final long startWithTz = timestampDriver.startOfDay(nowWithTz, shift);
                 final long endWithTz = timestampDriver.endOfDay(startWithTz);
                 return interval.of(startWithTz - offset, endWithTz - offset);
             }
@@ -118,7 +123,7 @@ public abstract class AbstractDayIntervalWithTimezoneFunction extends AbstractDa
             final long offset = tzRules.getOffset(now);
             final long nowWithTz = now + offset;
             // calculate date start and end with tz
-            long startWithTz = timestampDriver.startOfDay(nowWithTz, shiftFromToday());
+            long startWithTz = timestampDriver.startOfDay(nowWithTz, shift);
             long endWithTz = timestampDriver.endOfDay(startWithTz);
             return interval.of(timestampDriver.toUTC(startWithTz, tzRules), timestampDriver.toUTC(endWithTz, tzRules));
         } catch (NumericException e) {

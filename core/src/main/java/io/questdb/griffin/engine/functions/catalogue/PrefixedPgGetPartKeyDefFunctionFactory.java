@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.catalogue;
 
+
 public class PrefixedPgGetPartKeyDefFunctionFactory extends PgGetPartKeyDefFunctionFactory {
 
     @Override

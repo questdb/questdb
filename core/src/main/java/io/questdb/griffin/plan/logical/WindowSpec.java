@@ -77,6 +77,10 @@ public final class WindowSpec implements PlanFactSource {
         orderByPositions.add(position);
     }
 
+    void ownNames() {
+        OutputSchema.ownNames(orderByNames);
+    }
+
     @Override
     public void clear() {
         orderByColumnIds.clear();

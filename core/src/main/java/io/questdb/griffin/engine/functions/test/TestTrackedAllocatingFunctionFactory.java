@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -53,7 +54,7 @@ import org.jetbrains.annotations.Nullable;
  * an UPDATE applied by a WAL apply batch, where the bound tracker is the
  * WAL_APPLY one. Dev-mode only.
  */
-public class TestTrackedAllocatingFunctionFactory implements FunctionFactory {
+public class TestTrackedAllocatingFunctionFactory implements RecordFreeFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -98,7 +99,7 @@ public class TestTrackedAllocatingFunctionFactory implements FunctionFactory {
         return LongConstant.ZERO;
     }
 
-    private static class Func extends LongFunction {
+    private static class Func extends LongFunction implements RecordFreeFunctionFactory.Num {
         private final long allocSize;
         private final MemoryTracker memoryTracker;
         private long addr;
@@ -120,6 +121,11 @@ public class TestTrackedAllocatingFunctionFactory implements FunctionFactory {
 
         @Override
         public long getLong(Record rec) {
+            return getLong();
+        }
+
+        @Override
+        public long getLong() {
             return 42;
         }
 

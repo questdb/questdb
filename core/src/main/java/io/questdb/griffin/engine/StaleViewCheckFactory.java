@@ -178,6 +178,11 @@ public class StaleViewCheckFactory implements RecordCursorFactory {
     }
 
     @Override
+    public boolean supportsConcurrentExecutions() {
+        return base.supportsConcurrentExecutions();
+    }
+
+    @Override
     public boolean supportsPageFrameCursor() {
         return base.supportsPageFrameCursor();
     }

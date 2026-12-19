@@ -32,7 +32,7 @@ import io.questdb.griffin.LiveViewCompileMode;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
@@ -97,9 +97,9 @@ public class LiveViewWindowArenaRewindTest extends AbstractCairoTest {
                 while (root instanceof QueryProgress) {
                     root = root.getBaseFactory();
                 }
-                Assert.assertTrue(root instanceof WindowRecordCursorFactory);
+                Assert.assertTrue(root instanceof IncrementalWindowFactory);
                 final ObjList<WindowFunction> functions =
-                        ((WindowRecordCursorFactory) root).getWindowFunctions();
+                        ((IncrementalWindowFactory) root).getWindowFunctions();
                 Assert.assertEquals(1, functions.size());
                 final WindowFunction function = functions.getQuick(0);
 

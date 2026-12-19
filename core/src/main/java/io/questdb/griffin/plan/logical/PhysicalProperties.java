@@ -26,8 +26,11 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.ParanoiaState;
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.model.WindowExpression;
@@ -288,6 +291,44 @@ public final class PhysicalProperties {
     }
 
     /**
+     * Whether the projection forwards its planned input columns in order with the same names, types and timestamp.
+     */
+    public static boolean isPassThroughProjection(ProjectPlan project) {
+        return isPassThroughProjection(project, null, timestampIndex(project), timestampIndex(project.getChild()));
+    }
+
+    /**
+     * Checks the columns against the supplied record metadata, or against the planned schema when layout is null.
+     * A join can expose qualified column names in its record metadata. A GROUP BY projection can keep a key's
+     * original spelling when only the case differs.
+     */
+    public static boolean isPassThroughProjection(ProjectPlan project, @Nullable RecordMetadata layout, int timestampIndex, int inputTimestampIndex) {
+        if (LogicalPlans.isWindowOutputProjection(project) || LogicalPlans.isComputedProjection(project)) {
+            return false;
+        }
+        final LogicalPlan input = project.getChild();
+        final OutputSchema output = project.getOutput();
+        final OutputSchema inputOutput = input.getOutput();
+        if (output.getColumnCount() != (layout == null ? inputOutput.getColumnCount() : layout.getColumnCount())
+                || timestampIndex != inputTimestampIndex) {
+            return false;
+        }
+        final boolean isKeySpellingKept = LogicalPlans.skipFilters(input) instanceof AggregatePlan aggregate
+                && aggregate.hasKeySpellingKept() && !(aggregate.getChild() instanceof HorizonJoinPlan);
+        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
+            final ColumnExpression column = (ColumnExpression) project.getExpressions().getQuick(i);
+            final CharSequence name = output.getColumnName(i);
+            final CharSequence inputName = layout == null ? LogicalPlans.outputColumnName(input, i) : layout.getColumnName(i);
+            if (inputOutput.getColumnIndexById(column.getColumnId()) != i
+                    || output.getColumnType(i) != (layout == null ? inputOutput.getColumnType(i) : layout.getColumnType(i))
+                    || !(isKeySpellingKept ? Chars.equalsIgnoreCase(name, inputName) : Chars.equals(name, inputName))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * True when the input of the sort emits the sort's first key, its designated timestamp, in an order the plan proves,
      * see {@link #timestampKeyOrder}, opposite to the direction the sort orders that key in, see
      * {@link SortPlan#isScanAgainstOrder}.
@@ -502,22 +543,18 @@ public final class PhysicalProperties {
     /**
      * The input whose random access the factory of the plan's own operator has, null when it has random access of its
      * own or none: the input of the operators that pass its rows on with its random access, see
-     * {@link #isRandomAccessPassedThrough}, the base a LATEST BY that does not scan a table copies the latest rows of and
-     * reads again, see {@link PlanToFactoryRules#isInputRowIdPassedOn}, the left input of EXCEPT and INTERSECT and the
-     * input of a single-input join.
+     * {@link #isRandomAccessPassedThrough}, the left input of EXCEPT and INTERSECT and the input of a single-input
+     * join.
      */
     public static @Nullable LogicalPlan randomAccessInput(LogicalPlan plan) {
         return switch (plan) {
-            case LatestByPlan latest ->
-                    PlanToFactoryRules.latestByScan(latest) == null && PlanToFactoryRules.isInputRowIdPassedOn(latest)
-                            ? PlanToFactoryRules.latestByBase(latest) : null;
             case SetOperationPlan operation -> operation.getOperation().isUnion() ? null : operation.getLeft();
             case JoinPlan join ->
                     join.getOrderedInputs().size() == 1 ? join.getOrderedInputs().getQuick(0).getInput() : null;
             case FilterPlan _, LimitPlan _, ProjectPlan _, SortPlan _ ->
                     isRandomAccessPassedThrough(plan) ? plan.inputAt(0) : null;
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
-                 HorizonJoinPlan _, SampleByPlan _, ScanPlan _, SourceReadPlan _, WindowJoinPlan _,
+                 HorizonJoinPlan _, LatestByPlan _, SampleByPlan _, ScanPlan _, SourceReadPlan _, WindowJoinPlan _,
                  WindowPlan _ -> null;
         };
     }
@@ -827,7 +864,7 @@ public final class PhysicalProperties {
                 case WINDOW, VIRTUAL -> null;
                 case WINDOW_JOIN -> windowJoinTableToken((WindowJoinPlan) project.getChild());
                 case SELECTION ->
-                        PlanToFactoryRules.isPassThroughProjection(project) ? tableToken(project.getChild()) : null;
+                        isPassThroughProjection(project) ? tableToken(project.getChild()) : null;
             };
             case SortPlan sort ->
                     sort.getAlgorithm() == SortPlan.Algorithm.INPUT_ORDER ? tableToken(sort.getChild()) : null;
@@ -840,7 +877,7 @@ public final class PhysicalProperties {
             case JoinPlan join -> masterTableToken(join, join.getOrderedInputs().size());
             case WindowJoinPlan windowJoin -> windowJoinTableToken(windowJoin);
             case LatestByPlan latest -> {
-                final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
+                final ScanPlan scan = LogicalPlans.latestByScan(latest);
                 yield scan != null ? scanTableToken(scan) : null;
             }
             case AggregatePlan _, DistinctPlan _, DomainReadPlan _, FillPlan _, FunctionSourcePlan _, GuardedReadPlan _,
@@ -880,6 +917,31 @@ public final class PhysicalProperties {
         return timestamp(plan, null, true);
     }
 
+    /** The master columns that this step passes through, before adding the aggregate columns. */
+    public static GenericRecordMetadata windowJoinMasterMetadata(
+            WindowJoinPlan plan,
+            int stepIndex,
+            RecordMetadata masterMetadata,
+            RecordMetadata joinMetadata
+    ) {
+        final int splitIndex = masterMetadata.getColumnCount();
+        final GenericRecordMetadata innerMetadata;
+        if (stepIndex < plan.getSteps().size() - 1) {
+            innerMetadata = GenericRecordMetadata.copyOfNew(joinMetadata, splitIndex);
+        } else if (stepIndex > 0) {
+            innerMetadata = new GenericRecordMetadata();
+            for (int i = 0; i < splitIndex; i++) {
+                final TableColumnMetadata column = masterMetadata.getColumnMetadata(i);
+                innerMetadata.add(new TableColumnMetadata(Chars.toString(plan.getOutput().getColumnName(i)), column.getColumnType(),
+                        column.getIndexType(), column.getIndexValueBlockCapacity(), column.isSymbolTableStatic(), column.getMetadata()));
+            }
+        } else {
+            innerMetadata = GenericRecordMetadata.copyOfNew(masterMetadata);
+        }
+        innerMetadata.setTimestampIndex(masterMetadata.getTimestampIndex());
+        return innerMetadata;
+    }
+
     /**
      * Adds to {@code proof} the steps of the joins the direction the plan reports comes through, see
      * {@link #scanDirection(LogicalPlan, OrderProof)}: down the ordered inputs, see {@link #orderedInput}, and the master of
@@ -895,7 +957,6 @@ public final class PhysicalProperties {
             }
         }
     }
-
     private static int aggregate(AggregatePlan aggregate) {
         final Capability isKeyed = Capability.of(aggregate.getGroupingExpressions().size() > 0 && !aggregate.hasGroupingSets());
         final HorizonJoinPlan horizon = PlanToFactoryRules.horizonRead(aggregate);
@@ -1330,7 +1391,7 @@ public final class PhysicalProperties {
             final JoinInput step = ordered.getQuick(i);
             final JoinKind joinType = step.getJoinType();
             if (joinType.isRelational()) {
-                timestampIndex = chooseTimestamp(markout(step), -1, PlanToFactoryRules.isMasterTimestampKept(join, i) ? timestampIndex : -1);
+                timestampIndex = chooseTimestamp(markout(step), -1, LogicalPlans.isMasterTimestampKept(join, i) ? timestampIndex : -1);
             } else if (joinType.isMasterNulling()) {
                 timestampIndex = -1;
             }
@@ -1355,14 +1416,14 @@ public final class PhysicalProperties {
     }
 
     private static int latestBy(LatestByPlan latest) {
-        final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
+        final ScanPlan scan = LogicalPlans.latestByScan(latest);
         if (scan != null) {
             return scan(scan);
         }
         final int properties = derive(PlanToFactoryRules.latestByBase(latest), null);
         if (latest.getAlgorithm() == LatestByPlan.Algorithm.MATERIALIZED) {
-            // reads its input again for the latest rows, in the input's order
-            return computed(capability(properties, RANDOM_ACCESS), direction(properties));
+            // copies each row in a single pass and emits the winners in the input's order without random access
+            return computed(Capability.NO, direction(properties));
         }
         return computed(isLightLatestBy(latest), ScanDirection.FORWARD);
     }
@@ -1492,7 +1553,7 @@ public final class PhysicalProperties {
                     && declared.isDirectReference() && inputOutput.getTimestampIndex() >= 0 && declared.getColumnId() == inputOutput.getTimestampColumnId() ? 0 : -1;
         }
         final int inputIndex = timestamp(input, sortedLimit, false);
-        return forwarded(inputIndex == UNKNOWN_TIMESTAMP ? UNKNOWN_TIMESTAMP : PlanToFactoryRules.projectedTimestampIndex(project, inputIndex), isSource);
+        return forwarded(inputIndex == UNKNOWN_TIMESTAMP ? UNKNOWN_TIMESTAMP : LogicalPlans.projectedTimestampIndex(project, inputIndex), isSource);
     }
 
     private static ScanDirection provedOrder(LogicalPlan plan, int columnIndex, OrderProof proof) {
@@ -1831,7 +1892,7 @@ public final class PhysicalProperties {
     private static TableToken sortedLimitTableToken(LogicalPlan plan, LimitPlan limit) {
         if (plan instanceof ProjectPlan project) {
             final TableToken input = sortedLimitTableToken(project.getChild(), limit);
-            return PlanToFactoryRules.isPassThroughProjection(project) ? input : null;
+            return isPassThroughProjection(project) ? input : null;
         }
         final SortPlan sort = (SortPlan) plan;
         return switch (sort.getAlgorithm()) {

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjectFactory;
 
@@ -46,6 +47,13 @@ public final class FunctionSourcePlan extends LeafPlan {
     private int orderedColumnIndex = -1;
     private CharSequence recordName;
     private PhysicalProperties.ScanDirection scanDirection = PhysicalProperties.ScanDirection.UNKNOWN;
+
+    @Override
+    void ownNames() {
+        super.ownNames();
+        recordSchema.ownNames();
+        recordName = Chars.toString(recordName);
+    }
 
     @Override
     public void clear() {

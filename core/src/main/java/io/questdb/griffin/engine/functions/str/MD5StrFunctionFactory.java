@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.str;
 
 
+
 public class MD5StrFunctionFactory extends MD5VarcharFunctionFactory {
     @Override
     public String getSignature() {

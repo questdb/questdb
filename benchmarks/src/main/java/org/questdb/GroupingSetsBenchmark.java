@@ -39,8 +39,6 @@ import io.questdb.griffin.engine.table.AsyncGroupingSetsRecordCursorFactory;
 import io.questdb.griffin.engine.union.UnionAllRecordCursorFactory;
 import io.questdb.griffin.engine.union.UnionSymbolCastRecordCursorFactory;
 import io.questdb.mp.WorkerPool;
-import io.questdb.mp.WorkerPoolConfiguration;
-import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.Misc;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -135,21 +133,7 @@ public class GroupingSetsBenchmark {
         final CairoConfiguration configuration = new DefaultCairoConfiguration(tempRoot.toString());
         engine = new CairoEngine(configuration);
 
-        if (workers > 0) {
-            workerPool = new WorkerPool(new WorkerPoolConfiguration() {
-                @Override
-                public String getPoolName() {
-                    return "groupingsetsbench";
-                }
-
-                @Override
-                public int getWorkerCount() {
-                    return workers;
-                }
-            });
-            WorkerPoolUtils.setupQueryJobs(workerPool, engine);
-            workerPool.start();
-        }
+        workerPool = BenchmarkQueryPool.start("groupingsetsbench", workers, engine);
 
         ctx = new SqlExecutionContextImpl(engine, Math.max(workers, 1))
                 .with(

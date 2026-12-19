@@ -144,6 +144,11 @@ public class BitAndIntGroupByFunction extends IntFunction implements GroupByFunc
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return UnaryFunction.super.isThreadSafe();
     }

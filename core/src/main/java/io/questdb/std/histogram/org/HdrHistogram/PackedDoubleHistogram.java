@@ -29,6 +29,8 @@
 
 package io.questdb.std.histogram.org.HdrHistogram;
 
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
+
 import io.questdb.cairo.CairoException;
 
 import java.nio.ByteBuffer;
@@ -74,6 +76,7 @@ import java.util.zip.DataFormatException;
  * See package description for {@link io.questdb.std.histogram.org.HdrHistogram} for details.
  */
 public class PackedDoubleHistogram extends DoubleHistogram {
+    private static final long serialVersionUID = 5773876652179916265L;
 
     /**
      * Construct a new auto-resizing DoubleHistogram using a precision stated as a number of significant decimal
@@ -86,6 +89,10 @@ public class PackedDoubleHistogram extends DoubleHistogram {
     public PackedDoubleHistogram(final int numberOfSignificantValueDigits) {
         this(2, numberOfSignificantValueDigits);
         setAutoResize(true);
+    }
+
+    public PackedDoubleHistogram(long highestToLowestValueRatio, int digits, GroupByAllocator allocator) {
+        super(highestToLowestValueRatio, digits, PackedHistogram.class, null, false, allocator);
     }
 
     /**

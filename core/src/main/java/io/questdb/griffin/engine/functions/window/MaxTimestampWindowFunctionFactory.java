@@ -51,7 +51,7 @@ import io.questdb.std.ObjList;
  * {@code getDate()} that converts ticks to DATE milliseconds. {@code min} reuses these subclasses
  * with a {@code LESS_THAN} comparator.
  */
-public class MaxTimestampWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class MaxTimestampWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     public static final TimestampComparator GREATER_THAN = (a, b) -> a > b;
     public static final String NAME = "max";

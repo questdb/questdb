@@ -25,7 +25,9 @@
 package io.questdb.test.griffin.fuzz.clauses;
 
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.Micros;
 import io.questdb.std.str.StringSink;
+import io.questdb.test.griffin.fuzz.FuzzConfig;
 import io.questdb.test.griffin.fuzz.FuzzNames;
 import io.questdb.test.griffin.fuzz.FuzzSource;
 import io.questdb.test.griffin.fuzz.FuzzTable;
@@ -47,6 +49,10 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  */
 public final class SampleByClause {
 
+    // the aggregates of a numeric argument the aggregate slot draws: families whose kernels a SAMPLE BY runs bucket by
+    // bucket, each with a numeric result that every FILL mode fills, FILL(LINEAR) included
+    private static final String[] AGGREGATES = {"avg", "sum", "min", "max", "first", "last", "first_not_null", "last_not_null", "ksum", "count"};
+
     // The SAMPLE BY key-kind option list. The null at index 4 is the
     // identifier slot: pickGroupableKind fills it from
     // ExpressionGenerator.pickIdentifierKind only when the index draw lands
@@ -57,22 +63,15 @@ public final class SampleByClause {
             ColumnKind.CHAR, null /* identifier */, ColumnKind.DECIMAL
     };
 
-    // 1-second buckets combined with FILL over a multi-day table explode
-    // into ~260k rows that overflow the ORDER BY sort buffer; 30s is the
-    // smallest interval that stays comfortably inside the cap.
-    // The fuzzer tables span 30..75 hours of data (FuzzConfig stepMicros * rowsPerTable).
-    // SAMPLE BY with FILL(PREV/NULL/LINEAR) emits one row per (key, bucket) -- multiplying
-    // a tight bucket interval, a wide span, and a high-cardinality key produces an output
-    // row count that overruns the sort budget the test config uses (Overrides
-    // sets cairo.sql.sort.key.max.bytes=512m). That manifests as LimitOverflowException
-    // on otherwise legal SAMPLE BY queries. Below the 5m interval floor, the
-    // LimitOverflow rate becomes noise dominating real bugs.
     private static final String[] INTERVALS = {"5m", "15m", "1h", "1d"};
+    private static final long[] INTERVAL_MICROS = {5 * Micros.MINUTE_MICROS, 15 * Micros.MINUTE_MICROS, Micros.HOUR_MICROS, Micros.DAY_MICROS};
+    // Keep both differential executions within their sort workspace even when every input row has a distinct key.
+    private static final int MAX_KEYED_FILL_ROWS = 250_000;
 
     private SampleByClause() {
     }
 
-    public static GeneratedQuery generate(Rnd rnd, FuzzSource source, BindContext ctx, boolean injectFaultFn) {
+    public static GeneratedQuery generate(Rnd rnd, FuzzSource source, BindContext ctx, boolean injectFaultFn, FuzzConfig config) {
         FuzzTable table = source.getTable();
         boolean useColAliases = rnd.nextBoolean();
         ExpressionGenerator exprGen = new ExpressionGenerator(rnd, table.getColumns(), null, 2);
@@ -96,7 +95,7 @@ public final class SampleByClause {
             sql.put(", ");
         }
         if (rnd.nextBoolean()) {
-            sql.put(rnd.nextBoolean() ? "avg(" : "sum(");
+            sql.put(AGGREGATES[rnd.nextInt(AGGREGATES.length)]).put('(');
             exprGen.generateOfKind(ColumnKind.NUMERIC).appendSql(sql, ctx);
             sql.put(')');
         } else {
@@ -118,10 +117,18 @@ public final class SampleByClause {
 
         PredicateGenerator.appendWhere(sql, rnd, table.getColumns(), null, 1, ctx, injectFaultFn);
 
-        sql.put(" SAMPLE BY ").put(INTERVALS[rnd.nextInt(INTERVALS.length)]);
+        int interval = rnd.nextInt(INTERVALS.length);
+        final int fillMode = rnd.nextInt(5);
+        if (slots == 3 && fillMode < 4) {
+            // A filled bucket may contain every key. A composite partition adds at most three backdated rows.
+            final long maxKeys = config.getRowsPerTable() + 3L;
+            final long span = (config.getRowsPerTable() - 1L) * config.getStepMicros();
+            while (interval < INTERVALS.length - 1 && maxKeys * (span / INTERVAL_MICROS[interval] + 2) > MAX_KEYED_FILL_ROWS) {
+                interval++;
+            }
+        }
+        sql.put(" SAMPLE BY ").put(INTERVALS[interval]);
 
-        // FILL only applies to a few modes and breaks FROM-TO. Keep simple.
-        int fillMode = rnd.nextInt(5);
         switch (fillMode) {
             case 0 -> sql.put(" FILL(NULL)");
             case 1 -> sql.put(" FILL(PREV)");

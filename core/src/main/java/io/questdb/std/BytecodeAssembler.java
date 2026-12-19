@@ -31,10 +31,12 @@ import io.questdb.std.ex.BytecodeException;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 
 public class BytecodeAssembler {
 
@@ -74,6 +76,7 @@ public class BytecodeAssembler {
     private static final int lstore_3 = 0x42;
     private static final int new_ = 0xbb;
     private static final int sipush = 0x11;
+    private static volatile @Nullable Runnable classDefinitionObserver;
     private final ObjIntHashMap<Class<?>> classCache = new ObjIntHashMap<>();
     private final Utf8Appender utf8Appender = new Utf8Appender();
     private final CharSequenceIntHashMap utf8Cache = new CharSequenceIntHashMap();
@@ -85,6 +88,7 @@ public class BytecodeAssembler {
     private int defaultConstructorMethodIndex;
     private int defaultConstructorNameIndex;
     private int defaultConstructorSigIndex;
+    private @Nullable DefinedClasses definedClasses;
     private Class<?> host;
     private int objectClassIndex;
     private int poolCount;
@@ -93,6 +97,14 @@ public class BytecodeAssembler {
     public BytecodeAssembler() {
         this.buf = ByteBuffer.allocate(1024 * 1024).order(ByteOrder.BIG_ENDIAN);
         this.poolCount = 1;
+    }
+
+    /**
+     * Test hook told of each class an assembler defines; null removes it.
+     */
+    @TestOnly
+    public static void setClassDefinitionObserver(@Nullable Runnable observer) {
+        classDefinitionObserver = observer;
     }
 
     public void aload(int value) {
@@ -707,6 +719,13 @@ public class BytecodeAssembler {
         }
     }
 
+    /**
+     * Makes the assembler load the classes it assembles through {@code definedClasses}, or define each one when null.
+     */
+    public void setDefinedClasses(@Nullable DefinedClasses definedClasses) {
+        this.definedClasses = definedClasses;
+    }
+
     public void setJmp(int branch, int target) {
         putShort(branch, target - branch + 1);
     }
@@ -792,6 +811,14 @@ public class BytecodeAssembler {
         putShort(frameCount);
     }
 
+    private static @Nullable Class<?> defineClass(Class<?> host, byte[] code) {
+        final Runnable observer = classDefinitionObserver;
+        if (observer != null) {
+            observer.run();
+        }
+        return Unsafe.defineAnonymousClass(host, code);
+    }
+
     private int encodeSurrogate(char c, CharSequence in, int pos, int hi) {
         int dword;
         if (Character.isHighSurrogate(c)) {
@@ -833,7 +860,7 @@ public class BytecodeAssembler {
     private <T> Class<T> loadClass(Class<?> host) {
         byte[] b = new byte[position()];
         System.arraycopy(buf.array(), 0, b, 0, b.length);
-        return (Class<T>) Unsafe.defineAnonymousClass(host, b);
+        return (Class<T>) (definedClasses != null ? definedClasses.load(host, b) : defineClass(host, b));
     }
 
     private void optimisedIO(int code0, int code1, int code2, int code3, int code, int value) {
@@ -887,6 +914,39 @@ public class BytecodeAssembler {
         System.arraycopy(buf.array(), 0, b.array(), 0, buf.capacity());
         b.position(buf.position());
         buf = b;
+    }
+
+    /**
+     * The classes assemblers defined, by their host and their bytecode: the same bytecode loads as the class it defined
+     * before, so a lookup can never return other code. A cache serves one set of users, such as the generations of one
+     * cached query plan, and keeps the JVM type profiles of its classes their own.
+     */
+    public static final class DefinedClasses {
+        private final ObjObjHashMap<ClassKey, Class<?>> classes = new ObjObjHashMap<>();
+
+        private synchronized @Nullable Class<?> load(Class<?> host, byte[] code) {
+            final ClassKey key = new ClassKey(host, code);
+            final int index = classes.keyIndex(key);
+            if (index < 0) {
+                return classes.valueAt(index);
+            }
+            // the same bytecode fails to define again, so the cache keeps a failed definition as well
+            final Class<?> type = defineClass(host, code);
+            classes.putAt(index, key, type);
+            return type;
+        }
+
+        private record ClassKey(Class<?> host, byte[] code) {
+            @Override
+            public boolean equals(Object other) {
+                return other instanceof ClassKey key && host == key.host && Arrays.equals(code, key.code);
+            }
+
+            @Override
+            public int hashCode() {
+                return 31 * host.hashCode() + Arrays.hashCode(code);
+            }
+        }
     }
 
     public class Utf8Appender implements Utf8Sink {

@@ -32,12 +32,16 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.JsonPlanSink;
+import io.questdb.griffin.PlanLines;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.batch.BatchExplain;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.model.ExplainModel;
 import io.questdb.std.Misc;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Simple stub for returning query execution plan text as result set with one column and one row .
@@ -47,12 +51,25 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
     private final static GenericRecordMetadata METADATA;
     private final RecordCursorFactory base;
     private final ExplainPlanRecordCursor cursor;
+    private final @Nullable String statement;
+    private final @Nullable String table;
 
     private boolean isBaseClosed;
 
     public ExplainPlanFactory(RecordCursorFactory base, int format) {
+        this(base, format, null, null);
+    }
+
+    /**
+     * {@code statement}: the operation EXPLAIN shows above the operations of {@code base}, a batch plan, for the
+     * statement on {@code table} that consumes the plan's rows, see {@link BatchExplain#statement}; null for a query.
+     */
+    public ExplainPlanFactory(RecordCursorFactory base, int format, @Nullable String statement, @Nullable String table) {
         super(METADATA);
+        assert statement == null || base instanceof BatchRecordCursorFactory;
         this.base = base;
+        this.statement = statement;
+        this.table = table;
         try {
             this.cursor = new ExplainPlanRecordCursor(format);
         } catch (Throwable th) {
@@ -87,15 +104,10 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
     }
 
     public class ExplainPlanRecord implements Record {
-        private final PlanSink planSink;
-
-        public ExplainPlanRecord(PlanSink sink) {
-            this.planSink = sink;
-        }
 
         @Override
         public CharSequence getStrA(int col) {
-            return planSink.getLine(cursor.row);
+            return cursor.lines.getLine(cursor.row);
         }
 
         @Override
@@ -105,23 +117,22 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
 
         @Override
         public int getStrLen(int col) {
-            return planSink.getLine(cursor.row).length();
+            return getStrA(col).length();
         }
     }
 
     public class ExplainPlanRecordCursor implements RecordCursor {
+        private final int format;
         private final PlanSink planSink;
-        private final Record record;
+        private final Record record = new ExplainPlanRecord();
+        private BatchExplain batchExplain;
+        private PlanLines lines;
         private int row = 0;
         private int rowCount;
 
         public ExplainPlanRecordCursor(int format) {
-            if (format == ExplainModel.FORMAT_JSON) {
-                this.planSink = new JsonPlanSink();
-            } else {
-                this.planSink = new TextPlanSink();
-            }
-            this.record = new ExplainPlanRecord(planSink);
+            this.format = format;
+            this.planSink = format == ExplainModel.FORMAT_JSON ? new JsonPlanSink() : new TextPlanSink();
         }
 
         @Override
@@ -144,20 +155,32 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
         }
 
         public void of(RecordCursorFactory base, SqlExecutionContext executionContext) throws SqlException {
-            final long previousIntervalPlanGeneration = executionContext.getIntervalPlanGeneration();
-            final long preparingIntervalPlanGeneration = executionContext.nextIntervalPlanGeneration();
-            try {
-                // Open the cursor to initialize bind-variable types and dynamic intervals. Only a
-                // successful open promotes the preparation generation for the following render.
-                try (RecordCursor ignored = base.getCursor(executionContext)) {
-                    executionContext.setIntervalPlanGeneration(-preparingIntervalPlanGeneration);
-                    planSink.of(base, executionContext);
+            if (base instanceof BatchRecordCursorFactory batch) {
+                if (format == ExplainModel.FORMAT_JSON) {
+                    batch.explain((JsonPlanSink) planSink, statement, table, executionContext);
+                    lines = planSink;
+                } else {
+                    final BatchExplain renderer = batchExplain();
+                    batch.explain(renderer, statement, table, executionContext);
+                    lines = renderer;
                 }
-                rowCount = planSink.getLineCount();
-                toTop();
-            } finally {
-                executionContext.setIntervalPlanGeneration(previousIntervalPlanGeneration);
+            } else {
+                final long previousIntervalPlanGeneration = executionContext.getIntervalPlanGeneration();
+                final long preparingIntervalPlanGeneration = executionContext.nextIntervalPlanGeneration();
+                try {
+                    // Open the cursor to initialize bind-variable types and dynamic intervals. Only a
+                    // successful open promotes the preparation generation for the following render.
+                    try (RecordCursor ignored = base.getCursor(executionContext)) {
+                        executionContext.setIntervalPlanGeneration(-preparingIntervalPlanGeneration);
+                        lines = planSink;
+                        lines.of(base, executionContext);
+                    }
+                } finally {
+                    executionContext.setIntervalPlanGeneration(previousIntervalPlanGeneration);
+                }
             }
+            rowCount = lines.getLineCount();
+            toTop();
         }
 
         @Override
@@ -178,6 +201,17 @@ public class ExplainPlanFactory extends AbstractRecordCursorFactory {
         @Override
         public void toTop() {
             row = 0;
+        }
+
+        private BatchExplain batchExplain() {
+            if (batchExplain == null) {
+                batchExplain = new BatchExplain(switch (format) {
+                    case ExplainModel.FORMAT_BASIC -> BatchExplain.LEVEL_BASIC;
+                    case ExplainModel.FORMAT_ALL -> BatchExplain.LEVEL_ALL;
+                    default -> BatchExplain.LEVEL_TYPICAL;
+                });
+            }
+            return batchExplain;
         }
     }
 

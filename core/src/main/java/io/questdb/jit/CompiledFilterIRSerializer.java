@@ -80,7 +80,6 @@ import io.questdb.std.datetime.millitime.DateFormatUtils;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 import java.util.Arrays;
 
@@ -100,6 +99,7 @@ public class CompiledFilterIRSerializer implements Mutable {
     public static final int AND_SC = 18; // short-circuit AND: if false, jump to label[payload] (0 = next_row)
     public static final int BEGIN_SC = 20; // create label at index payload
     public static final int BINARY_HEADER_TYPE = 8;
+    public static final int BIND_VAR_SLOT_SIZE = 2 * Long.BYTES;
     public static final int DIV = 17; // a / b
     public static final int END_SC = 21; // bind label at index payload
     public static final int EQ = 8; // a == b
@@ -145,7 +145,6 @@ public class CompiledFilterIRSerializer implements Mutable {
     // Operand kinds kind() reports for a bound node, named after the parser shapes they replace.
     private static final int BIND_VARIABLE = 1;
     private static final int CONSTANT = 2;
-    private static final int BIND_VAR_SLOT_SIZE = 2 * Long.BYTES;
     private static final int EXEC_HINT_MIXED_SIZE_TYPE = 2;
     private static final int EXEC_HINT_SCALAR = 0;
     private static final int EXEC_HINT_SINGLE_SIZE_TYPE = 1;
@@ -384,9 +383,23 @@ public class CompiledFilterIRSerializer implements Mutable {
         this.tmpLongs = tmpLongs;
     }
 
-    @TestOnly
     public CompiledFilterIRSerializer() {
         this(new CharacterStore(64, 16), new StringSink(), new IntList(), new IntList(), new LongList());
+    }
+
+    /**
+     * Adds to {@code sink}, once each, the index of every column that the filter IR {@code ir} reads: the columns
+     * whose addresses the compiled code loads, those of the operands of folded constants included.
+     */
+    public static void collectColumnIndexes(MemoryCARW ir, IntList sink) {
+        for (long offset = 0, n = ir.getAppendOffset(); offset < n; offset += INSTRUCTION_SIZE) {
+            if (ir.getInt(offset) == MEM) {
+                final int index = (int) ir.getLong(offset + 2 * Integer.BYTES);
+                if (sink.indexOf(index, 0, sink.size()) < 0) {
+                    sink.add(index);
+                }
+            }
+        }
     }
 
     @Override
@@ -586,7 +599,7 @@ public class CompiledFilterIRSerializer implements Mutable {
 
     private static int kind(BoundExpression node) {
         if (node instanceof FunctionExpression call) {
-            if (!SqlKeywords.isInKeyword(call.getName())) {
+            if (!SqlKeywords.isInKeyword(call.getIntrinsicName())) {
                 return OPERATION;
             }
             return call.isSetOperation() || isIntervalIn(call) ? SET_OPERATION : FUNCTION;
@@ -607,7 +620,8 @@ public class CompiledFilterIRSerializer implements Mutable {
      */
     private static CharSequence operator(BoundExpression node) {
         if (node instanceof FunctionExpression call) {
-            return "<>".equals(call.getName()) ? "!=" : call.getName();
+            final String name = call.getIntrinsicName();
+            return "<>".equals(name) ? "!=" : name;
         }
         return "";
     }
@@ -928,7 +942,7 @@ public class CompiledFilterIRSerializer implements Mutable {
         if (!(expression instanceof FunctionExpression call)) {
             return false;
         }
-        final String name = call.getName();
+        final String name = call.getIntrinsicName();
         final int count = call.getArgumentCount();
         if (isIntervalIn(call)) {
             // The Java filter types an expression key and may search intervals over it; the JIT has no type for it

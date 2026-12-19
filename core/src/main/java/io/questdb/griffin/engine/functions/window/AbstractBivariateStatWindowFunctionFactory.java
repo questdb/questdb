@@ -65,7 +65,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
-public abstract class AbstractBivariateStatWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public abstract class AbstractBivariateStatWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     static final ArrayColumnTypes BIVAR_COLUMN_TYPES;
     static final ArrayColumnTypes BIVAR_COLUMN_TYPES_LV;
@@ -90,7 +90,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
     }
 
     // Naive sum-of-products formula, used by sliding-window (removable) frames.
-    static double computeCorr(double sumXY, double sumXX, double sumYY, double sumX, double sumY, long count) {
+    public static double computeCorr(double sumXY, double sumXX, double sumYY, double sumX, double sumY, long count) {
         if (count <= 1) {
             return Double.NaN;
         }
@@ -107,7 +107,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
     }
 
     // Welford's online algorithm result for correlation.
-    static double computeCorrWelford(double sumXY, double sumXX, double sumYY, long count) {
+    public static double computeCorrWelford(double sumXY, double sumXX, double sumYY, long count) {
         if (count <= 1) {
             return Double.NaN;
         }
@@ -121,7 +121,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
     }
 
     // Naive sum-of-products formula for covariance, used by sliding-window (removable) frames.
-    static double computeCovar(double sumXY, double sumX, double sumY, long count, boolean isSample) {
+    public static double computeCovar(double sumXY, double sumX, double sumY, long count, boolean isSample) {
         long denom = isSample ? count - 1 : count;
         if (denom <= 0) {
             return Double.NaN;
@@ -130,7 +130,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
     }
 
     // Welford's online algorithm result for covariance.
-    static double computeCovarWelford(double sumXY, long count, boolean isSample) {
+    public static double computeCovarWelford(double sumXY, long count, boolean isSample) {
         long denom = isSample ? count - 1 : count;
         if (denom <= 0) {
             return Double.NaN;
@@ -214,7 +214,9 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            liveView ? BIVAR_COLUMN_TYPES_LV : BIVAR_COLUMN_TYPES
+                            liveView ? BIVAR_COLUMN_TYPES_LV : BIVAR_COLUMN_TYPES,
+                            false,
+                            !liveView
                     );
 
                     return new BivarStatOverUnboundedPartitionRowsFrameFunction(
@@ -280,7 +282,9 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            liveView ? BIVAR_COLUMN_TYPES_LV : BIVAR_COLUMN_TYPES
+                            liveView ? BIVAR_COLUMN_TYPES_LV : BIVAR_COLUMN_TYPES,
+                            false,
+                            !liveView
                     );
 
                     return new BivarStatOverUnboundedPartitionRowsFrameFunction(
@@ -672,7 +676,6 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             double sumX;
             double sumXX;
@@ -688,6 +691,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             long timestamp = record.getTimestamp(timestampIndex);
             double y = argY.getDouble(record);
             double x = argX.getDouble(record);
+            MapValue mapValue = key.createValue();
             boolean isFinitePair = Numbers.isFinite(y) && Numbers.isFinite(x);
 
             if (mapValue.isNew()) {
@@ -982,7 +986,6 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
 
             double sumX;
             double sumXX;
@@ -994,6 +997,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             long startOffset;
             double y = argY.getDouble(record);
             double x = argX.getDouble(record);
+            MapValue value = key.createValue();
 
             if (value.isNew()) {
                 loIdx = 0;
@@ -1637,15 +1641,15 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
     // - bivariate stat over (partition by x rows between unbounded preceding and current row)
     // - bivariate stat over (partition by x order by ts range between unbounded preceding and current row)
     // Doesn't require value buffering.
-    static class BivarStatOverUnboundedPartitionRowsFrameFunction extends BasePartitionedBivariateWindowFunction implements WindowDoubleFunction {
+    static class BivarStatOverUnboundedPartitionRowsFrameFunction extends BasePartitionedBivariateWindowFunction implements WindowDoubleFunction, LiveViewWindowFunctionPlan.Binding {
         private final Function argY;
         private final CairoConfiguration configuration;
         private final boolean isCorrelation;
         private final boolean isSample;
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        private final ArrayColumnTypes mapValueTypes;
         private final String name;
+        private boolean hasTransferredArguments;
         private double result = Double.NaN;
 
         BivarStatOverUnboundedPartitionRowsFrameFunction(
@@ -1668,28 +1672,22 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             this.name = name;
             this.liveView = liveView;
             this.configuration = configuration;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = BIVAR_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(BIVAR_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 6;
+            this.keyColumnTypes = liveView ? copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 6 : -1;
+        }
+
+        @Override
+        public void close() {
+            if (hasTransferredArguments) {
+                closePartitions();
             } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
+                super.close();
             }
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? BIVAR_COLUMN_TYPES_LV : null);
         }
 
         @Override
@@ -1698,6 +1696,8 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
+            double y = argY.getDouble(record);
+            double x = argX.getDouble(record);
             MapValue value = key.createValue();
 
             double meanX;
@@ -1726,8 +1726,6 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
                 count = value.getLong(5);
             }
 
-            double y = argY.getDouble(record);
-            double x = argX.getDouble(record);
             if (Numbers.isFinite(y) && Numbers.isFinite(x)) {
                 count++;
                 double oldMeanX = meanX;
@@ -1780,9 +1778,7 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : BIVAR_COLUMN_TYPES.getColumnCount();
+            return (liveView ? BIVAR_COLUMN_TYPES_LV : BIVAR_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -1858,13 +1854,17 @@ public abstract class AbstractBivariateStatWindowFunctionFactory extends Abstrac
         }
 
         @Override
+        public LiveViewWindowFunctionPlan takeWindowPlan(ObjList<? extends Function> nativeKeys) {
+            final LiveViewWindowFunctionPlan plan = new LiveViewWindowFunctionPlan(
+                    LiveViewWindowFunctionPlan.running(name), argY, argX, partitionByRecord.getFunctions(), nativeKeys
+            );
+            hasTransferredArguments = true;
+            return plan;
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
-            sink.val(name);
-            sink.val('(').val(argY).val(',').val(argX).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
+            LiveViewWindowFunctionPlan.running(name).toPlan(sink, argY, argX, partitionByRecord.getFunctions());
         }
 
         @Override

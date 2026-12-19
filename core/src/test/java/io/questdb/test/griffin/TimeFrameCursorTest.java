@@ -47,10 +47,12 @@ import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.table.AbstractPageFrameRecordCursor;
 import io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor;
+import io.questdb.griffin.engine.table.ConcurrentTimeFrameCursorImpl;
 import io.questdb.griffin.engine.table.ConcurrentTimeFrameState;
 import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.griffin.engine.table.TimeFrameCursorImpl;
 import io.questdb.mp.WorkerPool;
+import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.LongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -65,14 +67,21 @@ import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.cairo.fuzz.FailureFileFacade;
 import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.IdentityHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class TimeFrameCursorTest extends AbstractCairoTest {
 
@@ -155,6 +164,52 @@ public class TimeFrameCursorTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFrameDirectoryChargesTrackerAndReopens() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE t AS (
+                        SELECT x id, x::INT i, x::DOUBLE d, x::TIMESTAMP ts FROM long_sequence(32768)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            sqlExecutionContext.changePageFrameSizes(8, 8);
+            try (RecordCursorFactory factory = select("t"); LimitedMemoryTracker tracker = new LimitedMemoryTracker(0)) {
+                final RecordCursorFactory base = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+                final int frameCount = 4096;
+                final long directoryBytes = (Integer.BYTES + 3L * Long.BYTES + 4L * Long.BYTES * base.getMetadata().getColumnCount()) * frameCount;
+                sqlExecutionContext.setMemoryTracker(tracker);
+                try {
+                    for (long limit : new long[]{0, directoryBytes - 1, 512, 0}) {
+                        tracker.setLimit(limit);
+                        if (limit == 0) {
+                            try (TimeFrameCursor cursor = base.getTimeFrameCursor(sqlExecutionContext)) {
+                                int frames = 0;
+                                while (cursor.next()) {
+                                    frames++;
+                                }
+                                Assert.assertEquals(frameCount, frames);
+                                Assert.assertTrue("directory bytes charged: " + tracker.getUsed(), tracker.getUsed() >= directoryBytes);
+                            }
+                        } else {
+                            CairoException error = Assert.assertThrows(CairoException.class, () -> {
+                                try (TimeFrameCursor cursor = base.getTimeFrameCursor(sqlExecutionContext)) {
+                                    cursor.next();
+                                }
+                            });
+                            Assert.assertTrue(error.isOutOfMemory());
+                        }
+                        Assert.assertEquals(0, tracker.getUsed());
+                        Assert.assertEquals(0, engine.getBusyReaderCount());
+                    }
+                } finally {
+                    sqlExecutionContext.setMemoryTracker(null);
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
+        });
+    }
+
+    @Test
     public void testBuildFrameCacheDoesNotOpenPartitions() throws Exception {
         assertMemoryLeak(() -> {
             // 72 rows across 3 partitions (days 1970-01-01, 1970-01-02, 1970-01-03).
@@ -200,6 +255,41 @@ public class TimeFrameCursorTest extends AbstractCairoTest {
                 }
             }
             execute("DROP TABLE x");
+        });
+    }
+
+    @Test
+    public void testConcurrentFrameDirectoryChargesTrackerAndReopens() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x id, x::INT i, x::DOUBLE d, x::TIMESTAMP ts FROM long_sequence(32768)) TIMESTAMP(ts) PARTITION BY DAY");
+            sqlExecutionContext.changePageFrameSizes(8, 8);
+            try (RecordCursorFactory factory = select("t"); LimitedMemoryTracker tracker = new LimitedMemoryTracker(0)) {
+                final RecordCursorFactory base = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+                final RecordMetadata metadata = base.getMetadata();
+                final int frameCount = 4096;
+                final long directoryBytes = frameCount * (Integer.BYTES + Long.BYTES + 4L * Long.BYTES * metadata.getColumnCount());
+                final ConcurrentTimeFrameState shared = new ConcurrentTimeFrameState();
+                for (long limit : new long[]{0, directoryBytes - 1, 0}) {
+                    tracker.setLimit(limit);
+                    try (TablePageFrameCursor cursor = (TablePageFrameCursor) base.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                        try (shared) {
+                            if (limit == 0) {
+                                shared.of(cursor, metadata, cursor.getColumnMapping(), 8, 8, 1, tracker);
+                                Assert.assertEquals(frameCount, shared.getFrameCount());
+                                Assert.assertTrue("directory bytes charged: " + tracker.getUsed(), tracker.getUsed() >= directoryBytes);
+                            } else {
+                                CairoException error = Assert.assertThrows(CairoException.class, () ->
+                                        shared.of(cursor, metadata, cursor.getColumnMapping(), 8, 8, 1, tracker));
+                                Assert.assertTrue(error.isOutOfMemory());
+                            }
+                        }
+                    }
+                    Assert.assertEquals(0, tracker.getUsed());
+                    Assert.assertEquals(0, engine.getBusyReaderCount());
+                }
+            } finally {
+                sqlExecutionContext.restoreToDefaultPageFrameSizes();
+            }
         });
     }
 
@@ -282,6 +372,80 @@ public class TimeFrameCursorTest extends AbstractCairoTest {
                 }
             }
             execute("DROP TABLE x");
+        });
+    }
+
+    @Test
+    public void testConcurrentFrameOpenRegistersWaitAndResumes() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x AS (SELECT x id, timestamp_sequence(0, 86400000000L) ts FROM long_sequence(4)) TIMESTAMP(ts) PARTITION BY DAY");
+            engine.releaseInactive();
+            try (RecordCursorFactory factory = select("x")) {
+                final RecordCursorFactory base = factory instanceof QueryProgress ? factory.getBaseFactory() : factory;
+                final RecordMetadata metadata = base.getMetadata();
+                try (TablePageFrameCursor pages = (TablePageFrameCursor) base.getPageFrameCursor(sqlExecutionContext, PartitionFrameCursorFactory.ORDER_ASC)) {
+                    for (boolean completeBeforeArm : new boolean[]{false, true}) {
+                        final int partition = completeBeforeArm ? 2 : 1;
+                        final AtomicReference<Thread> openingThread = new AtomicReference<>();
+                        final CountDownLatch opening = new CountDownLatch(1);
+                        final CountDownLatch release = new CountDownLatch(1);
+                        final TablePageFrameCursor delayed = (TablePageFrameCursor) Proxy.newProxyInstance(
+                                TablePageFrameCursor.class.getClassLoader(), new Class<?>[]{TablePageFrameCursor.class}, (proxy, method, args) -> {
+                                    if (Thread.currentThread() == openingThread.get() && method.getName().equals("toPartition")) {
+                                        opening.countDown();
+                                        Assert.assertTrue(release.await(10, TimeUnit.SECONDS));
+                                    }
+                                    try {
+                                        return method.invoke(pages, args);
+                                    } catch (InvocationTargetException e) {
+                                        throw e.getCause();
+                                    }
+                                });
+                        try (ConcurrentTimeFrameState state = new ConcurrentTimeFrameState();
+                             ConcurrentTimeFrameCursor cursor = new ConcurrentTimeFrameCursorImpl(configuration, metadata)) {
+                            state.of(delayed, metadata, pages.getColumnMapping(), 8, 8, 1, null);
+                            state.setWaitContext(sqlExecutionContext);
+                            cursor.of(state, pages, metadata.getTimestampIndex());
+                            cursor.jumpTo(partition);
+                            final FutureTask<Void> owner = new FutureTask<>(() -> {
+                                try {
+                                    openingThread.set(Thread.currentThread());
+                                    state.ensurePartitionOpened(partition);
+                                    return null;
+                                } finally {
+                                    io.questdb.std.str.Path.clearThreadLocals();
+                                }
+                            });
+                            final Thread thread = new Thread(owner);
+                            thread.start();
+                            final AtomicReference<TaskWait> pending = new AtomicReference<>();
+                            final TaskWait.Sink previous = TaskWait.enter(pending::set);
+                            try {
+                                Assert.assertTrue(opening.await(10, TimeUnit.SECONDS));
+                                Assert.assertEquals(TimeFrameCursor.FRAME_PENDING, cursor.tryOpen());
+                                Assert.assertNotNull(pending.get());
+                                if (completeBeforeArm) {
+                                    release.countDown();
+                                    owner.get(10, TimeUnit.SECONDS);
+                                }
+                                final CountDownLatch ready = new CountDownLatch(1);
+                                pending.get().arm(ready::countDown);
+                                release.countDown();
+                                Assert.assertTrue(ready.await(10, TimeUnit.SECONDS));
+                                owner.get(10, TimeUnit.SECONDS);
+                                Assert.assertEquals(1, cursor.tryOpen());
+                                cursor.recordAt(cursor.getRecord(), partition, 0);
+                                Assert.assertEquals(partition + 1L, cursor.getRecord().getLong(0));
+                            } finally {
+                                TaskWait.enter(previous);
+                                Misc.free(pending.get());
+                                release.countDown();
+                                thread.join();
+                            }
+                        }
+                    }
+                }
+            }
         });
     }
 

@@ -1,0 +1,516 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.cairo.sql;
+
+import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.engine.table.parquet.ParquetDecodeProgress;
+import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
+import io.questdb.griffin.engine.table.parquet.RowGroupBuffers;
+import io.questdb.std.DirectIntList;
+import io.questdb.std.DirectLongList;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
+import io.questdb.std.Misc;
+import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * The decoded columns of a row group of a Parquet frame, or of chosen rows of it, in buffers of its own, and the
+ * addresses, sizes and column tops of each query column of the decode, which {@link #getPageAddresses()} and the other
+ * lists publish with a column offset of 0. It decodes through the decoder and the column mapping of its
+ * {@link ParquetColumnResolver}, which the caller sets up for the frame before each decode, and holds the chunk leases
+ * of the decode until the next one, {@link #park()} or {@link #close()}.
+ */
+public class ParquetFrameBuffers implements QuietCloseable {
+    private final DirectLongList auxPageAddresses;
+    private final DirectLongList auxPageSizes;
+    // Per query column, PageFrameMemory.COLUMN_TOP_ROWS_STRIDE longs: the address and count of
+    // the column-top runs of its decode slot and the frame row of their buffer row 0. Lets a
+    // lazy fixed->var conversion surface NULL for column-top rows (decoded as an in-band 0).
+    private final DirectLongList columnTopRows;
+    private final DirectLongList decodeResources;
+    private final DirectLongList pageAddresses;
+    private final DirectLongList pageSizes;
+    private final ParquetColumnResolver resolver;
+    private final RowGroupBuffers rowGroupBuffers;
+    private long decodedBytes;
+    // decoded window bounds (row group coordinates); a cached buffer serves a
+    // request only when its window covers the requested [lo, hi)
+    private int decodedRowHi = -1;
+    private int decodedRowLo = -1;
+    private boolean isRowFiltered;
+    private int slotCount;
+
+    public ParquetFrameBuffers(ParquetColumnResolver resolver) {
+        // Each buffer below allocates native memory eagerly. If any allocation
+        // throws (native OOM or RSS limit exceeded), free the ones already
+        // allocated so the half-built object does not leak: the caller never
+        // assigns the throwing ctor to a tracked reference, so close() would
+        // never reach it.
+        DirectLongList auxPageAddresses = null;
+        DirectLongList auxPageSizes = null;
+        DirectLongList columnTopRows = null;
+        DirectLongList pageAddresses = null;
+        DirectLongList decodeResources = null;
+        DirectLongList pageSizes = null;
+        RowGroupBuffers rowGroupBuffers;
+        try {
+            auxPageAddresses = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
+            auxPageSizes = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
+            columnTopRows = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
+            pageAddresses = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
+            pageSizes = new DirectLongList(16, MemoryTag.NATIVE_DEFAULT);
+            // keepClosed: defer the native buffer allocation to the first
+            // reopen(), which binds the owner's per-query tracker before
+            // RowGroupBuffers.create() captures the native allocator. The other
+            // DirectLongLists above are tiny and tracker-agnostic, so they stay eager.
+            rowGroupBuffers = new RowGroupBuffers(MemoryTag.NATIVE_PARQUET_PARTITION_DECODER, true);
+            decodeResources = new DirectLongList(2, MemoryTag.NATIVE_DEFAULT);
+        } catch (Throwable th) {
+            Misc.free(auxPageAddresses);
+            Misc.free(auxPageSizes);
+            Misc.free(columnTopRows);
+            Misc.free(pageAddresses);
+            Misc.free(decodeResources);
+            Misc.free(pageSizes);
+            throw th;
+        }
+        this.auxPageAddresses = auxPageAddresses;
+        this.auxPageSizes = auxPageSizes;
+        this.columnTopRows = columnTopRows;
+        this.pageAddresses = pageAddresses;
+        this.pageSizes = pageSizes;
+        this.rowGroupBuffers = rowGroupBuffers;
+        this.decodeResources = decodeResources;
+        this.resolver = resolver;
+    }
+
+    @Override
+    public void close() {
+        releaseDecodeResources();
+        Misc.free(decodeResources);
+        Misc.free(pageAddresses);
+        Misc.free(pageSizes);
+        Misc.free(auxPageAddresses);
+        Misc.free(auxPageSizes);
+        Misc.free(columnTopRows);
+        Misc.free(rowGroupBuffers);
+        forgetDecode();
+    }
+
+    /**
+     * Decodes rows {@code [rowLo, rowHi)} of row group {@code rowGroup} in the columns of the resolver's mapping. The
+     * published addresses stay frame-row addressable: they shift back by {@code frameRowLo} rows, the frame row of row
+     * {@code rowLo}. With a {@code progress}, the decode resumes the pages of the windows decoded through it before.
+     */
+    public void decode(int rowGroup, int rowLo, int rowHi, int frameRowLo, @Nullable ParquetDecodeProgress progress) {
+        // This buffer is being repurposed for a new frame; drop the prior frame's pins.
+        releaseDecodeResources();
+        clearAddresses();
+        final DirectIntList parquetColumns = resolver.getParquetColumns();
+        if (parquetColumns.size() > 0) {
+            final ParquetDecoder decoder = resolver.getActiveDecoder();
+            if (progress != null) {
+                decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi, progress);
+            } else {
+                decoder.decodeRowGroup(rowGroupBuffers, parquetColumns, rowGroup, rowLo, rowHi);
+            }
+            retainDecodeResource(decoder);
+            slotCount = (int) (parquetColumns.size() / 2);
+            decodedBytes = isAccounting() ? rowGroupBuffers.sumChunkBytes(0, slotCount) : 0;
+        } else {
+            slotCount = 0;
+            decodedBytes = 0;
+        }
+        decodedRowLo = rowLo;
+        decodedRowHi = rowHi;
+        isRowFiltered = false;
+        remapColumns(frameRowLo);
+    }
+
+    /**
+     * Decodes rows {@code sortedRows} of row group {@code rowGroup}, which spans rows {@code [rowLo, rowHi)} of the
+     * file, packed: row i of the buffers is the i-th of the rows. With {@code isCopyingVarchars} the buffers hold their
+     * VARCHAR values themselves, not the pages they came from.
+     */
+    public void decodePacked(
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            DirectLongList sortedRows,
+            boolean isCopyingVarchars,
+            @Nullable ParquetDecodeProgress progress
+    ) {
+        // This buffer is being repurposed for a new frame; drop the prior frame's pins.
+        releaseDecodeResources();
+        clearAddresses();
+        final DirectIntList parquetColumns = resolver.getParquetColumns();
+        if (parquetColumns.size() > 0) {
+            final ParquetDecoder decoder = resolver.getActiveDecoder();
+            decoder.decodeRowGroupPacked(rowGroupBuffers, 0, parquetColumns, rowGroup, rowLo, rowHi, sortedRows, isCopyingVarchars, progress);
+            retainDecodeResource(decoder);
+            slotCount = (int) (parquetColumns.size() / 2);
+            decodedBytes = isAccounting() ? rowGroupBuffers.sumChunkBytes(0, slotCount) : 0;
+        } else {
+            slotCount = 0;
+            decodedBytes = 0;
+        }
+        // row i of the buffers is the i-th sorted row, which no window of the frame covers
+        decodedRowLo = rowLo;
+        decodedRowHi = rowHi;
+        isRowFiltered = true;
+        remapColumns(0);
+    }
+
+    /**
+     * Decodes the columns of the resolver's mapping, those {@code filterColumnIndexes} leaves out, for rows
+     * {@code filteredRows} of the decode, beside the columns it holds.
+     */
+    public void decodeRemainingColumns(
+            IntHashSet filterColumnIndexes,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            DirectLongList filteredRows,
+            boolean fillWithNulls
+    ) {
+        final DirectIntList parquetColumns = resolver.getParquetColumns();
+        if (parquetColumns.size() == 0) {
+            return;
+        }
+        final ParquetDecoder decoder = resolver.getActiveDecoder();
+        final int columnOffset = slotCount;
+        if (fillWithNulls) {
+            decoder.decodeRowGroupWithRowFilterFillNulls(rowGroupBuffers, columnOffset, parquetColumns, rowGroup, rowLo, rowHi, filteredRows);
+        } else {
+            decoder.decodeRowGroupWithRowFilter(rowGroupBuffers, columnOffset, parquetColumns, rowGroup, rowLo, rowHi, filteredRows);
+        }
+        final int extraSlots = (int) (parquetColumns.size() / 2);
+        if (isAccounting()) {
+            decodedBytes += rowGroupBuffers.sumChunkBytes(columnOffset, extraSlots);
+        }
+        if (extraSlots > 0) {
+            slotCount += extraSlots;
+        }
+        retainDecodeResource(decoder);
+        remapRemainingColumns(columnOffset, filterColumnIndexes);
+    }
+
+    /**
+     * Decodes rows {@code [rowLo, rowHi)} of row group {@code rowGroup}, the {@code localRowCount} rows at
+     * {@code localRowsAddr} with their values and the others as NULLs.
+     */
+    public void decodeRowFiltered(
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            long localRowsAddr,
+            long localRowCount
+    ) {
+        // This buffer is being repurposed for a new frame; drop the prior frame's pins.
+        releaseDecodeResources();
+        clearAddresses();
+        final DirectIntList parquetColumns = resolver.getParquetColumns();
+        if (parquetColumns.size() > 0) {
+            final ParquetDecoder decoder = resolver.getActiveDecoder();
+            decoder.decodeRowGroupWithRowFilterFillNulls(rowGroupBuffers, 0, parquetColumns, rowGroup, rowLo, rowHi, localRowsAddr, localRowCount);
+            retainDecodeResource(decoder);
+            slotCount = (int) (parquetColumns.size() / 2);
+            decodedBytes = isAccounting() ? rowGroupBuffers.sumChunkBytes(0, slotCount) : 0;
+        } else {
+            slotCount = 0;
+            decodedBytes = 0;
+        }
+        // The buffer's addresses span the full [rowLo, rowHi) range (undeclared
+        // rows read as NULLs), so the record path's window-coverage check must
+        // not trigger a full re-decode; the frame paths reject row-filtered
+        // buffers via isRowFiltered before consulting the window.
+        decodedRowLo = rowLo;
+        decodedRowHi = rowHi;
+        isRowFiltered = true;
+        remapColumns(0);
+    }
+
+    public DirectLongList getAuxPageAddresses() {
+        return auxPageAddresses;
+    }
+
+    public DirectLongList getAuxPageSizes() {
+        return auxPageSizes;
+    }
+
+    public DirectLongList getColumnTopRows() {
+        return columnTopRows;
+    }
+
+    public DirectLongList getPageAddresses() {
+        return pageAddresses;
+    }
+
+    public DirectLongList getPageSizes() {
+        return pageSizes;
+    }
+
+    /**
+     * The capacity the buffers keep, see {@link RowGroupBuffers#getRetainedCapacity(boolean)}.
+     */
+    public long getRetainedCapacity(boolean includeDescriptors) {
+        return rowGroupBuffers.getRetainedCapacity(includeDescriptors);
+    }
+
+    /**
+     * The bytes the decoded rows take, see {@link RowGroupBuffers#getRowBytes()}.
+     */
+    public long getRowBytes() {
+        return rowGroupBuffers.getRowBytes();
+    }
+
+    /**
+     * Forgets the frame like {@link #close()}, keeping the native memory of the buffers for the next frame.
+     */
+    public void park() {
+        releaseDecodeResources();
+        clearAddresses();
+        rowGroupBuffers.reset();
+        forgetDecode();
+    }
+
+    /**
+     * Allocates what {@link #close()} freed, charging the buffers of the decodes to {@code memoryTracker}, or to the
+     * global counters alone when null.
+     */
+    public void reopen(@Nullable MemoryTracker memoryTracker) {
+        pageAddresses.reopen();
+        pageSizes.reopen();
+        auxPageAddresses.reopen();
+        auxPageSizes.reopen();
+        columnTopRows.reopen();
+        // Bind the per-query tracker before the lazy create() inside
+        // reopen() captures the native allocator into the Rust struct.
+        rowGroupBuffers.setMemoryTracker(memoryTracker);
+        decodeResources.reopen();
+        rowGroupBuffers.reopen();
+    }
+
+    /**
+     * Whether a decode sums the bytes of the chunks it decoded into {@code decodedBytes}.
+     */
+    protected boolean isAccounting() {
+        return false;
+    }
+
+    /**
+     * Forgets the rows and columns of the decode, as the next decode does, keeping the buffers and the chunk leases,
+     * which the next decode reuses and releases.
+     */
+    void forgetDecode() {
+        slotCount = 0;
+        decodedBytes = 0;
+        decodedRowHi = -1;
+        decodedRowLo = -1;
+        isRowFiltered = false;
+    }
+
+    /**
+     * The bytes of the chunks the decode holds, which a decode sums only when it accounts, see {@link #isAccounting()}.
+     */
+    long getDecodedBytes() {
+        return decodedBytes;
+    }
+
+    /**
+     * The row of the row group after the last row of the decode, -1 without a decode.
+     */
+    int getDecodedRowHi() {
+        return decodedRowHi;
+    }
+
+    /**
+     * The row of the row group of the first row of the decode, -1 without a decode.
+     */
+    int getDecodedRowLo() {
+        return decodedRowLo;
+    }
+
+    /**
+     * The decode slots the decode holds, a column chunk descriptor each.
+     */
+    int getSlotCount() {
+        return slotCount;
+    }
+
+    /**
+     * Whether the decode holds chosen rows of the row group, packed or among NULLs, rather than a window of its rows.
+     */
+    boolean isRowFiltered() {
+        return isRowFiltered;
+    }
+
+    private void clearAddresses() {
+        pageAddresses.clear();
+        pageSizes.clear();
+        auxPageAddresses.clear();
+        auxPageSizes.clear();
+        columnTopRows.clear();
+    }
+
+    private void ensureCapacityAndZero(DirectLongList list, int size) {
+        list.setCapacity(size);
+        list.zero();
+        list.setPos(size);
+    }
+
+    // Releases the chunk leases this buffer holds via the remote-aware decoder
+    // (a no-op for the legacy/OSS decoders, which hold no per-decode resource).
+    private void releaseDecodeResources() {
+        for (long i = 0, n = decodeResources.size(); i < n; i++) {
+            resolver.releaseDecodeResource(decodeResources.get(i));
+        }
+        decodeResources.clear();
+    }
+
+    // Fan the decoded buffers out to query columns. parquetColumns is
+    // deduplicated, so when several query columns reference the same
+    // parquet column they share one decode slot and copy the same
+    // address pair into their respective query slots.
+    //
+    // frameRowLo > 0 means the decode dropped the first frameRowLo frame rows,
+    // yet readers keep addressing rows by absolute frame-relative index. The
+    // remap shifts the published base pointer back by frameRowLo entries so that
+    // index arithmetic lands on the right decoded row, and grows the published
+    // size by the same amount so addr+size still marks the buffer end. Fixed-size
+    // columns shift the data base pointer; var-size columns shift only the aux
+    // base pointer -- the data base is left as is because the offset values
+    // stored inside the aux entries (or absolute pointers, for varchar slices)
+    // index the compacted data and need no adjustment.
+    private void remapColumns(int frameRowLo) {
+        final int columnCount = resolver.getColumnCount();
+        if (columnCount == 0) {
+            // The query reads no columns (e.g. count(*)). clearAddresses() already
+            // left the lists empty, which is the correct state; there is nothing to
+            // remap. Sizing them to 0 would trip DirectLongList.setCapacity()'s
+            // assert capacity > 0.
+            return;
+        }
+        ensureCapacityAndZero(pageAddresses, columnCount);
+        ensureCapacityAndZero(pageSizes, columnCount);
+        ensureCapacityAndZero(auxPageAddresses, columnCount);
+        ensureCapacityAndZero(auxPageSizes, columnCount);
+        ensureCapacityAndZero(columnTopRows, PageFrameMemory.COLUMN_TOP_ROWS_STRIDE * columnCount);
+
+        final DirectIntList parquetColumns = resolver.getParquetColumns();
+        if (parquetColumns.size() == 0) {
+            // No parquet column was decoded (every projected column was added
+            // after this partition became parquet). openParquet() only adds a
+            // column to parquetColumns when columnIdToParquetIdx maps it to a
+            // present parquet column, so an empty parquetColumns means every
+            // column below would resolve to parquetIdx < 0 and continue. The
+            // zeroing above already left them all at address 0 (NULL), so skip
+            // the dead remap loop.
+            return;
+        }
+
+        final int readParquetColumnCount = resolver.getQueryToSlotCount();
+        for (int q = 0; q < readParquetColumnCount; q++) {
+            final int slot = resolver.getQueryToSlot(q);
+            if (slot < 0) {
+                // ADD COLUMN / outside the projection / not part of this decode pass: stays at
+                // address 0 (NULL).
+                continue;
+            }
+            // Use the decode type rather than the target type: type-converted
+            // columns may decode as a fixed source even though the target is
+            // var-size (or vice versa), and the aux pointers (and the row stride
+            // for the frameRowLo shift) only exist on the side the rust decoder
+            // actually produced.
+            final int decodeType = parquetColumns.get(2L * slot + 1);
+            long dataAddr = rowGroupBuffers.getChunkDataPtr(slot);
+            long dataSize = rowGroupBuffers.getChunkDataSize(slot);
+            setColumnTopRows(q, slot, frameRowLo);
+            if (ColumnType.isVarSize(decodeType)) {
+                long auxAddr = rowGroupBuffers.getChunkAuxPtr(slot);
+                long auxSize = rowGroupBuffers.getChunkAuxSize(slot);
+                if (frameRowLo > 0 && auxAddr != 0) {
+                    final long auxShift = ColumnType.getDriver(decodeType).getAuxVectorOffset(frameRowLo);
+                    auxAddr -= auxShift;
+                    auxSize += auxShift;
+                }
+                auxPageAddresses.set(q, auxAddr);
+                auxPageSizes.set(q, auxSize);
+            } else if (frameRowLo > 0 && dataAddr != 0) {
+                final long dataShift = (long) frameRowLo << ColumnType.pow2SizeOf(decodeType);
+                dataAddr -= dataShift;
+                dataSize += dataShift;
+            }
+            pageAddresses.set(q, dataAddr);
+            pageSizes.set(q, dataSize);
+        }
+    }
+
+    private void remapRemainingColumns(int columnOffset, IntHashSet filterColumnIndexes) {
+        final DirectIntList parquetColumns = resolver.getParquetColumns();
+        final int readParquetColumnCount = resolver.getQueryToSlotCount();
+        for (int q = 0; q < readParquetColumnCount; q++) {
+            // Filter columns hold full data read by absolute index; never overwrite
+            // them with the compacted buffer when a remaining column shares their
+            // parquet column. Guard only: the optimizer keeps filters below
+            // duplicating projections, so the late-mat frame has no duplicate today.
+            if (filterColumnIndexes.contains(q)) {
+                continue;
+            }
+            final int slot = resolver.getQueryToSlot(q);
+            if (slot < 0) {
+                continue; // Excluded from this decode pass; the previous decode set its address.
+            }
+            final int decodeType = parquetColumns.get(2L * slot + 1);
+            pageAddresses.set(q, rowGroupBuffers.getChunkDataPtr(columnOffset + slot));
+            pageSizes.set(q, rowGroupBuffers.getChunkDataSize(columnOffset + slot));
+            // A compacted column is read at the index of the filtered row, the row of its buffer.
+            setColumnTopRows(q, columnOffset + slot, 0);
+            if (ColumnType.isVarSize(decodeType)) {
+                auxPageAddresses.set(q, rowGroupBuffers.getChunkAuxPtr(columnOffset + slot));
+                auxPageSizes.set(q, rowGroupBuffers.getChunkAuxSize(columnOffset + slot));
+            }
+        }
+    }
+
+    // Takes ownership of the lease the just-completed decode acquired, if any.
+    private void retainDecodeResource(ParquetDecoder decoder) {
+        final long resource = decoder.takeDecodeResource();
+        if (resource != 0) {
+            decodeResources.add(resource);
+        }
+    }
+
+    // Points query column q at the column-top runs of decode slot `slot`, whose buffer row 0
+    // is frame row `frameRowLo`.
+    private void setColumnTopRows(int q, int slot, int frameRowLo) {
+        final long base = (long) PageFrameMemory.COLUMN_TOP_ROWS_STRIDE * q;
+        columnTopRows.set(base, rowGroupBuffers.getChunkTopRowsPtr(slot));
+        columnTopRows.set(base + 1, rowGroupBuffers.getChunkTopRowCount(slot));
+        columnTopRows.set(base + 2, frameRowLo);
+    }
+}

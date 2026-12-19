@@ -60,6 +60,7 @@ public class HorizonTimestampIterator implements QuietCloseable {
     private final DirectLongList rowIds;
     private final boolean singleOffset;
     private long currentHorizonTs;
+    private long currentMasterPosition;
     private long currentMasterRowId;
     private int currentOffsetIdx;
     // Total master rows discovered so far
@@ -111,6 +112,10 @@ public class HorizonTimestampIterator implements QuietCloseable {
         return currentOffsetIdx;
     }
 
+    public long getOutputRowId() {
+        return outputRowId(currentMasterPosition, offsets.length, currentOffsetIdx);
+    }
+
     public boolean next() {
         if (singleOffset) {
             return nextSingleOffset();
@@ -149,11 +154,19 @@ public class HorizonTimestampIterator implements QuietCloseable {
         }
     }
 
-    static long addTimestampAndOffset(long timestamp, long offset) {
+    public static long addTimestampAndOffset(long timestamp, long offset) {
         try {
             return Math.addExact(timestamp, offset);
         } catch (ArithmeticException e) {
             throw CairoException.nonCritical().put("horizon timestamp overflow [timestamp=").put(timestamp).put(", offset=").put(offset).put(']');
+        }
+    }
+
+    static long outputRowId(long masterPosition, long offsetCount, int offsetIndex) {
+        try {
+            return Math.addExact(Math.multiplyExact(masterPosition, offsetCount), offsetIndex);
+        } catch (ArithmeticException e) {
+            throw CairoException.nonCritical().put("horizon join output row count overflow");
         }
     }
 
@@ -244,6 +257,7 @@ public class HorizonTimestampIterator implements QuietCloseable {
         long pos = heapPos[0];
         int offsetIdx = heapOffsetIdx[0];
         currentOffsetIdx = offsetIdx;
+        currentMasterPosition = pos;
         currentMasterRowId = getRowId(pos);
 
         // Advance this stream to the next position
@@ -280,6 +294,7 @@ public class HorizonTimestampIterator implements QuietCloseable {
         long rowId = getRowId(discoveredCount - 1);
         masterCursor.recordAt(recordB, rowId);
         currentHorizonTs = addTimestampAndOffset(recordB.getTimestamp(timestampColumnIndex), singleOffsetValue);
+        currentMasterPosition = discoveredCount - 1;
         currentMasterRowId = rowId;
         currentOffsetIdx = 0;
         // No need to cache rowIds; evict immediately. The window is empty, and the next

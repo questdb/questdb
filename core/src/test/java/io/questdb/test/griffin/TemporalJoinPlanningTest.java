@@ -1061,6 +1061,8 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE lp_tfs_m (k SYMBOL, i INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
             execute("CREATE TABLE lp_tfs_s (k SYMBOL INDEX, i INT, v INT, k2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO lp_tfs_m VALUES ('a',1,1L),('b',2,3L),('a',1,4L),('c',3,5L)");
+            execute("INSERT INTO lp_tfs_s VALUES ('b',2,20,'a',1L),('a',1,10,'b',2L),('a',1,11,'a',3L),('b',2,21,'b',4L)");
             final String join = " m.i, s.v FROM lp_tfs_m m ASOF JOIN lp_tfs_s s ON ";
             assertTimeFrameScan("SELECT" + join + "k", JoinInput.TimeFrameScan.FAST, "AsOf Join Fast");
             assertTimeFrameScan("SELECT /*+ asof_dense(m s) */" + join + "k", JoinInput.TimeFrameScan.DENSE_SINGLE_SYMBOL, "AsOf Join Dense Single Symbol");
@@ -1314,6 +1316,7 @@ public class TemporalJoinPlanningTest extends AbstractCairoTest {
         assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class,
                 join -> Assert.assertEquals(expected, join.getOrderedInputs().getQuick(1).getTimeFrameScan()));
         assertQuery(sql).noLeakCheck().assertsPlanContaining(factory);
+        PlanShape.assertSameRows(engine, sqlExecutionContext, sql);
     }
 
     private void createTables() throws Exception {

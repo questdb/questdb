@@ -25,12 +25,10 @@
 package io.questdb.griffin.engine.functions.window;
 
 import io.questdb.cairo.CairoException;
-import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
-import io.questdb.cairo.lv.LiveViewSnapshotKeyCodec;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
@@ -40,14 +38,12 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.vm.Vm;
-import io.questdb.cairo.lv.LiveViewStatePageWriter;
 import io.questdb.cairo.vm.api.MemoryARW;
 import io.questdb.cairo.lv.LiveViewStatePageReader;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
-import io.questdb.griffin.engine.window.WindowAccumulatorDescriptor;
 import io.questdb.griffin.engine.window.WindowAccumulatorProjection;
 import io.questdb.griffin.engine.window.WindowContext;
 import io.questdb.griffin.engine.window.WindowFunction;
@@ -60,12 +56,11 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 
-public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     private static final String NAME = "sum";
+    private static final LiveViewWindowFunctionPlan.Renderer RUNNING_PLAN = LiveViewWindowFunctionPlan.running(NAME);
     private static final String SIGNATURE = NAME + "(D)";
-    private static final ArrayColumnTypes SUM_COLUMN_TYPES;
-    private static final ArrayColumnTypes SUM_COLUMN_TYPES_LV;
 
     @Override
     public int bindWindow(
@@ -127,7 +122,7 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            SUM_COLUMN_TYPES
+                            AvgDoubleWindowFunctionFactory.AVG_COLUMN_TYPES
                     );
 
                     return new SumOverPartitionFunction(
@@ -139,11 +134,7 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 } // between unbounded preceding and current row
                 else if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(
-                            configuration,
-                            partitionByKeyTypes,
-                            liveView ? SUM_COLUMN_TYPES_LV : SUM_COLUMN_TYPES
-                    );
+                    Map map = AvgDoubleWindowFunctionFactory.newRunningSumCountMap(configuration, partitionByKeyTypes, liveView);
 
                     // same as for rows because calculation stops at current rows even if there are 'equal' following rows
                     return new SumOverUnboundedPartitionRowsFrameFunction(
@@ -167,13 +158,7 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     Map map = null;
                     MemoryARW mem = null;
                     try {
-                        map = MapFactory.createUnorderedMap(
-                                configuration,
-                                partitionByKeyTypes,
-                                liveView
-                                        ? AvgDoubleWindowFunctionFactory.AVG_OVER_PARTITION_RANGE_COLUMN_TYPES_LV
-                                        : AvgDoubleWindowFunctionFactory.AVG_OVER_PARTITION_RANGE_COLUMN_TYPES
-                        );
+                        map = AvgDoubleWindowFunctionFactory.newRangeSumCountMap(configuration, partitionByKeyTypes, liveView);
                         mem = Vm.getCARWInstance(
                                 configuration.getSqlWindowStorePageSize(),
                                 configuration.getSqlWindowStoreMaxPages(),
@@ -205,11 +190,7 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 // between unbounded preceding and current row
                 if (rowsLo == Long.MIN_VALUE && rowsHi == 0) {
                     final boolean liveView = windowContext.isLiveView();
-                    Map map = MapFactory.createUnorderedMap(
-                            configuration,
-                            partitionByKeyTypes,
-                            liveView ? SUM_COLUMN_TYPES_LV : SUM_COLUMN_TYPES
-                    );
+                    Map map = AvgDoubleWindowFunctionFactory.newRunningSumCountMap(configuration, partitionByKeyTypes, liveView);
 
                     return new SumOverUnboundedPartitionRowsFrameFunction(
                             map,
@@ -229,7 +210,7 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            SUM_COLUMN_TYPES
+                            AvgDoubleWindowFunctionFactory.AVG_COLUMN_TYPES
                     );
 
                     return new SumOverPartitionFunction(
@@ -245,13 +226,7 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                     Map map = null;
                     MemoryARW mem = null;
                     try {
-                        map = MapFactory.createUnorderedMap(
-                                configuration,
-                                partitionByKeyTypes,
-                                liveView
-                                        ? AvgDoubleWindowFunctionFactory.AVG_OVER_PARTITION_ROWS_COLUMN_TYPES_LV
-                                        : AvgDoubleWindowFunctionFactory.AVG_OVER_PARTITION_ROWS_COLUMN_TYPES
-                        );
+                        map = AvgDoubleWindowFunctionFactory.newRowsSumCountMap(configuration, partitionByKeyTypes, liveView);
                         mem = Vm.getCARWInstance(
                                 configuration.getSqlWindowStorePageSize(),
                                 configuration.getSqlWindowStoreMaxPages(),
@@ -568,19 +543,7 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
     // - sum(a) over (partition by x rows between unbounded preceding and current row)
     // - sum(a) over (partition by x order by ts range between unbounded preceding and current row)
     // Doesn't require value buffering.
-    static class SumOverUnboundedPartitionRowsFrameFunction extends BasePartitionedWindowFunction implements WindowDoubleFunction {
-
-        private final CairoConfiguration configuration;
-        private final ArrayColumnTypes keyColumnTypes;
-        private final boolean liveView;
-        // Full value layout (including tombstone slot) for the
-        // newCompactionScratch() scratch Map used by the frontier sweep. Null
-        // outside live-view mode.
-        private final ArrayColumnTypes mapValueTypes;
-        // Value-slot index of the per-partition tombstone byte; -1 outside LV.
-        private double sum;
-        // Single-writer (refresh worker), not volatile.
-
+    static class SumOverUnboundedPartitionRowsFrameFunction extends AvgDoubleWindowFunctionFactory.AvgOverUnboundedPartitionRowsFrameFunction {
         public SumOverUnboundedPartitionRowsFrameFunction(
                 Map map,
                 VirtualRecord partitionByRecord,
@@ -590,182 +553,12 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                 boolean liveView,
                 CairoConfiguration configuration
         ) {
-            super(map, partitionByRecord, partitionBySink, arg);
-            this.liveView = liveView;
-            this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = SUM_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(SUM_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 2;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
-        }
-
-        @Override
-        protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
-        }
-
-        @Override
-        public void accumulateWindowState(Record record, MapValue value) {
-            final double d = arg.getDouble(record);
-            if (Numbers.isFinite(d)) {
-                value.putDouble(windowStateSumSlot, value.getDouble(windowStateSumSlot) + d);
-                value.putLong(windowStateNonNullCountSlot, value.getLong(windowStateNonNullCountSlot) + 1);
-            }
-        }
-
-        @Override
-        public void computeNext(Record record) {
-            if (isWindowStateOwned()) {
-                // The window absorbed this row into the group's one accumulator and
-                // materialized the projection before the cursor got here.
-                return;
-            }
-            partitionByRecord.of(record);
-            MapKey key = map.withKey();
-            key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.createValue();
-
-            double sum;
-            long count;
-
-            if (value.isNew()) {
-                if (tombstoneValueIndex >= 0) {
-                    value.putByte(tombstoneValueIndex, (byte) 0);
-                }
-                sum = 0;
-                count = 0;
-            } else {
-                sum = value.getDouble(0);
-                count = value.getLong(1);
-            }
-
-            double d = arg.getDouble(record);
-            if (Numbers.isFinite(d)) {
-                sum += d;
-                count++;
-            }
-
-            value.putDouble(0, sum);
-            value.putLong(1, count);
-            this.sum = count != 0 ? sum : Double.NaN;
-        }
-
-        @Override
-        public double getDouble(Record rec) {
-            return sum;
+            super(map, partitionByRecord, partitionBySink, arg, partitionByKeyTypes, liveView, configuration);
         }
 
         @Override
         public String getName() {
             return NAME;
-        }
-
-        @Override
-        public int getPassCount() {
-            return WindowFunction.ZERO_PASS;
-        }
-
-        @Override
-        public void projectWindowState(Record record, MapValue value) {
-            sum = value.getLong(windowStateNonNullCountSlot) != 0
-                    ? value.getDouble(windowStateSumSlot)
-                    : Double.NaN;
-        }
-
-        @Override
-        public Map getPartitionMap() {
-            return map;
-        }
-
-        @Override
-        public ColumnTypes getCheckpointKeyColumnTypes() {
-            return keyColumnTypes;
-        }
-
-        @Override
-        public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : SUM_COLUMN_TYPES.getColumnCount();
-        }
-
-        @Override
-        public void pass1(Record record, long recordOffset, WindowSPI spi) {
-            computeNext(record);
-            Unsafe.putDouble(spi.getAddress(recordOffset, columnIndex), sum);
-        }
-
-        @Override
-        public void reopen() {
-            super.reopen();
-            tombstoneCount = 0;
-        }
-
-        @Override
-        public void reset() {
-            super.reset();
-            tombstoneCount = 0;
-        }
-
-        @Override
-        public void resetPartition(Record record) {
-            if (isWindowStateOwned()) {
-                // The window zeroes the component in the fused value it has already
-                // loaded, so the crossing costs no probe of this function's own.
-                return;
-            }
-            // ANCHOR-driven reset. Zero the [sum, count] slots; next
-            // computeNext re-anchors on the post-reset row.
-            partitionByRecord.of(record);
-            MapKey key = map.withKey();
-            key.put(partitionByRecord, partitionBySink);
-            MapValue value = key.findValue();
-            if (value != null) {
-                value.putDouble(0, 0.0);
-                value.putLong(1, 0L);
-                if (!value.isNew() && tombstoneValueIndex >= 0 && value.getByte(tombstoneValueIndex) != 1) {
-                    value.putByte(tombstoneValueIndex, (byte) 1);
-                    tombstoneCount++;
-                }
-            }
-        }
-
-        @Override
-        public long restoreCheckpointState(LiveViewStatePageReader source, long offset, MapValue value) {
-            value.putDouble(0, source.getDouble(offset));
-            offset += Double.BYTES;
-            value.putLong(1, source.getLong(offset));
-            offset += Long.BYTES;
-            if (tombstoneValueIndex >= 0) {
-                value.putByte(tombstoneValueIndex, (byte) 0);
-            }
-            return offset;
-        }
-
-        @Override
-        public Function windowAccumulatorArgument() {
-            return arg;
-        }
-
-        /**
-         * The running {@code (sum, nonNullCount)} pair, which is the same accumulator a
-         * DOUBLE {@code avg} over the same window and argument maintains. The state is the
-         * component; this call is the projection that reads its sum.
-         */
-        @Override
-        public int windowAccumulatorFamily() {
-            return WindowAccumulatorDescriptor.FAMILY_DOUBLE_SUM_COUNT;
         }
 
         @Override
@@ -782,37 +575,13 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
         }
 
         @Override
-        public int checkpointStateFormatVersion() {
-            return 1;
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return RUNNING_PLAN;
         }
 
         @Override
-        public void freezeCheckpointState(LiveViewStatePageWriter sink, MapValue value) {
-            sink.putDouble(value.getDouble(0));
-            sink.putLong(value.getLong(1));
-        }
-
-        @Override
-        public boolean supportsCheckpointState() {
-            return liveView
-                    && keyColumnTypes != null
-                    && LiveViewSnapshotKeyCodec.isAllTypesSupported(keyColumnTypes);
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(NAME);
-            sink.val('(').val(arg).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between unbounded preceding and current row)");
-        }
-
-        @Override
-        public void toTop() {
-            super.toTop();
-            tombstoneCount = 0;
+        protected double projectNonNull(double sum, long count) {
+            return sum;
         }
     }
 
@@ -941,16 +710,5 @@ public class SumDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
             count = 0;
             sum = 0.0;
         }
-    }
-
-    static {
-        SUM_COLUMN_TYPES = new ArrayColumnTypes();
-        SUM_COLUMN_TYPES.add(ColumnType.DOUBLE);
-        SUM_COLUMN_TYPES.add(ColumnType.LONG);
-
-        SUM_COLUMN_TYPES_LV = new ArrayColumnTypes();
-        SUM_COLUMN_TYPES_LV.add(ColumnType.DOUBLE); // sum
-        SUM_COLUMN_TYPES_LV.add(ColumnType.LONG);   // count
-        SUM_COLUMN_TYPES_LV.add(ColumnType.BYTE);   // tombstone (anchor-driven compaction)
     }
 }

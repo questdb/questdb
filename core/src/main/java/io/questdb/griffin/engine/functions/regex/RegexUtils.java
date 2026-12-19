@@ -27,26 +27,31 @@ package io.questdb.griffin.engine.functions.regex;
 import io.questdb.cairo.sql.Function;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Chars;
-import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
-final class RegexUtils {
+public final class RegexUtils {
+
+    public static Matcher likeMatcher(String escapedPattern, boolean insensitive) {
+        final int flags = insensitive ? Pattern.DOTALL | Pattern.CASE_INSENSITIVE : Pattern.DOTALL;
+        return Pattern.compile(insensitive ? escapedPattern.toLowerCase() : escapedPattern, flags).matcher("");
+    }
 
     private RegexUtils() {
     }
 
     @Nullable
     public static Matcher createMatcher(Function pattern, int position) throws SqlException {
-        final CharSequence regex = pattern.getStrA(null);
-        return regex == null ? null : createMatcher(regex, position);
+        return createMatcher(pattern.getStrA(null), position);
     }
 
-    @NotNull
-    static Matcher createMatcher(CharSequence regex, int position) throws SqlException {
+    public static @Nullable Matcher createMatcher(@Nullable CharSequence regex, int position) throws SqlException {
+        if (regex == null) {
+            return null;
+        }
         try {
             return Pattern.compile(Chars.toString(regex)).matcher("");
         } catch (PatternSyntaxException e) {

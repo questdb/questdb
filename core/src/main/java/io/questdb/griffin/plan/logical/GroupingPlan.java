@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.Chars;
 import io.questdb.std.ObjList;
 
 /**
@@ -58,6 +59,12 @@ public abstract sealed class GroupingPlan extends UnaryPlan permits AggregatePla
     private long stride;
     private int timestampColumnId = -1;
     private BoundExpression timezone;
+
+    @Override
+    void ownNames() {
+        super.ownNames();
+        periodToken = Chars.toString(periodToken);
+    }
 
     @Override
     public void clear() {

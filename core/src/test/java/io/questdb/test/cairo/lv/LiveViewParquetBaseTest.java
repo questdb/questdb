@@ -24,20 +24,45 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.Metrics;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.PartitionFormat;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchRuntime;
 import io.questdb.griffin.engine.EmptyTableRecordCursor;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
 import io.questdb.griffin.engine.table.PageFrameRecordCursorImpl;
+import io.questdb.mp.WorkerPoolConfiguration;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.mp.WorkerPoolUtils;
+import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.std.LongList;
+import io.questdb.std.str.Path;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * A SEED live view reads base partitions through a page-frame cursor. When
@@ -83,6 +108,31 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
     @Before
     public void pinClockBelowTestData() {
         setCurrentMicros(0L);
+    }
+
+    @Test
+    public void testDropStopsActiveRebuildDrivers() throws Exception {
+        assertRebuildStops(false);
+    }
+
+    @Test
+    public void testEngineShutdownStopsActiveRebuildDrivers() throws Exception {
+        assertRebuildStops(true);
+    }
+
+    @Test
+    public void testParallelSeedAndRebuildAcrossStorageFormats() throws Exception {
+        assertSeedAndRebuildDrivers(4, false);
+    }
+
+    @Test
+    public void testMemoryLimitedSeedAndRebuildAcrossStorageFormats() throws Exception {
+        assertSeedAndRebuildDrivers(4, true);
+    }
+
+    @Test
+    public void testSingleSlotSeedAndRebuildAcrossStorageFormats() throws Exception {
+        assertSeedAndRebuildDrivers(1, false);
     }
 
     @Test
@@ -535,6 +585,197 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
         });
     }
 
+    private void assertRebuildStops(boolean shutdown) throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table base (ts timestamp,i long,g symbol) timestamp(ts) partition by day wal");
+            execute("insert into base select (x*30000000L)::timestamp,x,'g' from long_sequence(100000)");
+            drainWalQueue();
+            execute("create live view lv flush every 100ms start from beginning as select ts, i, sum(i) over "
+                    + "(partition by g order by ts rows 3 preceding) s from base where i%17=1 and test_latched_counter()");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                driveSeedToCompletion(job, "lv");
+                driveRefreshToQuiescence(job);
+            }
+            engine.getLiveViewRegistry().clear();
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            engine.releaseInactive();
+            engine.closeNameRegistry();
+            final boolean parallel = configuration.getSqlQueryEngine() == QueryEngine.BATCH;
+            final CountDownLatch entered = new CountDownLatch(parallel ? 2 : 1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final AtomicBoolean armed = new AtomicBoolean();
+            final Set<Thread> observed = ConcurrentHashMap.newKeySet();
+            final ConcurrentHashMap<Thread, AtomicInteger> rowsAfterStop = new ConcurrentHashMap<>();
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    if (armed.get()) {
+                        // Let the owner run the gather startup until another driver has received work.
+                        observed.add(Thread.currentThread());
+                        if (parallel && observed.size() < 2) {
+                            return true;
+                        }
+                        final AtomicInteger counter = rowsAfterStop.computeIfAbsent(Thread.currentThread(), t -> {
+                            entered.countDown();
+                            return new AtomicInteger();
+                        });
+                        TestUtils.await(release);
+                        counter.incrementAndGet();
+                    }
+                    return true;
+                }
+            });
+            try (CairoEngine reopened = new CairoEngine(configuration)) {
+                reopened.load();
+                reopened.buildViewGraphs();
+                final TestWorkerPool pool = new TestWorkerPool("rebuild-stop", 4, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+                WorkerPoolUtils.setupQueryJobs(pool, reopened, true);
+                pool.start(LOG);
+                final AtomicReference<Throwable> error = new AtomicReference<>();
+                final LiveViewInstance view = reopened.getLiveViewRegistry().getViewInstance("lv");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, reopened, 4)) {
+                    drainJob(job);
+                    final int readers = reopened.getBusyReaderCount();
+                    final long failures = view.getRefreshFaultCount();
+                    removeCheckpointsDir(reopened, view);
+                    view.setWindowStateDirty(true);
+                    armed.set(true);
+                    final Thread refresh = new Thread(() -> {
+                        try {
+                            job.refreshInstanceForTest(view, view.getLastProcessedSeqTxn());
+                        } catch (Throwable e) {
+                            error.set(e);
+                        } finally {
+                            Path.clearThreadLocals();
+                        }
+                    });
+                    final Thread drop = new Thread(() -> {
+                        try (SqlExecutionContextImpl ctx = new SqlExecutionContextImpl(reopened, 1).with(AllowAllSecurityContext.INSTANCE)) {
+                            reopened.execute("drop live view lv", ctx);
+                        } catch (Throwable e) {
+                            error.set(e);
+                        } finally {
+                            Path.clearThreadLocals();
+                        }
+                    });
+                    refresh.start();
+                    try {
+                        final boolean scanning = entered.await(15, TimeUnit.SECONDS);
+                        Assert.assertTrue("observed drivers " + observed + ", parked " + rowsAfterStop.keySet(), scanning);
+                        if (shutdown) {
+                            reopened.signalClose();
+                        } else {
+                            drop.start();
+                            TestUtils.assertEventually(() -> Assert.assertTrue(view.getRefreshCancelledFlag().get()), 10);
+                        }
+                    } finally {
+                        release.countDown();
+                        refresh.join(30_000);
+                        drop.join(30_000);
+                    }
+                    Assert.assertFalse(refresh.isAlive());
+                    Assert.assertFalse(drop.isAlive());
+                    if (error.get() != null) {
+                        throw new AssertionError(error.get());
+                    }
+                    Assert.assertEquals(failures + 1, view.getRefreshFaultCount());
+                    Assert.assertEquals(0, view.getFlushRetryCount());
+                    Assert.assertFalse(view.isInvalid());
+                    for (var entry : rowsAfterStop.entrySet()) {
+                        Assert.assertTrue("driver " + entry.getKey() + " read " + entry.getValue() + " rows after cancellation",
+                                entry.getValue().get() <= BatchRuntime.BATCH_ROW_COUNT);
+                    }
+                    TestUtils.assertEventually(() -> Assert.assertEquals(pool.getFiberRuntime().getRetainedFiberCount(),
+                            pool.getFiberRuntime().getLiveFiberCount()));
+                    Assert.assertTrue(reopened.getBusyReaderCount() <= readers);
+                } finally {
+                    release.countDown();
+                    pool.halt();
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+                engine.reloadTableNames();
+            }
+        });
+    }
+
+    private void assertSeedAndRebuildDrivers(int workers, boolean memoryLimited) throws Exception {
+        setCurrentMicros(0);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1_000_000);
+        if (memoryLimited) {
+            setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 128L * 1024 * 1024);
+        }
+        assertMemoryLeak(() -> {
+            execute("create table base (ts timestamp, i long, g symbol) timestamp(ts) partition by day wal");
+            execute("insert into base select (x * 30000000L)::timestamp, x, ('k'||(x%3))::symbol from long_sequence(30000)");
+            drainWalQueue();
+            execute("alter table base convert partition to parquet where ts < '1970-01-06'");
+            drainWalQueue();
+            try (TableReader reader = engine.getReader(engine.verifyTableName("base"))) {
+                Assert.assertEquals(11, reader.getPartitionCount());
+                for (int p = 0; p < reader.getPartitionCount(); p++) {
+                    Assert.assertEquals(p < 5 ? PartitionFormat.PARQUET : PartitionFormat.NATIVE, reader.getPartitionFormatFromMetadata(p));
+                }
+            }
+            final Thread owner = Thread.currentThread();
+            final Set<Thread> threads = ConcurrentHashMap.newKeySet();
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    threads.add(Thread.currentThread());
+                    return true;
+                }
+            });
+            final TestWorkerPool pool = new TestWorkerPool(new WorkerPoolConfiguration() {
+                @Override
+                public int getFiberMaxLiveCount() {
+                    return workers == 1 ? 1 : 32;
+                }
+
+                @Override
+                public int getWorkerCount() {
+                    return workers;
+                }
+            }, WorkerPoolMode.FIBER_HOST);
+            WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+            pool.start(LOG);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, workers)) {
+                final String reference = "select ts, i, sum(i) over (partition by g order by ts rows 7 preceding) s "
+                        + "from base where i%17=1";
+                execute("create live view lv flush every 100ms start from beginning as " + reference + " and test_latched_counter()");
+                final LiveViewInstance view = engine.getLiveViewRegistry().getViewInstance("lv");
+                final boolean parallel = workers > 1 && !memoryLimited && configuration.getSqlQueryEngine() == QueryEngine.BATCH;
+                for (int pass = 0; pass < 2; pass++) {
+                    final long launches = pool.getFiberRuntime().getLaunchCount(LaunchResult.LAUNCHED);
+                    threads.clear();
+                    if (pass == 0) {
+                        driveSeedToCompletion(job, "lv");
+                    } else {
+                        // Drive the normal recovery of a view whose live window needs a full rebuild.
+                        removeCheckpointsDir(engine, view);
+                        view.setWindowStateDirty(true);
+                        job.refreshInstanceForTest(view, view.getLastProcessedSeqTxn());
+                        Assert.assertFalse(view.isWindowStateDirty());
+                        Assert.assertTrue("rebuild must scan the entire mixed-format base", view.getO3ReplayScanRows() >= 30_000);
+                    }
+                    if (parallel) {
+                        Assert.assertTrue("filter executed by " + threads, threads.size() > 1);
+                        Assert.assertTrue(pool.getFiberRuntime().getLaunchCount(LaunchResult.LAUNCHED) > launches);
+                    } else {
+                        Assert.assertEquals(Set.of(owner), threads);
+                        Assert.assertEquals(launches, pool.getFiberRuntime().getLaunchCount(LaunchResult.LAUNCHED));
+                    }
+                    assertSqlCursors(reference, "select * from lv");
+                    assertNoRefreshFaults("lv");
+                }
+            } finally {
+                pool.halt();
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
     // 1_000 rows at TIE_TS, whose x is their row number, and ten on 2026-01-02 under a view without a filter, with
     // 2026-01-01 a parquet partition of row groups of rowGroupSize rows when isParquet. Each case runs on the view's
     // own base scan, opened at TIE_TS and rewound as a seed turn opens it, and lands on the row whose x is 551. A skip
@@ -695,7 +936,6 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
             execute("DROP TABLE base");
         });
     }
-
     private void assertActiveDedupFormatModeFlips(boolean isInitiallyParquet) throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL, i LONG) "
@@ -809,6 +1049,14 @@ public class LiveViewParquetBaseTest extends AbstractLiveViewTest {
         drainWalQueue();
         execute("ALTER TABLE base CONVERT PARTITION TO PARQUET LIST '2026-01-01'");
         drainWalQueue();
+    }
+
+    private static void removeCheckpointsDir(CairoEngine targetEngine, LiveViewInstance view) {
+        try (Path dir = new Path().of(targetEngine.getConfiguration().getDbRoot())
+                .concat(view.getLiveViewToken())
+                .concat(LiveViewCheckpointLayout.CHECKPOINT_DIR_NAME).slash()) {
+            Assert.assertTrue(targetEngine.getConfiguration().getFilesFacade().rmdir(dir));
+        }
     }
 
     private record SeedTurnRow(int day, int second, String sym, long i) {

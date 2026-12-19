@@ -25,7 +25,6 @@
 package io.questdb.cairo.lv;
 
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.std.BoolList;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
@@ -223,7 +222,7 @@ public final class LiveViewCheckpointChainPrice implements BoundaryFreezingCurso
      */
     public boolean of(
             @Nullable LiveViewWindow anchorWindow,
-            WindowRecordCursorFactory windowFactory,
+            IncrementalWindowFactory windowFactory,
             long replayScanRows,
             long scanMaxKeys
     ) {

@@ -36,12 +36,15 @@ import io.questdb.cairo.security.DenyAllSecurityContext;
 import io.questdb.cairo.security.SecurityContextFactory;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.NetworkSqlExecutionCircuitBreaker;
+import io.questdb.cutlass.QueryHostUnavailableException;
 import io.questdb.cutlass.auth.AuthenticatorException;
 import io.questdb.cutlass.auth.SocketAuthenticator;
 import io.questdb.griffin.BatchCallback;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -174,6 +177,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     private final WeakSelfReturningObjectPool<TypesAndInsert> taiPool;
     private final AssociativeCache<TypesAndSelect> tasCache;
     private final SCSequence tempSequence = new SCSequence();
+    private final IntList unnamedParameterTypes = new IntList();
     private final DirectUtf8String utf8String = new DirectUtf8String();
     private SocketAuthenticator authenticator;
     private PGPipelineEntry bindingServiceConfiguredFor;
@@ -198,9 +202,11 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     // insert 'statements' are cached only for the duration of user session
     private SimpleAssociativeCache<TypesAndInsert> taiCache;
     private final PGResumeCallback msgFlushRef = this::msgFlush0;
+    private final PGResumeCallback settleOpenRef = this::settleExecutedOpen;
     private boolean tlsSessionStarting = false;
     private long totalReceived = 0;
     private int transactionState = IMPLICIT_TRANSACTION;
+    private CharSequence unnamedStatementSql;
     private final PGResumeCallback msgSyncRef = this::msgSync0;
 
     public PGConnectionContext(
@@ -243,7 +249,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             this.binarySequenceParamsPool = new ObjectPool<>(DirectBinarySequence::new, configuration.getBinParamCountCapacity());
             this.metrics = engine.getMetrics();
             this.tasCache = tasCache;
-            this.entryPool = new ObjectStackPool<>(() -> new PGPipelineEntry(engine), configuration.getPipelineCapacity());
+            this.entryPool = new ObjectStackPool<>(() -> new PGPipelineEntry(engine, tasCache), configuration.getPipelineCapacity());
             final boolean enableInsertCache = configuration.isInsertCacheEnabled();
             final int insertBlockCount = enableInsertCache ? configuration.getInsertCacheBlockCount() : 1;
             final int insertRowCount = enableInsertCache ? configuration.getInsertCacheRowCount() : 1;
@@ -303,6 +309,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     @Override
     public void clear() {
+        if (fiberTask != null) {
+            fiberTask.clearTaskWait();
+        }
         super.clear();
 
         do {
@@ -318,6 +327,8 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         freePipelineEntriesFrom(namedStatements, true);
         freePipelineEntriesFrom(namedPortals, false);
 
+        unnamedStatementSql = null;
+        unnamedParameterTypes.clear();
         this.recvBuffer = Unsafe.free(recvBuffer, recvBufferSize, MemoryTag.NATIVE_PGW_CONN);
         this.sendBuffer = this.sendBufferPtr = this.sendBufferLimit = Unsafe.free(sendBuffer, sendBufferSize, MemoryTag.NATIVE_PGW_CONN);
         responseUtf8Sink.bookmarkPtr = sendBufferPtr;
@@ -333,6 +344,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         Misc.clear(responseUtf8Sink);
         Misc.clear(pendingWriters);
         Misc.clear(authenticator);
+        if (sqlExecutionContext != null) {
+            setQueryEngine(engine.getConfiguration().getSqlQueryEngine());
+        }
         Misc.clear(bindVariableService);
         bufferRemainingOffset = 0;
         bufferRemainingSize = 0;
@@ -428,6 +442,13 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
         flushRemainingBuffer();
         if (resumeCallback != null) {
+            try {
+                if (fiberTask != null && hasPipelineExecution() && fiberTask.deferQueryProcessing(engine)) {
+                    return;
+                }
+            } catch (QueryHostUnavailableException e) {
+                failPendingQueryHostWork(e);
+            }
             if (pipelineCurrentEntry != null) {
                 pipelineCurrentEntry.resumeCursorTimer();
             }
@@ -465,9 +486,10 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             // respond to client and fail with exception. When it does fail we would have
             // to retry 'send' but not parse the same input again
             readOffsetBeforeParse = recvBufferReadOffset;
-            totalReceived += (recvBufferWriteOffset - recvBufferReadOffset);
             try {
-                parseMessage(recvBuffer + recvBufferReadOffset, (int) (recvBufferWriteOffset - recvBufferReadOffset));
+                if (!parseMessage(recvBuffer + recvBufferReadOffset, (int) (recvBufferWriteOffset - recvBufferReadOffset))) {
+                    return;
+                }
             } catch (PGMessageProcessingException e) {
                 // Special handling for access control errors: to distinguish them from other parsing errors for better diagnostics
                 if (!Chars.startsWith(e.getFlyweightMessage(), "Access")) {
@@ -483,6 +505,11 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
     public void setAuthenticator(SocketAuthenticator authenticator) {
         this.authenticator = authenticator;
+    }
+
+    @Override
+    public void setQueryEngine(QueryEngine queryEngine) {
+        sqlExecutionContext.setQueryEngine(queryEngine);
     }
 
     @Override
@@ -578,7 +605,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         for (int i = 0, n = names.size(); i < n; i++) {
             PGPipelineEntry pe = cache.get(names.getQuick(i));
             pe.setStateClosed(true, isStatementClose);
-            pe.cacheIfPossible(tasCache, taiCache);
+            pe.cacheIfPossible(taiCache, true);
             releaseToPool(pe);
         }
         cache.clear();
@@ -718,6 +745,17 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             }
 
             replaceCurrentPipelineEntry(pe);
+        } else if (unnamedStatementSql == null) {
+            throw msgKaput().put("received a Bind message without a matching Parse");
+        } else if (pipelineCurrentEntry == null || pipelineCurrentEntry.isPortal()
+                || pipelineCurrentEntry.isPreparedStatement() || pipelineCurrentEntry.getSqlText() != unnamedStatementSql) {
+            if (pipelineCurrentEntry != null && pipelineCurrentEntry.isDirty()) {
+                addPipelineEntry();
+            } else {
+                releaseToPoolIfAbandoned(pipelineCurrentEntry);
+            }
+            pipelineCurrentEntry = entryPool.next();
+            compilePortal(pipelineCurrentEntry, unnamedStatementSql, unnamedParameterTypes);
         }
     }
 
@@ -726,8 +764,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             return;
         }
 
-        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isSuspended()) {
-            // client abandoned the suspended cursor by starting a new query
+        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isSuspended() && !pipelineCurrentEntry.isPortal()) {
             pipelineCurrentEntry.closeSuspendedCursor();
         }
         if (pipelineCurrentEntry != null && (pipelineCurrentEntry.isStateExec() || pipelineCurrentEntry.isStateClosed())) {
@@ -751,7 +788,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             throw msgKaput().put("received a Bind message without a matching Parse");
         }
 
-        if (pipelineCurrentEntry.isSuspended()) {
+        if (pipelineCurrentEntry.isSuspended() && !pipelineCurrentEntry.isPortal()) {
             // Symmetric to the pre-lookup check above. The lookup may have re-introduced
             // a named entry whose cursor was retained from a previous suspended Execute
             // (e.g., a Close-S of an unrelated statement landed in between, intentionally
@@ -763,6 +800,19 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
         sqlExecutionContext.reset();
         processBind(hi, msgLimit, namedPortal);
+    }
+
+    private void compilePortal(PGPipelineEntry portal, CharSequence sql, IntList parameterTypes) throws PGMessageProcessingException {
+        portal.getParseParameterTypes().addAll(parameterTypes);
+        final TypesAndSelect select = tasCache.poll(selectCacheKey(portal, sql), TypesAndSelect::acquireShared);
+        if (select != null) {
+            if (portal.msgParseReconcileParameterTypes(select)) {
+                portal.ofCachedSelect(sql, select);
+                return;
+            }
+            select.close();
+        }
+        portal.compileNewSQL(sql, engine, sqlExecutionContext, taiPool, false);
     }
 
     private void processBind(long hi, long msgLimit, Utf8Sequence namedPortal) throws PGMessageProcessingException {
@@ -830,32 +880,16 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 // the pipeline is named, and we must not attempt to reuse it
                 // as the portal, so we are making a new entry
                 PGPipelineEntry pe = entryPool.next();
-                // the parameter types have to be copied from the parent
-                pe.msgParseCopyParameterTypesFrom(pipelineCurrentEntry);
-
-                int cachedStatus = CACHE_MISS;
-                final TypesAndSelect tas = tasCache.poll(selectCacheKey(pe, pipelineCurrentEntry.getSqlText()));
-                if (tas != null) {
-                    if (pe.msgParseReconcileParameterTypes(tas)) {
-                        pe.ofCachedSelect(pipelineCurrentEntry.getSqlText(), tas);
-                        cachedStatus = CACHE_HIT_SELECT_VALID;
-                    } else {
-                        tas.close();
-                        cachedStatus = CACHE_HIT_SELECT_INVALID;
-                    }
-                }
-
-                if (cachedStatus != CACHE_HIT_SELECT_VALID) {
-                    // When parameter types are not supplied we will assume that the types are STRING
-                    // this is done by default, when CairoEngine compiles the SQL text. Assuming we're
-                    // compiling the SQL from scratch.
-                    pe.compileNewSQL(
-                            pipelineCurrentEntry.getSqlText(),
-                            engine,
-                            sqlExecutionContext,
-                            taiPool,
-                            false
-                    );
+                try {
+                    compilePortal(pe, pipelineCurrentEntry.getSqlText(), pipelineCurrentEntry.getParseParameterTypes());
+                } catch (PGMessageProcessingException error) {
+                    final PGMessageProcessingException failure = msgKaput().put(error.getFlyweightMessage());
+                    pipelineCurrentEntry.setErrorMessagePosition(pe.getErrorMessagePosition());
+                    releaseToPool(pe);
+                    throw failure;
+                } catch (Throwable th) {
+                    releaseToPool(pe);
+                    throw th;
                 }
 
                 parentPreparedStatement = pipelineCurrentEntry;
@@ -909,6 +943,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 // reference from maps.
                 lo = lo + 1;
                 final long hi = getUtf8StrSize(lo, msgLimit, "bad prepared statement name length", pipelineCurrentEntry);
+                if (lo == hi) {
+                    unnamedStatementSql = null;
+                }
                 lookedUpPipelineEntry = removeNamedStatementFromCache(getUtf8NamedStatement(lo, hi));
                 isStatementClose = true;
                 break;
@@ -922,6 +959,14 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
 
         if (lookedUpPipelineEntry == null) {
+            if (pipelineCurrentEntry != null && (Unsafe.getByte(lo) != 0 || pipelineCurrentEntry.isPortal())) {
+                if (pipelineCurrentEntry.isDirty()) {
+                    addPipelineEntry();
+                } else {
+                    releaseToPoolIfAbandoned(pipelineCurrentEntry);
+                    pipelineCurrentEntry = null;
+                }
+            }
             if (pipelineCurrentEntry == null) {
                 pipelineCurrentEntry = entryPool.next();
             }
@@ -1006,7 +1051,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             pipelineCurrentEntry.publishSqlExecutionOwner();
             sqlExecutionContext.initNow();
             bindingServiceConfiguredFor = pipelineCurrentEntry;
-            transactionState = pipelineCurrentEntry.msgExecute(
+            updateTransactionState(pipelineCurrentEntry.msgExecute(
                     sqlExecutionContext,
                     transactionState,
                     taiPool,
@@ -1017,10 +1062,45 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                     binarySequenceParamsPool,
                     tempSequence,
                     preparedStatementDeallocator
-            );
+            ));
+            if (!pipelineCurrentEntry.settleOpen(sqlExecutionContext, false)) {
+                // the connection reads no further message until the open completes
+                resumeCallback = settleOpenRef;
+                throw QueryPendingException.INSTANCE;
+            }
         } finally {
             pipelineCurrentEntry.unmountSqlExecutionOwnerAfterExecute();
         }
+    }
+
+    private void settleExecutedOpen() {
+        pipelineCurrentEntry.resumeSqlExecutionOwner();
+        try {
+            if (!pipelineCurrentEntry.settleOpen(sqlExecutionContext, false)) {
+                throw QueryPendingException.INSTANCE;
+            }
+            resumeCallback = null;
+        } finally {
+            pipelineCurrentEntry.unmountSqlExecutionOwnerAfterExecute();
+        }
+    }
+
+    private void retirePortal(PGPipelineEntry portal) {
+        portal.detachPortal();
+        if (portal != pipelineCurrentEntry && !pipeline.contains(portal)) {
+            releaseToPool(portal);
+        }
+    }
+
+    private void updateTransactionState(int next) {
+        if (next == IMPLICIT_TRANSACTION && transactionState != IMPLICIT_TRANSACTION) {
+            final ObjList<Utf8String> names = namedPortals.keys();
+            while (names.size() > 0) {
+                final PGPipelineEntry portal = removeNamedPortalFromCache(names.getLast());
+                retirePortal(portal);
+            }
+        }
+        transactionState = next;
     }
 
     private void msgFlush() throws PeerIsSlowToReadException, PeerDisconnectedException {
@@ -1042,6 +1122,23 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         responseUtf8Sink.sendBufferAndReset();
     }
 
+    private void failPendingQueryHostWork(QueryHostUnavailableException failure) {
+        if (transactionState == IN_TRANSACTION) {
+            transactionState = ERROR_TRANSACTION;
+        } else if (transactionState == IMPLICIT_TRANSACTION) {
+            rollbackAndClosePendingWriters();
+            pendingWriters.clear();
+        }
+        if (pipelineCurrentEntry == null || !pipelineCurrentEntry.isError()) {
+            msgKaput().put(failure.getFlyweightMessage());
+        }
+        for (PGPipelineEntry entry : pipeline) {
+            if (entry.isStateExec() && !entry.isError()) {
+                entry.getErrorMessageSink().put(failure.getFlyweightMessage());
+            }
+        }
+    }
+
     private PGMessageProcessingException msgKaput() {
         // The error message and position is to be reported to the client
         // To do that, we store message on the pipeline entry, if it exists and
@@ -1059,8 +1156,8 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
         // Parse message typically starts a new pipeline entry. So if there is existing one in flight
         // we have to add it to the pipeline
-        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isSuspended()) {
-            // client abandoned the suspended cursor by starting a new query
+        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isSuspended() && !pipelineCurrentEntry.isPortal()) {
+            // client abandoned the unnamed portal by starting a new query
             pipelineCurrentEntry.closeSuspendedCursor();
         }
         addPipelineEntry();
@@ -1084,6 +1181,9 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         // it should be interpreted as "store" command, e.g. we store the
         // parsed SQL as short and sweet statement name.
         final Utf8Sequence namedStatement = getUtf8NamedStatement(lo, hi);
+        if (namedStatement == null) {
+            unnamedStatementSql = null;
+        }
 
         // read query text from the message
         lo = hi + 1;
@@ -1093,7 +1193,8 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             throw msgKaput().put("invalid UTF8 bytes in parse query");
         }
 
-        final CharSequence utf16SqlText = e.toImmutable();
+        final CharSequence inputText = e.toImmutable();
+        final CharSequence utf16SqlText = namedStatement == null ? Chars.toString(inputText) : inputText;
         lo = hi + 1;
         sqlExecutionContext.reset();
         // read parameter types before we are able to compile SQL text
@@ -1138,7 +1239,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
 
         if (cachedStatus == CACHE_MISS) {
-            final TypesAndSelect tas = tasCache.poll(selectCacheKey(pipelineCurrentEntry, utf16SqlText));
+            final TypesAndSelect tas = tasCache.poll(selectCacheKey(pipelineCurrentEntry, utf16SqlText), TypesAndSelect::acquireShared);
             if (tas != null) {
                 if (pipelineCurrentEntry.msgParseReconcileParameterTypes(parameterTypeCount, tas)) {
                     pipelineCurrentEntry.ofCachedSelect(utf16SqlText, tas);
@@ -1156,7 +1257,13 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             // compiling the SQL from scratch.
             pipelineCurrentEntry.compileNewSQL(utf16SqlText, engine, sqlExecutionContext, taiPool, false);
         }
-        msgParseCreateNamedStatement(namedStatement);
+        if (namedStatement == null) {
+            unnamedStatementSql = utf16SqlText;
+            unnamedParameterTypes.clear();
+            unnamedParameterTypes.addAll(pipelineCurrentEntry.getParseParameterTypes());
+        } else {
+            msgParseCreateNamedStatement(namedStatement);
+        }
     }
 
     private void msgParseCreateNamedStatement(Utf8Sequence namedStatement) throws PGMessageProcessingException {
@@ -1184,6 +1291,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             return;
         }
 
+        unnamedStatementSql = null;
         CharacterStoreEntry e = sqlTextCharacterStore.newEntry();
         if (!Utf8s.utf8ToUtf16(lo, limit - 1, e)) {
             throw msgKaput().put("invalid UTF8 bytes in parse query");
@@ -1272,19 +1380,34 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
         }
     }
 
-    /**
-     * Returns address of where parsing stopped. If there are remaining bytes left
-     * in the buffer they need to be passed again in parse function along with
-     * any additional bytes received
-     */
-    private void parseMessage(
+    private boolean hasPipelineExecution() {
+        if (pipelineCurrentEntry != null && pipelineCurrentEntry.isStateExec() && !pipelineCurrentEntry.isError()) {
+            return true;
+        }
+        for (PGPipelineEntry entry : pipeline) {
+            if (entry.isStateExec() && !entry.isError()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean needsQueryHost(byte type) {
+        return switch (type) {
+            case 'P', 'B', 'E', 'Q' -> pipelineCurrentEntry == null || !pipelineCurrentEntry.isError();
+            case 'S', 'H' -> hasPipelineExecution();
+            default -> false;
+        };
+    }
+
+    private boolean parseMessage(
             long address,
             int len
     ) throws PGMessageProcessingException, PeerIsSlowToReadException, PeerDisconnectedException {
         // we will wait until we receive the entire header
         if (len < PREFIXED_MESSAGE_HEADER_LEN) {
             // we need to be able to read header and length
-            return;
+            return true;
         }
 
         final byte type = Unsafe.getByte(address);
@@ -1306,9 +1429,24 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             // to fit this message. Outer function will do that if we
             // just exit.
             LOG.debug().$("not enough data in buffer [expected=").$(msgLen).$(", have=").$(len).$(", recvBufferWriteOffset=").$(recvBufferWriteOffset).$(", recvBufferReadOffset=").$(recvBufferReadOffset).I$();
-            return;
+            return true;
         }
 
+
+        try {
+            if (fiberTask != null && needsQueryHost(type) && fiberTask.deferQueryProcessing(engine)) {
+                return false;
+            }
+        } catch (QueryHostUnavailableException e) {
+            recvBufferReadOffset += msgLen + 1;
+            failPendingQueryHostWork(e);
+            if (type == 'Q' || type == 'S') {
+                msgSync();
+            } else if (type == 'H') {
+                msgFlush();
+            }
+            return true;
+        }
 
         // we have enough to read entire message
         recvBufferReadOffset += msgLen + 1;
@@ -1364,6 +1502,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             default:
                 throw msgKaput().put("unknown message [type=").put(type).put(']');
         }
+        return true;
     }
 
     private void prepareForNewQuery() {
@@ -1415,9 +1554,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 for (int i = 0, n = portalNames.size(); i < n; i++) {
                     int portalKeyIndex = namedPortals.keyIndex(portalNames.getQuick(i));
                     if (portalKeyIndex < 0) {
-                        // release the entry, it must not be referenced from anywhere other than
-                        // this list (we enforce portal name uniqueness)
-                        Misc.free(namedPortals.valueAt(portalKeyIndex));
+                        retirePortal(namedPortals.valueAt(portalKeyIndex));
                         namedPortals.removeAt(portalKeyIndex);
                     } else {
                         // else: do not make a fuss if portal name does not exist
@@ -1457,7 +1594,8 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
     // so that it returns a cached statement to the same key, even when the principal changes before the statement
     // closes, e.g. by assuming a service account.
     private CharSequence selectCacheKey(PGPipelineEntry entry, CharSequence sqlText) {
-        return entry.getSelectCacheKey().of(sqlExecutionContext).key(sqlText);
+        entry.getSelectCacheKey().of(sqlExecutionContext);
+        return entry.selectCacheKey(sqlText);
     }
 
     private void shiftReceiveBuffer(long readOffsetBeforeParse) {
@@ -1539,14 +1677,10 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 if (bindingServiceConfiguredFor == pipelineCurrentEntry) {
                     bindingServiceConfiguredFor = null;
                 }
-                if (pipelineCurrentEntry.isSuspended()) {
-                    // cursor is suspended but we cannot retain (closed, error,
-                    // or more entries in pipeline), free cursor before release
+                if (pipelineCurrentEntry.isSuspended() && (!pipelineCurrentEntry.isPortal() || isError || isClosed)) {
                     pipelineCurrentEntry.closeSuspendedCursor();
                 }
-                if (!isError) {
-                    pipelineCurrentEntry.cacheIfPossible(tasCache, taiCache);
-                }
+                pipelineCurrentEntry.cacheIfPossible(taiCache, !isError);
                 releaseToPoolIfAbandoned(pipelineCurrentEntry);
                 pipelineCurrentEntry = nextEntry;
             } else {
@@ -1671,6 +1805,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
             throw PeerIsSlowToWriteException.INSTANCE;
         }
 
+        totalReceived += n;
         recvBufferWriteOffset += n;
     }
 
@@ -1725,7 +1860,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                 );
                 pipelineCurrentEntry.beginSqlExecutionOwner(queryText, sqlExecutionContext, cq.getType());
                 pipelineCurrentEntry.publishSqlExecutionOwner();
-                transactionState = pipelineCurrentEntry.msgExecute(
+                updateTransactionState(pipelineCurrentEntry.msgExecute(
                         sqlExecutionContext,
                         transactionState,
                         taiPool,
@@ -1736,7 +1871,7 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
                         binarySequenceParamsPool,
                         tempSequence,
                         preparedStatementDeallocator
-                );
+                ));
                 pipelineCurrentEntry.setStateExec(true);
             } finally {
                 pipelineCurrentEntry.unmountSqlExecutionOwner();
@@ -1745,10 +1880,20 @@ public class PGConnectionContext extends IOContext<PGConnectionContext> implemen
 
         @Override
         public boolean preCompile(SqlCompiler compiler, CharSequence sqlText) {
+            if (pipelineCurrentEntry != null && pipelineCurrentEntry.isOpenPending()) {
+                // the compiler runs the statements of the query one after another, and cannot pause between them: the
+                // open of the previous one completes in place before this one runs
+                pipelineCurrentEntry.mountSqlExecutionOwner();
+                try {
+                    pipelineCurrentEntry.settleOpen(sqlExecutionContext, true);
+                } finally {
+                    pipelineCurrentEntry.unmountSqlExecutionOwner();
+                }
+            }
             addPipelineEntry();
             pipelineCurrentEntry = entryPool.next();
 
-            final TypesAndSelect tas = tasCache.poll(selectCacheKey(pipelineCurrentEntry, sqlText));
+            final TypesAndSelect tas = tasCache.poll(selectCacheKey(pipelineCurrentEntry, sqlText), TypesAndSelect::acquireShared);
             if (tas == null) {
                 // cache miss -> we will compile the query for real
                 return true;

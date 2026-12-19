@@ -73,6 +73,8 @@ import io.questdb.cairo.pool.WalWriterPool;
 import io.questdb.cairo.pool.WriterPool;
 import io.questdb.cairo.pool.WriterSource;
 import io.questdb.cairo.pool.ex.EntryLockedException;
+import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.read.FileReadPool;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.sql.AsyncWriterCommand;
 import io.questdb.cairo.sql.Function;
@@ -142,6 +144,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionLease;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchTestHooks;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.ops.CreateLiveViewOperation;
 import io.questdb.griffin.engine.ops.CreateMatViewOperation;
@@ -309,6 +312,7 @@ public class CairoEngine implements Closeable, WriterSource {
     protected final CairoConfiguration configuration;
     private final AtomicLong asyncCommandCorrelationId = new AtomicLong();
     private final BackupSeqPartLock backupSeqPartLock = new BackupSeqPartLock();
+    private final BatchTestHooks batchTestHooks = new BatchTestHooks();
     private final DatabaseCheckpointAgent checkpointAgent;
     private final CopyExportContext copyExportContext;
     private final CopyImportContext copyImportContext;
@@ -391,8 +395,11 @@ public class CairoEngine implements Closeable, WriterSource {
     // The constructor sets it to a LocalDurableAckRegistry, which needs `this`; Enterprise replaces it through
     // setDurableAckRegistry.
     private volatile @NotNull DurableAckRegistry durableAckRegistry;
+    private volatile FileReadPool fileReadPool;
     private FrameFactory frameFactory;
     private volatile boolean isCompleteInitDone;
+    // guarded by this, as fileReadPool's opens and closes are
+    private boolean isFileReadPoolClosed;
     private volatile LegacyPlanner legacyPlanner;
     private boolean isSqlExecutionCooperativePollingEnabled;
     private @NotNull LiveViewStateStore liveViewStateStore = NoOpLiveViewStateStore.INSTANCE;
@@ -884,6 +891,17 @@ public class CairoEngine implements Closeable, WriterSource {
     public void attachReader(TableReader reader) {
         // Ignore the object close() call until attached back
         readerPool.attach(reader);
+    }
+
+    /**
+     * Waits for at most {@code timeoutMillis} until the file read pool runs and holds no work, see
+     * {@link FileReadPool#awaitIdle}, so that what the reads and tasks of ended queries hold, such as the files of a
+     * partition, is released; true at once when no read has opened the pool. False when the time passed first.
+     */
+    @TestOnly
+    public boolean awaitFileReadPoolIdle(long timeoutMillis) {
+        final FileReadPool pool = fileReadPool;
+        return pool == null || pool.awaitIdle(timeoutMillis);
     }
 
     public void awaitTable(String tableName, long timeout, TimeUnit timeoutUnit) {
@@ -1474,6 +1492,9 @@ public class CairoEngine implements Closeable, WriterSource {
         partitionOverwriteControl.clear();
         frameFactory.clear();
         copyExportContext.clear();
+        // The close completes the reads in flight, which free the windows released before they completed and return
+        // the trackers that charge them, see ColumnWindow.release.
+        closeFileReadPool(false);
         // Drain the per-workload memory-tracker pool so a tracker acquired in
         // a previous test does not survive as a retained native block and
         // trip the test infrastructure's leak checker.
@@ -1537,6 +1558,11 @@ public class CairoEngine implements Closeable, WriterSource {
             failure = Misc.freeBestEffort(failure, sqlCompilerPool);
             // after the compilers, which return the legacy compilers they lease
             failure = Misc.freeBestEffort(failure, legacyPlanner);
+            try {
+                closeFileReadPool(true);
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
             failure = Misc.freeBestEffort(failure, writerPool);
             failure = Misc.freeBestEffort(failure, symbolMapCachePool);
             failure = Misc.freeBestEffort(failure, readerPool);
@@ -1731,6 +1757,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 final boolean ogAllowNonDeterministic = executionContext.allowNonDeterministicFunctions();
                 final ExpiryReadPolicy previousExpiryReadPolicy = executionContext.getExpiryReadPolicy();
                 final CharSequence previousMaterializingViewName = executionContext.getExpiryMaterializingViewName();
+                executionContext.setLiveViewCompilePosition(op.getViewNamePosition());
                 executionContext.setLiveViewCompileMode(LiveViewCompileMode.CREATE);
                 executionContext.setAllowNonDeterministicFunction(false);
                 executionContext.setExpiryReadPolicy(ExpiryReadPolicy.REJECT, op.getViewName());
@@ -1753,6 +1780,7 @@ public class CairoEngine implements Closeable, WriterSource {
                     }
                     throw e;
                 } finally {
+                    executionContext.setLiveViewCompilePosition(-1);
                     executionContext.setLiveViewCompileMode(LiveViewCompileMode.NONE);
                     executionContext.setAllowNonDeterministicFunction(ogAllowNonDeterministic);
                     executionContext.setExpiryReadPolicy(previousExpiryReadPolicy, previousMaterializingViewName);
@@ -2486,6 +2514,10 @@ public class CairoEngine implements Closeable, WriterSource {
         return backupSeqPartLock;
     }
 
+    public BatchTestHooks getBatchTestHooks() {
+        return batchTestHooks;
+    }
+
     @TestOnly
     public int getBusyReaderCount() {
         return readerPool.getBusyCount();
@@ -2552,6 +2584,15 @@ public class CairoEngine implements Closeable, WriterSource {
     @TestOnly
     public @Nullable DurabilityFailure getDurabilityFailure() {
         return durabilityFailure.get();
+    }
+
+    /**
+     * The threads that execute the explicit reads of column files of the batch engine, which start with its first
+     * read, see {@link ColumnReadMode#IO}.
+     */
+    public FileReadPool getFileReadPool() {
+        final FileReadPool pool = fileReadPool;
+        return pool != null ? pool : openFileReadPool();
     }
 
     public FrameFactory getFrameFactory() {
@@ -2750,6 +2791,10 @@ public class CairoEngine implements Closeable, WriterSource {
      * The source reader must be used only through calling this method.
      */
     public TableReader getReaderAtTxn(TableReader srcReader, SqlExecutionContext executionContext) {
+        return getReaderAtTxn(srcReader, executionContext, false);
+    }
+
+    TableReader getReaderAtTxn(TableReader srcReader, SqlExecutionContext executionContext, boolean preferCurrent) {
         assert srcReader.isOpen() && srcReader.isActive();
         // Fast path: go with the base reader if it's not in-use. It was borrowed before the
         // current query, so it is intentionally not attributed to the query's supervisor.
@@ -2757,6 +2802,23 @@ public class CairoEngine implements Closeable, WriterSource {
         if (readerPool.isDetached(srcReader) && readerPool.getDetachedRefCount(srcReader) == 0 && !srcReader.hasAnyDelta()) {
             readerPool.incDetachedRefCount(srcReader);
             return srcReader;
+        }
+        final TxReader txn = srcReader.getTxFile();
+        if (preferCurrent && txn.getVersion() == txn.unsafeReadVersion()) {
+            TableReader current = null;
+            try {
+                current = readerPool.get(srcReader.getTableToken(), executionContext.getReaderPoolSupervisor());
+            } catch (CairoException e) {
+                if (txn.getVersion() == txn.unsafeReadVersion()) {
+                    throw e;
+                }
+            }
+            if (current != null) {
+                if (current.getTxn() == srcReader.getTxn()) {
+                    return current;
+                }
+                current.close();
+            }
         }
         // Slow path: obtain a base reader copy from the pool, attributed to the query.
         return readerPool.getCopyOf(srcReader, executionContext.getReaderPoolSupervisor());
@@ -4738,6 +4800,14 @@ public class CairoEngine implements Closeable, WriterSource {
         }
     }
 
+    boolean detachReaderIfAttached(TableReader reader) {
+        if (readerPool.isDetached(reader)) {
+            return false;
+        }
+        readerPool.detach(reader);
+        return true;
+    }
+
     /**
      * The non-timestamp dedup key of a live view's own table, or
      * {@link LiveViewCheckpointOutputUniqueness#NO_KEY_COLUMN} when it carries none or more than
@@ -4759,7 +4829,7 @@ public class CairoEngine implements Closeable, WriterSource {
         return keyColumnIndex;
     }
 
-    private static TableReader checkReaderVersion(TableToken tableToken, long metadataVersion, TableReader reader) {
+    static TableReader checkReaderVersion(TableToken tableToken, long metadataVersion, TableReader reader) {
         final int tableId = tableToken.getTableId();
         if ((metadataVersion > -1 && reader.getMetadataVersion() != metadataVersion)
                 || (tableId > -1 && reader.getMetadata().getTableId() != tableId)) {
@@ -5023,6 +5093,13 @@ public class CairoEngine implements Closeable, WriterSource {
             throw SqlException.$(position, "live view select cannot override the designated timestamp; expected '")
                     .put(baseTimestampName).put("', got '").put(timestampName).put('\'');
         }
+    }
+
+    // the next explicit read of a cleared engine starts the threads the configuration asks for then; a closed engine
+    // starts none, which nothing would stop, and reads on the calling thread
+    private synchronized void closeFileReadPool(boolean isEngineClosed) {
+        isFileReadPoolClosed |= isEngineClosed;
+        fileReadPool = Misc.free(fileReadPool);
     }
 
     /**
@@ -6146,6 +6223,13 @@ public class CairoEngine implements Closeable, WriterSource {
             }
             throw th;
         }
+    }
+
+    private synchronized FileReadPool openFileReadPool() {
+        if (fileReadPool == null) {
+            fileReadPool = new FileReadPool(configuration.getFilesFacade(), isFileReadPoolClosed ? 0 : configuration.getBatchReadWorkerCount());
+        }
+        return fileReadPool;
     }
 
     /**

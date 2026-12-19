@@ -127,6 +127,8 @@ public final class SqlBinder implements Mutable {
     private int modelDepth;
     private SqlParserCallback parserCallback;
     private LogicalPlan predicateSource;
+    // The table whose scans keep their update row ids, see keepRowIds().
+    private TableToken rowIdTable;
 
     /**
      * The planner's binder, which binds every query of its statements with the scope of the query's nesting depth.
@@ -388,6 +390,7 @@ public final class SqlBinder implements Mutable {
         modelDepth = 0;
         predicateSource = null;
         parserCallback = null;
+        rowIdTable = null;
     }
 
     /**
@@ -429,6 +432,14 @@ public final class SqlBinder implements Mutable {
 
     public SqlParserCallback getParserCallback() {
         return parserCallback;
+    }
+
+    /**
+     * Makes the scans of {@code rowIdTable} that the next {@link #bind} binds keep their update row ids, for a consumer
+     * that reads them; null keeps none beyond those an UPDATE needs.
+     */
+    public void keepRowIds(@Nullable TableToken rowIdTable) {
+        this.rowIdTable = rowIdTable;
     }
 
     /**
@@ -630,7 +641,7 @@ public final class SqlBinder implements Mutable {
      */
     private BoundExpression bindFilterConjunct(ExpressionNode expression, OutputSchema output, @Nullable LogicalPlan source,
                                                CharSequence alias, boolean isAndArgument, SqlExecutionContext executionContext) throws SqlException {
-        if (expression.isAnd()) {
+        if (ctx.functionBinder.isIntrinsicConjunction(expression)) {
             final BoundExpression left = bindFilterConjunct(expression.lhs, output, source, alias, true, executionContext);
             final BoundExpression right = bindFilterConjunct(expression.rhs, output, source, alias, true, executionContext);
             return ctx.combineConjunction(left, right, expression.position);
@@ -807,7 +818,8 @@ public final class SqlBinder implements Mutable {
         }
         windowBinder.validateWindowOrder(model, source);
         final boolean hasWindows = windowBinder.hasWindows(model, source);
-        if (!windowBinder.isAggregationFree(model, source) || model.isDistinct() && aggregateBinder.isDistinctRewritten(model, source)) {
+        final boolean groupsDistinct = model.isDistinct() && !hasWindows && aggregateBinder.isDistinctRewritten(model, source);
+        if (!windowBinder.isAggregationFree(model, source) || groupsDistinct) {
             windowBinder.validateWindowAggregation(model, source);
         }
         if (!hasWindows && model.getNamedWindows().size() > 0 && windowBinder.isLiveViewDefinitionQuery(executionContext)) {
@@ -836,8 +848,7 @@ public final class SqlBinder implements Mutable {
         clearCursorColumns();
         final BindScope.WindowScope window = hasWindows ? bindScope.window() : null;
         if (ctx.hasAggregation(model, source)
-                || model.isDistinct() && !hasWindows && aggregateBinder.isDistinctRewritten(model, source)
-                && !windowBinder.hasProjectionReferences(model, sourcePlan.getOutput())) {
+                || groupsDistinct && !windowBinder.hasProjectionReferences(model, sourcePlan.getOutput())) {
             if (!hasWindows && !isHorizonJoin && collectCursorColumns(model)) {
                 input = bindCursorColumns(input, sourceAlias(source), model.getModelPosition(), executionContext);
             }
@@ -986,7 +997,7 @@ public final class SqlBinder implements Mutable {
             scan.getIndexedColumnIds().add(output.getColumnId(output.getColumnCount() - 1));
         }
         if (isTimestamp) {
-            scan.setNativeTimestamp(output.getTimestampColumnId(), type);
+            scan.setNativeTimestamp(output.getTimestampColumnId(), type, columnIndex);
         }
     }
 
@@ -1070,7 +1081,7 @@ public final class SqlBinder implements Mutable {
             return pivotBinder.bindPivot(source, executionContext);
         }
         if (source.getNestedModel() != null) {
-            validateTimestampOffsetUnit(source, ctx.functionFactoryCache);
+            temporalJoinBinder.validateTimestampOffsetUnit(source, ctx.functionFactoryCache);
             return bindTimestamp(bindQuery(source.getNestedModel(), executionContext), source);
         } else if (source.getTableNameExpr() != null && source.getTableNameExpr().type == ExpressionNode.FUNCTION) {
             return bindTimestamp(bindFunctionSource(source.getTableNameExpr(), executionContext), source);
@@ -1652,6 +1663,9 @@ public final class SqlBinder implements Mutable {
         final ScanPlan scan = ctx.planNodes.scans.next().of(token, metadataVersion, tableName.position, source.isUpdate());
         if (updateBinder.isSequenced() && consumedSubqueryDepth == 0) {
             scan.markSequencedUpdate();
+        }
+        if (token.equals(rowIdTable)) {
+            scan.markRowIdKept();
         }
         scan.setHints(scanHints(source, executionContext));
         final ExpressionNode view = effectiveViewExpr(source);

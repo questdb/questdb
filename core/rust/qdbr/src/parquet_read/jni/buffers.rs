@@ -39,6 +39,39 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuff
 
 #[no_mangle]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_retainedCapacity(
+    _env: JNIEnv,
+    _class: JClass,
+    buffers: *const RowGroupBuffers,
+    include_descriptors: jni::sys::jboolean,
+) -> usize {
+    unsafe { buffers.as_ref() }.map_or(0, |b| b.retained_capacity(include_descriptors != 0))
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_rowBytes(
+    _env: JNIEnv,
+    _class: JClass,
+    buffers: *const RowGroupBuffers,
+) -> usize {
+    unsafe { buffers.as_ref() }.map_or(0, |b| b.row_bytes())
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_reset(
+    _env: JNIEnv,
+    _class: JClass,
+    buffers: *mut RowGroupBuffers,
+) {
+    if let Some(buffers) = unsafe { buffers.as_mut() } {
+        buffers.reset();
+    }
+}
+
+#[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_RowGroupBuffers_installExternalColumnViews(
     mut env: JNIEnv,
     _class: JClass,

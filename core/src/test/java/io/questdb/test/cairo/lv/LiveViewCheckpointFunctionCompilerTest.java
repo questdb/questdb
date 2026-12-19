@@ -42,7 +42,7 @@ import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.window.LastValueDoubleWindowFunctionFactory;
 import io.questdb.griffin.engine.window.LiveViewCheckpointFunctionCompiler;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -743,27 +743,17 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
                 );
             }
 
-            // count(*) keeps no row of its frame, so it takes a ROWS end of Long.MAX_VALUE
-            // PRECEDING, which the planner negates to Long.MIN_VALUE + 1. Under an UNBOUNDED
-            // PRECEDING start the classifier reads no finite look-behind in the frame.
-            final Metadata farEnd = compileMetadata(
-                    "select ts, sym, count(*) over (partition by sym order by ts "
-                            + "rows between unbounded preceding and 9223372036854775807 preceding) c from base",
-                    0
-            );
-            Assert.assertEquals(DependencyKind.FOLLOWING_OR_DATA_DEPENDENT, farEnd.dependency.getKind());
-
-            // A frame that keeps rows takes no ROWS end wider than Integer.MAX_VALUE.
-            try {
-                compileMetadata(
-                        "select ts, sym, sum(x) over (partition by sym order by ts "
-                                + "rows between unbounded preceding and 9223372036854775807 preceding) s from base",
-                        0
-                );
-                Assert.fail("expected over-int ROWS frame end rejection");
-            } catch (SqlException e) {
-                Assert.assertEquals(95, e.getPosition());
-                TestUtils.assertEquals("frame end exceeds maximum supported size of 2147483647", e.getFlyweightMessage());
+            // The window context rejects any ROWS frame bound wider than WindowContext.MAX_ROWS_FRAME_BOUND at its literal.
+            for (String fn : new String[]{"count(*)", "sum(x)"}) {
+                final String sql = "select ts, sym, " + fn + " over (partition by sym order by ts "
+                        + "rows between unbounded preceding and 9223372036854775807 preceding) s from base";
+                try {
+                    compileMetadata(sql, 0);
+                    Assert.fail("expected over-int ROWS frame end rejection");
+                } catch (SqlException e) {
+                    Assert.assertEquals(sql.indexOf("9223372036854775807"), e.getPosition());
+                    TestUtils.assertEquals("frame end exceeds maximum supported size [rows=9223372036854775807, max=2147483646]", e.getFlyweightMessage());
+                }
             }
         });
     }
@@ -1528,8 +1518,8 @@ public class LiveViewCheckpointFunctionCompilerTest extends AbstractCairoTest {
             while (root instanceof QueryProgress) {
                 root = root.getBaseFactory();
             }
-            Assert.assertTrue(root instanceof WindowRecordCursorFactory);
-            final WindowRecordCursorFactory windowFactory = (WindowRecordCursorFactory) root;
+            Assert.assertTrue(root instanceof IncrementalWindowFactory);
+            final IncrementalWindowFactory windowFactory = (IncrementalWindowFactory) root;
             final ObjList<WindowFunction> functions = windowFactory.getWindowFunctions();
             final WindowFunction function = functions.getQuick(functionIndex);
             Assert.assertNotNull(function.getClass().getName(), function.checkpointFunctionIdentity());

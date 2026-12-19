@@ -43,10 +43,12 @@ import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.GenerationFault;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionRequirements;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.PerWorkerFunctionList;
 import io.questdb.griffin.engine.functions.cast.CastStrToSymbolFunctionFactory;
+import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
 import io.questdb.griffin.engine.groupby.CountRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.DistinctRecordCursorFactory;
 import io.questdb.griffin.engine.groupby.DistinctTimeSeriesRecordCursorFactory;
@@ -104,6 +106,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
+
 public final class AggregateFactoryGenerator {
     private final BytecodeAssembler asm;
     private final SqlCodeGenerator codeGenerator;
@@ -151,14 +154,67 @@ public final class AggregateFactoryGenerator {
             ListColumnFilter columnFilter,
             IntList keySlots
     ) throws SqlException {
-        instantiateAggregates(plan, input, inputMetadata, instantiator, executionContext, aggregates, recordFunctions, valueTypes);
+        assemble(plan, input, inputMetadata, instantiator, executionContext, aggregates, keyFunctions, recordFunctions, keyTypes,
+                valueTypes, columnFilter, keySlots, null, null);
+    }
+
+    public static void assemble(
+            GroupingPlan plan,
+            OutputSchema input,
+            RecordMetadata inputMetadata,
+            FunctionInstantiator instantiator,
+            SqlExecutionContext executionContext,
+            ObjList<GroupByFunction> aggregates,
+            ObjList<Function> keyFunctions,
+            ObjList<Function> recordFunctions,
+            ArrayColumnTypes keyTypes,
+            ArrayColumnTypes valueTypes,
+            ListColumnFilter columnFilter,
+            IntList keySlots,
+            @Nullable ObjList<MemoizerFunction> savedArguments,
+            @Nullable FunctionInstantiator.ChildCompiler recordCompiler
+    ) throws SqlException {
+        instantiateAggregates(plan, input, inputMetadata, instantiator, executionContext, aggregates, recordFunctions, valueTypes, savedArguments, recordCompiler);
+        layOutKeys(plan, input, inputMetadata, instantiator, executionContext, keyFunctions, recordFunctions, keyTypes, valueTypes, columnFilter, keySlots,
+                savedArguments, recordCompiler);
+    }
+
+    /**
+     * Lays out the keys of the plan in the GROUP BY map after its value columns, {@code valueTypes}: the column keys, see
+     * {@link #layOutColumnKeys}, then the computed keys, whose functions join {@code keyFunctions}, and builds the output
+     * function of each key into {@code recordFunctions}.
+     */
+    public static void layOutKeys(
+            GroupingPlan plan,
+            OutputSchema input,
+            RecordMetadata inputMetadata,
+            FunctionInstantiator instantiator,
+            SqlExecutionContext executionContext,
+            ObjList<Function> keyFunctions,
+            ObjList<Function> recordFunctions,
+            ArrayColumnTypes keyTypes,
+            ArrayColumnTypes valueTypes,
+            ListColumnFilter columnFilter,
+            IntList keySlots,
+            @Nullable ObjList<MemoizerFunction> savedArguments,
+            @Nullable FunctionInstantiator.ChildCompiler recordCompiler
+    ) throws SqlException {
+        recordFunctions.setPos(plan.getOutput().getColumnCount());
         layOutColumnKeys(plan, input, inputMetadata, recordFunctions, keyTypes, valueTypes, columnFilter, keySlots);
         final ObjList<BoundExpression> keys = plan.getGroupingExpressions();
         for (int i = 0, n = keys.size(); i < n; i++) {
             final BoundExpression key = keys.getQuick(i);
             if (!LogicalPlans.isColumnKey(plan, key)) {
-                final Function function = instantiator.instantiate(key, input, inputMetadata, executionContext);
+                final Function function = recordCompiler != null ? recordCompiler.compile(key)
+                        : instantiator.instantiateBatchExpression(key, input, inputMetadata, executionContext, savedArguments);
                 keyFunctions.add(function);
+                if (savedArguments != null && !function.isConstant()) {
+                    final MemoizerFunction memo = MemoizerFunction.newInstance(function);
+                    if (memo != null) {
+                        savedArguments.add(memo);
+                        keyFunctions.setQuick(keyFunctions.size() - 1, memo);
+                    }
+                }
                 final int slot = valueTypes.getColumnCount() + keyTypes.getColumnCount() + 1;
                 final Function slotColumn = GroupByUtils.createColumnFunction(null, slot, function.getType(), -1);
                 keyTypes.add(slotColumn.getType());
@@ -255,7 +311,10 @@ public final class AggregateFactoryGenerator {
         }
     }
 
-    private static void setGroupingArgumentKeys(AggregatePlan plan, ObjList<GroupByFunction> functions) {
+    /**
+     * Tells each GROUPING() call of the plan which grouping keys its arguments name.
+     */
+    public static void setGroupingArgumentKeys(AggregatePlan plan, ObjList<GroupByFunction> functions) {
         final ObjList<FunctionExpression> calls = plan.getAggregates();
         for (int i = 0, n = calls.size(); i < n; i++) {
             final FunctionExpression call = calls.getQuick(i);
@@ -658,11 +717,33 @@ public final class AggregateFactoryGenerator {
             ObjList<Function> recordFunctions,
             ArrayColumnTypes valueTypes
     ) throws SqlException {
+        instantiateAggregates(plan, input, inputMetadata, instantiator, executionContext, aggregates, recordFunctions, valueTypes, null, null);
+    }
+
+    public static void instantiateAggregates(
+            GroupingPlan plan,
+            OutputSchema input,
+            RecordMetadata inputMetadata,
+            FunctionInstantiator instantiator,
+            SqlExecutionContext executionContext,
+            ObjList<GroupByFunction> aggregates,
+            ObjList<Function> recordFunctions,
+            ArrayColumnTypes valueTypes,
+            @Nullable ObjList<MemoizerFunction> savedArguments,
+            @Nullable FunctionInstantiator.ChildCompiler recordCompiler
+    ) throws SqlException {
         final int keyCount = plan.getGroupingExpressions().size();
         recordFunctions.setPos(plan.getOutput().getColumnCount());
         for (int i = 0, n = plan.getAggregates().size(); i < n; i++) {
             final FunctionExpression call = plan.getAggregates().getQuick(i);
-            final GroupByFunction function = (GroupByFunction) instantiator.instantiateAggregate(call, input, inputMetadata, executionContext);
+            final GroupByFunction function;
+            if (recordCompiler != null && !call.getOverload().isRowCount()) {
+                function = (GroupByFunction) recordCompiler.compile(call);
+            } else if (savedArguments != null && SqlExecutionRequirements.requiresLiveWalProgress(call)) {
+                function = (GroupByFunction) instantiator.instantiateBatchExpression(call, input, inputMetadata, executionContext, savedArguments);
+            } else {
+                function = (GroupByFunction) instantiator.instantiateAggregate(call, input, inputMetadata, executionContext);
+            }
             recordFunctions.setQuick(keyCount + i, function);
             aggregates.add(function);
             function.initValueTypes(valueTypes);

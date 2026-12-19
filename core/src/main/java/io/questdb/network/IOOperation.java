@@ -29,6 +29,9 @@ public final class IOOperation {
     public static final int READ = 1;
     public static final int WRITE = 4;
 
+    /** One-shot interest in either direction. The write continuation handles inbound control and pending output. */
+    public static final int WRITE_WITH_READ = WRITE | READ;
+
     private IOOperation() {
     }
 }

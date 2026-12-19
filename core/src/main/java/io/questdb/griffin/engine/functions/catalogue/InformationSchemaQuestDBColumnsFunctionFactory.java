@@ -69,6 +69,6 @@ public class InformationSchemaQuestDBColumnsFunctionFactory implements FunctionF
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new CursorFunction(new InformationSchemaColumnsFunctionFactory.ColumnsCursorFactory(TYPE_TO_NAME, configuration), true);
+        return new CursorFunction(new InformationSchemaColumnsFunctionFactory.ColumnsCursorFactory("information_schema.questdb_columns", TYPE_TO_NAME, configuration), true);
     }
 }

@@ -59,6 +59,10 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.log.Log;
@@ -151,7 +155,7 @@ public class MatViewsFunctionFactory implements FunctionFactory {
         };
     }
 
-    private static class MatViewsCursorFactory implements RecordCursorFactory {
+    private static class MatViewsCursorFactory implements RecordCursorFactory, BatchSourceProvider {
         private static final int COLUMN_VIEW_NAME = 0;
         private static final int COLUMN_REFRESH_TYPE = COLUMN_VIEW_NAME + 1;
         private static final int COLUMN_BASE_TABLE_NAME = COLUMN_REFRESH_TYPE + 1;
@@ -199,6 +203,11 @@ public class MatViewsFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("materialized_views");
+        }
+
+        @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) {
             executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
             cursor.circuitBreaker = executionContext.getCircuitBreaker();
@@ -213,6 +222,11 @@ public class MatViewsFunctionFactory implements FunctionFactory {
         @Override
         public RecordMetadata getMetadata() {
             return METADATA;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

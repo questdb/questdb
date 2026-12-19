@@ -40,6 +40,7 @@ import io.questdb.std.ObjList;
 import io.questdb.tasks.TableWriterTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.jetbrains.annotations.TestOnly;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -151,6 +152,14 @@ public class UpdateOperation extends AbstractOperation {
                 throw CairoException.queryTimedOut(circuitBreaker.getFd(), 0, 0);
             }
         }
+    }
+
+    /**
+     * Test hook: the plan the client compiled for an UPDATE of a WAL table, which {@link #validate()} opens, or null.
+     */
+    @TestOnly
+    public @Nullable RecordCursorFactory getClientPlan() {
+        return clientPlan;
     }
 
     public RecordCursorFactory getFactory() {

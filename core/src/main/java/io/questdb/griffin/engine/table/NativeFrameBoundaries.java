@@ -80,7 +80,7 @@ final class NativeFrameBoundaries {
     ) {
         // Resolving the geometry costs a read, so only a composite partition pays for it.
         final PartitionGeometry geometry = tableReader.getTxFile().isPartitionComposite(partitionIndex)
-                ? tableReader.getGeometry()
+                ? tableReader.getGeometry(partitionIndex)
                 : null;
         // A column absent from this partition has no top of its own, so both this prediction and the open path
         // (TableReader.reloadColumnAt) invent one, and they have to invent the SAME one: the partition's mapped

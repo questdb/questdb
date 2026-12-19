@@ -40,10 +40,13 @@ import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
+import io.questdb.griffin.FunctionFactoryCacheBuilder;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.FunctionParser;
 import io.questdb.griffin.FunctionResolver;
+import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -53,12 +56,18 @@ import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.UntypedFunction;
 import io.questdb.griffin.engine.functions.bin.Base64DecodeFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.OrFunctionFactory;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
+import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.engine.functions.constants.DecimalTypeConstant;
+import io.questdb.griffin.engine.functions.constants.GeoHashTypeConstant;
 import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.engine.functions.eq.EqDoubleArrayFunctionFactory;
 import io.questdb.griffin.engine.functions.lt.LtLongFunctionFactory;
@@ -88,8 +97,10 @@ import io.questdb.std.Long256Impl;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -269,8 +280,7 @@ public class FunctionBinderTest extends AbstractCairoTest {
                                 pageLookups[1]++;
                                 return 0;
                             }
-                        };
-                        SimpleMapValue values = new SimpleMapValue(2)
+                        }
                 ) {
                     Assert.assertEquals(2, constructed.size());
                     Assert.assertSame(constructed.getQuick(0), first);
@@ -289,10 +299,47 @@ public class FunctionBinderTest extends AbstractCairoTest {
                     Assert.assertEquals(1, pageLookups[0]);
                     Assert.assertEquals(1, pageLookups[1]);
                     binder.clear();
-                    firstAggregate.computeFirst(values, numericRecord(ColumnType.INT, 0, 2), 0);
-                    secondAggregate.computeFirst(values, numericRecord(ColumnType.INT, 1, 6), 0);
-                    Assert.assertEquals(2, first.getLong(values));
-                    Assert.assertEquals(6, second.getLong(values));
+                    try (SimpleMapValue values = new SimpleMapValue(valueTypes.getColumnCount())) {
+                        firstAggregate.computeFirst(values, numericRecord(ColumnType.INT, 0, 2), 0);
+                        secondAggregate.computeFirst(values, numericRecord(ColumnType.INT, 1, 6), 0);
+                        Assert.assertEquals(2, first.getLong(values));
+                        Assert.assertEquals(6, second.getLong(values));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testAggregateValuesStayInsideTheirDeclaredLayout() throws Exception {
+        assertMemoryLeak(() -> {
+            final FunctionParser parser = new FunctionParser(configuration, engine.getFunctionFactoryCache());
+            final OutputSchema input = new OutputSchema().add(27, "i", ColumnType.INT, true);
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                final FunctionExpression expression = binder.bindAggregate(unary("sum", 0, literal("i", 4)), input, "t", sqlExecutionContext);
+                try (
+                        Function first = binder.instantiate(expression, input, sqlExecutionContext);
+                        Function second = binder.instantiate(expression, input, sqlExecutionContext)
+                ) {
+                    final GroupByFunction firstAggregate = (GroupByFunction) first;
+                    final GroupByFunction secondAggregate = (GroupByFunction) second;
+                    final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+                    firstAggregate.initValueTypes(valueTypes);
+                    secondAggregate.initValueTypes(valueTypes);
+                    // the sum and whether it has seen a value
+                    Assert.assertEquals(4, valueTypes.getColumnCount());
+                    Assert.assertEquals(2, secondAggregate.getValueIndex());
+                    try (SimpleMapValue values = new SimpleMapValue(valueTypes.getColumnCount())) {
+                        firstAggregate.computeFirst(values, intRecord(Numbers.INT_NULL), 0);
+                        firstAggregate.computeNext(values, intRecord(Integer.MAX_VALUE), 1);
+                        firstAggregate.computeNext(values, intRecord(Integer.MAX_VALUE), 2);
+                        secondAggregate.computeFirst(values, intRecord(Numbers.INT_NULL), 0);
+                        Assert.assertEquals(2L * Integer.MAX_VALUE, first.getLong(values));
+                        Assert.assertEquals(Numbers.LONG_NULL, second.getLong(values));
+                        final AssertionError outside = Assert.assertThrows(AssertionError.class, () -> values.getAddress(4));
+                        TestUtils.assertEquals("value slot 4 outside layout of 4", outside.getMessage());
+                        Assert.assertThrows(AssertionError.class, () -> values.getAddress(-1));
+                    }
                 }
             }
         });
@@ -359,18 +406,20 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 TestUtils.assertEquals("+(II)", argument.getSignature());
                 try (
                         Function first = binder.instantiate(expression, input, sqlExecutionContext);
-                        Function second = binder.instantiate(expression, input, sqlExecutionContext);
-                        SimpleMapValue values = new SimpleMapValue(2)
+                        Function second = binder.instantiate(expression, input, sqlExecutionContext)
                 ) {
                     final GroupByFunction firstAggregate = (GroupByFunction) first;
                     final GroupByFunction secondAggregate = (GroupByFunction) second;
-                    firstAggregate.initValueIndex(0);
-                    secondAggregate.initValueIndex(1);
-                    firstAggregate.computeFirst(values, intRecord(2), 0);
-                    firstAggregate.computeNext(values, intRecord(6), 1);
-                    secondAggregate.computeFirst(values, intRecord(9), 0);
-                    Assert.assertEquals(10, first.getLong(values));
-                    Assert.assertEquals(10, second.getLong(values));
+                    final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+                    firstAggregate.initValueTypes(valueTypes);
+                    secondAggregate.initValueTypes(valueTypes);
+                    try (SimpleMapValue values = new SimpleMapValue(valueTypes.getColumnCount())) {
+                        firstAggregate.computeFirst(values, intRecord(2), 0);
+                        firstAggregate.computeNext(values, intRecord(6), 1);
+                        secondAggregate.computeFirst(values, intRecord(9), 0);
+                        Assert.assertEquals(10, first.getLong(values));
+                        Assert.assertEquals(10, second.getLong(values));
+                    }
                 }
                 final FunctionExpression folded = binder.bindAggregate(unary("sum", 0,
                         binary("+", 6, literal("i", 4), constant("NULL", 8))), input, "t", sqlExecutionContext);
@@ -378,18 +427,20 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 final OutputSchema empty = new OutputSchema();
                 try (
                         Function first = binder.instantiate(folded, empty, sqlExecutionContext);
-                        Function second = binder.instantiate(folded, empty, sqlExecutionContext);
-                        SimpleMapValue values = new SimpleMapValue(2)
+                        Function second = binder.instantiate(folded, empty, sqlExecutionContext)
                 ) {
                     final GroupByFunction firstAggregate = (GroupByFunction) first;
                     final GroupByFunction secondAggregate = (GroupByFunction) second;
-                    firstAggregate.initValueIndex(0);
-                    secondAggregate.initValueIndex(1);
+                    final ArrayColumnTypes valueTypes = new ArrayColumnTypes();
+                    firstAggregate.initValueTypes(valueTypes);
+                    secondAggregate.initValueTypes(valueTypes);
                     binder.clear();
-                    firstAggregate.computeFirst(values, null, 0);
-                    secondAggregate.computeFirst(values, null, 0);
-                    Assert.assertEquals(Numbers.LONG_NULL, first.getLong(values));
-                    Assert.assertEquals(Numbers.LONG_NULL, second.getLong(values));
+                    try (SimpleMapValue values = new SimpleMapValue(valueTypes.getColumnCount())) {
+                        firstAggregate.computeFirst(values, null, 0);
+                        secondAggregate.computeFirst(values, null, 0);
+                        Assert.assertEquals(Numbers.LONG_NULL, first.getLong(values));
+                        Assert.assertEquals(Numbers.LONG_NULL, second.getLong(values));
+                    }
                 }
             }
         });
@@ -413,6 +464,258 @@ public class FunctionBinderTest extends AbstractCairoTest {
                 input.clear();
                 input.add(7, "id", ColumnType.INT, true).add(12, "id", ColumnType.INT, true);
                 assertBindingError(binder, input, "id", null, "Ambiguous column [name=id]");
+            }
+        });
+    }
+
+    @Test
+    public void testAuditedCallOverBindVariableIsRejectedWhereNonDeterminismIs() throws Exception {
+        // a call over a bind variable is non-deterministic whether or not the binder constructs it: a materialized view
+        // rejects the innermost such call, also when its binding fails afterwards
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 2);
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    final String view = "CREATE MATERIALIZED VIEW mv AS (SELECT ts, sum(abs(x * $1)) s FROM base SAMPLE BY 1h) PARTITION BY DAY";
+                    assertException(view, view.indexOf('*'), "non-deterministic function cannot be used in materialized view: *");
+                    final String failing = "CREATE MATERIALIZED VIEW mv AS (SELECT ts, sum(x) s FROM base WHERE abs(x - $1) > 0 AND no_such_function(x) SAMPLE BY 1h) PARTITION BY DAY";
+                    assertException(failing, failing.indexOf('-'), "non-deterministic function cannot be used in materialized view: -");
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+            }
+            assertQuery("SELECT count() c FROM materialized_views()").noRandomAccess().expectSize().returns("c\n0\n");
+        });
+    }
+
+    @Test
+    public void testAuditedFactoriesInheritNonDeterminism() throws Exception {
+        // Pure declarative binding leaves non-constant scalar calls unconstructed and derives their flags from the
+        // factory contract: every deterministic, stable, argument-constness scalar factory that reads its arguments
+        // builds a function that is non-deterministic when an argument is, a runtime constant only when all variable
+        // arguments are runtime constants, not constant, and stable within the execution.
+        assertMemoryLeak(() -> {
+            final StringSink failures = new StringSink();
+            int audited = 0;
+            int runtimeConstants = 0;
+            for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+                final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+                // CASE and SWITCH may discard branches; skip non-scalar, non-deterministic, argument-ignoring,
+                // constant/row/runtime-constant, test, and special-parameter factories
+                if (factory.isGroupBy() || factory.isWindow() || factory.isCursor()
+                        || descriptor.isCase() || descriptor.isSwitch()
+                        || factory.getConstness() != FunctionFactory.Constness.ARGUMENTS
+                        || factory.isNonDeterministic()
+                        || !factory.isStableWithinExecution()
+                        || factory.isArgumentIgnoring()
+                        || factory.getClass().getName().contains(".functions.test.")
+                        || hasUnsupportedAuditParameter(descriptor)) {
+                    continue;
+                }
+                final int count = descriptor.getSigArgCount() == 0 ? 0 : auditArgumentCount(descriptor);
+                if (count == 0) {
+                    continue;
+                }
+                boolean isBuilt = false;
+                // probe -1 reads columns alone, probe count bind variables alone, and each probe between them one
+                // bind variable or call among columns
+                for (int probe = -1; probe <= count; probe++) {
+                    if (probe >= 0 && probe < count && FunctionFactoryDescriptor.isConstant(auditFlags(descriptor, probe))) {
+                        continue;
+                    }
+                    final AuditProbe[] kinds = probe < 0 ? new AuditProbe[]{AuditProbe.COLUMN}
+                            : probe == count ? new AuditProbe[]{AuditProbe.BIND_VARIABLE} : new AuditProbe[]{AuditProbe.BIND_VARIABLE, AuditProbe.CALL};
+                    for (AuditProbe kind : kinds) {
+                        final ObjList<Function> args = new ObjList<>(count);
+                        final IntList positions = new IntList(count);
+                        boolean hasVariable = false;
+                        boolean hasBindVariable = false;
+                        for (int i = 0; i < count; i++) {
+                            final int flags = auditFlags(descriptor, i);
+                            final int type = auditType(flags);
+                            if (FunctionFactoryDescriptor.isConstant(flags)) {
+                                args.add(auditConstant(descriptor, i, flags));
+                            } else {
+                                final AuditProbe argument = i == probe || probe == count ? kind : AuditProbe.COLUMN;
+                                hasVariable |= argument != AuditProbe.BIND_VARIABLE;
+                                hasBindVariable |= argument == AuditProbe.BIND_VARIABLE;
+                                args.add(ColumnType.isSymbol(type) ? new AuditSymbolArgument(argument) : new AuditArgument(type, argument));
+                            }
+                            positions.add(i);
+                        }
+                        // a call over constants alone folds when it is constructed
+                        if (!hasVariable && !hasBindVariable) {
+                            Misc.freeObjList(args);
+                            continue;
+                        }
+                        final String shape = factory.getSignature() + " over " + (probe < 0 ? "columns" : probe == count ? "bind variables" : kind + " at " + probe);
+                        if (args.contains(null)) {
+                            failures.put(shape).put(": no constant\n");
+                            Misc.freeObjList(args);
+                            continue;
+                        }
+                        try (Function function = factory.newInstance(0, args, positions, configuration, sqlExecutionContext)) {
+                            if (function == null) {
+                                Misc.freeObjList(args);
+                                continue;
+                            }
+                            if (ColumnType.isCursor(function.getType())) {
+                                continue;
+                            }
+                            isBuilt = true;
+                            runtimeConstants += hasVariable ? 0 : 1;
+                            final boolean isNonDeterministic = probe >= 0;
+                            if (function.isNonDeterministic() != isNonDeterministic || function.isRuntimeConstant() == hasVariable
+                                    || function.isConstant() || !function.isStableWithinExecution()) {
+                                failures.put(shape).put('\n');
+                            }
+                        } catch (SqlException e) {
+                            // Some factories reject dynamic arguments or generic sample constants at construction time.
+                            Misc.freeObjList(args);
+                        } catch (RuntimeException e) {
+                            Misc.freeObjList(args);
+                            failures.put(shape).put(": ").put(e.getMessage()).put('\n');
+                        }
+                    }
+                }
+                if (isBuilt) {
+                    audited++;
+                }
+            }
+            TestUtils.assertEquals("", failures);
+            Assert.assertTrue(audited > 500);
+            Assert.assertTrue(runtimeConstants > 500);
+        });
+    }
+
+    @Test
+    public void testCorrectBatchBindingLeavesRuntimeConstantCallsUnconstructed() throws Exception {
+        assertMemoryLeak(() -> {
+            bindVariableService.clear();
+            bindVariableService.setLong(0, -5);
+            bindVariableService.setLong(1, 3);
+            final ObjList<String> constructed = new ObjList<>();
+            final FunctionParser parser = new FunctionParser(configuration, new FunctionResolver(configuration, engine.getFunctionFactoryCache()) {
+                @Override
+                public Function createFunction(FunctionFactoryDescriptor overload, int position, CharSequence name,
+                                               ObjList<Function> args, IntList positions, SqlExecutionContext context) throws SqlException {
+                    constructed.add(Chars.toString(name));
+                    return super.createFunction(overload, position, name, args, positions, context);
+                }
+            });
+            final OutputSchema input = new OutputSchema().add(7, "i", ColumnType.INT, true);
+            // abs($1) + $2 and abs($1) read bind variables alone: runtime constants, left unconstructed until instantiation
+            final ExpressionNode sum = binary("+", 7, call("abs", 0, new ObjList<>(parameter("$1", 4))), parameter("$2", 9));
+            final int runtimeConstant = BoundExpression.RUNTIME_CONSTANT | BoundExpression.NON_DETERMINISTIC | BoundExpression.STABLE_WITHIN_EXECUTION;
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                final FunctionExpression legacy = (FunctionExpression) binder.bind(sum, input, "t", sqlExecutionContext);
+                TestUtils.assertEquals("[]", constructed.toString());
+                final int legacyFlags = legacy.getFunctionFlags();
+                final int legacyArgFlags = legacy.argumentAt(0).getFunctionFlags();
+                final int legacyType = legacy.getDataType();
+                Assert.assertEquals(runtimeConstant, legacyFlags);
+                Assert.assertEquals(runtimeConstant, legacyArgFlags);
+                try (Function function = binder.instantiate(legacy, input, sqlExecutionContext)) {
+                    TestUtils.assertEquals("[abs,+]", constructed.toString());
+                    function.init(null, sqlExecutionContext);
+                    Assert.assertEquals(8, function.getLong(null));
+                }
+                binder.clear();
+                constructed.clear();
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    final FunctionExpression batch = (FunctionExpression) binder.bind(sum, input, "t", sqlExecutionContext);
+                    TestUtils.assertEquals("[]", constructed.toString());
+                    Assert.assertEquals(legacyFlags, batch.getFunctionFlags());
+                    Assert.assertEquals(legacyArgFlags, batch.argumentAt(0).getFunctionFlags());
+                    Assert.assertEquals(legacyType, batch.getDataType());
+                    try (Function function = binder.instantiate(batch, input, sqlExecutionContext)) {
+                        TestUtils.assertEquals("[abs,+]", constructed.toString());
+                        function.init(null, sqlExecutionContext);
+                        Assert.assertEquals(8, function.getLong(null));
+                        bindVariableService.setLong(0, Long.MIN_VALUE + 1);
+                        function.init(null, sqlExecutionContext);
+                        Assert.assertEquals(Long.MIN_VALUE + 2, function.getLong(null));
+                    }
+                    binder.clear();
+                    // over constants alone the call is constructed, which folds it
+                    final BoundExpression folded = binder.bind(binary("+", 7, call("abs", 0, new ObjList<>(constant("-5", 4))), constant("3", 9)),
+                            input, "t", sqlExecutionContext);
+                    Assert.assertTrue(folded instanceof ConstantExpression);
+                    Assert.assertEquals(8, ((ConstantExpression) folded).getLongValue());
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+            }
+            // folded, bound and evaluated on each engine, every value of the argument gives the same result
+            for (long value : new long[]{Numbers.LONG_NULL, Long.MIN_VALUE + 1, -1, 0, 1, Long.MAX_VALUE - 3, Long.MAX_VALUE}) {
+                bindVariableService.clear();
+                bindVariableService.setLong(0, value);
+                bindVariableService.setLong(1, 3);
+                final String literal = value == Numbers.LONG_NULL ? "NULL::LONG" : value + "L";
+                final StringSink expected = new StringSink();
+                printSql("SELECT abs(" + literal + ") + 3 s, abs(" + literal + ") a FROM long_sequence(2)", expected);
+                final StringSink expectedRows = new StringSink();
+                printSql("SELECT x FROM long_sequence(2) WHERE abs(" + literal + ") + 3 = abs(" + literal + ") + 3", expectedRows);
+                for (QueryEngine queryEngine : QueryEngine.values()) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    final boolean isBatch = queryEngine == QueryEngine.BATCH;
+                    try {
+                        final QueryAssertion projection = assertQuery("SELECT abs($1) + $2 s, abs($1) a FROM long_sequence(2)").expectSize();
+                        (isBatch ? projection.noRandomAccess() : projection).returns(expected);
+                        final QueryAssertion filter = assertQuery("SELECT x FROM long_sequence(2) WHERE abs($1) + $2 = abs(" + literal + ") + 3").sizeMayVary();
+                        (isBatch ? filter.noRandomAccess() : filter).returns(expectedRows);
+                    } finally {
+                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testBatchBindingLowersUnconstructedArgumentsOfConstructedCall() throws Exception {
+        assertMemoryLeak(() -> {
+            final ObjList<String> constructed = new ObjList<>();
+            final FunctionParser parser = new FunctionParser(configuration, new FunctionResolver(configuration, engine.getFunctionFactoryCache()) {
+                @Override
+                public Function createFunction(FunctionFactoryDescriptor overload, int position, CharSequence name,
+                                               ObjList<Function> args, IntList positions, SqlExecutionContext context) throws SqlException {
+                    constructed.add(Chars.toString(name));
+                    return super.createFunction(overload, position, name, args, positions, context);
+                }
+            });
+            final OutputSchema input = new OutputSchema().add(7, "i", ColumnType.INT, true);
+            try (FunctionBindingHarness binder = new FunctionBindingHarness(engine, parser)) {
+                // pure declarative binding leaves nested calls unconstructed in both engines until instantiation
+                final FunctionExpression legacy = (FunctionExpression) binder.bind(binary("&", 6,
+                        binary("+", 2, literal("i", 0), constant("1", 4)), constant("6", 8)), input, "t", sqlExecutionContext);
+                TestUtils.assertEquals("[]", constructed.toString());
+                final int legacyFlags = legacy.getFunctionFlags();
+                final int legacyType = legacy.getDataType();
+                try (Function function = binder.instantiate(legacy, input, sqlExecutionContext)) {
+                    TestUtils.assertEquals("[+,&]", constructed.toString());
+                    Assert.assertEquals(4, function.getInt(intRecord(4)));
+                }
+                binder.clear();
+                constructed.clear();
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                try {
+                    final FunctionExpression batch = (FunctionExpression) binder.bind(binary("&", 6,
+                            binary("+", 2, literal("i", 0), constant("1", 4)), constant("6", 8)), input, "t", sqlExecutionContext);
+                    TestUtils.assertEquals("[]", constructed.toString());
+                    Assert.assertEquals(legacyFlags, batch.getFunctionFlags());
+                    Assert.assertEquals(legacyType, batch.getDataType());
+                    try (Function function = binder.instantiate(batch, input, sqlExecutionContext)) {
+                        TestUtils.assertEquals("[+,&]", constructed.toString());
+                        Assert.assertEquals(4, function.getInt(intRecord(4)));
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
             }
         });
     }
@@ -3010,6 +3313,180 @@ public class FunctionBinderTest extends AbstractCairoTest {
         expression.paramCount = 1;
         expression.rhs = argument;
         return expression;
+    }
+
+    private static int auditArgumentCount(FunctionFactoryDescriptor descriptor) {
+        final int count = descriptor.getSigArgCount();
+        final int last = descriptor.getArgTypeWithFlags(count - 1);
+        // a variadic signature takes two values; 1D array indexing/slicing takes one index argument
+        return FunctionFactoryDescriptor.toTypeTag(last) == ColumnType.VAR_ARG
+                ? (Chars.equals(descriptor.getName(), "[]") ? count - 1 : count + 1) : count;
+    }
+
+    private static Function auditConstant(FunctionFactoryDescriptor descriptor, int index, int flags) {
+        final int type = auditType(flags);
+        if (Chars.equals(descriptor.getName(), "cast") && index == 1) {
+            // a cast narrows a GEOHASH of 40 bits to 20, casts to DECIMAL(10, 2), and casts NULL to a type of any kind
+            if (ColumnType.isGeoHash(type)) {
+                return GeoHashTypeConstant.getInstanceByPrecision(20);
+            }
+            if (ColumnType.isDecimal(type)) {
+                return new DecimalTypeConstant(10, 2);
+            }
+            return Constants.getTypeConstant(FunctionFactoryDescriptor.toTypeTag(flags) == ColumnType.VAR_ARG ? ColumnType.INT : type);
+        }
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> new StrConstant(switch (descriptor.getName()) {
+                case "=" -> "1";
+                case "date_trunc" -> "day";
+                case "extract" -> "year";
+                case "timestamp_ceil", "timestamp_floor" -> "d";
+                case "to_date", "to_timestamp", "to_timestamp_ns", "to_str" -> "yyyy-MM-dd";
+                default -> "a";
+            });
+            case ColumnType.BOOLEAN -> BooleanConstant.TRUE;
+            case ColumnType.INT -> new IntConstant(1);
+            case ColumnType.LONG -> new LongConstant(1);
+            default -> Constants.getNullConstant(type);
+        };
+    }
+
+    private static int auditFlags(FunctionFactoryDescriptor descriptor, int index) {
+        final int last = descriptor.getSigArgCount() - 1;
+        final int flags = descriptor.getArgTypeWithFlags(Math.min(index, last));
+        // the values of a variadic signature take the type of the argument before it
+        return FunctionFactoryDescriptor.toTypeTag(flags) == ColumnType.VAR_ARG && last > 0 && index > 0
+                && FunctionFactoryDescriptor.toTypeTag(descriptor.getArgTypeWithFlags(last - 1)) != ColumnType.NULL
+                ? descriptor.getArgTypeWithFlags(last - 1) | (flags & ~FunctionFactoryDescriptor.toType(flags)) : flags;
+    }
+
+    private static int auditType(int flags) {
+        final short tag = FunctionFactoryDescriptor.toTypeTag(flags);
+        // a value of any type is a DOUBLE, a GEOHASH of any precision has 40 bits, a DECIMAL has (10, 2)
+        final short type = tag == ColumnType.VAR_ARG ? ColumnType.DOUBLE : tag;
+        if (FunctionFactoryDescriptor.isArray(flags)) {
+            return ColumnType.encodeArrayType(type, 1, false);
+        }
+        return switch (type) {
+            case ColumnType.GEOHASH -> ColumnType.getGeoHashTypeWithBits(40);
+            case ColumnType.DECIMAL -> ColumnType.getDecimalType(10, 2);
+            default -> type;
+        };
+    }
+
+    private static boolean hasUnsupportedAuditParameter(FunctionFactoryDescriptor descriptor) {
+        for (int i = 0, n = descriptor.getSigArgCount(); i < n; i++) {
+            final short tag = FunctionFactoryDescriptor.toTypeTag(descriptor.getArgTypeWithFlags(i));
+            if (tag == ColumnType.CURSOR || tag == ColumnType.RECORD || tag == ColumnType.REGCLASS
+                    || tag == ColumnType.REGPROCEDURE || tag == ColumnType.ARRAY_STRING || tag == ColumnType.NULL) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // a column is neither non-deterministic nor a runtime constant; a bind variable is both; a call the binder left
+    // unconstructed over a bind variable and a column is non-deterministic only
+    private enum AuditProbe {
+        BIND_VARIABLE, CALL, COLUMN
+    }
+
+    private static final class AuditSymbolArgument extends SymbolFunction {
+        private final AuditProbe probe;
+
+        private AuditSymbolArgument(AuditProbe probe) {
+            this.probe = probe;
+        }
+
+        @Override
+        public int getInt(Record rec) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public CharSequence getSymbol(Record rec) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public CharSequence getSymbolB(Record rec) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return probe != AuditProbe.COLUMN;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return probe == AuditProbe.BIND_VARIABLE;
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return true;
+        }
+
+        @Override
+        public boolean isSymbolTableStatic() {
+            return false;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val(probe.name());
+        }
+
+        @Override
+        public CharSequence valueBOf(int key) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public CharSequence valueOf(int key) {
+            throw new UnsupportedOperationException();
+        }
+    }
+
+    private static final class AuditArgument extends UntypedFunction {
+        private final AuditProbe probe;
+        private final int type;
+
+        private AuditArgument(int type, AuditProbe probe) {
+            this.type = type;
+            this.probe = probe;
+        }
+
+        @Override
+        public int getType() {
+            return type;
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return probe != AuditProbe.COLUMN;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return probe == AuditProbe.BIND_VARIABLE;
+        }
+
+        @Override
+        public boolean isStableWithinExecution() {
+            return true;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return true;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val(probe.name());
+        }
     }
 
     private static final class NoSubSequenceCharSequence implements CharSequence {

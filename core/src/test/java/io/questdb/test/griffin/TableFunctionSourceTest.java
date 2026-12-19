@@ -58,6 +58,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TestUtils.CursorFunctionFactory;
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
@@ -923,15 +924,10 @@ public class TableFunctionSourceTest extends AbstractCairoTest {
 
     private static void registerSource(Function result) throws SqlException {
         final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
-        descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+        descriptors.add(new FunctionFactoryDescriptor(new CursorFunctionFactory() {
             @Override
             public String getSignature() {
                 return "lp_fn_source()";
-            }
-
-            @Override
-            public boolean isCursor() {
-                return true;
             }
 
             @Override

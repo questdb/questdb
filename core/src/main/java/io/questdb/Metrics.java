@@ -31,6 +31,8 @@ import io.questdb.cutlass.http.processors.JsonQueryMetrics;
 import io.questdb.cutlass.line.LineMetrics;
 import io.questdb.cutlass.pgwire.PGMetrics;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressMetrics;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.metrics.CounterWithOneLabel;
 import io.questdb.metrics.CpuMetrics;
 import io.questdb.metrics.FiberMetrics;
 import io.questdb.metrics.GCMetrics;
@@ -59,6 +61,8 @@ public class Metrics implements Target, Mutable {
     private final HttpMetrics httpMetrics;
     private final JsonQueryMetrics jsonQueryMetrics;
     private final LineMetrics lineMetrics;
+    private final CounterWithOneLabel liveViewRefreshes;
+    private final CounterWithOneLabel matViewRefreshes;
     private final MetricsRegistry metricsRegistry;
     private final PGMetrics pgMetrics;
     private final QwpEgressMetrics qwpEgressMetrics;
@@ -93,6 +97,9 @@ public class Metrics implements Target, Mutable {
         this.tableWriterMetrics = new TableWriterMetrics(metricsRegistry);
         this.walMetrics = new WalMetrics(metricsRegistry);
         createMemoryGauges(metricsRegistry);
+        final String[] queryEngines = {QueryEngine.LEGACY.getName(), QueryEngine.BATCH.getName()};
+        this.liveViewRefreshes = metricsRegistry.newCounter("live_view_refreshes", "engine", queryEngines);
+        this.matViewRefreshes = metricsRegistry.newCounter("mat_view_refreshes", "engine", queryEngines);
         this.metricsRegistry = metricsRegistry;
         this.workerMetrics = new WorkerMetrics(metricsRegistry);
     }
@@ -106,6 +113,8 @@ public class Metrics implements Target, Mutable {
         fiberMetrics.clear();
         qwpEgressMetrics.clear();
         lineMetrics.clear();
+        liveViewRefreshes.reset();
+        matViewRefreshes.reset();
         healthCheck.clear();
         tableWriterMetrics.clear();
         walMetrics.clear();
@@ -151,6 +160,14 @@ public class Metrics implements Target, Mutable {
 
     public LineMetrics lineMetrics() {
         return lineMetrics;
+    }
+
+    public void markLiveViewRefresh(QueryEngine engine) {
+        liveViewRefreshes.inc((short) (engine == QueryEngine.BATCH ? 1 : 0));
+    }
+
+    public void markMatViewRefresh(QueryEngine engine) {
+        matViewRefreshes.inc((short) (engine == QueryEngine.BATCH ? 1 : 0));
     }
 
     public PGMetrics pgWireMetrics() {

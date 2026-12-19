@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.groupby;
 
+
 public class KurtosisGroupByFunctionFactory extends KurtosisSampleGroupByFunctionFactory {
     @Override
     public String getSignature() {

@@ -26,7 +26,6 @@ package io.questdb.cairo.lv;
 
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 import org.jetbrains.annotations.NotNull;
@@ -114,7 +113,7 @@ public final class LiveViewRepairRuntime implements QuietCloseable {
         return plan;
     }
 
-    public @NotNull WindowRecordCursorFactory getWindowFactory() {
+    public @NotNull IncrementalWindowFactory getWindowFactory() {
         return plan.getWindowFactory();
     }
 

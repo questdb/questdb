@@ -287,8 +287,8 @@ final class TemporalJoinBinder implements Mutable {
         }
     }
 
-    private static int timestampPredicatePosition(ExpressionNode node, CharSequence timestamp) {
-        if (node.isAnd()) {
+    private int timestampPredicatePosition(ExpressionNode node, CharSequence timestamp) {
+        if (ctx.functionBinder.isIntrinsicConjunction(node)) {
             final int position = timestampPredicatePosition(node.lhs, timestamp);
             return position >= 0 ? position : timestampPredicatePosition(node.rhs, timestamp);
         }
@@ -387,7 +387,7 @@ final class TemporalJoinBinder implements Mutable {
         if (criteria == null) {
             return keyFilter;
         }
-        if (criteria.isAnd()) {
+        if (ctx.functionBinder.isIntrinsicConjunction(criteria)) {
             keyFilter = bindHorizonKeys(criteria.lhs, keyFilter, slavePredicates, step, master, masterAlias, slave, slaveAlias, executionContext);
             return bindHorizonKeys(criteria.rhs, keyFilter, slavePredicates, step, master, masterAlias, slave, slaveAlias, executionContext);
         }
@@ -401,7 +401,9 @@ final class TemporalJoinBinder implements Mutable {
             final ExpressionNode slaveNode = isMasterLeft ? criteria.rhs : criteria.lhs;
             final int masterIndex = FunctionBinder.findColumn(masterNode, master, masterAlias);
             final int slaveIndex = FunctionBinder.findColumn(slaveNode, slave, slaveAlias);
-            if (masterIndex >= 0 && slaveIndex >= 0) {
+            if (masterIndex >= 0 && slaveIndex >= 0 && (isMasterLeft
+                    ? ctx.functionBinder.hasIntrinsicColumnEquality(master.getColumnType(masterIndex), slave.getColumnType(slaveIndex))
+                    : ctx.functionBinder.hasIntrinsicColumnEquality(slave.getColumnType(slaveIndex), master.getColumnType(masterIndex)))) {
                 final int masterId = master.getColumnId(masterIndex);
                 final int slaveId = horizonKeyColumnId(slave.getColumnId(slaveIndex));
                 final int keyIndex = LogicalPlans.filteredKeyIndex(step.getKeys(), masterId, slaveId, slave);
@@ -634,7 +636,7 @@ final class TemporalJoinBinder implements Mutable {
         if (reference != null) {
             throw SqlException.$(reference.position, "RANGE BETWEEN expression must not reference right table columns");
         }
-        return ctx.functionBinder.bind(expression, master, null, executionContext);
+        return ctx.functionBinder.bind(expression, master, null, ColumnType.LONG, executionContext);
     }
 
     private long windowJoinBoundValue(ExpressionNode expression, SqlExecutionContext executionContext) throws SqlException {
@@ -644,7 +646,7 @@ final class TemporalJoinBinder implements Mutable {
         if (hasColumnReference(expression)) {
             return -1;
         }
-        final BoundExpression bound = ctx.functionBinder.bind(expression, ctx.emptySchema, null, executionContext);
+        final BoundExpression bound = ctx.functionBinder.bind(expression, ctx.emptySchema, null, ColumnType.LONG, executionContext);
         return bound instanceof ConstantExpression ? windowBinder.constantBoundValue(bound, expression.position) : -1;
     }
 
@@ -795,7 +797,7 @@ final class TemporalJoinBinder implements Mutable {
      * {@link TimestampOffsetFunctionFactory}, at the WHERE clause's reference to that timestamp, before the projection
      * compiles, because the predicate binds below the projection.
      */
-    static void validateTimestampOffsetUnit(QueryModel source, FunctionFactoryCache functions) throws SqlException {
+    void validateTimestampOffsetUnit(QueryModel source, FunctionFactoryCache functions) throws SqlException {
         final ExpressionNode timestamp = source.getTimestamp();
         if (timestamp == null || source.getWhereClause() == null) {
             return;

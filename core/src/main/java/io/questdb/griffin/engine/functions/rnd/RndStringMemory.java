@@ -25,21 +25,25 @@
 package io.questdb.griffin.engine.functions.rnd;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.vm.Vm;
-import io.questdb.cairo.vm.api.MemoryAR;
+import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Rnd;
+import io.questdb.std.str.DirectString;
+import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
 
 class RndStringMemory implements Closeable {
     private final int count;
     private final int hi;
-    private final MemoryAR idxMem;
+    private final MemoryCARW idxMem;
     private final int lo;
-    private final MemoryAR strMem;
+    private final MemoryCARW strMem;
 
     RndStringMemory(String signature, int count, int lo, int hi, int position, CairoConfiguration configuration) throws SqlException {
         try {
@@ -129,6 +133,33 @@ class RndStringMemory implements Closeable {
             return null;
         }
         return strMem.getStrB(getStrAddress(index));
+    }
+
+    SymbolTable newSymbolTable() {
+        return new SymbolTable() {
+            private final DirectString a = new DirectString();
+            private final DirectString b = new DirectString();
+
+            @Override
+            public boolean supportsKeyValueAccess() {
+                return true;
+            }
+
+            @Override
+            public CharSequence valueBOf(int key) {
+                return key < 0 ? null : strMem.getStr(getStrAddress(key), b);
+            }
+
+            @Override
+            public CharSequence valueOf(int key) {
+                return key < 0 ? null : strMem.getStr(getStrAddress(key), a);
+            }
+        };
+    }
+
+    void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        strMem.setMemoryTracker(tracker);
+        idxMem.setMemoryTracker(tracker);
     }
 
     void init(Rnd rnd) {

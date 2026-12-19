@@ -48,6 +48,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.QueryProgress;
@@ -67,6 +68,7 @@ import org.junit.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.temporal.IsoFields;
@@ -147,6 +149,48 @@ public class ParquetRowGroupPruningTest extends AbstractCairoTest {
             } finally {
                 sqlExecutionContext.setJitMode(savedJitMode);
                 sqlExecutionContext.setParquetRowGroupPruningEnabled(isPruningEnabled);
+            }
+        });
+    }
+
+    @Test
+    public void testAttachedPrefixVarcharAndNullColumnOnSparseRows() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE p (id LONG, payload VARCHAR, blank INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO p (id, ts) SELECT x - 1, (x - 1)::TIMESTAMP FROM long_sequence(1025)");
+            execute("INSERT INTO p (id, ts) VALUES (1025, '1970-01-02')");
+            execute("ALTER TABLE p CONVERT PARTITION TO PARQUET LIST '1970-01-01'");
+            execute("ALTER TABLE p DETACH PARTITION LIST '1970-01-01'");
+
+            Path table = Path.of(configuration.getDbRoot().toString(), engine.verifyTableName("p").getDirName());
+            Path attach = table.resolve("1970-01-01" + configuration.getAttachPartitionSuffix());
+            Files.move(table.resolve("1970-01-01.detached"), attach);
+            // The externally written V1 pages use DELTA_BYTE_ARRAY for payload; the all-NULL column has statistics.
+            Files.copy(Path.of(TestUtils.getTestResourcePath("/parquet/attached_prefix_varchar.parquet")),
+                    attach.resolve(TableUtils.PARQUET_PARTITION_NAME), StandardCopyOption.REPLACE_EXISTING);
+            Files.delete(attach.resolve(TableUtils.PARQUET_METADATA_FILE_NAME));
+            execute("ALTER TABLE p ATTACH PARTITION LIST '1970-01-01'");
+
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            final long previousLimit = configuration.getQueryMemoryLimitBytes();
+            try {
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4L << 20);
+                sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+                assertQuery("SELECT id, payload, payload IS NULL AS n, blank FROM p WHERE id % 256 = 0 ORDER BY ts")
+                        .noLeakCheck()
+                        .inferRandomAccess()
+                        .sizeMayVary()
+                        .returns("""
+                                id\tpayload\tn\tblank
+                                0\tprefix-first\tfalse\tnull
+                                256\t\ttrue\tnull
+                                512\t\tfalse\tnull
+                                768\tprefix-東京\tfalse\tnull
+                                1024\tprefix-last\tfalse\tnull
+                                """);
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, previousLimit);
             }
         });
     }

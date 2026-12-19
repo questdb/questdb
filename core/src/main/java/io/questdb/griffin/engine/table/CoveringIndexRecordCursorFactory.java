@@ -341,17 +341,8 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
      * -- so it is answered here, from the reader this open resolved.
      */
     private boolean mustUseBackup(PartitionFrameCursor frameCursor, boolean anyKeyIsNull) {
-        if (backup == null) {
-            // No backup to defer to. Either none was ever needed, or the hint suppressed one --
-            // and a suppressed one is a promise that has to hold.
-            checkHintPromise(frameCursor, anyKeyIsNull);
-            return false;
-        }
-        if (!anyKeyIsNull) {
-            return false;
-        }
-        final TableReader reader = frameCursor.getTableReader();
-        return hasAnyColumnTop(reader, reader.getMetadata().getWriterIndex(indexColumnIndex), scannedIntervals(frameCursor));
+        return anyKeyIsNull && (backup != null || isBackupSuppressedByHint)
+                && requiresNullKeyBackup(frameCursor.getTableReader(), indexColumnIndex, scannedIntervals(frameCursor), isBackupSuppressedByHint);
     }
 
     /**
@@ -374,18 +365,22 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
      * alternative is the silent wrong answer the backup exists to remove.
      */
     private void checkHintPromise(PartitionFrameCursor frameCursor, boolean anyKeyIsNull) {
-        if (!isBackupSuppressedByHint || !anyKeyIsNull) {
-            return;
+        if (isBackupSuppressedByHint && anyKeyIsNull) {
+            requiresNullKeyBackup(frameCursor.getTableReader(), indexColumnIndex, scannedIntervals(frameCursor), true);
         }
-        final TableReader reader = frameCursor.getTableReader();
+    }
+
+    public static boolean requiresNullKeyBackup(TableReader reader, int indexColumnIndex, @Nullable LongList intervals, boolean isForced) {
         final TableReaderMetadata readerMetadata = reader.getMetadata();
-        if (hasAnyColumnTop(reader, readerMetadata.getWriterIndex(indexColumnIndex), scannedIntervals(frameCursor))) {
+        final boolean hasTop = hasAnyColumnTop(reader, readerMetadata.getWriterIndex(indexColumnIndex), intervals);
+        if (hasTop && isForced) {
             throw CairoException.nonCritical()
                     .put("key resolved to NULL over a column top, which the covering index cannot serve [hint=")
                     .put(SqlHints.FORCE_USE_COVERING_HINT)
                     .put(", column=").put(readerMetadata.getColumnName(indexColumnIndex))
                     .put("]; drop the hint, or keep the key non-NULL");
         }
+        return hasTop;
     }
 
     /**
@@ -667,7 +662,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         }
     }
 
-    private static int[] buildRequiredIncludeIndices(int[] queryColToIncludeIdx) {
+    public static int[] buildRequiredIncludeIndices(int[] queryColToIncludeIdx) {
         int max = -1;
         for (int idx : queryColToIncludeIdx) {
             if (idx > max) {
@@ -2317,7 +2312,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
      * The accessors therefore call {@link CoveringRow} directly and
      * assume the row cursor and column data are present.
      */
-    private static class CoveringRecord implements Record {
+    public static final class CoveringRecord implements Record {
         private final Long256Impl long256A = new Long256Impl();
         private final Long256Impl long256B = new Long256Impl();
         private final RecordMetadata metadata;
@@ -2328,7 +2323,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
         private int symbolKey;
         private SymbolTable symbolTable;
 
-        CoveringRecord(int[] queryColToIncludeIdx, RecordMetadata metadata) {
+        public CoveringRecord(int[] queryColToIncludeIdx, RecordMetadata metadata) {
             this.queryColToIncludeIdx = queryColToIncludeIdx;
             this.symbolKey = SymbolTable.VALUE_NOT_FOUND;
             this.metadata = metadata;
@@ -2716,11 +2711,17 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             return queryColToIncludeIdx[col];
         }
 
+        public void of(CoveringRow cursor, int rawSymbolKey, long baseRowId) {
+            this.cursor = cursor;
+            this.symbolKey = rawSymbolKey;
+            this.rowId = baseRowId;
+        }
+
         void of(CoveringRow cursor) {
             this.cursor = cursor;
         }
 
-        void setIncludeSymbolTables(SymbolTable[] tables) {
+        public void setIncludeSymbolTables(SymbolTable[] tables) {
             this.includeSymbolTables = tables;
         }
 
@@ -2732,7 +2733,7 @@ public class CoveringIndexRecordCursorFactory implements RecordCursorFactory {
             this.symbolKey = key;
         }
 
-        void setSymbolTable(SymbolTable symbolTable) {
+        public void setSymbolTable(SymbolTable symbolTable) {
             this.symbolTable = symbolTable;
         }
     }

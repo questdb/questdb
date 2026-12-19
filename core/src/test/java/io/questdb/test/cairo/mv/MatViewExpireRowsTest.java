@@ -47,6 +47,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.view.ViewDefinition;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.ExpiryReadPolicy;
 import io.questdb.griffin.ExpiryValidationResult;
 import io.questdb.griffin.SqlCompiler;
@@ -2061,12 +2062,13 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             createValuePolicyView();
 
+            for (String sql : new String[]{"select * from mv", "select * from mv where v > -100.0"}) {
+                try (RecordCursorFactory factory = select(sql)) {
+                    Assert.assertTrue(sql, factory.usesCompiledFilter());
+                }
+            }
             printSql("explain select * from mv");
-            TestUtils.assertContains(sink, "Async JIT Filter");
-            TestUtils.assertContains(sink, "not (");
-
-            printSql("explain select * from mv where v > -100.0");
-            TestUtils.assertContains(sink, "Async JIT Filter");
+            TestUtils.assertContains(sink, sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "NOT v < 2.0" : "not (");
 
             assertQuery("select sym, v from mv order by sym").noLeakCheck().returns("""
                     sym\tv
@@ -2145,7 +2147,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             createValuePolicyView();
 
             printSql("explain select sym, v from mv where not (v < 100.0)");
-            TestUtils.assertContains(sink, "not (v<100.0)");
+            TestUtils.assertContains(sink, sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "NOT v < 100.0" : "not (v<100.0)");
 
             final String nullRow = "sym\tv\nB\tnull\n";
             assertQuery("select sym, v from mv where not (v < 100.0)").noLeakCheck().returns(nullRow);
@@ -2761,8 +2763,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             execute("create materialized view mv as (select * from base) expire rows when ts < 24*3600*1000000");
             drainWalAndMatViewQueues();
             printSql("explain select * from mv");
-            TestUtils.assertNotContains(sink, "not (");
-            TestUtils.assertContains(sink, "Interval forward scan");
+            assertExpiryIntervalScan();
         });
     }
 
@@ -2799,10 +2800,9 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
                 drainWalAndMatViewQueues();
                 printSql("explain select * from mv");
                 if (Boolean.parseBoolean(c[3])) {
-                    TestUtils.assertNotContains(sink, "not (");
-                    TestUtils.assertContains(sink, "Interval forward scan");
+                    assertExpiryIntervalScan();
                 } else {
-                    TestUtils.assertContains(sink, "not (");
+                    TestUtils.assertContains(sink, sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "filter: NOT " : "not (");
                 }
                 final String expected = "sym\n" + c[1];
                 assertQuery("select sym from mv order by sym").noLeakCheck().returns(expected);
@@ -2838,8 +2838,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             execute("create materialized view mv as (select * from base) expire rows when ts < now() - 3_600_000_000L");
             drainWalAndMatViewQueues();
             printSql("explain select * from mv");
-            TestUtils.assertContains(sink, "Interval forward scan on: mv");
-            TestUtils.assertNotContains(sink, "not (");
+            assertExpiryIntervalScan();
         });
     }
 
@@ -3216,8 +3215,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             drainWalAndMatViewQueues();
 
             printSql("explain select * from mv_window");
-            TestUtils.assertNotContains(sink, "not (");
-            TestUtils.assertContains(sink, "Interval forward scan");
+            assertExpiryIntervalScan();
         });
     }
 
@@ -4249,6 +4247,12 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
         return isWorkDone;
     }
 
+    private void assertExpiryIntervalScan() {
+        final boolean batch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+        TestUtils.assertContains(sink, batch ? "Interval Scan" : "Interval forward scan");
+        TestUtils.assertNotContains(sink, batch ? "filter:" : "not (");
+    }
+
     private void assertCachedPlanCompiledDuringPolicyChange(
             String initialExpiryClause,
             String initialExpected,
@@ -4732,7 +4736,7 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
     private void assertKeepFilterSurvives(String sql, String timestampColumn, String expected) throws Exception {
         printSql("explain " + sql);
         final String plan = sink.toString();
-        TestUtils.assertContains(plan, "not (");
+        TestUtils.assertContains(plan, sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "NOT " : "not (");
         Assert.assertFalse(plan, plan.contains("v>=2.0"));
         if (timestampColumn != null) {
             assertQuery(sql).timestamp(timestampColumn).noRandomAccess().noLeakCheck().returns(expected);

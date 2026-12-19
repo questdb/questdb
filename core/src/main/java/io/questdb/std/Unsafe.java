@@ -188,6 +188,12 @@ public final class Unsafe {
         }
     }
 
+    public static void releaseHeldMemory(long size, @Nullable MemoryTracker tracker) {
+        if (tracker != null && size > 0) {
+            tracker.release(size);
+        }
+    }
+
     public static void copyMemory(long srcAddress, long destAddress, long bytes) {
         UNSAFE.copyMemory(srcAddress, destAddress, bytes);
     }

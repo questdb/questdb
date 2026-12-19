@@ -46,20 +46,27 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.TimeFrameCursor;
+import io.questdb.cairo.sql.async.AsyncQueryErrorState;
 import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.griffin.ExecutionState;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionResources;
 import io.questdb.griffin.SqlParser;
+import io.questdb.griffin.batch.BatchExecutionPool;
+import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.griffin.batch.TableScan;
 import io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.log.LogRecord;
 import io.questdb.metrics.QueryTrace;
 import io.questdb.mp.SCSequence;
+import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.Chars;
 import io.questdb.std.FlyweightMessageContainer;
 import io.questdb.std.IntHashSet;
@@ -70,38 +77,86 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
+
 // Factory that adds query to registry on getCursor() and removes on cursor close().
-public class QueryProgress extends AbstractRecordCursorFactory implements ResourcePoolSupervisor<TableReader> {
+public class QueryProgress extends AbstractRecordCursorFactory {
     // this field is modified via reflection from tests, via LogFactory.enableGuaranteedLogging
     @SuppressWarnings("FieldMayBeFinal")
     private static Log LOG = LogFactory.getLog(QueryProgress.class);
-    private RecordCursorFactory base;
-    private long beginNanos;
-    private long clientWaitAccumNanos;
-    // -1 when the timer is running (not suspended); doubles as the flag.
-    private long clientWaitStartNanos;
-    // Nanosecond clock cached at cursor open; used by the timer methods,
-    // which may run after executionContext is nulled.
-    private NanosecondClock clock;
-    private RegisteredRecordCursor cursor;
-    private SqlExecutionContext executionContext;
-    private SqlExecutionResources executionResources;
-    private long firstRowNanos;
+    private final RecordCursorFactory base;
+    // the executions of a plan whose base runs several executions at once, see supportsConcurrentExecutions()
+    private final @Nullable BatchExecutionPool<Execution> executions;
     private final boolean jit;
-    private RegisteredPageFrameCursor pageFrameCursor;
-    private final QueryTrace queryTrace = new QueryTrace();
-    private final ObjList<TableReader> readers = new ObjList<>();
+    private final AtomicInteger planReferences;
+    private final QueryEngine queryEngine;
     private final QueryRegistry registry;
-    private long sqlId;
+    private final String sqlText;
+    // the one execution of a plan without a pool, which its first open creates
+    private Execution execution;
 
     public QueryProgress(QueryRegistry registry, CharSequence sqlText, RecordCursorFactory base) {
+        this(registry, sqlText, base, QueryEngine.LEGACY);
+    }
+
+    public QueryProgress(QueryRegistry registry, CharSequence sqlText, RecordCursorFactory base, QueryEngine queryEngine) {
         super(base.getMetadata());
         this.base = base;
+        this.queryEngine = queryEngine;
         this.registry = registry;
-        this.cursor = new RegisteredRecordCursor();
-        this.pageFrameCursor = new RegisteredPageFrameCursor();
         this.jit = base.usesCompiledFilter();
-        queryTrace.queryText = Chars.toString(sqlText);
+        this.sqlText = Chars.toString(sqlText);
+        if (base.supportsConcurrentExecutions()) {
+            planReferences = new AtomicInteger(1);
+            executions = new BatchExecutionPool<>(new Execution()) {
+                @Override
+                protected void discard(Execution execution) {
+                    execution.closeCursors();
+                }
+
+                @Override
+                protected Execution newExecution(SqlExecutionContext context) {
+                    return new Execution();
+                }
+            };
+        } else {
+            planReferences = null;
+            executions = null;
+        }
+    }
+
+    /**
+     * A lease on the shared plan {@code plan}, which takes its executions from the plan's pool.
+     */
+    private QueryProgress(QueryProgress plan) {
+        super(plan.getMetadata());
+        this.base = plan.base;
+        this.planReferences = plan.planReferences;
+        this.registry = plan.registry;
+        this.queryEngine = plan.queryEngine;
+        this.jit = plan.jit;
+        this.sqlText = plan.sqlText;
+        this.executions = plan.executions;
+    }
+
+    public static @Nullable RecordCursorFactory acquireSharedPlan(RecordCursorFactory factory) {
+        if (factory instanceof QueryProgress plan && plan.planReferences != null && !plan.isClosed()) {
+            final QueryProgress lease = new QueryProgress(plan);
+            if (plan.planReferences.getAndUpdate(count -> count > 0 ? count + 1 : 0) > 0) {
+                return lease;
+            }
+        }
+        return null;
+    }
+
+    public static boolean isSharedPlan(RecordCursorFactory factory) {
+        return factory instanceof QueryProgress plan && plan.planReferences != null;
+    }
+
+    public static boolean sharesPlan(RecordCursorFactory first, RecordCursorFactory second) {
+        return first instanceof QueryProgress a && second instanceof QueryProgress b
+                && a.planReferences != null && a.planReferences == b.planReferences;
     }
 
     public static void logEnd(
@@ -120,6 +175,18 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             long beginNanos,
             @Nullable ObjList<TableReader> leakedReaders,
             @Nullable QueryTrace queryTrace
+    ) {
+        logEnd(sqlId, sqlText, executionContext, beginNanos, leakedReaders, queryTrace, executionContext.getQueryEngine());
+    }
+
+    private static void logEnd(
+            long sqlId,
+            CharSequence sqlText,
+            SqlExecutionContext executionContext,
+            long beginNanos,
+            @Nullable ObjList<TableReader> leakedReaders,
+            @Nullable QueryTrace queryTrace,
+            QueryEngine queryEngine
     ) {
         final int leakedReadersCount = leakedReaders != null ? leakedReaders.size() : 0;
         // Validation only compiles the SQL to check it; suppress the normal query-progress
@@ -147,11 +214,7 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
                 log = LOG.info();
                 log.$("fin");
             }
-            log.$(" [id=").$(sqlId)
-                    .$(", sql=`").$safe(sqlText);
-            putVariables(log, variables);
-            log.$("`, ").$(executionContext)
-                    .$(", jit=").$(isJit)
+            logStatement(log, sqlId, sqlText, variables, executionContext, queryEngine, isJit)
                     .$(", time=").$(durationNanos);
             if (queryTrace != null) {
                 log.$(", client_wait=").$(queryTrace.clientWaitNanos)
@@ -198,6 +261,18 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             long beginNanos,
             @Nullable ObjList<TableReader> leakedReaders
     ) {
+        logError(e, sqlId, sqlText, executionContext, beginNanos, leakedReaders, executionContext.getQueryEngine());
+    }
+
+    private static void logError(
+            @Nullable Throwable e,
+            long sqlId,
+            CharSequence sqlText,
+            SqlExecutionContext executionContext,
+            long beginNanos,
+            @Nullable ObjList<TableReader> leakedReaders,
+            QueryEngine queryEngine
+    ) {
         int leakedReadersCount = leakedReaders != null ? leakedReaders.size() : 0;
         // Validation only compiles the SQL to check it; a validation failure is reported to the
         // client, so do not log it as a server-side query error or inflate the error metrics.
@@ -227,19 +302,19 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
                 log.$("err");
             }
             // We need guaranteed logging for errors, hence errorW() call.
-            log.$(" [id=").$(sqlId)
-                    .$(", sql=`").$safe(sqlText == null ? "**subquery**" : sqlText);
-            putVariables(log, variables);
-            log.$("`, ").$(executionContext)
-                    .$(", jit=").$(executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED)
-                    .$(", time=").$(durationNanos);
-            if (e instanceof FlyweightMessageContainer) {
-                final int pos = ((FlyweightMessageContainer) e).getPosition();
-                final int errno = e instanceof CairoException ? ((CairoException) e).getErrno() : 0;
-                final CharSequence message = ((FlyweightMessageContainer) e).getFlyweightMessage();
-                log.$(", msg=").$safe(message)
-                        .$(", errno=").$(errno);
-                putErrorPosition(log, ", pos=", pos, variables != null);
+            logStatement(
+                    log,
+                    sqlId,
+                    sqlText == null ? "**subquery**" : sqlText,
+                    variables,
+                    executionContext,
+                    queryEngine,
+                    executionContext.getJitMode() != SqlJitMode.JIT_MODE_DISABLED
+            ).$(", time=").$(durationNanos);
+            if (e instanceof FlyweightMessageContainer flyweight) {
+                log.$(", msg=").$safe(flyweight.getFlyweightMessage())
+                        .$(", errno=").$(e instanceof CairoException cairoException ? cairoException.getErrno() : 0);
+                putErrorPosition(log, ", pos=", flyweight.getPosition(), variables != null);
             } else {
                 // This is unknown exception, can be OOM that can cause exception in logging.
                 log.$(", exception=").$(e);
@@ -263,16 +338,13 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
             @NotNull SqlExecutionContext executionContext,
             boolean jit
     ) {
+        logStart(sqlId, sqlText, executionContext, jit, executionContext.getQueryEngine());
+    }
+
+    private static void logStart(long sqlId, CharSequence sqlText, SqlExecutionContext executionContext, boolean jit, QueryEngine queryEngine) {
         if (executionContext.shouldLogSql() && executionContext.getCairoEngine().getConfiguration().getLogSqlQueryProgressExe() && sqlText != null) {
             final CharSequence variables = executionContext.getRequestVariables();
-            final LogRecord log = LOG.info()
-                    .$("exe")
-                    .$(" [id=").$(sqlId)
-                    .$(", sql=`").$safe(sqlText);
-            putVariables(log, variables);
-            log.$("`, ").$(executionContext)
-                    .$(", jit=").$(jit)
-                    .I$();
+            logStatement(LOG.info().$("exe"), sqlId, sqlText, variables, executionContext, queryEngine, jit).I$();
         }
     }
 
@@ -323,7 +395,7 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
 
     @TestOnly
     public RecordCursor getBaseCursor() {
-        return cursor.base;
+        return execution != null && execution.cursor != null ? execution.cursor.base : null;
     }
 
     @Override
@@ -333,36 +405,23 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-        if (pageFrameCursor.isOpen) {
-            throw CairoException.nonCritical().put("cannot open record cursor while page-frame cursor is open");
+        if (isClosed()) {
+            throw new IllegalStateException("query plan is closed");
         }
-        if (!cursor.isOpen) {
-            beginExecution(executionContext);
-            // Install this factory as the reader-pool supervisor for the duration of cursor
-            // open, so every table reader the query borrows while building the cursor is
-            // attributed to it for leak detection. The supervisor lives on the
-            // SqlExecutionContext (not a carrier/thread local) so it survives a continuation
-            // that parks inside base.getCursor() and resumes on a different worker -- the
-            // displaced value is restored relative to the same context object regardless of
-            // which carrier finishes the open. Open runs synchronously per connection (a
-            // parked open does not let another statement open a cursor on the same context),
-            // so this set/restore is strictly nested and is safe on the shared per-connection
-            // context. Readers opened later, during fetch, are not supervised here -- the
-            // same limitation as before this change -- because fetch can interleave across
-            // PGWire portals, which a single context supervisor slot cannot model.
-            final ResourcePoolSupervisor<TableReader> prevSupervisor = executionContext.getReaderPoolSupervisor();
-            executionContext.setReaderPoolSupervisor(this);
-            try {
-                final RecordCursor baseCursor = base.getCursor(executionContext);
-                cursor.of(baseCursor); // this should not fail, it is just variable assignment
-            } catch (Throwable th) {
-                cursor.close0(th);
-                throw th;
-            } finally {
-                executionContext.setReaderPoolSupervisor(prevSupervisor);
+        if (executions == null) {
+            return execution().openCursor(executionContext);
+        }
+        final Execution execution = executions.acquire(executionContext);
+        try {
+            return execution.openCursor(executionContext);
+        } catch (Throwable th) {
+            // a failed open has ended its registration, as a close does
+            final Throwable cleanup = executions.release(execution, false, null);
+            if (cleanup != null) {
+                Misc.foldCleanupFailure(th, cleanup);
             }
+            throw th;
         }
-        return cursor;
     }
 
     @Override
@@ -383,26 +442,9 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         if (!pageFrameCursorFactory.supportsPageFrameCursor()) {
             return null;
         }
-        if (cursor.isOpen) {
-            throw CairoException.nonCritical().put("cannot open page-frame cursor while record cursor is open");
-        }
-        if (!pageFrameCursor.isOpen) {
-            beginExecution(executionContext);
-            // See getCursor: supervise only the synchronous cursor-open window, on the
-            // context so it survives a cont park/resume, and restore on return.
-            final ResourcePoolSupervisor<TableReader> prevSupervisor = executionContext.getReaderPoolSupervisor();
-            executionContext.setReaderPoolSupervisor(this);
-            try {
-                final PageFrameCursor baseCursor = pageFrameCursorFactory.getPageFrameCursor(executionContext, order);
-                pageFrameCursor.of(baseCursor);
-            } catch (Throwable th) {
-                pageFrameCursor.close0(th);
-                throw th;
-            } finally {
-                executionContext.setReaderPoolSupervisor(prevSupervisor);
-            }
-        }
-        return pageFrameCursor;
+        // the base of a plan with concurrent executions serves no page frames
+        assert executions == null;
+        return execution().openPageFrameCursor(pageFrameCursorFactory, executionContext, order);
     }
 
     @Override
@@ -441,38 +483,13 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
     }
 
     @Override
-    public void onResourceBorrowed(TableReader resource) {
-        readers.add(resource);
-    }
-
-    @Override
-    public void onResourceReturned(TableReader resource) {
-        int index = readers.remove(resource);
-        // After our cursor closes, unregisterAndCleanup() has already cleared the list, so a
-        // late return naturally finds nothing -- expected, do not log it. _close() nulls the
-        // cursor fields before it closes the base factory chain, and that chain returns any
-        // reader still borrowed after a failed cursor open re-entrantly through this method,
-        // so a nulled field also means the query is shutting down and the return is expected.
-        final RegisteredRecordCursor cursor = this.cursor;
-        final RegisteredPageFrameCursor pageFrameCursor = this.pageFrameCursor;
-        final boolean isCursorOpen = (cursor != null && cursor.isOpen)
-                || (pageFrameCursor != null && pageFrameCursor.isOpen);
-        if (index < 0 && isCursorOpen) {
-            // Still open but the reader is untracked: our leak bookkeeping is inconsistent.
-            // This is NOT pool-entry reuse (a previous hypothesis): R.close() detaches the
-            // supervisor (sets it to null) before returnToPool, so a recycled entry cannot
-            // deliver a stale return into this query. In practice it means a reader was
-            // attributed to this query and then removed out of band -- e.g. unsupported
-            // concurrent use of one SqlExecutionContext across statements, which routes
-            // another query's borrows through this supervisor slot. Log it as a diagnostic.
-            LOG.critical().$("returned reader is not in supervisor's list [tableName=")
-                    .$(resource.getTableToken()).I$();
-        }
-    }
-
-    @Override
     public boolean recordCursorSupportsRandomAccess() {
         return base.recordCursorSupportsRandomAccess();
+    }
+
+    @Override
+    public boolean supportsConcurrentExecutions() {
+        return planReferences != null;
     }
 
     @Override
@@ -516,6 +533,23 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
     }
 
+    private static LogRecord logStatement(
+            LogRecord log,
+            long sqlId,
+            CharSequence sqlText,
+            @Nullable CharSequence variables,
+            SqlExecutionContext context,
+            QueryEngine engine,
+            boolean jit
+    ) {
+        log.$(" [id=").$(sqlId)
+                .$(", sql=`").$safe(sqlText);
+        putVariables(log, variables);
+        return log.$("`, ").$(context)
+                .$(", engine=").$(engine.getName())
+                .$(", jit=").$(jit);
+    }
+
     // Adds the variables the client sent with the statement, which the statement's text does not
     // show, see SqlExecutionContext.getRequestVariables(). The record has just written the text
     // after an opening backtick, and the caller closes the backtick this leaves open.
@@ -525,477 +559,759 @@ public class QueryProgress extends AbstractRecordCursorFactory implements Resour
         }
     }
 
-    private void beginExecution(SqlExecutionContext executionContext) {
-        this.executionContext = executionContext;
-        final CharSequence sqlText = queryTrace.queryText;
-        sqlId = registry.register(sqlText, executionContext);
-        this.executionResources = executionContext.getExecutionResources();
-        clock = executionContext.getCairoEngine().getConfiguration().getNanosecondClock();
-        beginNanos = clock.getTicks();
-        clientWaitAccumNanos = 0;
-        clientWaitStartNanos = -1;
-        firstRowNanos = -1;
-        logStart(sqlId, sqlText, executionContext, jit);
-        final ExecutionState executionState = executionContext.getExecutionState();
-        if (executionState != null) {
-            executionState.onExecutionStart(executionContext);
+    @Override
+    protected void _close() {
+        if (planReferences != null && planReferences.decrementAndGet() > 0) {
+            return;
         }
+        Throwable failure = null;
+        try {
+            if (executions != null) {
+                executions.close();
+            } else if (execution != null) {
+                execution.closeCursors();
+            }
+        } catch (Throwable th) {
+            failure = th;
+        }
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, base));
     }
 
-    private void onConsumerResume() {
-        if (clientWaitStartNanos != -1) {
-            clientWaitAccumNanos += clock.getTicks() - clientWaitStartNanos;
-            clientWaitStartNanos = -1;
+    private Execution execution() {
+        if (execution == null) {
+            execution = new Execution();
         }
+        return execution;
     }
 
-    private void onConsumerSuspend() {
-        if (clientWaitStartNanos == -1 && executionContext != null) {
-            clientWaitStartNanos = clock.getTicks();
-        }
-    }
+    /**
+     * One execution of the query: its registration, its timing and the cursor its consumer holds. A plan without a
+     * pool serves its one execution; a shared plan takes each execution from its pool.
+     */
+    private final class Execution implements ResourcePoolSupervisor<TableReader> {
+        // The failure a batch execution reported to its consumer, kept until the consumer closes the cursor.
+        private final AsyncQueryErrorState executionFailure = new AsyncQueryErrorState();
+        private final QueryTrace queryTrace = new QueryTrace();
+        private final ObjList<TableReader> readers = new ObjList<>();
+        private long beginNanos;
+        private long clientWaitAccumNanos;
+        // -1 when the timer is running (not suspended); doubles as the flag.
+        private long clientWaitStartNanos;
+        // Nanosecond clock cached at cursor open; used by the timer methods,
+        // which may run after executionContext is nulled.
+        private NanosecondClock clock;
+        private RegisteredRecordCursor cursor = new RegisteredRecordCursor();
+        private SqlExecutionContext executionContext;
+        private SqlExecutionResources executionResources;
+        private long firstRowNanos;
+        private RegisteredPageFrameCursor pageFrameCursor = new RegisteredPageFrameCursor();
+        private long sqlId;
 
-    private void unregisterAndCleanup(@Nullable Throwable th) {
-        // When execution context is null, the cursor has never been opened.
-        // Otherwise, cursor open attempt has been made, but may not have fully succeeded.
-        // In this case we must be certain that we still track the reader leak
-        if (executionContext != null) {
+        private Execution() {
+            queryTrace.queryText = sqlText;
+        }
+
+        @Override
+        public void onResourceBorrowed(TableReader resource) {
+            readers.add(resource);
+        }
+
+        @Override
+        public void onResourceReturned(TableReader resource) {
+            int index = readers.remove(resource);
+            // After our cursor closes, unregisterAndCleanup() has already cleared the list, so a
+            // late return naturally finds nothing -- expected, do not log it. closeCursors() nulls the
+            // cursor fields before _close() closes the base factory chain, and that chain returns any
+            // reader still borrowed after a failed cursor open re-entrantly through this method,
+            // so a nulled field also means the query is shutting down and the return is expected.
+            final RegisteredRecordCursor cursor = this.cursor;
+            final RegisteredPageFrameCursor pageFrameCursor = this.pageFrameCursor;
+            final boolean isCursorOpen = (cursor != null && cursor.isOpen)
+                    || (pageFrameCursor != null && pageFrameCursor.isOpen);
+            if (index < 0 && isCursorOpen) {
+                // Still open but the reader is untracked: our leak bookkeeping is inconsistent.
+                // This is NOT pool-entry reuse (a previous hypothesis): R.close() detaches the
+                // supervisor (sets it to null) before returnToPool, so a recycled entry cannot
+                // deliver a stale return into this query. In practice it means a reader was
+                // attributed to this query and then removed out of band -- e.g. unsupported
+                // concurrent use of one SqlExecutionContext across statements, which routes
+                // another query's borrows through this supervisor slot. Log it as a diagnostic.
+                LOG.critical().$("returned reader is not in supervisor's list [tableName=")
+                        .$(resource.getTableToken()).I$();
+            }
+        }
+
+        private void beginExecution(SqlExecutionContext executionContext) {
+            final CharSequence sqlText = queryTrace.queryText;
+            sqlId = registry.register(sqlText, executionContext);
             try {
-                // A close during suspension (client disconnect, abandoned portal) ends
-                // the terminal wait interval here so it is counted.
+                executionResources = executionContext.getExecutionResources();
+                clock = executionContext.getCairoEngine().getConfiguration().getNanosecondClock();
+                beginNanos = clock.getTicks();
+                clientWaitAccumNanos = 0;
+                clientWaitStartNanos = -1;
+                firstRowNanos = -1;
+                executionFailure.clear();
+                logStart(sqlId, sqlText, executionContext, jit, queryEngine);
+                final ExecutionState executionState = executionContext.getExecutionState();
+                if (executionState != null) {
+                    executionState.onExecutionStart(executionContext);
+                }
+                this.executionContext = executionContext;
+            } catch (Throwable th) {
+                executionResources = null;
+                try {
+                    registry.unregister(sqlId, executionContext);
+                } catch (Throwable cleanup) {
+                    Misc.foldCleanupFailure(th, cleanup);
+                }
+                throw th;
+            }
+        }
+
+        private void closeCursors() {
+            final RegisteredRecordCursor cursor = this.cursor;
+            this.cursor = null;
+            final RegisteredPageFrameCursor pageFrameCursor = this.pageFrameCursor;
+            this.pageFrameCursor = null;
+            final Throwable failure = Misc.freeBestEffort(null, cursor);
+            CairoException.rethrowCleanupFailure(Misc.freeBestEffort(failure, pageFrameCursor));
+        }
+
+        private void onConsumerResume() {
+            if (clientWaitStartNanos != -1) {
+                clientWaitAccumNanos += clock.getTicks() - clientWaitStartNanos;
+                clientWaitStartNanos = -1;
+            }
+        }
+
+        private void onConsumerSuspend() {
+            if (clientWaitStartNanos == -1 && executionContext != null) {
+                clientWaitStartNanos = clock.getTicks();
+            }
+        }
+
+        private RecordCursor openCursor(SqlExecutionContext executionContext) throws SqlException {
+            if (pageFrameCursor.isOpen) {
+                throw CairoException.nonCritical().put("cannot open record cursor while page-frame cursor is open");
+            }
+            if (!cursor.isOpen) {
+                beginExecution(executionContext);
+                // Install this execution as the reader-pool supervisor for the duration of cursor
+                // open, so every table reader the query borrows while building the cursor is
+                // attributed to it for leak detection. The supervisor lives on the
+                // SqlExecutionContext (not a carrier/thread local) so it survives a continuation
+                // that parks inside base.getCursor() and resumes on a different worker -- the
+                // displaced value is restored relative to the same context object regardless of
+                // which carrier finishes the open. Open runs synchronously per connection (a
+                // parked open does not let another statement open a cursor on the same context),
+                // so this set/restore is strictly nested and is safe on the shared per-connection
+                // context. Readers opened later, during fetch, are not supervised here -- the
+                // same limitation as before this change -- because fetch can interleave across
+                // PGWire portals, which a single context supervisor slot cannot model.
+                final ResourcePoolSupervisor<TableReader> prevSupervisor = executionContext.getReaderPoolSupervisor();
+                executionContext.setReaderPoolSupervisor(this);
+                try {
+                    if (executions != null && cursor.wasOpened) {
+                        cursor = new RegisteredRecordCursor();
+                    }
+                    final RecordCursor baseCursor = base.getCursor(executionContext);
+                    cursor.of(baseCursor); // this should not fail, it is just variable assignment
+                } catch (Throwable th) {
+                    cursor.closeFailed(th);
+                    throw th;
+                } finally {
+                    executionContext.setReaderPoolSupervisor(prevSupervisor);
+                }
+            }
+            return cursor;
+        }
+
+        /**
+         * Opens the page-frame cursor of {@code pageFrameCursorFactory} under the execution, see
+         * {@link QueryProgress#getPageFrameCursorFrom}.
+         */
+        private PageFrameCursor openPageFrameCursor(
+                RecordCursorFactory pageFrameCursorFactory,
+                SqlExecutionContext executionContext,
+                int order
+        ) throws SqlException {
+            if (cursor.isOpen) {
+                throw CairoException.nonCritical().put("cannot open page-frame cursor while record cursor is open");
+            }
+            if (!pageFrameCursor.isOpen) {
+                beginExecution(executionContext);
+                // See getCursor: supervise only the synchronous cursor-open window, on the
+                // context so it survives a cont park/resume, and restore on return.
+                final ResourcePoolSupervisor<TableReader> prevSupervisor = executionContext.getReaderPoolSupervisor();
+                executionContext.setReaderPoolSupervisor(this);
+                try {
+                    final PageFrameCursor baseCursor = pageFrameCursorFactory.getPageFrameCursor(executionContext, order);
+                    pageFrameCursor.of(baseCursor);
+                } catch (Throwable th) {
+                    pageFrameCursor.close0(th);
+                    throw th;
+                } finally {
+                    executionContext.setReaderPoolSupervisor(prevSupervisor);
+                }
+            }
+            return pageFrameCursor;
+        }
+
+        /** Logs the end of the execution, {@code failure} when it failed, and unregisters it. Returns {@code cleanup}. */
+        private @Nullable Throwable unregisterAndCleanup(@Nullable Throwable failure, @Nullable Throwable cleanup) {
+            final SqlExecutionContext context = executionContext;
+            if (context == null) {
+                return cleanup;
+            }
+            final SqlExecutionResources resources = executionResources;
+            executionContext = null;
+            executionResources = null;
+            try {
                 onConsumerResume();
                 queryTrace.clientWaitNanos = clientWaitAccumNanos;
                 queryTrace.firstRowNanos = firstRowNanos;
-                // The scheduler counter belongs to the logical statement owner and starts at zero.
-                // Sampling at traced-cursor close includes the initial post-classification dispatch
-                // wait and every scheduler wait accrued through cursor close. Admission and client
-                // backpressure are excluded because the owner has no runnable dispatch while waiting.
                 queryTrace.resourceGroupCpuWaitNanos = registry.getResourceGroupCpuWaitNanos(sqlId);
-                String sqlText = queryTrace.queryText;
-                if (th == null) {
-                    logEnd(sqlId, sqlText, executionContext, beginNanos, readers, queryTrace);
+                final String sqlText = queryTrace.queryText;
+                if (failure == null) {
+                    logEnd(sqlId, sqlText, context, beginNanos, readers, queryTrace, queryEngine);
                 } else {
-                    logError(th, sqlId, sqlText, executionContext, beginNanos, readers);
+                    logError(failure, sqlId, sqlText, context, beginNanos, readers, queryEngine);
                 }
-            } finally {
-                // Unregister must follow the base cursor close call to avoid concurrent access
-                // to cleaned up circuit breaker.
-                final SqlExecutionContext ctx = executionContext;
-                final SqlExecutionResources resources = executionResources;
-                // make sure we never double-unregister queries
-                executionContext = null;
-                executionResources = null;
-                // Drain any leaked parallel page-frame sequences before releasing execution
-                // resources (e.g. per-worker C++ JSON state) and before expelling leaked readers
-                // (which unmaps column pages underneath workers).
-                Throwable cleanupFailure = resources != null
-                        ? resources.cancelAndAwaitPageFrameSequences(null)
-                        : null;
+            } catch (Throwable th) {
+                cleanup = Misc.foldCleanupFailure(cleanup, th);
+            }
+            // Drain any leaked parallel page-frame sequences before releasing execution
+            // resources (e.g. per-worker C++ JSON state) and before expelling leaked readers
+            // (which unmaps column pages underneath workers).
+            if (resources != null) {
+                cleanup = resources.cancelAndAwaitPageFrameSequences(cleanup);
+            }
+            try {
+                registry.unregister(sqlId, context);
+            } catch (Throwable th) {
+                cleanup = Misc.foldCleanupFailure(cleanup, th);
+            }
+            if (context.getCairoEngine().getConfiguration().freeLeakedReaders()) {
+                // Each leaked reader still references this Execution as its pool supervisor,
+                // so closing it re-enters onResourceReturned() -> readers.remove(). Detach each
+                // entry from the list BEFORE closing it, so the re-entrant remove() is a harmless
+                // no-op and no leaked reader is missed.
+                // Expel pooled readers permanently instead of returning them alive to ReaderPool:
+                // the leaking cursor still holds a reference to the reader and would otherwise
+                // double-close another query's active reader once the pool reuses that instance.
+                while (readers.size() > 0) {
+                    final TableReader reader = readers.popLast();
+                    if (reader instanceof ReaderPool.R pooled) {
+                        try {
+                            pooled.closeAndExpel();
+                        } catch (Throwable closeFailure) {
+                            cleanup = Misc.foldCleanupFailure(cleanup, closeFailure);
+                        }
+                    } else {
+                        cleanup = Misc.freeBestEffort(cleanup, reader);
+                    }
+                }
+            } else {
+                // just clearing readers should fail leak test
+                readers.clear();
+            }
+            return cleanup;
+        }
+
+        class RegisteredPageFrameCursor implements PageFrameCursor {
+            private PageFrameCursor baseCursor;
+            private boolean isOpen = false;
+
+            private RegisteredPageFrameCursor() {
+            }
+
+            @Override
+            public void calculateSize(RecordCursor.Counter counter) {
+                baseCursor.calculateSize(counter);
+            }
+
+            @Override
+            public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
+                baseCursor.calculateSize(circuitBreaker, counter);
+            }
+
+            @Override
+            public void close() {
+                close0(null);
+            }
+
+            @Override
+            public ColumnMapping getColumnMapping() {
+                return baseCursor.getColumnMapping();
+            }
+
+            @Override
+            public long getRemainingRowsInInterval() {
+                return baseCursor.getRemainingRowsInInterval();
+            }
+
+            @Override
+            public StaticSymbolTable getSymbolTable(int columnIndex) {
+                return baseCursor.getSymbolTable(columnIndex);
+            }
+
+            @Override
+            public boolean hasActivePushdownFilter() {
+                return baseCursor.hasActivePushdownFilter();
+            }
+
+            @Override
+            public boolean hasCustomFrames() {
+                return baseCursor.hasCustomFrames();
+            }
+
+            @Override
+            public boolean hasInexactFrames() {
+                return baseCursor.hasInexactFrames();
+            }
+
+            @Override
+            public boolean isExternal() {
+                return baseCursor.isExternal();
+            }
+
+            @Override
+            public SymbolTable newSymbolTable(int columnIndex) {
+                return baseCursor.newSymbolTable(columnIndex);
+            }
+
+            @Override
+            public @Nullable PageFrame next(long skipTarget) {
                 try {
-                    registry.unregister(sqlId, ctx);
-                } catch (Throwable unregisterFailure) {
-                    cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, unregisterFailure);
+                    final PageFrame frame = baseCursor.next(skipTarget);
+                    if (frame != null && firstRowNanos == -1) {
+                        firstRowNanos = clock.getTicks() - beginNanos;
+                    }
+                    return frame;
+                } catch (Throwable th) {
+                    close0(th);
+                    throw th;
                 }
-                if (ctx.getCairoEngine().getConfiguration().freeLeakedReaders()) {
-                    // Each leaked reader still references this QueryProgress as its pool supervisor,
-                    // so closing it re-enters onResourceReturned() -> readers.remove(). A fixed-index
-                    // walk (Misc.freeObjListAndClear) would resize the list mid-iteration and skip
-                    // every other reader. Detach each entry from the list BEFORE closing it, so the
-                    // re-entrant remove() is a harmless no-op and no leaked reader is missed.
-                    // Expel pooled readers permanently instead of returning them alive to ReaderPool:
-                    // the leaking cursor still holds a reference to the reader and would otherwise
-                    // double-close another query's active reader once the pool reuses that instance.
-                    while (readers.size() > 0) {
-                        int last = readers.size() - 1;
-                        TableReader reader = readers.getQuick(last);
-                        readers.remove(last);
-                        if (reader instanceof ReaderPool.R pooled) {
-                            try {
-                                pooled.closeAndExpel();
-                            } catch (Throwable closeFailure) {
-                                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, closeFailure);
-                            }
+            }
+
+            public void of(PageFrameCursor baseCursor) {
+                this.baseCursor = baseCursor;
+                this.isOpen = true;
+            }
+
+            @Override
+            public void rampUpFrameSizes(int firstFrameRowCount) {
+                baseCursor.rampUpFrameSizes(firstFrameRowCount);
+            }
+
+            @Override
+            public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
+                baseCursor.rampUpFrameSizes(firstFrameRowCount, isParquetPrefixCapped);
+            }
+
+            @Override
+            public void releaseConsumedFrames() {
+                baseCursor.releaseConsumedFrames();
+            }
+
+            // Qodana false positive
+            @SuppressWarnings("unused")
+            @Override
+            public void releaseOpenPartitions() {
+                baseCursor.releaseOpenPartitions();
+            }
+
+            @Override
+            public void resumeTimer() {
+                onConsumerResume();
+            }
+
+            // Qodana false positive
+            @SuppressWarnings("unused")
+            @Override
+            public void setScanProfile(ReaderScanProfile profile) {
+                baseCursor.setScanProfile(profile);
+            }
+
+            @Override
+            public long size() {
+                return baseCursor.size();
+            }
+
+            @Override
+            public long sizeEstimate() {
+                return baseCursor.sizeEstimate();
+            }
+
+            @Override
+            public long sizeUpperBound() {
+                return baseCursor.sizeUpperBound();
+            }
+
+            @Override
+            public boolean supportsSizeCalculation() {
+                return baseCursor.supportsSizeCalculation();
+            }
+
+            @Override
+            public void suspendTimer() {
+                onConsumerSuspend();
+            }
+
+            @Override
+            public void toTop() {
+                baseCursor.toTop();
+            }
+
+            private void close0(@Nullable Throwable th) {
+                if (!isOpen && th == null) {
+                    return;
+                }
+                try {
+                    isOpen = false;
+                    baseCursor = Misc.free(baseCursor);
+                } catch (Throwable th0) {
+                    LOG.critical()
+                            .$("could not close pageFrame cursor")
+                            .$(" [id=").$(sqlId)
+                            .$(", sql=`").$safe(queryTrace.queryText)
+                            .$(", error=").$(th0)
+                            .I$();
+                } finally {
+                    final Throwable cleanup = unregisterAndCleanup(th, null);
+                    if (cleanup != null) {
+                        if (th != null) {
+                            // Do not attach cleanup to th via addSuppressed(): callers pass reused
+                            // FiberLocal/singleton exceptions (e.g. SqlTimeoutException, EntryLockedException).
+                            LOG.critical()
+                                    .$("could not complete query cleanup")
+                                    .$(" [id=").$(sqlId)
+                                    .$(", sql=`").$safe(queryTrace.queryText)
+                                    .$(", error=").$(cleanup)
+                                    .I$();
                         } else {
-                            cleanupFailure = Misc.freeBestEffort(cleanupFailure, reader);
+                            CairoException.rethrowCleanupFailure(cleanup);
                         }
                     }
-                } else {
-                    // just clearing readers should fail leak test
-                    readers.clear();
                 }
-                if (cleanupFailure != null) {
-                    if (th != null) {
-                        // Do not attach cleanupFailure to th via addSuppressed(): callers pass reused
-                        // FiberLocal/singleton exceptions (e.g. SqlTimeoutException, EntryLockedException).
-                        LOG.critical()
-                                .$("could not complete query cleanup")
-                                .$(" [id=").$(sqlId)
-                                .$(", sql=`").$safe(queryTrace.queryText)
-                                .$(", error=").$(cleanupFailure)
-                                .I$();
-                    } else {
-                        CairoException.rethrowCleanupFailure(cleanupFailure);
+            }
+        }
+
+        /**
+         * The consumer owns the cursor until it closes it. A batch execution that fails keeps its base cursor, its
+         * registration and its memory tracker, and its base cursor reports the failure again; only the consumer's close
+         * ends the execution and returns it to its pool, which discards it. A legacy cursor closes its base cursor when it
+         * fails, as it always has.
+         */
+        class RegisteredRecordCursor implements RecordCursor, ResultBatch.Source {
+            private RecordCursor base;
+            private boolean wasOpened;
+            private boolean isOpen = false;
+
+            @Override
+            public ResultBatch.Status pollResult(ResultBatch sink, @Nullable TaskWait.Sink waitSink) {
+                final ResultBatch.Status status;
+                try {
+                    status = ((ResultBatch.Source) base()).pollResult(sink, waitSink);
+                } catch (Throwable th) {
+                    onFailure(th);
+                    throw th;
+                }
+                if (status == ResultBatch.Status.FAILED) {
+                    onFailure(sink.getFailure());
+                } else if (status == ResultBatch.Status.READY && firstRowNanos == -1) {
+                    firstRowNanos = clock.getTicks() - beginNanos;
+                }
+                return status;
+            }
+
+            @Override
+            public boolean isOpenPending() {
+                return ((ResultBatch.Source) base()).isOpenPending();
+            }
+
+            @Override
+            public ResultBatch.Status settleOpen(ResultBatch sink, @Nullable TaskWait.Sink waitSink) {
+                final ResultBatch.Status status;
+                try {
+                    status = ((ResultBatch.Source) base()).settleOpen(sink, waitSink);
+                } catch (Throwable th) {
+                    onFailure(th);
+                    throw th;
+                }
+                if (status == ResultBatch.Status.FAILED) {
+                    onFailure(sink.getFailure());
+                }
+                return status;
+            }
+
+            @Override
+            public TableScan getProjectionScan() {
+                return base() instanceof ResultBatch.Source source ? source.getProjectionScan() : null;
+            }
+
+            @Override
+            public ResultBatch.Output getResultOutput() {
+                return base() instanceof ResultBatch.Source source ? source.getResultOutput() : null;
+            }
+
+            // Like hasNext(), calculateSize(), size(), sizeEstimate(), sizeUpperBound() and skipRows()
+            // can read the rows of the result, so a failure they raise is the query's failure:
+            // recording it or closing the cursor with it records the query as failed. Without that,
+            // the consumer's close() after the failure would record a successful query.
+            @Override
+            public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
+                final RecordCursor cursor = base();
+                try {
+                    cursor.calculateSize(circuitBreaker, counter);
+                } catch (QueryPendingException e) {
+                    throw e;
+                } catch (Throwable th) {
+                    onFailure(th);
+                    throw th;
+                }
+            }
+
+            @Override
+            public void close() {
+                final boolean wasOpen = isOpen;
+                Throwable cleanup = close0(null);
+                if (wasOpen && executions != null) {
+                    cleanup = executions.release(Execution.this, executionFailure.hasError(), cleanup);
+                }
+                CairoException.rethrowCleanupFailure(cleanup);
+            }
+
+            @Override
+            public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
+                base().collectFrameMemoryPools(out);
+            }
+
+            @Override
+            public Record getRecord() {
+                return base().getRecord();
+            }
+
+            @Override
+            public Record getRecordB() {
+                return base().getRecordB();
+            }
+
+            @Override
+            public SymbolTable getSymbolTable(int columnIndex) {
+                return base().getSymbolTable(columnIndex);
+            }
+
+            @Override
+            public boolean hasNext() {
+                final RecordCursor cursor = base();
+                try {
+                    final boolean hasNext = cursor.hasNext();
+                    if (hasNext && firstRowNanos == -1) {
+                        firstRowNanos = clock.getTicks() - beginNanos;
+                    }
+                    return hasNext;
+                } catch (QueryPendingException e) {
+                    throw e;
+                } catch (Throwable th) {
+                    onFailure(th);
+                    throw th;
+                }
+            }
+
+            @Override
+            public boolean isSizeCheap() {
+                return base().isSizeCheap();
+            }
+
+            @Override
+            public boolean isUsingIndex() {
+                return base().isUsingIndex();
+            }
+
+            @Override
+            public void setDeliveryBlocked(boolean blocked) {
+                if (isOpen) {
+                    base.setDeliveryBlocked(blocked);
+                }
+            }
+
+            @Override
+            public void setDeliveryPaused(boolean paused) {
+                if (isOpen) {
+                    base.setDeliveryPaused(paused);
+                }
+            }
+
+            @Override
+            public SymbolTable newSymbolTable(int columnIndex) {
+                return base().newSymbolTable(columnIndex);
+            }
+
+            public void of(RecordCursor cursor) {
+                this.wasOpened = true;
+                this.base = cursor;
+                this.isOpen = true;
+            }
+
+            @Override
+            public long preComputedStateSize() {
+                return base().preComputedStateSize();
+            }
+
+            @Override
+            public void recordAt(Record record, long atRowId) {
+                base().recordAt(record, atRowId);
+            }
+
+            @Override
+            public void resumeTimer() {
+                if (isOpen) {
+                    onConsumerResume();
+                }
+            }
+
+            @Override
+            public void setParentUsedColumns(@Nullable IntHashSet columnIndexes) {
+                base().setParentUsedColumns(columnIndexes);
+            }
+
+            @Override
+            public void setParquetDecodeHint(ParquetDecodeHint hint) {
+                base().setParquetDecodeHint(hint);
+            }
+
+            @Override
+            public void setRecordAtRows(@Nullable RowIdSource source) {
+                base().setRecordAtRows(source);
+            }
+
+            @Override
+            public long size() {
+                final RecordCursor cursor = base();
+                try {
+                    return cursor.size();
+                } catch (QueryPendingException e) {
+                    throw e;
+                } catch (Throwable th) {
+                    onFailure(th);
+                    throw th;
+                }
+            }
+
+            @Override
+            public long sizeEstimate() {
+                final RecordCursor cursor = base();
+                try {
+                    return cursor.sizeEstimate();
+                } catch (QueryPendingException e) {
+                    throw e;
+                } catch (Throwable th) {
+                    onFailure(th);
+                    throw th;
+                }
+            }
+
+            @Override
+            public long sizeUpperBound() {
+                final RecordCursor cursor = base();
+                try {
+                    return cursor.sizeUpperBound();
+                } catch (QueryPendingException e) {
+                    throw e;
+                } catch (Throwable th) {
+                    onFailure(th);
+                    throw th;
+                }
+            }
+
+            @Override
+            public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
+                final RecordCursor cursor = base();
+                try {
+                    cursor.skipRows(rowCount, maxRowsAfterSkip);
+                } catch (QueryPendingException e) {
+                    throw e;
+                } catch (Throwable th) {
+                    onFailure(th);
+                    throw th;
+                }
+            }
+
+            @Override
+            public void suspendTimer() {
+                if (isOpen) {
+                    onConsumerSuspend();
+                }
+            }
+
+            @Override
+            public void toTop() {
+                base().toTop();
+            }
+
+            /** Closes a cursor whose open or read failed with {@code th}. */
+            void closeFailed(Throwable th) {
+                final Throwable cleanup = close0(th);
+                if (cleanup != null) {
+                    // Do not attach cleanup to th via addSuppressed(): callers pass reused
+                    // FiberLocal/singleton exceptions (e.g. SqlTimeoutException, EntryLockedException).
+                    LOG.critical()
+                            .$("could not complete query cleanup")
+                            .$(" [id=").$(sqlId)
+                            .$(", sql=`").$safe(queryTrace.queryText)
+                            .$(", error=").$(cleanup)
+                            .I$();
+                }
+            }
+
+            private RecordCursor base() {
+                if (base == null) {
+                    throw new IllegalStateException("query cursor is closed");
+                }
+                return base;
+            }
+
+            /**
+             * Closes the base cursor and ends the registration, logging {@code th}, or the failure the execution reported,
+             * as the error it ended with. Returns the cleanup failures.
+             */
+            private @Nullable Throwable close0(@Nullable Throwable th) {
+                final boolean wasOpen = isOpen;
+                if (!wasOpen && th == null) {
+                    return null;
+                }
+                Throwable cleanup = null;
+                if (wasOpen) {
+                    isOpen = false;
+                    final RecordCursor closed = base;
+                    base = null;
+                    try {
+                        closed.close();
+                    } catch (Throwable e) {
+                        if (executions != null && th == null) {
+                            cleanup = e;
+                        } else {
+                            LOG.critical().$("could not close record cursor [id=").$(sqlId)
+                                    .$(", sql=`").$safe(queryTrace.queryText).$("`, error=").$(e).I$();
+                        }
                     }
                 }
-            }
-        }
-    }
-
-    @Override
-    protected void _close() {
-        final RecordCursorFactory base = this.base;
-        this.base = null;
-        final RegisteredRecordCursor cursor = this.cursor;
-        this.cursor = null;
-        final RegisteredPageFrameCursor pageFrameCursor = this.pageFrameCursor;
-        this.pageFrameCursor = null;
-
-        Throwable failure = Misc.freeBestEffort(null, cursor);
-        failure = Misc.freeBestEffort(failure, base);
-        failure = Misc.freeBestEffort(failure, pageFrameCursor);
-        CairoException.rethrowCleanupFailure(failure);
-    }
-
-    class RegisteredPageFrameCursor implements PageFrameCursor {
-        private PageFrameCursor baseCursor;
-        private boolean isOpen = false;
-
-        private RegisteredPageFrameCursor() {
-        }
-
-        @Override
-        public void calculateSize(RecordCursor.Counter counter) {
-            baseCursor.calculateSize(counter);
-        }
-
-        @Override
-        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, RecordCursor.Counter counter) {
-            baseCursor.calculateSize(circuitBreaker, counter);
-        }
-
-        @Override
-        public void close() {
-            close0(null);
-        }
-
-        @Override
-        public ColumnMapping getColumnMapping() {
-            return baseCursor.getColumnMapping();
-        }
-
-        @Override
-        public long getRemainingRowsInInterval() {
-            return baseCursor.getRemainingRowsInInterval();
-        }
-
-        @Override
-        public StaticSymbolTable getSymbolTable(int columnIndex) {
-            return baseCursor.getSymbolTable(columnIndex);
-        }
-
-        @Override
-        public boolean hasActivePushdownFilter() {
-            return baseCursor.hasActivePushdownFilter();
-        }
-
-        @Override
-        public boolean hasCustomFrames() {
-            return baseCursor.hasCustomFrames();
-        }
-
-        @Override
-        public boolean hasInexactFrames() {
-            return baseCursor.hasInexactFrames();
-        }
-
-        @Override
-        public boolean isExternal() {
-            return baseCursor.isExternal();
-        }
-
-        @Override
-        public SymbolTable newSymbolTable(int columnIndex) {
-            return baseCursor.newSymbolTable(columnIndex);
-        }
-
-        @Override
-        public @Nullable PageFrame next(long skipTarget) {
-            try {
-                final PageFrame frame = baseCursor.next(skipTarget);
-                if (frame != null && firstRowNanos == -1) {
-                    firstRowNanos = clock.getTicks() - beginNanos;
+                Throwable failure = th != null ? th : executionFailure.hasError() ? executionFailure.buildException() : null;
+                if (cleanup != null) {
+                    failure = Misc.foldCleanupFailure(failure, cleanup);
                 }
-                return frame;
-            } catch (Throwable th) {
-                close0(th);
-                throw th;
+                // a cleanup failure of a successful execution is the error it ends with, and its consumer's close throws it
+                return unregisterAndCleanup(failure, failure == cleanup ? cleanup : null);
             }
-        }
 
-        public void of(PageFrameCursor baseCursor) {
-            this.baseCursor = baseCursor;
-            this.isOpen = true;
-        }
-
-        @Override
-        public void rampUpFrameSizes(int firstFrameRowCount) {
-            baseCursor.rampUpFrameSizes(firstFrameRowCount);
-        }
-
-        @Override
-        public void rampUpFrameSizes(int firstFrameRowCount, boolean isParquetPrefixCapped) {
-            baseCursor.rampUpFrameSizes(firstFrameRowCount, isParquetPrefixCapped);
-        }
-
-        @Override
-        public void releaseConsumedFrames() {
-            baseCursor.releaseConsumedFrames();
-        }
-
-        // Qodana false positive
-        @SuppressWarnings("unused")
-        @Override
-        public void releaseOpenPartitions() {
-            baseCursor.releaseOpenPartitions();
-        }
-
-        @Override
-        public void resumeTimer() {
-            onConsumerResume();
-        }
-
-        // Qodana false positive
-        @SuppressWarnings("unused")
-        @Override
-        public void setScanProfile(ReaderScanProfile profile) {
-            baseCursor.setScanProfile(profile);
-        }
-
-        @Override
-        public long size() {
-            return baseCursor.size();
-        }
-
-        @Override
-        public long sizeEstimate() {
-            return baseCursor.sizeEstimate();
-        }
-
-        @Override
-        public long sizeUpperBound() {
-            return baseCursor.sizeUpperBound();
-        }
-
-        @Override
-        public boolean supportsSizeCalculation() {
-            return baseCursor.supportsSizeCalculation();
-        }
-
-        @Override
-        public void suspendTimer() {
-            onConsumerSuspend();
-        }
-
-        @Override
-        public void toTop() {
-            baseCursor.toTop();
-        }
-
-        private void close0(@Nullable Throwable th) {
-            if (!isOpen && th == null) {
-                return;
-            }
-            try {
-                isOpen = false;
-                baseCursor = Misc.free(baseCursor);
-            } catch (Throwable th0) {
-                LOG.critical()
-                        .$("could not close pageFrame cursor")
-                        .$(" [id=").$(sqlId)
-                        .$(", sql=`").$safe(queryTrace.queryText)
-                        .$(", error=").$(th0)
-                        .I$();
-            } finally {
-                unregisterAndCleanup(th);
-            }
-        }
-    }
-
-    class RegisteredRecordCursor implements RecordCursor {
-        private RecordCursor base;
-        private boolean isOpen = false;
-
-        // Like hasNext(), calculateSize(), size() and skipRows() can read the rows of
-        // the result, so a failure they raise is the query's failure: closing the
-        // cursor with it records the query as failed. Without that, the consumer's
-        // close() after the failure would record a successful query.
-        @Override
-        public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
-            try {
-                base.calculateSize(circuitBreaker, counter);
-            } catch (Throwable th) {
-                close0(th);
-                throw th;
-            }
-        }
-
-        @Override
-        public void close() {
-            close0(null);
-        }
-
-        @Override
-        public void collectFrameMemoryPools(ObjList<PageFrameMemoryPool> out) {
-            base.collectFrameMemoryPools(out);
-        }
-
-        @Override
-        public Record getRecord() {
-            return base.getRecord();
-        }
-
-        @Override
-        public Record getRecordB() {
-            return base.getRecordB();
-        }
-
-        @Override
-        public SymbolTable getSymbolTable(int columnIndex) {
-            return base.getSymbolTable(columnIndex);
-        }
-
-        @Override
-        public boolean hasNext() {
-            try {
-                final boolean hasNext = base.hasNext();
-                if (hasNext && firstRowNanos == -1) {
-                    firstRowNanos = clock.getTicks() - beginNanos;
+            private void onFailure(Throwable th) {
+                if (base instanceof ResultBatch.Source) {
+                    executionFailure.setError(th);
+                } else {
+                    closeFailed(th);
                 }
-                return hasNext;
-            } catch (Throwable th) {
-                close0(th);
-                throw th;
-            }
-        }
-
-        @Override
-        public boolean isSizeCheap() {
-            return base.isSizeCheap();
-        }
-
-        @Override
-        public boolean isUsingIndex() {
-            return base.isUsingIndex();
-        }
-
-        @Override
-        public SymbolTable newSymbolTable(int columnIndex) {
-            return base.newSymbolTable(columnIndex);
-        }
-
-        public void of(RecordCursor cursor) {
-            this.base = cursor;
-            this.isOpen = true;
-        }
-
-        @Override
-        public long preComputedStateSize() {
-            return base.preComputedStateSize();
-        }
-
-        @Override
-        public void recordAt(Record record, long atRowId) {
-            base.recordAt(record, atRowId);
-        }
-
-        @Override
-        public void resumeTimer() {
-            onConsumerResume();
-        }
-
-        @Override
-        public void setParentUsedColumns(@Nullable IntHashSet columnIndexes) {
-            base.setParentUsedColumns(columnIndexes);
-        }
-
-        @Override
-        public void setParquetDecodeHint(ParquetDecodeHint hint) {
-            base.setParquetDecodeHint(hint);
-        }
-
-        @Override
-        public void setRecordAtRows(@Nullable RowIdSource source) {
-            base.setRecordAtRows(source);
-        }
-
-        @Override
-        public long size() {
-            try {
-                return base.size();
-            } catch (Throwable th) {
-                close0(th);
-                throw th;
-            }
-        }
-
-        @Override
-        public long sizeEstimate() {
-            try {
-                return base.sizeEstimate();
-            } catch (Throwable th) {
-                close0(th);
-                throw th;
-            }
-        }
-
-        @Override
-        public long sizeUpperBound() {
-            try {
-                return base.sizeUpperBound();
-            } catch (Throwable th) {
-                close0(th);
-                throw th;
-            }
-        }
-
-        @Override
-        public void suspendTimer() {
-            onConsumerSuspend();
-        }
-
-        @Override
-        public void skipRows(Counter rowCount, long maxRowsAfterSkip) {
-            try {
-                base.skipRows(rowCount, maxRowsAfterSkip);
-            } catch (Throwable th) {
-                close0(th);
-                throw th;
-            }
-        }
-
-        @Override
-        public void toTop() {
-            base.toTop();
-        }
-
-        private void close0(@Nullable Throwable th) {
-            if (!isOpen && th == null) {
-                return;
-            }
-            try {
-                if (isOpen) {
-                    isOpen = false;
-                    base = Misc.free(base);
-                }
-            } catch (Throwable th0) {
-                LOG.critical()
-                        .$("could not close record cursor")
-                        .$(" [id=").$(sqlId)
-                        .$(", sql=`").$safe(queryTrace.queryText)
-                        .$(", error=").$(th0)
-                        .I$();
-            } finally {
-                unregisterAndCleanup(th);
             }
         }
     }

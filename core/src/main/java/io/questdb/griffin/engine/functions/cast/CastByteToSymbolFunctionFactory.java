@@ -58,18 +58,18 @@ public class CastByteToSymbolFunctionFactory implements FunctionFactory {
             return result;
         }
         Misc.free(args.getQuick(1));
-        return new Func(arg);
+        return new Func(arg, position);
     }
 
     private static class Func extends AbstractCastToSymbolFunction {
 
-        public Func(Function arg) {
-            super(arg);
+        public Func(Function arg, int position) {
+            super(arg, position);
         }
 
         @Override
-        public int getInt(Record rec) {
-            return getInt0(arg.getByte(rec));
+        protected long keyOf(Record rec) {
+            return arg.getByte(rec);
         }
     }
 }

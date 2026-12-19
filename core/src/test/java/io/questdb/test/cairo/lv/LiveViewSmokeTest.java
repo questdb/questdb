@@ -16287,7 +16287,7 @@ public class LiveViewSmokeTest extends AbstractLiveViewTest {
 
     @Test
     public void testVwemaVolumeArgRebindsAcrossRefreshCycles() throws Exception {
-        // initPartitionBy() is what WindowRecordCursorFactory.ofIncremental calls on every
+        // initPartitionBy() is what IncrementalWindowFactory.ofIncremental calls on every
         // refresh cycle after the first, to rebind each inner expression to the new cursor's
         // symbol table. vwema's volume arg is exactly such an expression, and it was rebound
         // nowhere: the WAL writer re-assigns symbol keys per commit, so a `side = 'BUY'`

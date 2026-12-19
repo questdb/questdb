@@ -25,7 +25,10 @@
 package io.questdb.griffin.optimiser;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.FilteredAggregateFactory;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactory.EmptyGroupValue;
+import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.plan.logical.AggregatePlan;
@@ -366,6 +369,40 @@ final class ScalarCompensation implements Mutable {
         final BoundExpression check = limitComparison(">=", BoundReading.CHECKED, ctx.masterExpression(bound), 0, planNodes.constants.next().ofInt(0, position),
                 ctx.master().getOutput());
         boundChecks = boundChecks == null ? check : context.getRewriter().combineConjunction(boundChecks, check, position);
+    }
+
+    private JoinPlan groupOuterKeys(AggregatePlan aggregate, LogicalPlan source, int base) throws SqlException {
+        final ObjList<FunctionExpression> calls = aggregate.getAggregates();
+        final int position = aggregate.getPosition();
+        final int domainBase = mapping.mark();
+        domains.coverMapping(base);
+        final LogicalPlan domain = domains.buildDomain(position);
+        final JoinPlan join = planNodes.joins.next().of(position);
+        // The source leads the join, so each group reads its rows in the source's order, which an order-dependent
+        // aggregate depends on; the domain keys without rows follow.
+        final JoinInput sourceInput = planNodes.joinInputs.next().of(source, JoinKind.CROSS, null, position);
+        final JoinInput domainInput = planNodes.joinInputs.next().of(domain, JoinKind.RIGHT_OUTER, ctx.domainAlias(), position);
+        join.addInput(sourceInput);
+        join.addInput(domainInput);
+        join.getOutput().copyFrom(source.getOutput());
+        join.getOutput().addMissingColumnsFrom(domain.getOutput());
+        // the RIGHT step null-extends the source
+        join.getOutput().setTimestampIndex(-1);
+        for (int k = base; k < domainBase; k++) {
+            final int key = mapping.columnIdAt(k);
+            final int domainKey = mapping.columnIdAt(domainBase + k - base);
+            domainInput.addKey(key, domainKey, source.getOutput().getColumnName(source.getOutput().getColumnIndexById(key)),
+                    domain.getOutput().getColumnName(domain.getOutput().getColumnIndexById(domainKey)), position);
+            mapping.setColumnIdAt(k, domainKey);
+        }
+        mapping.reset(domainBase);
+        final BoundExpression present = rowGuard(join, sourceInput, position);
+        for (int k = 0; k < calls.size(); k++) {
+            final FunctionExpression call = calls.getQuick(k);
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(new FilteredAggregateFactory(call.getOverload()));
+            calls.setQuick(k, planNodes.functions.next().ofFiltered(call, descriptor, context.getRewriter().copy(present)));
+        }
+        return join;
     }
 
     /**
@@ -810,6 +847,24 @@ final class ScalarCompensation implements Mutable {
         if (aggregate instanceof AggregatePlan scalar && scalarAggregates.indexOf(scalar) > -1) {
             scalarAggregate = scalar;
         }
+    }
+
+    /**
+     * The input of a keyless aggregate that the outer columns key: when one of its aggregates does not declare what
+     * it returns over no rows, the outer rows that no inner row matches get an empty group, so that the aggregate
+     * computes that value itself; otherwise {@code source}, and the projection supplies the declared value.
+     */
+    LogicalPlan includeEmptyGroups(AggregatePlan aggregate, LogicalPlan source, int base) throws SqlException {
+        if (mapping.mark() > base) {
+            final ObjList<FunctionExpression> calls = aggregate.getAggregates();
+            for (int i = 0; i < calls.size(); i++) {
+                if (calls.getQuick(i).getEmptyInputResult() == FunctionFactory.EmptyInputResult.UNKNOWN
+                        && calls.getQuick(i).getEmptyGroupValue() == EmptyGroupValue.NULL) {
+                    return groupOuterKeys(aggregate, source, base);
+                }
+            }
+        }
+        return source;
     }
 
     void recordScalar(AggregatePlan aggregate) {

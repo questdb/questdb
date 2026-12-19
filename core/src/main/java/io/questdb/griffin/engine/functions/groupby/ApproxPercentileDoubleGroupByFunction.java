@@ -35,6 +35,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.histogram.org.HdrHistogram.DoubleHistogram;
@@ -44,6 +45,7 @@ public class ApproxPercentileDoubleGroupByFunction extends DoubleFunction implem
     private final int funcPosition;
     private final Function percentileFunc;
     private final int precision;
+    private GroupByAllocator allocator;
     private int histogramIndex;
     private ObjList<DoubleHistogram> histograms = new ObjList<>();
     private boolean isShared;
@@ -73,7 +75,7 @@ public class ApproxPercentileDoubleGroupByFunction extends DoubleFunction implem
         if (histograms.size() <= histogramIndex) {
             // We pre-size the histogram for 1000x ratio to avoid resizes in some basic use cases
             // like CPU load percentile or latency in millis.
-            histograms.extendAndSet(histogramIndex, histogram = new DoubleHistogram(1000, precision));
+            histograms.extendAndSet(histogramIndex, histogram = DoubleHistogram.forGroupBy(1000, precision, allocator));
             histogram.setAutoResize(true);
         } else {
             histogram = histograms.getQuick(histogramIndex);
@@ -174,8 +176,23 @@ public class ApproxPercentileDoubleGroupByFunction extends DoubleFunction implem
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
+    }
+
+    @Override
+    public void reusePoolFrom(int slot) {
+        histogramIndex = slot;
+    }
+
+    @Override
+    public void setAllocator(GroupByAllocator allocator) {
+        this.allocator = allocator;
     }
 
     @Override
@@ -191,5 +208,11 @@ public class ApproxPercentileDoubleGroupByFunction extends DoubleFunction implem
     @Override
     public boolean supportsParallelism() {
         return false;
+    }
+
+    @Override
+    public void toTop() {
+        BinaryFunction.super.toTop();
+        reusePoolFrom(0);
     }
 }

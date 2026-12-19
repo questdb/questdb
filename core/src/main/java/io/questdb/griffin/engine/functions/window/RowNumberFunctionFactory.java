@@ -30,6 +30,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.Reopenable;
+import io.questdb.cairo.SingleColumnType;
 import io.questdb.cairo.lv.LiveViewCheckpointDependency;
 import io.questdb.cairo.lv.LiveViewCheckpointFunctionIdentity;
 import io.questdb.cairo.lv.LiveViewSnapshotKeyCodec;
@@ -69,6 +70,7 @@ public class RowNumberFunctionFactory implements FunctionFactory {
     // inside a live view, RowNumberFunction appends a BYTE tombstone slot
     // consumed by anchor-driven compaction. The slot is omitted for
     // non-live-view queries to avoid the per-partition-key overhead.
+    private static final LiveViewWindowFunctionPlan.Renderer PLAN = (sink, arg, second, keys) -> toPlan(sink, keys);
     private static final int ROW_NUMBER_VALUE_INDEX = 0;
     private static final String SIGNATURE = NAME + "()";
 
@@ -130,18 +132,11 @@ public class RowNumberFunctionFactory implements FunctionFactory {
             for (int i = 0, n = contextKeyTypes.getColumnCount(); i < n; i++) {
                 keyTypes.add(contextKeyTypes.getColumnType(i));
             }
-            ArrayColumnTypes valueTypes = new ArrayColumnTypes();
-            valueTypes.add(ColumnType.LONG); // rowNumber
-            int tombstoneValueIndex = -1;
-            if (windowContext.isLiveView()) {
-                valueTypes.add(ColumnType.BYTE); // tombstone (anchor-driven compaction)
-                tombstoneValueIndex = 1;
-            }
-            Map map = MapFactory.createUnorderedMap(
-                    configuration,
-                    keyTypes,
-                    valueTypes
-            );
+            final boolean liveView = windowContext.isLiveView();
+            final ColumnTypes valueTypes = liveView ? BasePartitionedWindowFunction.LONG_WITH_TOMBSTONE : new SingleColumnType(ColumnType.LONG);
+            final int tombstoneValueIndex = liveView ? 1 : -1;
+            // A live-view map first opens after its refresh or restore binds the query's memory tracker.
+            final Map map = MapFactory.createUnorderedMap(configuration, keyTypes, valueTypes, false, !liveView);
             return new RowNumberFunction(
                     map,
                     windowContext.getPartitionByRecord(),
@@ -156,7 +151,15 @@ public class RowNumberFunctionFactory implements FunctionFactory {
         return new SequenceRowNumberFunction();
     }
 
-    private static class RowNumberFunction extends LongFunction implements WindowFunction, Reopenable {
+    /** The scalar and kernel plans keep the partition expressions in their own input record. */
+    public static void toPlan(PlanSink sink, @Nullable ObjList<? extends Function> partitionBy) {
+        sink.val(SIGNATURE);
+        if (partitionBy != null && partitionBy.size() > 0) {
+            sink.val(" over (partition by ").val(partitionBy).val(')');
+        }
+    }
+
+    private static class RowNumberFunction extends LongFunction implements LiveViewWindowFunctionPlan.Binding, Reopenable {
         private final CairoConfiguration configuration;
         private final ColumnTypes keyColumnTypes;
         private final VirtualRecord partitionByRecord;
@@ -525,12 +528,21 @@ public class RowNumberFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public LiveViewWindowFunctionPlan takeWindowPlan(ObjList<? extends Function> nativeKeys) {
+            return new LiveViewWindowFunctionPlan(PLAN, null, partitionByRecord.getFunctions(), nativeKeys);
+        }
+
+        @Override
+        public Map takePartitionMap() {
+            assert tombstoneValueIndex == 1 && map != null && !map.isOpen();
+            final Map owned = map;
+            map = null;
+            return owned;
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
-            sink.val(SIGNATURE);
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(')');
+            RowNumberFunctionFactory.toPlan(sink, partitionByRecord.getFunctions());
         }
 
         @Override
@@ -546,7 +558,7 @@ public class RowNumberFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class SequenceRowNumberFunction extends LongFunction implements WindowFunction, Reopenable {
+    private static class SequenceRowNumberFunction extends LongFunction implements LiveViewWindowFunctionPlan.Binding, Reopenable {
         private LiveViewCheckpointDependency checkpointDependency;
         private LiveViewCheckpointFunctionIdentity checkpointFunctionIdentity;
         private int columnIndex;
@@ -636,8 +648,13 @@ public class RowNumberFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public LiveViewWindowFunctionPlan takeWindowPlan(ObjList<? extends Function> nativeKeys) {
+            return new LiveViewWindowFunctionPlan(PLAN, null, null, nativeKeys);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
-            sink.val(SIGNATURE);
+            RowNumberFunctionFactory.toPlan(sink, null);
         }
 
         @Override

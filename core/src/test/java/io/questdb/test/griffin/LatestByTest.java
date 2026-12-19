@@ -133,6 +133,60 @@ public class LatestByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testLatestOnOverVolatileProjectionKeepsChosenValues() throws Exception {
+        // The projections draw their random values from seeded generators, so each execution computes the same rows;
+        // a table holding those rows is the oracle. LATEST ON keeps the values it chose its winners by: reading a
+        // winner again would draw new random values, giving one key twice or a key the winner never had. The input is
+        // ten thousand rows, more than the latest rows the cursor keeps before it drops superseded copies.
+        final String[] projections = {
+                "SELECT x::timestamp ts, rnd_symbol('a', 'b', 'c', NULL) k, rnd_int() r FROM long_sequence(10_000, 42, 7)",
+                "SELECT (x / 3)::timestamp ts, rnd_int(0, 50, 0) k, rnd_long() r, rnd_str(2, 4, 1) s FROM long_sequence(10_000, 42, 7)",
+                "SELECT x::timestamp ts, rnd_int(0, 5, 0) k, rnd_double() r FROM long_sequence(10_000, 42, 7) WHERE rnd_int(0, 3, 0) > 0"
+        };
+        assertMemoryLeak(() -> {
+            for (int i = 0; i < projections.length; i++) {
+                execute("CREATE TABLE latest_rows" + i + " AS (" + projections[i] + ") TIMESTAMP(ts)");
+                // the winners in table order, which is the input order the plan over the projection emits them in
+                final StringSink expected = new StringSink();
+                printSql("SELECT * FROM latest_rows" + i + " LATEST ON ts PARTITION BY k", expected);
+                assertQuery("SELECT * FROM ((" + projections[i] + ") TIMESTAMP(ts)) LATEST ON ts PARTITION BY k")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .withPlanContaining("LatestBy\n")
+                        .returns(expected.toString());
+            }
+            // over a table too a random projection has no random access, so the plan copies its rows: each key wins
+            // once, and the last row wins whatever its key
+            execute("CREATE TABLE t AS (SELECT x::timestamp ts FROM long_sequence(10_000)) TIMESTAMP(ts)");
+            final String sql = "SELECT * FROM (SELECT ts, rnd_symbol('a', 'b', 'c', NULL) k FROM t) LATEST ON ts PARTITION BY k";
+            assertQuery(sql).noLeakCheck().assertsPlan("""
+                    LatestBy
+                        VirtualRecord
+                          functions: [ts,rnd_symbol([a,b,c,null])]
+                            PageFrame
+                                Row forward scan
+                                Frame forward scan on: t
+                    """);
+            try (RecordCursorFactory factory = select(sql)) {
+                for (int pass = 0; pass < 2; pass++) {
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        final java.util.HashSet<String> keys = new java.util.HashSet<>();
+                        long maxTimestamp = Long.MIN_VALUE;
+                        while (cursor.hasNext()) {
+                            final CharSequence key = cursor.getRecord().getSymA(1);
+                            Assert.assertTrue(String.valueOf(key), keys.add(String.valueOf(key)));
+                            maxTimestamp = Math.max(maxTimestamp, cursor.getRecord().getTimestamp(0));
+                        }
+                        Assert.assertEquals(4, keys.size());
+                        Assert.assertEquals(10_000, maxTimestamp);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testLatestByEscapedSymbolEquality() throws Exception {
         assertMemoryLeak(() -> assertLatestByEscapedSymbolPredicate("s = 'O''Brien'", "s\tv\nO'Brien\t1\n"));
     }

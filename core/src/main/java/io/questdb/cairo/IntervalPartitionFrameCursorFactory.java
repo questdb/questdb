@@ -63,13 +63,19 @@ public class IntervalPartitionFrameCursorFactory extends AbstractPartitionFrameC
         Misc.free(intervalModel);
     }
 
+    public RuntimeIntrinsicIntervalModel getIntervalModel() {
+        return intervalModel;
+    }
+
     @Override
     public PartitionFrameCursor getCursor(SqlExecutionContext executionContext, IntList columnIndexes, int order) throws SqlException {
         authorizeSelect(executionContext, columnIndexes);
         final TableReader reader = getReader(executionContext);
         try {
             final int timestampIndex = getTableDescriptor().getTimestampIndex();
-            reader.setActiveColumns(columnIndexes, timestampIndex);
+            if (reader.sharedPartitions == null) {
+                reader.setActiveColumns(columnIndexes, timestampIndex);
+            }
             if (order == ORDER_ASC || ((order == ORDER_ANY || order < 0) && baseOrder != ORDER_DESC)) {
                 if (fwdCursor == null) {
                     fwdCursor = new IntervalFwdPartitionFrameCursor(reader.getConfiguration(), intervalModel, timestampIndex);
@@ -82,7 +88,7 @@ public class IntervalPartitionFrameCursorFactory extends AbstractPartitionFrameC
             }
             return bwdCursor.of(reader, executionContext);
         } catch (Throwable th) {
-            Misc.free(reader);
+            reader.releaseFrameCursor(th);
             throw th;
         }
     }

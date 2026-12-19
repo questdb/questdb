@@ -1,0 +1,190 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch;
+
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.async.AsyncQueryProgressState;
+import io.questdb.griffin.QueryPendingException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.mp.continuation.CancellationBinding;
+import io.questdb.mp.continuation.FiberWaitCoordinator;
+import io.questdb.mp.continuation.TaskWait;
+import io.questdb.mp.continuation.TaskWaitRegistration;
+import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * The wait of an owner for the progress of work that signals it: hash builds, partition tasks, or the read of another
+ * driver. The owner {@link #observe observes} the progress before it checks whether it can go on, and waits only when it
+ * cannot, so progress signalled between the two fires the wait at once. Under a task-wait sink the wait registers with
+ * the sink and the owner returns with saved state, to {@link #resume} when it runs again. Without one the owner checks
+ * the circuit breaker and waits in place, see {@link TaskWait#awaitInPlace}, until the progress, the query's
+ * cancellation or the periodic control check fires the wait. One registration serves every wait of its owner.
+ */
+final class ProgressWait implements QuietCloseable {
+    private final AsyncQueryProgressState progress;
+    private final TaskWaitRegistration registration = new TaskWaitRegistration(this::register);
+    private final Runnable signal;
+    private SqlExecutionContext context;
+    private boolean isRegistered;
+    private long observedVersion;
+
+    ProgressWait() {
+        this(new AsyncQueryProgressState());
+    }
+
+    /**
+     * A wait for {@code progress}, which other owners can wait for too, each through a wait of its own.
+     */
+    ProgressWait(AsyncQueryProgressState progress) {
+        this.progress = progress;
+        this.signal = progress::signalProgress;
+    }
+
+    /**
+     * Runs {@code injection}, the pending injection of the engine's test hooks, at {@code stage} of {@code pipeline}, or
+     * of a cursor's open without one, see {@link BatchTestHooks#setPendingInjection}: under task-wait sink
+     * {@code sink}, it may register a wait with the sink and throw {@link QueryPendingException}, which the caller
+     * resumes from as from any other wait at that point.
+     */
+    static void injectPending(@Nullable BatchTestHooks.PendingInjection injection, @Nullable StageChain pipeline, @Nullable TaskWait.Sink sink,
+                              int stage) {
+        if (injection != null && sink != null) {
+            injection.beforeStep(pipeline, sink, stage);
+        }
+    }
+
+    /**
+     * Ends the wait the owner registered, if any.
+     */
+    @Override
+    public void close() {
+        isRegistered = false;
+        registration.close();
+    }
+
+    /**
+     * Waits for progress after the version {@link #observe} read. With a task-wait sink in scope, registers the wait with
+     * it and throws {@link QueryPendingException}; otherwise waits in place, and fails when the query was cancelled.
+     */
+    void await() {
+        final TaskWait.Sink sink = TaskWait.current();
+        if (sink != null) {
+            context.bindTaskWait(registration);
+            isRegistered = true;
+            sink.accept(registration);
+            throw QueryPendingException.INSTANCE;
+        }
+        context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
+        context.bindTaskWait(registration);
+        throwIfCancelled(awaitInPlace());
+    }
+
+    /**
+     * Returns with saved state through the task-wait sink in scope with a wait that fires as it registers, see
+     * {@link #await}: an owner that could go on lets the sink's owner do its other work first.
+     */
+    void yieldToSink() {
+        // a version the progress has passed fires the wait at once
+        observedVersion = progress.getVersion() - 1;
+        await();
+    }
+
+    /**
+     * Waits in place, and never fails, for progress after the version {@link #observe} read: the wait of an owner that
+     * stopped its work for the work to leave. No cancellation ends the wait, as the stop is already requested.
+     */
+    void drain() {
+        final CairoEngine engine = context.getCairoEngine();
+        final CairoConfiguration configuration = engine.getConfiguration();
+        registration.of(engine.getTimerShards(), configuration.getMillisecondClock(),
+                Math.max(1, configuration.getQueryContinuationWakeIntervalMillis()),
+                null, CancellationBinding.NO_GENERATION, null, CancellationBinding.NO_GENERATION);
+        awaitInPlace();
+    }
+
+    /**
+     * Reads the progress version, which the owner does before it checks whether it can go on.
+     */
+    void observe() {
+        observedVersion = progress.getVersion();
+    }
+
+    /**
+     * Prepares the waits of an execution in {@code context}.
+     */
+    void of(SqlExecutionContext context) {
+        close();
+        this.context = context;
+    }
+
+    /**
+     * Ends the wait the owner registered before it returned with saved state, if any, and fails when the query was
+     * cancelled meanwhile.
+     */
+    void resume() {
+        if (isRegistered) {
+            isRegistered = false;
+            final int reason = registration.isCancelled() ? FiberWaitCoordinator.REASON_CANCEL : registration.getReason();
+            registration.close();
+            throwIfCancelled(reason);
+        }
+    }
+
+    /**
+     * Signals progress, from any thread.
+     */
+    void signal() {
+        progress.signalProgress();
+    }
+
+    /**
+     * The wake that signals progress, for a wait to arm.
+     */
+    Runnable signaller() {
+        return signal;
+    }
+
+    private int awaitInPlace() {
+        try {
+            return TaskWait.awaitInPlace(registration);
+        } finally {
+            registration.close();
+        }
+    }
+
+    private boolean register(FiberWaitCoordinator coordinator, long token) {
+        return progress.register(coordinator, token, observedVersion);
+    }
+
+    private void throwIfCancelled(int reason) {
+        if (reason == FiberWaitCoordinator.REASON_CANCEL || reason == FiberWaitCoordinator.REASON_SHUTDOWN) {
+            context.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
+            throw CairoException.queryCancelled();
+        }
+    }
+}

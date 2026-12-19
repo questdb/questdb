@@ -34,11 +34,13 @@ import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlExecutionLease;
 import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.metrics.QueryTrace;
 import io.questdb.metrics.QueryTracingJob;
 import io.questdb.mp.ConcurrentQueue;
@@ -50,6 +52,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -121,6 +124,71 @@ public class QueryProgressTimingTest extends AbstractCairoTest {
             Assert.assertEquals(100_000L, secondTrace.firstRowNanos);
             Assert.assertEquals(Numbers.LONG_NULL, secondTrace.resourceGroupCpuWaitNanos);
             Assert.assertFalse(queue.tryDequeue(new QueryTrace()));
+        });
+    }
+
+    @Test
+    public void testFailedBatchExecutionStaysWithItsCursorUntilClose() throws Exception {
+        // A failed cursor keeps its execution until its consumer closes it: a second cursor of the same
+        // cached plan gets another execution, so the timer calls of the failed cursor's error flush
+        // cannot reach it.
+        assertMemoryLeak(() -> {
+            setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+            execute("CREATE TABLE tab_fail AS (SELECT x FROM long_sequence(5_000))");
+            final ConcurrentQueue<QueryTrace> queue = engine.getMessageBus().getQueryTraceQueue();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory factory = select("SELECT x FROM tab_fail WHERE test_fault()")) {
+                Assert.assertTrue(factory.supportsConcurrentExecutions());
+                drain(queue);
+                currentMicros = 1_000;
+                TestFaultFunctionFactory.armToFailAfter(3_000);
+                final RecordCursor failed = factory.getCursor(sqlExecutionContext);
+                try {
+                    try {
+                        while (failed.hasNext()) {
+                        }
+                        Assert.fail("expected the injected failure");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "test_fault: injected failure");
+                    }
+                    try {
+                        failed.hasNext();
+                        Assert.fail("a failed cursor must report its failure again");
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "test_fault: injected failure");
+                    }
+                    currentMicros = 2_000;
+                    try (RecordCursor other = factory.getCursor(sqlExecutionContext)) {
+                        failed.suspendTimer();
+                        currentMicros = 2_500;
+                        failed.resumeTimer();
+                        long count = 0;
+                        while (other.hasNext()) {
+                            count++;
+                        }
+                        Assert.assertEquals(5_000, count);
+                        currentMicros = 3_000;
+                    }
+                } finally {
+                    failed.close();
+                    TestFaultFunctionFactory.disarm();
+                }
+                failed.close();
+                final QueryTrace trace = new QueryTrace();
+                Assert.assertTrue(queue.tryDequeue(trace));
+                Assert.assertEquals(0, trace.clientWaitNanos);
+                Assert.assertEquals(1_000_000L, trace.executionNanos);
+                Assert.assertFalse(queue.tryDequeue(trace));
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    long count = 0;
+                    while (cursor.hasNext()) {
+                        count++;
+                    }
+                    Assert.assertEquals(5_000, count);
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
         });
     }
 

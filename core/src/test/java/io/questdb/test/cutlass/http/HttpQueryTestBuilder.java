@@ -31,6 +31,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.SecurityContextFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
@@ -49,6 +50,7 @@ import io.questdb.cutlass.http.processors.TextImportProcessor;
 import io.questdb.cutlass.parquet.CopyExportRequestJob;
 import io.questdb.cutlass.text.CopyImportRequestJob;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -84,6 +86,7 @@ import static io.questdb.test.tools.TestUtils.assertMemoryLeak;
 public class HttpQueryTestBuilder {
 
     private static final Log LOG = LogFactory.getLog(HttpQueryTestBuilder.class);
+    private ColumnReadMode batchReadMode;
     private MillisecondClock circuitBreakerClock;
     private String copyExportRoot;
     private String copyInputRoot;
@@ -98,6 +101,7 @@ public class HttpQueryTestBuilder {
     private long maxWriterWaitTimeout = 30_000L;
     private MicrosecondClock microsecondClock;
     private NanosecondClock nanosecondClock = NanosecondClockImpl.INSTANCE;
+    private QueryEngine queryEngine;
     private QueryFutureUpdateListener queryFutureUpdateListener;
     // Per-query native memory limit (cairo.query.memory.limit.bytes); -1 keeps the default.
     private long queryMemoryLimitBytes = -1;
@@ -162,6 +166,11 @@ public class HttpQueryTestBuilder {
                 private final AtomicLong copyIdGenerator = new AtomicLong(0);
 
                 @Override
+                public ColumnReadMode getBatchReadMode() {
+                    return batchReadMode != null ? batchReadMode : super.getBatchReadMode();
+                }
+
+                @Override
                 public @NotNull SqlExecutionCircuitBreakerConfiguration getCircuitBreakerConfiguration() {
                     return new DefaultSqlExecutionCircuitBreakerConfiguration() {
                         @Override
@@ -210,6 +219,11 @@ public class HttpQueryTestBuilder {
                 @Override
                 public int getSqlJitMode() {
                     return jitMode;
+                }
+
+                @Override
+                public QueryEngine getSqlQueryEngine() {
+                    return queryEngine != null ? queryEngine : super.getSqlQueryEngine();
                 }
 
                 @Override
@@ -386,11 +400,19 @@ public class HttpQueryTestBuilder {
         return this;
     }
 
+    /**
+     * The way the server's batch scans read the column files of native partitions, whatever the suite's
+     * {@code -Dquestdb.test.batch.read.mode}.
+     */
+    public HttpQueryTestBuilder withBatchReadMode(ColumnReadMode batchReadMode) {
+        this.batchReadMode = batchReadMode;
+        return this;
+    }
+
     public HttpQueryTestBuilder withCircuitBreakerClock(MillisecondClock circuitBreakerClock) {
         this.circuitBreakerClock = circuitBreakerClock;
         return this;
     }
-
     public HttpQueryTestBuilder withCopyExportRoot(String copyExportRoot) {
         this.copyExportRoot = copyExportRoot;
         return this;
@@ -443,6 +465,11 @@ public class HttpQueryTestBuilder {
 
     public HttpQueryTestBuilder withNanosClock(NanosecondClock nanosecondClock) {
         this.nanosecondClock = nanosecondClock;
+        return this;
+    }
+
+    public HttpQueryTestBuilder withQueryEngine(QueryEngine queryEngine) {
+        this.queryEngine = queryEngine;
         return this;
     }
 

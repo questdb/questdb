@@ -46,16 +46,20 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.WalWriter;
 import io.questdb.cutlass.SelectCacheKey;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CharacterStoreEntry;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.CompiledQueryImpl;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionOwner;
 import io.questdb.griffin.SqlExecutionResources;
+import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.bind.ArrayBindVariable;
 import io.questdb.griffin.engine.ops.Operation;
 import io.questdb.griffin.engine.ops.UpdateOperation;
@@ -83,6 +87,7 @@ import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
+import io.questdb.std.NoOpAssociativeCache;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
@@ -183,6 +188,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     // list of pair: column types (with format flag stored in first bit) AND additional type flag
     private final IntList pgResultSetColumnTypes;
     private final CancellationBinding queryCancellation = new CancellationBinding();
+    private final AssociativeCache<TypesAndSelect> selectCache;
     private final SelectCacheKey selectCacheKey = new SelectCacheKey();
     private final Utf8StringSink utf8StringSink = new Utf8StringSink();
     private final ObjectPool<PGNonNullVarcharArrayView> varcharArrayViewPool = new ObjectPool<>(PGNonNullVarcharArrayView::new, 1);
@@ -191,6 +197,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private boolean cacheHit = false;    // extended protocol cursor resume callback
     private CompiledQueryImpl compiledQuery;
     private RecordCursor cursor;
+    private ResultBatch resultBatch;
     private boolean empty;
     private boolean error = false;
     private int errorMessagePosition;
@@ -248,9 +255,15 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     private TypesAndInsert tai = null;
     private TypesAndSelect tas = null;
 
+    @TestOnly
     public PGPipelineEntry(CairoEngine engine) {
+        this(engine, new NoOpAssociativeCache<>());
+    }
+
+    PGPipelineEntry(CairoEngine engine, AssociativeCache<TypesAndSelect> selectCache) {
         this.isCopy = false;
         this.engine = engine;
+        this.selectCache = selectCache;
         this.maxRecompileAttempts = engine.getConfiguration().getMaxSqlRecompileAttempts();
         this.messageProcessingException = new PGMessageProcessingException(this, errorMessageSink);
         this.msgParseParameterTypeOIDs = new IntList();
@@ -263,10 +276,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         namedPortals.add(portalName);
     }
 
-    public void cacheIfPossible(
-            @NotNull AssociativeCache<TypesAndSelect> tasCache,
-            @NotNull SimpleAssociativeCache<TypesAndInsert> taiCache
-    ) {
+    /**
+     * Returns the plan of an abandoned entry to the cache, or, when the entry failed, lets its shared plan leave the
+     * cache, as the closed plan of a failed legacy entry does. A prepared statement keeps its plan; a shared one also
+     * serves other connections once an execution of it has completed.
+     */
+    public void cacheIfPossible(@NotNull SimpleAssociativeCache<TypesAndInsert> taiCache, boolean isCacheable) {
         if (isPortal()) {
             return;
         }
@@ -275,11 +290,24 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         if (isPreparedStatement()) {
             if (!selectIsCacheable) {
                 factory = Misc.free(factory);
+            } else if (isCacheable && tas != null && QueryProgress.isSharedPlan(factory) && selectCache.capacity() > 0) {
+                final TypesAndSelect lease = tas.acquireShared();
+                if (lease != null) {
+                    selectCache.putShared(selectCacheKey(sqlText), lease);
+                }
             }
             return;
         }
 
         if (!selectIsCacheable) {
+            return;
+        }
+
+        if (!isCacheable) {
+            if (tas != null && QueryProgress.isSharedPlan(factory)) {
+                final RecordCursorFactory failed = factory;
+                selectCache.invalidate(selectCacheKey(sqlText), cached -> QueryProgress.sharesPlan(cached.getFactory(), failed));
+            }
             return;
         }
 
@@ -296,10 +324,15 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 LOG.error().$("could not end SQL execution, not caching its plan [error=").$(th).I$();
                 return;
             }
+            final boolean isShared = QueryProgress.isSharedPlan(factory);
             // make sure factory is not released when the pipeline entry is closed
             factory = null;
             // we don't have to use immutable string since ConcurrentAssociativeCache does it when needed
-            tasCache.put(selectCacheKey.key(sqlText), tas);
+            if (isShared) {
+                selectCache.putShared(selectCacheKey(sqlText), tas);
+            } else {
+                selectCache.put(selectCacheKey(sqlText), tas);
+            }
             tas = null;
         } else if (tai != null) {
             taiCache.put(selectCacheKey.insertKey(sqlText), tai);
@@ -356,6 +389,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         namedPortals.clear();
         isCopy = false;
         cacheHit = false;
+        resultBatch = null;
         cursor = Misc.free(cursor);
         error = false;
         empty = false;
@@ -406,6 +440,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     }
 
     public void closeSuspendedCursor() {
+        resultBatch = null;
         cursor = Misc.free(cursor);
         outResendColumnIndex = 0;
         outResendCursorRecord = false;
@@ -747,26 +782,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         } catch (PGMessageProcessingException e) {
             throw e;
         } catch (Throwable th) {
-            if (th instanceof FlyweightMessageContainer) {
-                setErrorMessagePosition(((FlyweightMessageContainer) th).getPosition());
-                final StringSink errorMsgSink = getErrorMessageSink();
-                int errno;
-                if (th instanceof CairoException && (errno = ((CairoException) th).getErrno()) != CairoException.NON_CRITICAL) {
-                    errorMsgSink.put('[');
-                    errorMsgSink.put(errno);
-                    errorMsgSink.put("] ");
-                }
-                errorMsgSink.put(((FlyweightMessageContainer) th).getFlyweightMessage());
-            } else {
-                getErrorMessageSink().put(Misc.getMessageOrClassName(th));
-            }
-            if (th instanceof AssertionError) {
-                // assertion errors means either a questdb bug or data corruption ->
-                // we want to see a full stack trace in server logs and log it as critical
-                LOG.critical().$("error in pgwire execute, ex=").$(th).$();
-            } else {
-                LOG.error().$(getErrorMessageSink()).$();
-            }
+            setExecuteError(th);
         } finally {
             // after execute is complete, bind variable values have been used and no longer needed in the cache
             bindVariableCharacterStore.clear();
@@ -774,8 +790,55 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         return transactionState;
     }
 
-    public void msgParseCopyParameterTypesFrom(PGPipelineEntry that) {
-        msgParseParameterTypeOIDs.addAll(that.msgParseParameterTypeOIDs);
+    /**
+     * Completes the pending open of the cursor the Execute opened, before the connection runs the next statement: the
+     * statements after it then run once its open is done, as they run after legacy's Execute, so they cannot change the
+     * tables, the bind values or the time its open reads. Returns false while the open waits, its wait passed to the
+     * connection's task; {@code isInPlace} waits in place instead. A failure becomes the entry's error, as one of the
+     * Execute does.
+     */
+    boolean settleOpen(SqlExecutionContext sqlExecutionContext, boolean isInPlace) {
+        if (!isOpenPending()) {
+            return true;
+        }
+        sqlExecutionContext.setCancelledFlag(queryCancellation);
+        sqlExecutionContext.setMemoryTracker(queryMemoryTracker);
+        final ResultBatch.Status status = isInPlace ? resultBatch.settleOpenInPlace() : resultBatch.settleOpen();
+        if (status == ResultBatch.Status.FAILED) {
+            setExecuteError(resultBatch.getFailure());
+        }
+        return status != ResultBatch.Status.PENDING;
+    }
+
+    boolean isOpenPending() {
+        return resultBatch != null && !error && resultBatch.isOpenPending();
+    }
+
+    private void setExecuteError(Throwable th) {
+        if (th instanceof FlyweightMessageContainer) {
+            setErrorMessagePosition(((FlyweightMessageContainer) th).getPosition());
+            final StringSink errorMsgSink = getErrorMessageSink();
+            int errno;
+            if (th instanceof CairoException && (errno = ((CairoException) th).getErrno()) != CairoException.NON_CRITICAL) {
+                errorMsgSink.put('[');
+                errorMsgSink.put(errno);
+                errorMsgSink.put("] ");
+            }
+            errorMsgSink.put(((FlyweightMessageContainer) th).getFlyweightMessage());
+        } else {
+            getErrorMessageSink().put(Misc.getMessageOrClassName(th));
+        }
+        if (th instanceof AssertionError) {
+            // assertion errors means either a questdb bug or data corruption ->
+            // we want to see a full stack trace in server logs and log it as critical
+            LOG.critical().$("error in pgwire execute, ex=").$(th).$();
+        } else {
+            LOG.error().$(getErrorMessageSink()).$();
+        }
+    }
+
+    IntList getParseParameterTypes() {
+        return msgParseParameterTypeOIDs;
     }
 
     public void msgParseCopyParameterTypesFromMsg(long lo, int parameterTypeCount) {
@@ -905,6 +968,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
             switch (stateSync) {
                 case SYNC_DATA_EXHAUSTED:
+                    resultBatch = null;
                     cursor = Misc.free(cursor);
                     queryCancellation.clear();
                     queryMemoryTracker = null;
@@ -989,8 +1053,16 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         if (!sqlExecutionContext.getCircuitBreaker().isTimerSet()) {
             sqlExecutionContext.getCircuitBreaker().resetTimer();
         }
-        openCursor(sqlExecutionContext);
-        copyPgResultSetColumnTypesAndNames();
+        try {
+            openCursor(sqlExecutionContext);
+            copyPgResultSetColumnTypesAndNames();
+        } catch (Throwable e) {
+            resultBatch = null;
+            cursor = Misc.free(cursor);
+            this.factory = null;
+            this.tas = null;
+            throw e;
+        }
         setStateExec(true);
     }
 
@@ -1046,6 +1118,11 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         this.errorMessagePosition = errorMessagePosition;
     }
 
+    void detachPortal() {
+        namedPortal = null;
+        portal = false;
+    }
+
     public void setNamedPortal(boolean portal, Utf8String namedPortal) {
         this.portal = portal;
         // because this is now a prepared statement, it means the entry is
@@ -1075,8 +1152,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     public void setStateClosed(boolean stateClosed, boolean isStatementClose) {
         this.stateClosed = stateClosed;
-        this.namedPortal = null;
-        this.portal = false;
+        detachPortal();
         if (isStatementClose) {
             this.namedStatement = null;
         }
@@ -1278,7 +1354,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         this.sqlType = blueprint.sqlType;
         this.sqlTextHasSecret = blueprint.sqlTextHasSecret;
         this.tai = blueprint.tai;
-        this.tas = blueprint.tas;
+        this.selectIsCacheable = blueprint.selectIsCacheable;
+        this.tas = selectIsCacheable && blueprint.tas != null ? blueprint.tas.acquireShared() : null;
+        this.factory = tas != null ? tas.getFactory() : null;
     }
 
     private void copyPgResultSetColumnTypesAndNames() {
@@ -1736,14 +1814,24 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                                 throw e;
                             }
                         }
+                        final boolean shared = QueryProgress.isSharedPlan(factory) && selectCache.capacity() > 0;
                         factory = Misc.free(factory);
+                        tas = null;
+                        if (shared) {
+                            final TypesAndSelect replacement = selectCache.poll(selectCacheKey(sqlText), TypesAndSelect::acquireShared);
+                            if (replacement != null) {
+                                ofCachedSelect(sqlText, replacement);
+                                validatePgResultSetColumnTypesAndNames();
+                                sqlExecutionContext.setCacheHit(true);
+                                continue;
+                            }
+                        }
                     }
                     compileNewSQL(sqlText, engine, sqlExecutionContext, taiPool, true);
                 }
             } catch (Throwable e) {
-                // un-cache the erroneous SQL
-                tas = Misc.free(tas);
-                factory = null;
+                factory = Misc.free(factory);
+                tas = null;
                 throw e;
             }
         }
@@ -1881,7 +1969,15 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
     // portals share the context, and a cursor that initializes a function on its first read must register
     // that function with its own execution, not with the portal opened after it.
     private void openCursor(SqlExecutionContext sqlExecutionContext) throws SqlException {
-        cursor = factory.getCursor(sqlExecutionContext);
+        try {
+            cursor = factory.getCursor(sqlExecutionContext);
+        } catch (TableReferenceOutOfDateException e) {
+            if (QueryProgress.isSharedPlan(factory) && selectCache.capacity() > 0) {
+                selectCache.invalidate(selectCacheKey(sqlText), cached -> QueryProgress.sharesPlan(cached.getFactory(), factory));
+            }
+            throw e;
+        }
+        resultBatch = ResultBatch.ofNetworkCursor(cursor);
         sqlExecutionContext.getCircuitBreaker().copyCancelledFlagTo(queryCancellation);
         queryMemoryTracker = sqlExecutionContext.getMemoryTracker();
         queryExecutionResources = sqlExecutionContext.getExecutionResources();
@@ -2415,7 +2511,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         }
     }
 
-    private void outCursor(SqlExecutionContext sqlExecutionContext, PGResponseSink utf8Sink) {
+    private void outCursor(SqlExecutionContext sqlExecutionContext, PGResponseSink utf8Sink) throws PeerDisconnectedException {
         if (pgResultSetColumnTypes.size() == 0) {
             copyPgResultSetColumnTypesAndNames();
         }
@@ -2433,7 +2529,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         }
     }
 
-    private void outCursor(SqlExecutionContext sqlExecutionContext, PGResponseSink utf8Sink, int columnCount) {
+    private void outCursor(SqlExecutionContext sqlExecutionContext, PGResponseSink utf8Sink, int columnCount) throws PeerDisconnectedException {
         sqlExecutionContext.setCancelledFlag(queryCancellation);
         sqlExecutionContext.setMemoryTracker(queryMemoryTracker);
         sqlExecutionContext.setExecutionResources(queryExecutionResources);
@@ -2443,22 +2539,42 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
         long recordStartAddress = utf8Sink.getSendBufferPtr();
         try {
+            if (stateSuspended) {
+                stateSuspended = false;
+                sqlExecutionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
+                cursor.setDeliveryPaused(false);
+            }
             final Record record = cursor.getRecord();
             if (outResendCursorRecord) {
                 outRecord(sqlExecutionContext, utf8Sink, record, columnCount);
                 recordStartAddress = utf8Sink.getSendBufferPtr();
             }
 
-            while (sqlReturnRowCount < sqlReturnRowCountToBeSent && cursor.hasNext()) {
-                outResendCursorRecord = true;
-                outResendRecordHeader = true;
-                outRecord(sqlExecutionContext, utf8Sink, record, columnCount);
-                recordStartAddress = utf8Sink.getSendBufferPtr();
+            if (resultBatch != null) {
+                while (sqlReturnRowCount < sqlReturnRowCountToBeSent && resultBatch.ensureRows()) {
+                    final int rows = (int) Math.min(sqlReturnRowCountToBeSent - sqlReturnRowCount, resultBatch.remaining());
+                    for (int i = 0; i < rows; i++) {
+                        outResendCursorRecord = true;
+                        outResendRecordHeader = true;
+                        outRecord(sqlExecutionContext, utf8Sink, resultBatch.nextRow(), columnCount);
+                        recordStartAddress = utf8Sink.getSendBufferPtr();
+                    }
+                }
+            } else {
+                while (sqlReturnRowCount < sqlReturnRowCountToBeSent && cursor.hasNext()) {
+                    outResendCursorRecord = true;
+                    outResendRecordHeader = true;
+                    outRecord(sqlExecutionContext, utf8Sink, record, columnCount);
+                    recordStartAddress = utf8Sink.getSendBufferPtr();
+                }
             }
-        } catch (NoSpaceLeftInResponseBufferException e) {
+        } catch (NoSpaceLeftInResponseBufferException | QueryPendingException e) {
             throw e;
         } catch (Throwable th) {
             LOG.debug().$("unexpected error in outCursor [ex=").$(th).I$();
+            if (!outResendRecordHeader) {
+                throw PeerDisconnectedException.INSTANCE;
+            }
             // We'll be sending an error to the client, so reset to the start of the last sent message.
             utf8Sink.resetToBookmark(recordStartAddress);
             if (th instanceof FlyweightMessageContainer) {
@@ -2471,6 +2587,7 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 }
                 final CharSequence message = ((FlyweightMessageContainer) th).getFlyweightMessage();
                 if (message != errorMsgSink) {
+                    setErrorMessagePosition(((FlyweightMessageContainer) th).getPosition());
                     errorMsgSink.put(message);
                 }
             } else {
@@ -2487,10 +2604,14 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         // either way, the result set was sent out as intended. The difference is in what we
         // send as the suffix.
 
-        if (sqlReturnRowCount < sqlReturnRowCountToBeSent) {
+        if (isError()) {
+            closeSuspendedCursor();
+            stateSync = SYNC_DONE;
+        } else if (sqlReturnRowCount < sqlReturnRowCountToBeSent) {
             stateSync = SYNC_DATA_EXHAUSTED;
         } else {
             // we sent as many rows as was requested, but we have more to send
+            cursor.setDeliveryPaused(true);
             stateSync = SYNC_DATA_SUSPENDED;
         }
 
@@ -2799,6 +2920,15 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
                 outResendColumnIndex++;
                 utf8Sink.bookmark();
             }
+        } catch (QueryPendingException e) {
+            // A getter that pends leaves no part of a DataRow this call started: the row goes out whole on resume.
+            // A row whose header and length an earlier call sent resumes from the column that pended.
+            if (isMsgLengthRequired) {
+                resetIncompleteRecord(utf8Sink, messageLengthAddress);
+            } else {
+                utf8Sink.resetToBookmark();
+            }
+            throw e;
         } catch (NoSpaceLeftInResponseBufferException e) {
             if (isTextFormat()) {
                 assert messageLengthAddress > 0;
@@ -3684,7 +3814,12 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     void parkSqlExecutionOwner() {
         try {
-            suspendCursorTimer();
+            if (resultBatch == null || !resultBatch.isPending()) {
+                suspendCursorTimer();
+            }
+            if (resultBatch != null) {
+                cursor.setDeliveryBlocked(true);
+            }
         } finally {
             unmountSqlExecutionOwner();
         }
@@ -3698,6 +3833,9 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
         try {
             resumeCursorTimer();
             mountSqlExecutionOwner();
+            if (resultBatch != null && !stateSuspended && stateSync != SYNC_DATA_SUSPENDED) {
+                cursor.setDeliveryBlocked(false);
+            }
         } catch (Throwable th) {
             try {
                 suspendCursorTimer();
@@ -3871,6 +4009,13 @@ public class PGPipelineEntry implements QuietCloseable, Mutable {
 
     boolean msgParseReconcileParameterTypes(TypeContainer typeContainer) {
         return msgParseReconcileParameterTypes(msgParseParameterTypeOIDs.size(), typeContainer);
+    }
+
+    CharSequence selectCacheKey(CharSequence sql) {
+        if (selectCacheKey.getQueryEngine() == QueryEngine.BATCH && msgParseParameterTypeOIDs.size() > 0) {
+            return selectCacheKey.key(sql, msgParseParameterTypeOIDs);
+        }
+        return selectCacheKey.key(sql);
     }
 
     void populateBindingServiceForExec(

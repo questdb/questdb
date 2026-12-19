@@ -32,6 +32,9 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchScanProvider;
+import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.batch.TableScan;
 import io.questdb.griffin.engine.table.PushdownFilterCondition;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -42,7 +45,7 @@ import org.jetbrains.annotations.Nullable;
 /**
  * Factory for single-threaded read_parquet() SQL function.
  */
-public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFactory {
+public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFactory implements BatchScanProvider {
     private ReadParquetRecordCursor cursor;
     private Path path;
     private @Nullable ObjList<PushdownFilterCondition> pushdownFilterConditions;
@@ -50,6 +53,11 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
     public ReadParquetRecordCursorFactory(@Transient Path path, RecordMetadata metadata) {
         super(metadata);
         this.path = new Path().of(path);
+    }
+
+    @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("read_parquet").detail("path", arguments.getQuick(0));
     }
 
     @Override
@@ -88,6 +96,11 @@ public class ReadParquetRecordCursorFactory extends ProjectableRecordCursorFacto
     @Override
     public boolean mayHaveParquetPartitions(SqlExecutionContext executionContext) {
         return true;
+    }
+
+    @Override
+    public TableScan newScan(RecordMetadata metadata, @Nullable ObjList<PushdownFilterCondition> conditions) {
+        return new TableScan(metadata, new ReadParquetFrames(this, path, metadata, conditions));
     }
 
     @Override

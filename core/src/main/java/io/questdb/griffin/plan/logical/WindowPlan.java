@@ -24,6 +24,8 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.griffin.SqlKeywords;
+import io.questdb.griffin.WindowLowering;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -40,6 +42,20 @@ public final class WindowPlan extends UnaryPlan {
     private final ObjList<WindowSpec> specs = new ObjList<>();
     private Algorithm algorithm;
     private boolean isSelectOrdered;
+
+    /**
+     * Whether window call {@code call} reads the designated timestamp of the window's rows: a moving average whose
+     * kind names a time unit decays its alpha over the distance of each row's designated timestamp from the previous
+     * row's, whatever the window orders by. The binder validated the kind, a constant.
+     */
+    public static boolean readsDesignatedTimestamp(FunctionExpression call) {
+        final WindowLowering.Family family = call.getOverload().getWindowLowering();
+        if (family != WindowLowering.Family.EMA && family != WindowLowering.Family.VWEMA) {
+            return false;
+        }
+        final CharSequence kind = call.argumentAt(1) instanceof ConstantExpression constant ? constant.getText() : null;
+        return kind != null && !SqlKeywords.isAlphaKeyword(kind) && !SqlKeywords.isPeriodKeyword(kind);
+    }
 
     @Override
     public void clear() {

@@ -30,6 +30,7 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.FunctionResolver;
+import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
 import io.questdb.griffin.engine.functions.TimestampOffsetFunctionFactory;
@@ -209,23 +210,7 @@ public final class BoundExpressionRewriter implements Mutable {
             throw SqlException.$(invalid.getPosition(), "expression type mismatch, expected: BOOLEAN, actual: ")
                     .put(ColumnType.nameOf(invalid.getDataType()));
         }
-        final ObjList<FunctionFactoryDescriptor> overloads = functionFactoryCache.getOverloadList("and");
-        if (overloads != null) {
-            for (int i = 0, n = overloads.size(); i < n; i++) {
-                final FunctionFactoryDescriptor overload = overloads.getQuick(i);
-                if (overload.getSigArgCount() == 2
-                        && overload.getArgTypeWithFlags(0) == ColumnType.BOOLEAN
-                        && overload.getArgTypeWithFlags(1) == ColumnType.BOOLEAN) {
-                    // Preserve registry priority: an override must be reviewed,
-                    // never silently skipped in favour of the built-in factory.
-                    if (!overload.isAnd()) {
-                        throw new IllegalStateException("AND is not bound to the built-in factory");
-                    }
-                    return conjunction(overload, left, right, position);
-                }
-            }
-        }
-        throw new IllegalStateException("AND is not registered");
+        return conjunction(FunctionResolver.intrinsicConjunction(), left, right, position);
     }
 
     /**
@@ -339,6 +324,9 @@ public final class BoundExpressionRewriter implements Mutable {
             if (overload.getSigArgCount() == 2
                     && FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(0)) == ColumnType.SYMBOL
                     && FunctionFactoryDescriptor.toTypeTag(overload.getArgTypeWithFlags(1)) == ColumnType.VAR_ARG) {
+                if (overload.getScalarLowering() != ScalarLowering.Operation.IN_SYMBOL) {
+                    return null;
+                }
                 tmpArguments.clear();
                 tmpPositions.clear();
                 try {

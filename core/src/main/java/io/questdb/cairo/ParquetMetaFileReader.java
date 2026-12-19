@@ -457,6 +457,11 @@ public class ParquetMetaFileReader implements ParquetRowGroupSkipper {
         return Unsafe.getByte(columnChunkAddr(rowGroupIndex, columnIndex) + COLUMN_CHUNK_STAT_FLAGS_OFF) & 0xFF;
     }
 
+    boolean hasInlineMaxStat(int rowGroupIndex, int columnIndex) {
+        final int required = STAT_FLAG_MAX_PRESENT | STAT_FLAG_MAX_INLINED;
+        return (getChunkStatFlags(rowGroupIndex, columnIndex) & required) == required;
+    }
+
     public int getColumnCount() {
         return columnCount;
     }

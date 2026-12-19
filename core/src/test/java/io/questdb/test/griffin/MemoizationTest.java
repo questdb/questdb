@@ -31,19 +31,21 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.codegen.SqlCodeGenerator;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.engine.functions.DoubleFunction;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
@@ -51,6 +53,8 @@ import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
+
+import java.util.Arrays;
 
 public class MemoizationTest extends AbstractCairoTest {
     @Test
@@ -78,11 +82,18 @@ public class MemoizationTest extends AbstractCairoTest {
             assertRowsAndMemoizers(sql, "v\tv2\ts\ts2\tu\tu2\n4.0\t4.0\t1\t1\t1\t1\n2.0\t2.0\t2\t2\t2\t2\n3.0\t3.0\t3\t3\t3\t3\n", 3);
             try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
                 try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory();
-                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                     RecordCursor cursor = factory.getCursor(sqlExecutionContext);
+                     RecordCursor other = factory.recordCursorSupportsRandomAccess() ? null : factory.getCursor(sqlExecutionContext)) {
                     final Record a = cursor.getRecord();
-                    final Record b = cursor.getRecordB();
                     Assert.assertTrue(cursor.hasNext());
-                    cursor.recordAt(b, a.getRowId());
+                    final Record b;
+                    if (other == null) {
+                        b = cursor.getRecordB();
+                        cursor.recordAt(b, a.getRowId());
+                    } else {
+                        Assert.assertTrue(other.hasNext());
+                        b = other.getRecord();
+                    }
                     Assert.assertTrue(cursor.hasNext());
                     Assert.assertEquals(2.0, a.getDouble(0), 0.0);
                     final CharSequence strA = a.getStrA(2);
@@ -163,12 +174,55 @@ public class MemoizationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRandomProjectionHasNoRandomAccess() throws Exception {
+        // a row read again by its row id would draw new random values, so a projection with any rnd_*() function,
+        // rnd_interval() included, offers no random access, unlike the scan below it
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x FROM long_sequence(3))");
+            for (String projection : new String[]{"rnd_int()", "rnd_interval()", "rnd_interval()::STRING", "timestamp_shuffle(0, 1_000_000)"}) {
+                try (RecordCursorFactory factory = select("SELECT x, " + projection + " r FROM t")) {
+                    Assert.assertFalse(projection, factory.recordCursorSupportsRandomAccess());
+                }
+            }
+            try (RecordCursorFactory factory = select("SELECT x, x + 1 r FROM t")) {
+                Assert.assertTrue(factory.recordCursorSupportsRandomAccess());
+            }
+        });
+    }
+
+    @Test
+    public void testRandomTimestampSortOrdersTheValuesItDrew() throws Exception {
+        // timestamp_shuffle() draws a new value on every read: the sort orders the value it read once per row
+        final Rnd model = new Rnd(42, 24);
+        final long[] values = new long[8];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = model.nextPositiveLong() % 1_000_000;
+        }
+        Arrays.sort(values);
+        final StringSink expected = new StringSink();
+        expected.put("t\n");
+        for (long value : values) {
+            MicrosFormatUtils.appendDateTimeUSec(expected, value);
+            expected.put('\n');
+        }
+        assertMemoryLeak(() -> {
+            try (RecordCursorFactory factory = select("SELECT timestamp_shuffle(0, 1_000_000) t FROM long_sequence(8) ORDER BY t")) {
+                // the function takes the context's generator when the cursor opens
+                sqlExecutionContext.setRandom(new Rnd(42, 24));
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    TestUtils.assertCursor(expected, cursor, factory.getMetadata(), true, new StringSink());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testSharedPolicyHonoursFunctionRequestAndTransfersOwnership() throws Exception {
         assertMemoryLeak(() -> {
             allowFunctionMemoization();
             final ObjList<TrackingDouble> instances = new ObjList<>();
             final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
-            descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+            descriptors.add(new FunctionFactoryDescriptor(new RecordFreeFunctionFactory() {
                 @Override
                 public Constness getConstness() {
                     return Constness.ROW;
@@ -203,7 +257,7 @@ public class MemoizationTest extends AbstractCairoTest {
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(1.0, record.getDouble(0), 0.0);
                         Assert.assertEquals(1.0, record.getDouble(0), 0.0);
-                        Assert.assertEquals(1, requested.readCount);
+                        Assert.assertEquals(sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 2 : 1, requested.readCount);
                         Assert.assertTrue(cursor.hasNext());
                         Assert.assertEquals(2.0, record.getDouble(0), 0.0);
                     }
@@ -437,7 +491,7 @@ public class MemoizationTest extends AbstractCairoTest {
         for (int offset = 0; (offset = plan.indexOf("memoize(", offset)) >= 0; offset += 8) {
             count++;
         }
-        Assert.assertEquals(plan, expected, count);
+        Assert.assertEquals(plan, sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 0 : expected, count);
     }
 
     private void assertRowsAndMemoizers(String sql, String expected, int memoizerCount) throws Exception {
@@ -463,7 +517,7 @@ public class MemoizationTest extends AbstractCairoTest {
         }
     }
 
-    private static final class TrackingDouble extends DoubleFunction {
+    private static final class TrackingDouble extends DoubleFunction implements RecordFreeFunctionFactory.Num {
         private int closeCount;
         private int readCount;
 
@@ -474,7 +528,12 @@ public class MemoizationTest extends AbstractCairoTest {
 
         @Override
         public double getDouble(Record rec) {
-            return ++readCount;
+            return Double.longBitsToDouble(getLong());
+        }
+
+        @Override
+        public long getLong() {
+            return Double.doubleToRawLongBits(++readCount);
         }
 
         @Override

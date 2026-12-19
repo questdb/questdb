@@ -104,6 +104,11 @@ class SumDecimal16GroupByFunction extends Decimal64Function implements GroupByFu
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }

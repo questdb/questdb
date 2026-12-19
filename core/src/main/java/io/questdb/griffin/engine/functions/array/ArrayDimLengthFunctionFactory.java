@@ -52,6 +52,23 @@ import org.jetbrains.annotations.Nullable;
 public class ArrayDimLengthFunctionFactory implements FunctionFactory {
     private static final String FUNCTION_NAME = "dim_length";
 
+    public static void requireConstantDimension(int dim, int dims, int dimArgPos) throws SqlException {
+        if (dims > 0 && dim > dims) {
+            throw SqlException.position(dimArgPos)
+                    .put("array dimension out of bounds [dim=")
+                    .put(dim)
+                    .put(", dims=")
+                    .put(dims)
+                    .put(']');
+        }
+    }
+
+    public static void requireDimension(int dim, int dims, int dimArgPos) {
+        if (dim < 1 || (dims > 0 && dim > dims)) {
+            throw dimOutOfBounds(dimArgPos, dim, dims);
+        }
+    }
+
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -223,14 +240,7 @@ public class ArrayDimLengthFunctionFactory implements FunctionFactory {
             UnaryFunction.super.init(symbolTableSource, executionContext);
 
             final int dims = ColumnType.decodeKnownArrayDimensionality(arrayArg.getType());
-            if (dims > 0 && dim > dims) {
-                throw SqlException.position(dimArgPos)
-                        .put("array dimension out of bounds [dim=")
-                        .put(dim)
-                        .put(", dims=")
-                        .put(dims)
-                        .put(']');
-            }
+            requireConstantDimension(dim, dims, dimArgPos);
         }
 
         @Override
@@ -263,9 +273,7 @@ public class ArrayDimLengthFunctionFactory implements FunctionFactory {
             if (dim == Numbers.INT_NULL) {
                 return Numbers.INT_NULL;
             }
-            if (dim < 1 || (dims > 0 && dim > dims)) {
-                throw dimOutOfBounds(dimArgPos, dim, dims);
-            }
+            requireDimension(dim, dims, dimArgPos);
             if (arrayColumnIndex >= 0) {
                 return rec.getArrayDimLen(arrayColumnIndex, arrayColumnType, dim);
             }

@@ -32,7 +32,10 @@ import org.jetbrains.annotations.NotNull;
 
 public abstract class IOContext<T extends IOContext<T>> implements Mutable, QuietCloseable {
     private static final long DISCONNECTING_OFFSET = Unsafe.getFieldOffset(IOContext.class, "disconnecting");
+    private static final long READ_WAKEUP_OFFSET = Unsafe.getFieldOffset(IOContext.class, "readWakeup");
     protected final Socket socket;
+    boolean epollDetached;
+    volatile ReadWakeup readWakeup;
     protected long heartbeatId = -1;
     // 0 while this lease of the context is live, flipped to 1 by the single caller that claims the
     // disconnect. of() resets it at every checkout so each connection starts unclaimed.
@@ -47,6 +50,16 @@ public abstract class IOContext<T extends IOContext<T>> implements Mutable, Quie
     // To avoid this, defer context initialization to the doInit() method.
     protected IOContext(@NotNull SocketFactory socketFactory, NetworkFacade nf, Log log) {
         this.socket = socketFactory.newInstance(nf, log);
+    }
+
+    public final ReadWakeup beginReadWakeup() {
+        final ReadWakeup previous = readWakeup;
+        final ReadWakeup wakeup = new ReadWakeup(this);
+        readWakeup = wakeup;
+        if (previous != null) {
+            previous.close();
+        }
+        return wakeup;
     }
 
     @Override
@@ -90,6 +103,8 @@ public abstract class IOContext<T extends IOContext<T>> implements Mutable, Quie
 
     @SuppressWarnings("unchecked")
     public final T of(long fd) {
+        clearReadWakeup();
+        epollDetached = false;
         disconnecting = 0;
         socket.of(fd);
         return (T) this;
@@ -128,7 +143,16 @@ public abstract class IOContext<T extends IOContext<T>> implements Mutable, Quie
         return Unsafe.cas(this, DISCONNECTING_OFFSET, 0, 1);
     }
 
+    private void clearReadWakeup() {
+        final ReadWakeup wakeup = readWakeup;
+        if (wakeup != null) {
+            wakeup.close();
+        }
+    }
+
     private void _clear() {
+        clearReadWakeup();
+        epollDetached = false;
         heartbeatId = -1;
         socket.close();
         disconnectReason = -1;
@@ -149,5 +173,61 @@ public abstract class IOContext<T extends IOContext<T>> implements Mutable, Quie
      * @throws io.questdb.cairo.CairoException if initialization fails
      */
     protected void doInit() throws TlsSessionInitFailedException {
+    }
+    public static final class ReadWakeup implements QuietCloseable {
+        final IOContext<?> context;
+        private AbstractIODispatcher<?> dispatcher;
+        private boolean delivered;
+        private long operationId = -1;
+        private boolean signalled;
+
+        private ReadWakeup(IOContext<?> context) {
+            this.context = context;
+        }
+
+        @Override
+        public synchronized void close() {
+            Unsafe.cas(context, READ_WAKEUP_OFFSET, this, null);
+            delivered = true;
+            dispatcher = null;
+            operationId = -1;
+        }
+
+        public synchronized void signal() {
+            if (!delivered && !signalled) {
+                signalled = true;
+                if (dispatcher != null) {
+                    dispatcher.enqueueReadWakeup(this);
+                }
+            }
+        }
+
+        synchronized void arm(AbstractIODispatcher<?> dispatcher, long id) {
+            if (!delivered) {
+                this.dispatcher = dispatcher;
+                operationId = id;
+                if (signalled) {
+                    dispatcher.enqueueReadWakeup(this);
+                }
+            }
+        }
+
+        synchronized boolean claim(long id) {
+            if (!delivered && signalled && operationId == id && context.readWakeup == this) {
+                delivered = true;
+                return true;
+            }
+            return false;
+        }
+
+        synchronized void disarm() {
+            dispatcher = null;
+            operationId = -1;
+            delivered |= signalled;
+        }
+
+        synchronized long operationId() {
+            return operationId;
+        }
     }
 }

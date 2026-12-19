@@ -16,11 +16,13 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.cairo.wal.ApplyWal2TableJob;
 import io.questdb.cairo.wal.CheckWalTransactionsJob;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.plan.logical.LogicalPlanPrinter;
 import io.questdb.jit.JitUtil;
 import io.questdb.log.Log;
@@ -43,10 +45,12 @@ import io.questdb.std.str.AbstractCharSequence;
 import io.questdb.std.str.MutableUtf16Sink;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.BindVarTuple;
 import io.questdb.test.tools.CountingSqlExecutionCircuitBreaker;
 import io.questdb.test.tools.MutationStep;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 
 import java.util.concurrent.CyclicBarrier;
@@ -93,6 +97,8 @@ public class QueryAssertion {
     private TimestampOrder expectedTimestampOrder = TimestampOrder.ASC;
     private RecordCursorFactory factory;
     private boolean fullFatJoins;
+    private boolean isBatchRun;
+    private boolean isOnBothEngines = Overrides.IS_ENGINE_AXIS_ENABLED;
     private boolean isRandomAccessInferred;
     private boolean isRandomAccessProbeSkipped;
     private boolean isTimestampInferred;
@@ -560,6 +566,16 @@ public class QueryAssertion {
         return this;
     }
 
+    /**
+     * Run the {@link #returns} battery on the batch engine as well, as the engine axis
+     * ({@link Overrides#IS_ENGINE_AXIS_ENABLED}) does for every assertion; {@link #returns(CharSequence)} says what
+     * the batch run asserts. The other terminals run on the context's engine alone.
+     */
+    public QueryAssertion onBothEngines() {
+        this.isOnBothEngines = true;
+        return this;
+    }
+
     public void printFactoryMemoryUsageDiff() {
         for (int i = 0; i < MemoryTag.SIZE; i++) {
             if (!FACTORY_TAGS[i]) {
@@ -576,6 +592,15 @@ public class QueryAssertion {
 
     /**
      * Terminal: assert the query produces exactly {@code expected}.
+     * <p>
+     * With the engine axis on ({@link Overrides#IS_ENGINE_AXIS_ENABLED} or {@link #onBothEngines()}) and a context on
+     * the legacy engine, the battery runs a second time on the batch engine, with a factory of its own, against the
+     * same expected rows. The batch run asserts the result: the rows, {@link #columnType}, the designated timestamp,
+     * and the cursor's consistency with its own declarations across re-reads, {@code calculateSize()} and
+     * {@code skipRows()}. It does not assert legacy's mechanisms: {@link #withBaseFactoryClass}, random access and a
+     * known size follow the batch factory's declarations, and the plan assertions ({@link #withPlan} and the like) and
+     * an EXPLAIN query run on legacy only. The batch run counts its own circuit breaker checks and factory memory, and
+     * holds its factory across {@link #mutateWith}.
      */
     public void returns(CharSequence expected) throws Exception {
         if (ddl2 != null) {
@@ -586,7 +611,9 @@ public class QueryAssertion {
 
     /**
      * Terminal: assert the query produces {@code expectedBefore}, then run the {@link #mutateWith}
-     * statement and assert the same factory now produces {@code expectedAfter}.
+     * statement and assert the same factory now produces {@code expectedAfter}. The engine axis applies as
+     * {@link #returns(CharSequence)} describes: the statement runs once, and both engines' factories assert both
+     * results.
      */
     public void returns(CharSequence expectedBefore, CharSequence expectedAfter) throws Exception {
         if (ddl2 == null) {
@@ -1085,7 +1112,7 @@ public class QueryAssertion {
     }
 
     private void assertBaseFactoryClass(RecordCursorFactory factory) {
-        if (baseFactoryClass != null) {
+        if (baseFactoryClass != null && !isBatchRun) {
             Assert.assertEquals(baseFactoryClass, factory.getBaseFactory().getClass());
         }
     }
@@ -1389,6 +1416,8 @@ public class QueryAssertion {
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
         supportsRandomAccess = resolveRandomAccess(supportsRandomAccess, factory);
+        // the batch run checks a size the cursor reports against the rows it counts; legacy's known size is a mechanism
+        sizeCanBeVariable |= isBatchRun;
         boolean cursorAsserted;
         try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
             Assert.assertEquals("supports random access (" + (factory.recordCursorSupportsRandomAccess() ? "remove" : "add") + " .noRandomAccess())", supportsRandomAccess, factory.recordCursorSupportsRandomAccess());
@@ -1641,14 +1670,18 @@ public class QueryAssertion {
     private void assertReturns(CharSequence expected, CharSequence expected2) throws SqlException {
         final CountingSqlExecutionCircuitBreaker countingCircuitBreaker = installCountingCircuitBreaker();
         try {
-            assertReturnsBattery(expected, expected2);
+            assertReturnsBattery(expected, expected2, countingCircuitBreaker);
         } finally {
             restoreCircuitBreaker(countingCircuitBreaker);
         }
         assertCircuitBreakerWasChecked(countingCircuitBreaker);
     }
 
-    private void assertReturnsBattery(CharSequence expected, CharSequence expected2) throws SqlException {
+    private void assertReturnsBattery(
+            CharSequence expected,
+            CharSequence expected2,
+            @Nullable CountingSqlExecutionCircuitBreaker countingCircuitBreaker
+    ) throws SqlException {
         snapshotMemoryUsage();
         RecordCursorFactory factory = compileSelect();
         try {
@@ -1661,12 +1694,17 @@ public class QueryAssertion {
             // make sure strings, binary fields and symbols are compliant with expected record behaviour
             assertVariableColumns(factory, context);
 
-            if (ddl2 != null) {
+            if (isBatchRunDue()) {
+                // the batch run nests here and runs the mutation, so that both held factories see it
+                runOnBatch(countingCircuitBreaker, () -> assertReturns(expected, expected2));
+            } else if (ddl2 != null) {
                 runMutations();
                 if (engine.getConfiguration().getWalEnabledDefault()) {
                     drainWalQueue(engine);
                 }
+            }
 
+            if (ddl2 != null) {
                 int count = 3;
                 TableReferenceOutOfDateException lastError = null;
                 while (count > 0) {
@@ -1913,6 +1951,13 @@ public class QueryAssertion {
 
     private void assertViaFactoryCursor(CharSequence expected) throws SqlException {
         runDdl();
+        assertViaFactoryCursorBattery(expected);
+        if (isBatchRunDue()) {
+            runOnBatch(null, () -> assertViaFactoryCursorBattery(expected));
+        }
+    }
+
+    private void assertViaFactoryCursorBattery(CharSequence expected) throws SqlException {
         snapshotMemoryUsage();
         final CountingSqlExecutionCircuitBreaker countingCircuitBreaker = installCountingCircuitBreaker();
         try {
@@ -2035,6 +2080,27 @@ public class QueryAssertion {
         return countingCircuitBreaker;
     }
 
+    /**
+     * Whether the engine axis is due to run the battery on the batch engine as well: it is on, the battery is not
+     * already running on batch, as a run of the axis or for a context the test set to batch, and the query is no
+     * EXPLAIN, whose result is legacy's plan.
+     */
+    private boolean isBatchRunDue() {
+        return isOnBothEngines && !isBatchRun && context.getQueryEngine() == QueryEngine.LEGACY && !isExplain();
+    }
+
+    private boolean isExplain() {
+        int lo = 0;
+        while (lo < query.length() && Character.isWhitespace(query.charAt(lo))) {
+            lo++;
+        }
+        int hi = lo;
+        while (hi < query.length() && Character.isLetter(query.charAt(hi))) {
+            hi++;
+        }
+        return SqlKeywords.isExplainKeyword(query.subSequence(lo, hi));
+    }
+
     private boolean isPlanAsserted() {
         return expectedPlan != null || expectedPlanQuery != null || planFragments != null || planFragmentsAbsent != null || planPatterns != null;
     }
@@ -2051,7 +2117,6 @@ public class QueryAssertion {
         }
         return plan;
     }
-
     private void requireBindsCompatible() {
         if (ddl2 != null || fullFatJoins || compiler != null
                 || isPlanAsserted()) {
@@ -2101,7 +2166,8 @@ public class QueryAssertion {
             }
             return factory.recordCursorSupportsRandomAccess();
         }
-        return supportsRandomAccess;
+        // the batch run holds the cursor to the batch factory's own declaration
+        return isBatchRun ? factory.recordCursorSupportsRandomAccess() : supportsRandomAccess;
     }
 
     private TimestampOrder resolveTimestampOrder(BindVarTuple testCase) {
@@ -2195,6 +2261,36 @@ public class QueryAssertion {
             for (int i = 0, n = ddl2More.size(); i < n; i++) {
                 engine.execute(ddl2More.getQuick(i), context);
             }
+        }
+    }
+
+    /**
+     * Runs {@code battery} as the engine axis's batch run: on the batch engine, with a factory memory baseline of its
+     * own, and without {@code legacyCountingCircuitBreaker}, the counter of the legacy run it nests in, so that each
+     * run counts only its own checks. It restores legacy's engine, counter and baseline afterwards, and names the
+     * batch run in its failure.
+     */
+    private void runOnBatch(
+            @Nullable CountingSqlExecutionCircuitBreaker legacyCountingCircuitBreaker,
+            TestUtils.LeakProneCode battery
+    ) {
+        final long legacyMemoryUsage = memoryUsage;
+        final long[] legacySnapshot = SNAPSHOT.clone();
+        restoreCircuitBreaker(legacyCountingCircuitBreaker);
+        context.setQueryEngine(QueryEngine.BATCH);
+        isBatchRun = true;
+        try {
+            battery.run();
+        } catch (Throwable th) {
+            throw new AssertionError("engine axis, batch run: " + th.getMessage(), th);
+        } finally {
+            isBatchRun = false;
+            context.setQueryEngine(QueryEngine.LEGACY);
+            if (legacyCountingCircuitBreaker != null) {
+                ((SqlExecutionContextImpl) context).with(legacyCountingCircuitBreaker);
+            }
+            memoryUsage = legacyMemoryUsage;
+            System.arraycopy(legacySnapshot, 0, SNAPSHOT, 0, SNAPSHOT.length);
         }
     }
 

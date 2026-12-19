@@ -34,8 +34,14 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 
-public final class TableWriterMetricsRecordCursorFactory extends AbstractRecordCursorFactory {
+public final class TableWriterMetricsRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     private static final int COMMITTED_ROWS_COLUMN_INDEX = 3;
     private static final RecordMetadata METADATA;
     private static final long METRICS_DISABLED_VALUE = -1;
@@ -50,6 +56,11 @@ public final class TableWriterMetricsRecordCursorFactory extends AbstractRecordC
 
     public TableWriterMetricsRecordCursorFactory() {
         super(METADATA);
+    }
+
+    @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("table_writer_metrics");
     }
 
     @Override
@@ -71,6 +82,11 @@ public final class TableWriterMetricsRecordCursorFactory extends AbstractRecordC
         }
         cursor.of(KEYS, values, executionContext.getCircuitBreaker());
         return cursor;
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override

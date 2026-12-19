@@ -48,7 +48,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndDoubleArrayFunctionFactory implements FunctionFactory {
+public class RndDoubleArrayFunctionFactory implements RndFunctionFactory {
     private static final int MAX_DIM_LEN = 16;
 
     @Override
@@ -338,7 +338,7 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
         return nDims;
     }
 
-    private static class FixDimLenFunc extends ArrayFunction {
+    private static class FixDimLenFunc extends ArrayFunction implements Arrays {
         private final @Nullable ObjList<Function> dimLenFuncs;
         private final @Nullable IntList dimLenPositions;
         private final IntList dimLens;
@@ -404,8 +404,13 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
 
         @Override
         public ArrayView getArray(Record rec) {
-            rnd.nextDoubleArray(nDims, array, nanRate, dimLens, position);
+            fill(rnd, array);
             return array;
+        }
+
+        @Override
+        public void fill(Rnd rnd, DirectArray array) {
+            rnd.nextDoubleArray(nDims, array, nanRate, dimLens, position);
         }
 
         @Override
@@ -428,16 +433,6 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
                     }
                 }
             }
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override
@@ -509,7 +504,7 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class RndDimLenFunc extends ArrayFunction {
+    private static class RndDimLenFunc extends ArrayFunction implements Arrays {
         private final @Nullable Function maxDimLenFunc;
         private final int maxDimLenPos;
         private final int nDims;
@@ -563,8 +558,13 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
 
         @Override
         public ArrayView getArray(Record rec) {
-            rnd.nextDoubleArray(nDims, array, nanRate, maxDimLen, position);
+            fill(rnd, array);
             return array;
+        }
+
+        @Override
+        public void fill(Rnd rnd, DirectArray array) {
+            rnd.nextDoubleArray(nDims, array, nanRate, maxDimLen, position);
         }
 
         @Override
@@ -582,16 +582,6 @@ public class RndDoubleArrayFunctionFactory implements FunctionFactory {
                 }
                 this.maxDimLen = len;
             }
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

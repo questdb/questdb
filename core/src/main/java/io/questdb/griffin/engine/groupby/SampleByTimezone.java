@@ -31,37 +31,39 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
+import io.questdb.std.ObjList;
 import io.questdb.std.datetime.DateLocaleFactory;
 import io.questdb.std.datetime.TimeZoneRules;
 import io.questdb.std.datetime.millitime.Dates;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * The TIME ZONE and OFFSET clauses of a SAMPLE BY, resolved per execution: a zone name to its rules, a numeric
  * zone to its fixed offset, and OFFSET to its value or Long.MIN_VALUE when absent.
  */
-final class SampleByTimezone {
+public final class SampleByTimezone {
     private long fixedOffset;
     private boolean hasTimezone;
     private TimeZoneRules rules;
     private long tzOffset;
 
-    long getFixedOffset() {
+    public long getFixedOffset() {
         return fixedOffset;
     }
 
-    TimeZoneRules getRules() {
+    public TimeZoneRules getRules() {
         return rules;
     }
 
-    long getTzOffset() {
+    public long getTzOffset() {
         return tzOffset;
     }
 
-    boolean isCalendarAligned() {
+    public boolean isCalendarAligned() {
         return hasTimezone || fixedOffset != Long.MIN_VALUE;
     }
 
-    void of(
+    public void of(
             Function timezoneNameFunc,
             int timezoneNameFuncPos,
             Function offsetFunc,
@@ -70,8 +72,21 @@ final class SampleByTimezone {
             SymbolTableSource base,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        timezoneNameFunc.init(base, executionContext);
-        offsetFunc.init(base, executionContext);
+        of(timezoneNameFunc, timezoneNameFuncPos, offsetFunc, offsetFuncPos, timestampDriver, base, executionContext, null);
+    }
+
+    public void of(
+            Function timezoneNameFunc,
+            int timezoneNameFuncPos,
+            Function offsetFunc,
+            int offsetFuncPos,
+            TimestampDriver timestampDriver,
+            SymbolTableSource base,
+            SqlExecutionContext executionContext,
+            @Nullable ObjList<Function> started
+    ) throws SqlException {
+        Function.initTracked(started, timezoneNameFunc, base, executionContext);
+        Function.initTracked(started, offsetFunc, base, executionContext);
         rules = null;
         tzOffset = 0;
         hasTimezone = false;

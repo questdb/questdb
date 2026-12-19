@@ -39,10 +39,16 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.std.ConcurrentHashMap;
+import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 
-public final class WriterPoolRecordCursorFactory extends AbstractRecordCursorFactory {
+public final class WriterPoolRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     private static final int LAST_ACCESS_TIMESTAMP_COLUMN_INDEX = 2;
     private static final RecordMetadata METADATA;
     private static final int OWNERSHIP_REASON_COLUMN_INDEX = 3;
@@ -56,6 +62,11 @@ public final class WriterPoolRecordCursorFactory extends AbstractRecordCursorFac
     }
 
     @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("writer_pool");
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) {
         // The pool lists every table with a pooled writer, including those the principal may not see,
         // so it is an admin-only diagnostic. Authorized per execution, since compiled factories are shared.
@@ -64,6 +75,11 @@ public final class WriterPoolRecordCursorFactory extends AbstractRecordCursorFac
         WriterPoolCursor writerPoolCursor = new WriterPoolCursor();
         cairoEngine.getWriterPoolEntries(writerPoolCursor);
         return writerPoolCursor;
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override

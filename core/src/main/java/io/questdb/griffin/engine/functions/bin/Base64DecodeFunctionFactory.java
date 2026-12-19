@@ -37,8 +37,6 @@ import io.questdb.std.BinarySequence;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
-import io.questdb.std.str.Utf8Sequence;
-import io.questdb.std.str.Utf8Sink;
 import io.questdb.std.str.Utf8StringSink;
 import org.jetbrains.annotations.Nullable;
 
@@ -64,9 +62,30 @@ public class Base64DecodeFunctionFactory implements FunctionFactory {
         return new Base64DecodeFunc(func);
     }
 
+    public static final class Decoder extends Utf8StringSink implements BinarySequence {
+        @Override
+        public byte byteAt(long index) {
+            return byteAt((int) index);
+        }
+
+        public @Nullable BinarySequence decode(@Nullable CharSequence encoded) {
+            if (encoded == null) {
+                return null;
+            }
+            clear();
+            Chars.base64Decode(encoded, this);
+            return this;
+        }
+
+        @Override
+        public long length() {
+            return size();
+        }
+    }
+
     private static class Base64DecodeFunc extends BinFunction implements UnaryFunction {
         private final Function data;
-        private final BinarySequenceUtf8Sink sink = new BinarySequenceUtf8Sink();
+        private final Decoder sink = new Decoder();
 
         public Base64DecodeFunc(final Function data) {
             this.data = data;
@@ -79,13 +98,7 @@ public class Base64DecodeFunctionFactory implements FunctionFactory {
 
         @Override
         public BinarySequence getBin(Record rec) {
-            CharSequence str = data.getStrA(rec);
-            if (str == null) {
-                return null;
-            }
-            sink.clear();
-            Chars.base64Decode(str, sink);
-            return sink;
+            return sink.decode(data.getStrA(rec));
         }
 
         @Override
@@ -105,48 +118,6 @@ public class Base64DecodeFunctionFactory implements FunctionFactory {
         @Override
         public void toPlan(PlanSink sink) {
             sink.val("from_base64(").val(data).val(')');
-        }
-
-        private static class BinarySequenceUtf8Sink implements BinarySequence, Utf8Sink {
-            private final Utf8StringSink sink = new Utf8StringSink();
-            private int[] ryuE10;
-
-            @Override
-            public byte byteAt(long index) {
-                return sink.byteAt((int) index);
-            }
-
-            public void clear() {
-                sink.clear();
-            }
-
-            @Override
-            public long length() {
-                return sink.size();
-            }
-
-            @Override
-            public Utf8Sink put(@Nullable Utf8Sequence us) {
-                return sink.put(us);
-            }
-
-            @Override
-            public Utf8Sink put(byte b) {
-                return sink.putAny(b);
-            }
-
-            @Override
-            public Utf8Sink putNonAscii(long lo, long hi) {
-                return sink.putNonAscii(lo, hi);
-            }
-
-            @Override
-            public int[] ryuScratch() {
-                if (ryuE10 == null) {
-                    ryuE10 = new int[1];
-                }
-                return ryuE10;
-            }
         }
     }
 }

@@ -81,11 +81,9 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
         // but the rounding scale might differ.
         // Note: this is unstable
         final int type = value.getType();
-        final int precision = ColumnType.getDecimalPrecision(type);
-        int fromScale = ColumnType.getDecimalScale(type);
-        int targetType = ResultTypes.decimalRoundedAtRuntime(type, roundingMode);
-
-        var transformer = new DynamicTransformer(roundingScale, fromScale, precision - fromScale, roundingMode, position, targetType);
+        final int targetType = ResultTypes.decimalRoundedAtRuntime(type, roundingMode);
+        final int scale = ColumnType.getDecimalScale(type);
+        final DecimalTransformer transformer = new DynamicTransformer(roundingScale, scale, ColumnType.getDecimalPrecision(type) - scale, roundingMode, position, targetType);
         return new DynamicScaleFunction(DecimalTransformerFactory.newInstance(value, targetType, transformer), value, roundingScale);
     }
 
@@ -220,7 +218,6 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
 
     private static Function newConstantInstance(int position, Function value, int roundingScale, RoundingMode roundingMode) {
         final int type = value.getType();
-        final int precision = ColumnType.getDecimalPrecision(type);
         final int scale = ColumnType.getDecimalScale(type);
 
         if (roundingScale == Numbers.INT_NULL) {
@@ -233,37 +230,43 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
         }
 
         final int targetType = ResultTypes.decimalRounded(type, roundingScale, roundingMode);
+        return DecimalTransformerFactory.newInstance(value, targetType, constantTransformer(position, type, targetType, roundingScale, roundingMode));
+    }
+
+    public static DecimalTransformer constantTransformer(int position, int type, int targetType, int roundingScale, RoundingMode mode) {
+        final int scale = ColumnType.getDecimalScale(type);
+        assert roundingScale < scale && roundingScale != Numbers.INT_NULL;
         if (roundingScale >= 0) {
-            return newConstantPositiveInstance(value, scale, roundingScale, roundingMode, targetType);
-        } else {
-            return newConstantNegativeInstance(position, value, precision, scale, roundingScale, roundingMode, targetType);
+            return new ConstantPositiveTransformer(roundingScale, mode);
         }
+        return roundingScale < scale - ColumnType.getDecimalPrecision(type)
+                ? new PastIntegerDigitsTransformer(mode, position, targetType)
+                : new ConstantNegativeTransformer(scale, roundingScale, mode, position, targetType);
     }
 
-    /**
-     * Round a decimal by a constant negative scale that is lesser than the decimal's scale.
-     */
-    private static Function newConstantNegativeInstance(int position, Function value, int precision, int scale, int roundingScale, RoundingMode roundingMode, int targetType) {
-        assert scale > roundingScale;
+    public static boolean roundDynamic(Decimal256 value, int roundingScale, int fromScale, int integerDigits,
+                                       RoundingMode roundingMode, int position, int targetType) {
+        if (roundingScale == Numbers.INT_NULL) {
+            return false;
+        }
 
-        // In this case, we will always have a scale of 0 (we don't support a negative scale):
-        // floor(120, -2) -> 100
-        final DecimalTransformer transformer = roundingScale < scale - precision
-                ? new PastIntegerDigitsTransformer(roundingMode, position, targetType)
-                : new ConstantNegativeTransformer(scale, roundingScale, roundingMode, position, targetType);
-        return DecimalTransformerFactory.newInstance(value, targetType, transformer);
-    }
+        if (roundingScale >= fromScale) {
+            return true;
+        }
 
-    /**
-     * Round a decimal by a constant positive scale that is greater than the decimal's scale.
-     */
-    private static Function newConstantPositiveInstance(Function value, int scale, int roundingScale, RoundingMode roundingMode, int targetType) {
-        assert scale > roundingScale;
-
-        // We will reduce the decimal to take as little space as possible, removing any trailing zeroes:
-        // floor(123.456, 2) -> 123.4
-        var transformer = new ConstantPositiveTransformer(roundingScale, roundingMode);
-        return DecimalTransformerFactory.newInstance(value, targetType, transformer);
+        if (roundingScale >= 0) {
+            value.round(roundingScale, roundingMode);
+            rescale(value, fromScale, position, targetType);
+        } else if (roundingScale < -integerDigits) {
+            checkRoundsToZero(value.isZero(), value.isNegative(), roundingMode, position, targetType);
+            value.of(0, 0, 0, 0, fromScale);
+        } else {
+            value.setScale(fromScale - roundingScale);
+            value.round(0, roundingMode);
+            rescale(value, fromScale - roundingScale, position, targetType);
+            value.setScale(fromScale);
+        }
+        return true;
     }
 
     private static CairoException overflow(int position, int targetType) {
@@ -474,33 +477,7 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean transform(Decimal256 value, Record record) {
-            int roundingScale = scale.getInt(record);
-            if (roundingScale == Numbers.INT_NULL) {
-                return false;
-            }
-
-            if (roundingScale >= fromScale) {
-                // We don't need to do any rounding here (floor(123.456, 4) -> 123.456).
-                return true;
-            }
-
-            // This is a bit complicated because the rounding scale is dynamic, but the value's scale is static.
-            // For example, if we want to floor(123.456, 1), we need to end with 123.400.
-            if (roundingScale >= 0) {
-                value.round(roundingScale, roundingMode);
-                rescale(value, fromScale, position, targetType);
-            } else if (roundingScale < -integerDigits) {
-                checkRoundsToZero(value.isZero(), value.isNegative(), roundingMode, position, targetType);
-                value.of(0, 0, 0, 0, fromScale);
-            } else {
-                // Similarly to the constant negative transformer, we need to fake the scale and round
-                // to simulate the proper scaling behavior.
-                value.setScale(fromScale - roundingScale);
-                value.round(0, roundingMode);
-                rescale(value, fromScale - roundingScale, position, targetType);
-                value.setScale(fromScale);
-            }
-            return true;
+            return roundDynamic(value, scale.getInt(record), fromScale, integerDigits, roundingMode, position, targetType);
         }
 
         @Override

@@ -156,12 +156,38 @@ public class DoubleArraySortFunctionFactory implements FunctionFactory {
         }
     }
 
+    public static final class Sorter {
+        private double[] sortBuffer = new double[INITIAL_BUFFER_SIZE];
+
+        public ArrayView sort(ArrayView arr, DirectArray array, boolean descending, boolean nullsFirst) {
+            if (arr.isNull()) {
+                array.ofNull();
+                return array;
+            }
+
+            MemoryA memory = array.copyShapeAndStartMemoryA(arr);
+            int lastDim = arr.getDimLen(arr.getDimCount() - 1);
+            if (lastDim == 0) {
+                return array;
+            }
+            if (lastDim > sortBuffer.length) {
+                sortBuffer = new double[Numbers.ceilPow2(lastDim)];
+            }
+            if (arr.isVanilla()) {
+                sortVanilla(arr, descending, nullsFirst, sortBuffer, memory);
+            } else {
+                sortRecursive(arr, 0, 0, descending, nullsFirst, sortBuffer, memory);
+            }
+            return array;
+        }
+    }
+
     static class Func extends WeakDimsArrayFunction implements UnaryFunction {
         private final DirectArray array;
         private final Function arrayArg;
         private final boolean descending;
         private final boolean nullsFirst;
-        private double[] sortBuffer;
+        private final Sorter sorter = new Sorter();
 
         public Func(CairoConfiguration configuration, Function arrayArg, boolean descending, boolean nullsFirst, int position) {
             this.arrayArg = arrayArg;
@@ -170,7 +196,6 @@ public class DoubleArraySortFunctionFactory implements FunctionFactory {
             this.type = arrayArg.getType();
             this.array = new DirectArray(configuration);
             this.position = position;
-            this.sortBuffer = new double[INITIAL_BUFFER_SIZE];
         }
 
         @Override
@@ -191,26 +216,7 @@ public class DoubleArraySortFunctionFactory implements FunctionFactory {
 
         @Override
         public ArrayView getArray(Record rec) {
-            ArrayView arr = arrayArg.getArray(rec);
-            if (arr.isNull()) {
-                array.ofNull();
-                return array;
-            }
-
-            MemoryA memory = array.copyShapeAndStartMemoryA(arr);
-            int lastDim = arr.getDimLen(arr.getDimCount() - 1);
-            if (lastDim == 0) {
-                return array;
-            }
-            if (lastDim > sortBuffer.length) {
-                sortBuffer = new double[Numbers.ceilPow2(lastDim)];
-            }
-            if (arr.isVanilla()) {
-                sortVanilla(arr, descending, nullsFirst, sortBuffer, memory);
-            } else {
-                sortRecursive(arr, 0, 0, descending, nullsFirst, sortBuffer, memory);
-            }
-            return array;
+            return sorter.sort(arrayArg.getArray(rec), array, descending, nullsFirst);
         }
 
         @Override

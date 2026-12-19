@@ -1,0 +1,130 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch;
+
+import io.questdb.cairo.CairoException;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
+
+import java.util.function.Consumer;
+
+/**
+ * A batch that leaves its producer: a view of the producer's output and one reference to each distinct owner of the
+ * storage the view reads. Its producer publishes it again only after the consumer has released it.
+ */
+final class BatchLease implements QuietCloseable, Consumer<BatchView> {
+    private final @Nullable BatchDriver driver;
+    // the distinct owners the published view reads, each holding one reference
+    private final ObjList<BufferOwner> owners = new ObjList<>();
+    private final BatchView view;
+    private int ordinal;
+
+    /**
+     * {@code driver}: the driver that publishes the batch to a delivery of its segment, or null for a reader that
+     * publishes its batches itself.
+     */
+    BatchLease(@Nullable BatchDriver driver, int columnCount) {
+        this.driver = driver;
+        this.view = new BatchView(columnCount, 1);
+    }
+
+    @Override
+    public void close() {
+        CairoException.rethrowCleanupFailure(Misc.freeBestEffort(releaseOwners(null), view));
+    }
+
+    @Override
+    public void accept(BatchView result) {
+        for (int i = 0, n = view.getColumnCount(); i < n; i++) {
+            view.getColumn(i).copyFrom(result.getColumn(i));
+        }
+        view.passRows(result);
+        view.retainColumns(this);
+    }
+
+    int getOrdinal() {
+        return ordinal;
+    }
+
+    BatchDriver getOwner() {
+        assert driver != null;
+        return driver;
+    }
+
+    /**
+     * The distinct owners of the storage the published view reads.
+     */
+    ObjList<BufferOwner> getStorageOwners() {
+        return owners;
+    }
+
+    BatchView getView() {
+        return view;
+    }
+
+    /**
+     * The bytes of values, offsets and row selections that the operators of the published view wrote into pooled
+     * buffers.
+     */
+    long getWrittenBytes() {
+        long bytes = 0;
+        for (int i = 0, n = owners.size(); i < n; i++) {
+            if (owners.getQuick(i) instanceof BufferPool.Allocation allocation) {
+                bytes += allocation.getWrittenBytes();
+            }
+        }
+        return bytes;
+    }
+
+    void setOrdinal(int ordinal) {
+        this.ordinal = ordinal;
+    }
+
+    /**
+     * Lets go of the owners the published view reads, so the lease can publish again.
+     */
+    @Nullable Throwable releaseOwners(@Nullable Throwable failure) {
+        failure = view.release(failure);
+        for (int i = 0, n = owners.size(); i < n; i++) {
+            try {
+                failure = owners.getQuick(i).release(failure);
+            } catch (Throwable th) {
+                failure = Misc.foldCleanupFailure(failure, th);
+            }
+        }
+        owners.clear();
+        return failure;
+    }
+
+    void retain(@Nullable BufferOwner owner) {
+        if (owner != null && owners.indexOf(owner) < 0) {
+            owners.checkCapacity(owners.size() + 1);
+            owner.retain();
+            owners.add(owner);
+        }
+    }
+}

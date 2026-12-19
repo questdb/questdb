@@ -39,10 +39,12 @@ import io.questdb.cairo.SampleBySortStrategy;
 import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableUtils;
+import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cutlass.http.HttpFullFatServerConfiguration;
 import io.questdb.cutlass.http.HttpServerConfiguration;
 import io.questdb.cutlass.pgwire.DefaultPGConfiguration;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.WorkerPool;
@@ -366,6 +368,8 @@ public class PropServerConfigurationTest {
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlOrderBySortEnabled());
 
         Assert.assertEquals(SqlJitMode.JIT_MODE_ENABLED, configuration.getCairoConfiguration().getSqlJitMode());
+        Assert.assertEquals(QueryEngine.LEGACY, configuration.getCairoConfiguration().getSqlQueryEngine());
+        Assert.assertEquals(QueryEngine.LEGACY, new DefaultCairoConfiguration(root).getSqlQueryEngine());
         Assert.assertEquals(8192, configuration.getCairoConfiguration().getSqlJitIRMemoryPageSize());
         Assert.assertTrue(configuration.getCairoConfiguration().isSqlLatestByJitEnabled());
         Assert.assertEquals(8, configuration.getCairoConfiguration().getSqlJitIRMemoryMaxPages());
@@ -3408,6 +3412,105 @@ public class PropServerConfigurationTest {
         properties.setProperty("cairo.sql.jit.mode", "foobar");
         configuration = newPropServerConfiguration(properties);
         Assert.assertEquals(SqlJitMode.JIT_MODE_ENABLED, configuration.getCairoConfiguration().getSqlJitMode());
+    }
+
+    @Test
+    public void testSqlQueryEngine() throws Exception {
+        final Properties properties = new Properties();
+        for (String value : new String[]{"legacy", "LEGACY", " legacy "}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath(), value);
+            Assert.assertEquals(QueryEngine.LEGACY, newPropServerConfiguration(properties).getCairoConfiguration().getSqlQueryEngine());
+        }
+        for (String value : new String[]{"batch", "Batch"}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath(), value);
+            Assert.assertEquals(QueryEngine.BATCH, newPropServerConfiguration(properties).getCairoConfiguration().getSqlQueryEngine());
+        }
+        for (String value : new String[]{"", "vectorized", "batch2"}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath(), value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected an invalid query engine: " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "invalid configuration value [key=cairo.sql.query.engine, value=" + value + ']');
+            }
+        }
+    }
+
+    @Test
+    public void testSqlBatchRead() throws Exception {
+        final Properties properties = new Properties();
+        CairoConfiguration cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(ColumnReadMode.MMAP, cairo.getBatchReadMode());
+        Assert.assertFalse(cairo.isBatchReadDirectIoEnabled());
+        Assert.assertEquals(16_384, cairo.getBatchReadLateGapBytes());
+        Assert.assertEquals(16_384, new DefaultCairoConfiguration(root).getBatchReadLateGapBytes());
+        Assert.assertTrue(cairo.isBatchReadLateMaterializationEnabled());
+        Assert.assertTrue(new DefaultCairoConfiguration(root).isBatchReadLateMaterializationEnabled());
+        Assert.assertEquals(16, cairo.getBatchReadLocatorOpenPartitions());
+        Assert.assertEquals(16, new DefaultCairoConfiguration(root).getBatchReadLocatorOpenPartitions());
+        Assert.assertEquals(4, cairo.getBatchReadWorkerCount());
+
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "IO");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED.getPropertyPath(), "true");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES.getPropertyPath(), "64k");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED.getPropertyPath(), "false");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS.getPropertyPath(), "1");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(), "0");
+        cairo = newPropServerConfiguration(properties).getCairoConfiguration();
+        Assert.assertEquals(ColumnReadMode.IO, cairo.getBatchReadMode());
+        Assert.assertTrue(cairo.isBatchReadDirectIoEnabled());
+        Assert.assertEquals(65_536, cairo.getBatchReadLateGapBytes());
+        Assert.assertFalse(cairo.isBatchReadLateMaterializationEnabled());
+        Assert.assertEquals(1, cairo.getBatchReadLocatorOpenPartitions());
+        Assert.assertEquals(0, cairo.getBatchReadWorkerCount());
+
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES.getPropertyPath(), "0");
+        Assert.assertEquals(0, newPropServerConfiguration(properties).getCairoConfiguration().getBatchReadLateGapBytes());
+        for (String value : new String[]{"-1", "wide"}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES.getPropertyPath(), value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected an invalid gap: " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "invalid configuration value [key=cairo.sql.batch.read.late.gap.bytes, value=" + value + ']');
+            }
+        }
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES.getPropertyPath(), "16k");
+        for (String value : new String[]{"0", "-1", "many"}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS.getPropertyPath(), value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected an invalid count of open partitions: " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "invalid configuration value [key=cairo.sql.batch.read.locator.open.partitions, value=" + value + ']');
+            }
+        }
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS.getPropertyPath(), "16");
+
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "mmap");
+        Assert.assertEquals(ColumnReadMode.MMAP, newPropServerConfiguration(properties).getCairoConfiguration().getBatchReadMode());
+
+        for (String value : new String[]{"", "pread", "io2"}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected an invalid read mode: " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "invalid configuration value [key=cairo.sql.batch.read.mode, value=" + value + ']');
+            }
+        }
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), "io");
+        properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(), "256");
+        Assert.assertEquals(256, newPropServerConfiguration(properties).getCairoConfiguration().getBatchReadWorkerCount());
+        for (String value : new String[]{"-1", "257", "2147483647", "-2147483648"}) {
+            properties.setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(), value);
+            try {
+                newPropServerConfiguration(properties);
+                Assert.fail("expected an invalid worker count: " + value);
+            } catch (ServerConfigurationException e) {
+                TestUtils.assertContains(e.getMessage(), "invalid configuration value [key=cairo.sql.batch.read.worker.count, value=" + value + ']');
+            }
+        }
     }
 
     @Test

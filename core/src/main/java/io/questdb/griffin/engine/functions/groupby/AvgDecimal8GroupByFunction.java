@@ -122,6 +122,11 @@ class AvgDecimal8GroupByFunction extends Decimal8Function implements GroupByFunc
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }

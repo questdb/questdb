@@ -1,0 +1,187 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.cairo.read;
+
+import io.questdb.std.QuietCloseable;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * The reads and tasks of one owner, the execution of a scan, which a {@link FileReadPool} runs in turn with those of
+ * the other owners, see {@link FileReadPool#acquireQueue()}. The queue runs its tasks before its reads, each kind in the
+ * order of their submits. Its close returns it to the pool, once nothing it queued runs.
+ */
+public final class FileReadQueue implements QuietCloseable {
+    // the list the pool holds the queue in while the queue has work waiting, see FileReadPool
+    static final int LIST_NONE = 0;
+    static final int LIST_READY = 1;
+    static final int LIST_YIELDING = 2;
+    private final FileReadPool pool;
+    // the reads and tasks that a worker runs, which the pool counts while it holds them, see FileReadPool
+    int inFlight;
+    // whether the owner closed the queue while work of it was in flight, which the pool takes back as it completes
+    boolean isReleased;
+    int list = LIST_NONE;
+    // the pool links the queues that have work waiting through these fields
+    FileReadQueue nextQueue;
+    FileReadQueue previousQueue;
+    private FileRead readHead;
+    private FileRead readTail;
+    private FileTask taskHead;
+    private FileTask taskTail;
+
+    FileReadQueue(FileReadPool pool) {
+        this.pool = pool;
+    }
+
+    /**
+     * Takes {@code read} back when no worker has started it, see {@link FileReadPool#cancel(FileRead)}.
+     */
+    public boolean cancel(FileRead read) {
+        return pool.cancel(this, read);
+    }
+
+    /**
+     * Takes {@code task} back when no worker has started it: the task then never runs, and the caller owns it again.
+     * False when the task waits in no queue: a thread runs or ran it.
+     */
+    public boolean cancel(FileTask task) {
+        return pool.cancel(this, task);
+    }
+
+    /**
+     * Returns the queue to its pool, which hands it out again once the work of it in flight completed: the owner of a
+     * read or task that a worker runs may let go of it, see {@link ColumnWindow#release} and {@link IoPartition#release()}.
+     * No work may wait in the queue.
+     */
+    @Override
+    public void close() {
+        pool.releaseQueue(this);
+    }
+
+    /**
+     * Queues the read for a worker behind the reads of this queue, which the workers serve in turn with the other
+     * queues, as {@link FileReadPool#submit(FileRead)} does.
+     */
+    public void submit(FileRead read) {
+        pool.submit(this, read);
+    }
+
+    /**
+     * Queues the task for a worker, before the reads of this queue, and returns without waiting for it. Without workers,
+     * or once {@link FileReadPool#close()} has started, runs the task before returning. Allocates nothing either way.
+     */
+    public void submit(FileTask task) {
+        pool.submit(this, task);
+    }
+
+    @Nullable ColumnWindow.ReleaseObserver getReleaseObserver() {
+        return pool.getReleaseObserver();
+    }
+
+    @Nullable FileTask.ReleaseObserver getTaskReleaseObserver() {
+        return pool.getTaskReleaseObserver();
+    }
+
+    boolean hasWork() {
+        return taskHead != null || readHead != null;
+    }
+
+    boolean isQueued(FileRead read) {
+        return read.prev != null || readHead == read;
+    }
+
+    boolean isQueued(FileTask task) {
+        return task.prev != null || taskHead == task;
+    }
+
+    FileRead pollRead() {
+        final FileRead read = readHead;
+        assert read != null : "file read queue polled without reads";
+        unlink(read);
+        return read;
+    }
+
+    @Nullable FileTask pollTask() {
+        final FileTask task = taskHead;
+        if (task != null) {
+            unlink(task);
+        }
+        return task;
+    }
+
+    void push(FileRead read) {
+        if (readTail == null) {
+            readHead = read;
+        } else {
+            readTail.next = read;
+            read.prev = readTail;
+        }
+        readTail = read;
+    }
+
+    void push(FileTask task) {
+        if (taskTail == null) {
+            taskHead = task;
+        } else {
+            taskTail.next = task;
+            task.prev = taskTail;
+        }
+        taskTail = task;
+    }
+
+    void unlink(FileRead read) {
+        final FileRead next = read.next;
+        final FileRead prev = read.prev;
+        if (prev == null) {
+            readHead = next;
+        } else {
+            prev.next = next;
+        }
+        if (next == null) {
+            readTail = prev;
+        } else {
+            next.prev = prev;
+        }
+        read.next = null;
+        read.prev = null;
+    }
+
+    void unlink(FileTask task) {
+        final FileTask next = task.next;
+        final FileTask prev = task.prev;
+        if (prev == null) {
+            taskHead = next;
+        } else {
+            prev.next = next;
+        }
+        if (next == null) {
+            taskTail = prev;
+        } else {
+            next.prev = prev;
+        }
+        task.next = null;
+        task.prev = null;
+    }
+}

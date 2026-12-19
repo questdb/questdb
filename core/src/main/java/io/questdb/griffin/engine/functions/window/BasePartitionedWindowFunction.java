@@ -24,7 +24,9 @@
 
 package io.questdb.griffin.engine.functions.window;
 
+import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.Reopenable;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts;
@@ -53,6 +55,9 @@ import org.jetbrains.annotations.Nullable;
 
 public abstract class BasePartitionedWindowFunction extends BaseWindowFunction
         implements Reopenable, PartitionStateEvictor.EntryCopier {
+    // A live-view row counter and the kernel's state pointer occupy the same slot in a partition map.
+    public static final ArrayColumnTypes LONG_WITH_TOMBSTONE = new ArrayColumnTypes().add(ColumnType.LONG).add(ColumnType.BYTE);
+
     protected final VirtualRecord partitionByRecord;
     protected final RecordSink partitionBySink;
     // Generation of the checkpoint root checkpointLogicalStateBytes and
@@ -181,14 +186,7 @@ public abstract class BasePartitionedWindowFunction extends BaseWindowFunction
     @Override
     public void close() {
         super.close();
-        Misc.free(map);
-        Misc.free(compactionScratch);
-        Misc.free(compactionRingScratch);
-        Misc.free(checkpointDirtyPartitions);
-        // Goes with the map here for the same reason it does in reset(): the flag is an
-        // invariant of a live dirty set, and this one is no longer live.
-        hasCheckpointDirtyTracking = false;
-        Misc.freeObjList(partitionByRecord.getFunctions());
+        closePartitions();
     }
 
     /**
@@ -724,6 +722,18 @@ public abstract class BasePartitionedWindowFunction extends BaseWindowFunction
         if (ringFreeList != null) {
             ringFreeList.clear();
         }
+    }
+
+    /** Frees the partition keys, maps and compaction scratch. The primary argument has its own ownership. */
+    protected final void closePartitions() {
+        Misc.free(map);
+        Misc.free(compactionScratch);
+        Misc.free(compactionRingScratch);
+        Misc.free(checkpointDirtyPartitions);
+        // Goes with the map here for the same reason it does in reset(): the flag is an
+        // invariant of a live dirty set, and this one is no longer live.
+        hasCheckpointDirtyTracking = false;
+        Misc.freeObjList(partitionByRecord.getFunctions());
     }
 
     /**

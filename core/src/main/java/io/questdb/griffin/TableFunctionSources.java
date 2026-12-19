@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.griffin.batch.CursorBatchSource;
 import io.questdb.griffin.bind.FunctionBinder;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.catalogue.AllTablesFunctionFactory;
@@ -59,15 +60,18 @@ import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.PlanNodePools;
 import io.questdb.griffin.plan.logical.RequirementFact;
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import io.questdb.std.ObjectPool;
 import io.questdb.std.str.Path;
 import org.jetbrains.annotations.Nullable;
 
 import java.io.Closeable;
+import java.util.function.Consumer;
 
 /**
  * Prepares the sources of the rows of table functions and SHOW statements, and hands each to code generation. This
@@ -76,11 +80,14 @@ import java.io.Closeable;
 public final class TableFunctionSources implements Closeable, Mutable {
     private final ObjList<FunctionExpression> calls = new ObjList<>();
     private final OutputSchema emptySchema = new OutputSchema();
+    private final ObjList<ExpressionNode> expressions = new ObjList<>();
     private final FunctionInstantiator instantiator;
     private final PlanNodePools planNodes;
     private final ObjList<FunctionSourcePlan> prepared = new ObjList<>();
     private final FunctionResolver resolver;
     private final ResourceScope resources = new ResourceScope();
+    // the copies of the calls of a restored plan's sources, which the compiler parses
+    private final ObjectPool<ExpressionNode> restoredNodes = new ObjectPool<>(ExpressionNode.FACTORY, 16);
     private final ObjList<QueryModel> showModels = new ObjList<>();
     private final IntList slots = new IntList();
     private final ObjList<SqlExecutionContext.TableFunctionView> views = new ObjList<>();
@@ -103,7 +110,7 @@ public final class TableFunctionSources implements Closeable, Mutable {
         final int index = prepared.size() - 1;
         final RecordCursorFactory factory = bindCall(plan, index, slot, expression, null, binder, executionContext);
         try {
-            describe(plan, factory);
+            describe(plan, factory, executionContext);
             plan.setProjectable(factory instanceof ProjectableRecordCursorFactory);
             return plan;
         } catch (Throwable th) {
@@ -128,11 +135,11 @@ public final class TableFunctionSources implements Closeable, Mutable {
         final int index = prepared.size() - 1;
         final RecordCursorFactory factory = bindCall(plan, index, slot, expression, selectInput, binder, executionContext);
         try {
-            final RecordMetadata metadata = factory.getMetadata();
+            final RecordMetadata metadata = CursorBatchSource.metadataOf(factory, executionContext);
             describeSource(plan, factory);
             final OutputSchema record = plan.getRecordSchema();
             for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-                record.add(i, metadata.getColumnName(i), metadata.getColumnType(i), true);
+                record.addColumnFrom(metadata, i, i);
             }
             plan.getOutput().add(planNodes.nextColumnId(), name, ColumnType.RECORD, record, true);
             plan.getSourceColumnIndexes().add(0);
@@ -163,7 +170,7 @@ public final class TableFunctionSources implements Closeable, Mutable {
         resources.own(slot, new CursorFunction(createShowFactory(model, executionContext, callback, path())));
         resolver.markCursorFunctionInstantiated();
         try {
-            describe(plan, resources.function(slot).getRecordCursorFactory());
+            describe(plan, resources.function(slot).getRecordCursorFactory(), executionContext);
             return plan;
         } catch (Throwable th) {
             closeSlot(slot, th);
@@ -171,10 +178,82 @@ public final class TableFunctionSources implements Closeable, Mutable {
         }
     }
 
+    @Nullable Templates capture(ObjList<QueryModel> models, ObjList<QueryModel> capturedModels) {
+        return prepared.size() > 0 ? new Templates(this, models, capturedModels) : null;
+    }
+
+    void restore(@Nullable Templates templates, SqlParserCallback parserCallback) {
+        assert prepared.size() == 0;
+        if (templates == null) {
+            return;
+        }
+        prepared.addAll(templates.plans);
+        calls.addAll(templates.calls);
+        for (int i = 0, n = templates.expressions.size(); i < n; i++) {
+            expressions.add(ExpressionNode.deepClone(restoredNodes, templates.expressions.getQuick(i)));
+        }
+        showModels.addAll(templates.shows);
+        views.addAll(templates.views);
+        callback = parserCallback;
+        for (int i = 0, n = prepared.size(); i < n; i++) {
+            slots.add(resources.reserve());
+        }
+    }
+
+    static final class Templates {
+        final ObjList<ExpressionNode> expressions = new ObjList<>();
+        private final ObjList<FunctionExpression> calls;
+        private final ObjList<FunctionSourcePlan> plans;
+        private final ObjList<QueryModel> shows = new ObjList<>();
+        private final ObjList<SqlExecutionContext.TableFunctionView> views;
+
+        Templates(TableFunctionSources sources, ObjList<QueryModel> models, ObjList<QueryModel> capturedModels) {
+            plans = new ObjList<>(sources.prepared);
+            calls = new ObjList<>(sources.calls);
+            views = new ObjList<>(sources.views);
+            final ObjectPool<ExpressionNode> nodes = new ObjectPool<>(ExpressionNode.FACTORY, 4);
+            for (int i = 0, n = plans.size(); i < n; i++) {
+                final ExpressionNode expression = ExpressionNode.deepClone(nodes, sources.expressions.getQuick(i));
+                ownExpression(expression, models, capturedModels);
+                expressions.add(expression);
+                final QueryModel show = i < sources.showModels.size() ? sources.showModels.getQuick(i) : null;
+                if (show != null) {
+                    final QueryModel copy = QueryModel.FACTORY.newInstance();
+                    copy.setShowKind(show.getShowKind());
+                    copy.setShowCreateDatabaseInclude(show.getShowCreateDatabaseInclude());
+                    final ExpressionNode table = ExpressionNode.deepClone(nodes, show.getTableNameExpr());
+                    ownExpression(table, models, capturedModels);
+                    copy.setTableNameExpr(table);
+                    shows.extendAndSet(i, copy);
+                }
+            }
+        }
+
+        private static void ownExpression(ExpressionNode node, ObjList<QueryModel> models, ObjList<QueryModel> capturedModels) {
+            if (node != null) {
+                node.token = Chars.toString(node.token);
+                if (node.queryModel != null) {
+                    final int index = models.indexOf(node.queryModel);
+                    if (index < 0) {
+                        throw new IllegalStateException("unprepared subquery in table function");
+                    }
+                    node.queryModel = capturedModels.getQuick(index);
+                }
+                ownExpression(node.lhs, models, capturedModels);
+                ownExpression(node.rhs, models, capturedModels);
+                for (int i = 0, n = node.args.size(); i < n; i++) {
+                    ownExpression(node.args.getQuick(i), models, capturedModels);
+                }
+            }
+        }
+    }
+
     @Override
     public void clear() {
         prepared.clear();
         calls.clear();
+        expressions.clear();
+        restoredNodes.clear();
         views.clear();
         showModels.clear();
         callback = null;
@@ -215,6 +294,7 @@ public final class TableFunctionSources implements Closeable, Mutable {
         copy.setAdministrativeFact(plan.getAdministrativeFact());
         prepared.add(copy);
         calls.add(calls.getQuick(index));
+        expressions.add(expressions.getQuick(index));
         views.add(views.getQuick(index));
         final QueryModel show = showModel(index);
         if (show != null) {
@@ -224,6 +304,24 @@ public final class TableFunctionSources implements Closeable, Mutable {
         return copy;
     }
 
+    void visitSources(Consumer<RecordCursorFactory> visitor) {
+        for (int i = 0; i < slots.size(); i++) {
+            final Function function = resources.function(slots.getQuick(i));
+            if (function != null) {
+                visitor.accept(function.getRecordCursorFactory());
+            }
+        }
+    }
+
+    /**
+     * The call a source was prepared from, as written, or null for the source of a statement such as SHOW.
+     */
+    public @Nullable ExpressionNode getExpression(FunctionSourcePlan plan) {
+        final int index = prepared.indexOf(plan);
+        assert index >= 0 : "table-function source was not prepared";
+        return expressions.getQuick(index);
+    }
+
     /**
      * Returns the bound cursor-function call of {@code plan}, or null for a SHOW statement or unknown source.
      */
@@ -231,7 +329,6 @@ public final class TableFunctionSources implements Closeable, Mutable {
         final int index = prepared.indexOf(plan);
         return index < 0 ? null : calls.getQuick(index);
     }
-
     public RecordCursorFactory takeFactory(FunctionSourcePlan plan, SqlExecutionContext executionContext) throws SqlException {
         final RecordCursorFactory factory = takeSourceFactory(plan, executionContext);
         if (plan.getRecordName() == null) {
@@ -263,6 +360,29 @@ public final class TableFunctionSources implements Closeable, Mutable {
         return tableToken;
     }
 
+    private static boolean hasBoundColumnType(OutputSchema output, int column, RecordMetadata metadata, int sourceColumn) {
+        final int type = output.getColumnType(column);
+        if (type != metadata.getColumnType(sourceColumn)) {
+            return false;
+        }
+        if (ColumnType.tagOf(type) == ColumnType.RECORD) {
+            final OutputSchema fields = output.getMetadata(column);
+            final RecordMetadata actual = metadata.getMetadata(sourceColumn);
+            if (fields == null || actual == null) {
+                return fields == null && actual == null;
+            }
+            if (fields.getColumnCount() != actual.getColumnCount()) {
+                return false;
+            }
+            for (int i = 0, n = fields.getColumnCount(); i < n; i++) {
+                if (!Chars.equalsIgnoreCase(fields.getColumnName(i), actual.getColumnName(i)) || !hasBoundColumnType(fields, i, actual, i)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     /**
      * Whether a factory created again from the call of a bound source still returns the columns binding read: a call
      * that reads external data, such as a file, can return other columns by the time the plan is generated.
@@ -274,7 +394,7 @@ public final class TableFunctionSources implements Closeable, Mutable {
                 return false;
             }
             for (int i = 0, n = record.getColumnCount(); i < n; i++) {
-                if (record.getColumnType(i) != metadata.getColumnType(i)) {
+                if (!hasBoundColumnType(record, i, metadata, i)) {
                     return false;
                 }
             }
@@ -284,7 +404,7 @@ public final class TableFunctionSources implements Closeable, Mutable {
         final OutputSchema output = plan.getOutput();
         for (int i = 0, n = sourceIndexes.size(); i < n; i++) {
             final int sourceIndex = sourceIndexes.getQuick(i);
-            if (sourceIndex >= metadata.getColumnCount() || output.getColumnType(i) != metadata.getColumnType(sourceIndex)) {
+            if (sourceIndex >= metadata.getColumnCount() || !hasBoundColumnType(output, i, metadata, sourceIndex)) {
                 return false;
             }
         }
@@ -333,6 +453,7 @@ public final class TableFunctionSources implements Closeable, Mutable {
                 throw SqlException.$(expression.position, "function must return CURSOR");
             }
             calls.setQuick(index, cursorCall);
+            expressions.setQuick(index, expression);
             function = instantiator.instantiate(cursorCall, emptySchema, executionContext);
             resources.own(slot, function);
             requirements.markSources(deferredCount);
@@ -371,11 +492,11 @@ public final class TableFunctionSources implements Closeable, Mutable {
         return function.getRecordCursorFactory();
     }
 
-    private void describe(FunctionSourcePlan plan, RecordCursorFactory factory) {
-        final RecordMetadata metadata = factory.getMetadata();
+    private void describe(FunctionSourcePlan plan, RecordCursorFactory factory, SqlExecutionContext executionContext) {
+        final RecordMetadata metadata = CursorBatchSource.metadataOf(factory, executionContext);
         final OutputSchema output = plan.getOutput();
         for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-            if (ColumnType.tagOf(metadata.getColumnType(i)) == ColumnType.RECORD) {
+            if (ColumnType.tagOf(metadata.getColumnType(i)) == ColumnType.RECORD && metadata.getMetadata(i) == null) {
                 throw new IllegalStateException("table function returned a RECORD column");
             }
             output.addColumnFrom(metadata, i, planNodes.nextColumnId());
@@ -400,6 +521,7 @@ public final class TableFunctionSources implements Closeable, Mutable {
         final FunctionSourcePlan plan = planNodes.functionSources.next().of(position);
         prepared.add(plan);
         calls.add(null);
+        expressions.add(null);
         views.add(executionContext.getTableFunctionView());
         slots.add(slot);
         return plan;
@@ -409,7 +531,7 @@ public final class TableFunctionSources implements Closeable, Mutable {
         return index < showModels.size() ? showModels.getQuick(index) : null;
     }
 
-    private RecordCursorFactory takeSourceFactory(FunctionSourcePlan plan, SqlExecutionContext executionContext) throws SqlException {
+    public RecordCursorFactory takeSourceFactory(FunctionSourcePlan plan, SqlExecutionContext executionContext) throws SqlException {
         final int index = prepared.indexOf(plan);
         if (index < 0) {
             throw new IllegalStateException("table-function source was not prepared");

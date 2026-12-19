@@ -39,6 +39,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.cutlass.line.tcp.ArrayBinaryFormatParser;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.std.IntList;
@@ -880,6 +881,88 @@ public class ArrayTest extends AbstractCairoTest {
                             null\tnull\tnull\tnull\tnull
                             null\tnull\tnull\tnull\tnull
                             """);
+        });
+    }
+
+    @Test
+    public void testArrayAggregatesSkipInfinity() throws Exception {
+        // NaN and +/-Infinity are NULL, as Numbers.isNull(double) defines it, so every array aggregate skips them:
+        // the finite elements of the first row are 1 and 3, the second row has none, and the scalar d becomes a
+        // single-element array. x * 1e308 * 10 overflows to Infinity at run time, where a constant folds to NaN.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE tango (arr DOUBLE[], arr2 DOUBLE[][], d DOUBLE)");
+            execute("""
+                    INSERT INTO tango SELECT * FROM (
+                        SELECT ARRAY[1.0, x * 1e308 * 10, 3.0, -x * 1e308 * 10, null],
+                            ARRAY[[1.0, x * 1e308 * 10], [3.0, -x * 1e308 * 10], [null, x * 1e308 * 10]], x * 1e308 * 10
+                        FROM long_sequence(1)
+                        UNION ALL
+                        SELECT ARRAY[x * 1e308 * 10, -x * 1e308 * 10], ARRAY[[x * 1e308 * 10], [-x * 1e308 * 10]], -x * 1e308 * 10
+                        FROM long_sequence(1)
+                        UNION ALL
+                        SELECT ARRAY[2.0], ARRAY[[2.0]], 2.0 FROM long_sequence(1)
+                    )
+                    """);
+            try (RecordCursorFactory factory = select("SELECT arr[2], arr2[3, 2], d FROM tango LIMIT 1");
+                 RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                Assert.assertTrue(cursor.hasNext());
+                Assert.assertEquals(Double.POSITIVE_INFINITY, cursor.getRecord().getDouble(0), 0);
+                Assert.assertEquals(Double.POSITIVE_INFINITY, cursor.getRecord().getDouble(1), 0);
+                Assert.assertEquals(Double.POSITIVE_INFINITY, cursor.getRecord().getDouble(2), 0);
+            }
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    assertQuery("SELECT array_sum(arr) s, array_avg(arr) a, array_count(arr) c, array_min(arr) lo, array_max(arr) hi FROM tango")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    s\ta\tc\tlo\thi
+                                    4.0\t2.0\t2\t1.0\t3.0
+                                    null\tnull\t0\tnull\tnull
+                                    2.0\t2.0\t1\t2.0\t2.0
+                                    """);
+                    // transpose() makes the view non-vanilla
+                    assertQuery("SELECT array_sum(transpose(arr2)) s, array_avg(transpose(arr2)) a, array_count(transpose(arr2)) c, "
+                            + "array_min(transpose(arr2)) lo, array_max(transpose(arr2)) hi FROM tango")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    s\ta\tc\tlo\thi
+                                    4.0\t2.0\t2\t1.0\t3.0
+                                    null\tnull\t0\tnull\tnull
+                                    2.0\t2.0\t1\t2.0\t2.0
+                                    """);
+                    assertQuery("SELECT array_sum(d::double[]) s, array_avg(d::double[]) a, array_count(d::double[]) c FROM tango")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .expectSize()
+                            .returns("""
+                                    s\ta\tc
+                                    null\tnull\t0
+                                    null\tnull\t0
+                                    2.0\t2.0\t1
+                                    """);
+                    // SQL prints Infinity as null, so the reader checks that a reduction over no finite element is NaN
+                    try (RecordCursorFactory factory = select("SELECT array_sum(arr), array_avg(arr), array_min(arr), array_max(arr), "
+                            + "array_sum(transpose(arr2)), array_avg(transpose(arr2)), array_min(transpose(arr2)), array_max(transpose(arr2)), "
+                            + "array_sum(d::double[]), array_avg(d::double[]) FROM tango LIMIT 2");
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        for (int col = 8; col < 10; col++) {
+                            Assert.assertTrue(queryEngine + " column " + col, Double.isNaN(cursor.getRecord().getDouble(col)));
+                        }
+                        Assert.assertTrue(cursor.hasNext());
+                        for (int col = 0; col < 10; col++) {
+                            Assert.assertTrue(queryEngine + " column " + col, Double.isNaN(cursor.getRecord().getDouble(col)));
+                        }
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+            }
         });
     }
 

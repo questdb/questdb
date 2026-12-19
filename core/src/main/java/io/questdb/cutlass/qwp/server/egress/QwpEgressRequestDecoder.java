@@ -26,10 +26,12 @@ package io.questdb.cutlass.qwp.server.egress;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpParseException;
 import io.questdb.cutlass.qwp.protocol.QwpVarint;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.Decimals;
 import io.questdb.std.Numbers;
@@ -37,6 +39,7 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Stateful decoder for inbound QWP egress messages.
@@ -50,16 +53,9 @@ import io.questdb.std.str.Utf8s;
  */
 public class QwpEgressRequestDecoder {
 
-    /**
-     * Reusable composite select-cache key built from the current request's
-     * bind-variable types and SQL text. Filled by
-     * {@link #buildSelectCacheKey(BindVariableService)} and consumed by the
-     * caller for {@code selectCache.poll} and, indirectly, for
-     * {@code selectCache.put} via the SQL-text slot on
-     * {@code QwpEgressProcessorState}.
-     */
-    public final StringSink selectCacheKey = new StringSink();
     public final StringSink sql = new StringSink();
+    private final StringSink scopedSelectCacheKey = new StringSink();
+    private final StringSink selectCacheKey = new StringSink();
     /**
      * Reusable sink passed to {@link BindVariableService#setStr}. The
      * implementation copies the value out, so we can safely reuse this
@@ -106,22 +102,11 @@ public class QwpEgressRequestDecoder {
      */
     private boolean bindIsNull;
 
-    /**
-     * Builds the select-cache key for the just-decoded request. Returns the SQL
-     * text unchanged when there are no binds (preserving the existing
-     * SQL-as-cache-key shape for bindless queries). When binds are present,
-     * prefixes the SQL text with a bracketed list of ColumnType ints so
-     * factories compiled against different bind signatures occupy different
-     * cache slots. Mirrors pgwire's {@code TypesAndSelect} contract.
-     *
-     * <p>Call AFTER {@link #decodeQueryRequest} has pushed the bind types into
-     * the service; the returned CharSequence is valid until the next call to
-     * this method on the same decoder instance.
-     */
-    public CharSequence buildSelectCacheKey(BindVariableService bindVars) {
+    /** The key remains valid until this connection decodes another query. */
+    public CharSequence buildSelectCacheKey(QueryEngine engine, @Nullable CharSequence scope, BindVariableService bindVars) {
         int bindCount = bindVars.getIndexedVariableCount();
         if (bindCount == 0) {
-            return sql;
+            return SelectCacheKey.of(engine, scope, sql, scopedSelectCacheKey);
         }
         selectCacheKey.clear();
         selectCacheKey.put('[');
@@ -132,7 +117,7 @@ public class QwpEgressRequestDecoder {
             selectCacheKey.put(bindVars.getFunction(i).getType());
         }
         selectCacheKey.put(']').put(sql);
-        return selectCacheKey;
+        return SelectCacheKey.of(engine, scope, selectCacheKey, scopedSelectCacheKey);
     }
 
     /**
@@ -287,6 +272,7 @@ public class QwpEgressRequestDecoder {
     public void reset() {
         sql.clear();
         selectCacheKey.clear();
+        scopedSelectCacheKey.clear();
         requestId = 0;
         initialCredit = 0;
         queryFlags = 0;

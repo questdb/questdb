@@ -96,8 +96,15 @@ public final class ConcurrentTimeFrameCursorImpl implements ConcurrentTimeFrameC
 
     @Override
     public void close() {
+        record.of(null);
         Misc.free(frameMemoryPool);
         Misc.free(frameTimestampCache);
+        frameCursor = null;
+        sharedState = null;
+    }
+
+    public PageFrameMemoryPool getFrameMemoryPool() {
+        return frameMemoryPool;
     }
 
     @Override
@@ -168,6 +175,7 @@ public final class ConcurrentTimeFrameCursorImpl implements ConcurrentTimeFrameC
         this.frameCursor = frameCursor;
         this.timestampIndex = timestampIndex;
         frameMemoryPool.setMemoryTracker(sharedState.getMemoryTracker());
+        frameTimestampCache.setMemoryTracker(sharedState.getMemoryTracker());
         frameMemoryPool.of(sharedState.getAddressCache());
         record.of(frameCursor);
         // Initialize the per-frame cache (3 entries per frame: tsLo, tsHi, decoded row count).
@@ -188,14 +196,29 @@ public final class ConcurrentTimeFrameCursorImpl implements ConcurrentTimeFrameC
 
     @Override
     public long open() {
+        return openFrame(false);
+    }
+
+    @Override
+    public long tryOpen() {
+        return openFrame(true);
+    }
+
+    private long openFrame(boolean canWait) {
         final int frameIndex = timeFrame.getFrameIndex();
         final int frameCount = sharedState.getFrameCount();
         if (frameIndex < 0 || frameIndex >= frameCount) {
             throw CairoException.nonCritical().put("open call on uninitialized time frame");
         }
-        // Ensure the partition is opened (column addresses patched)
         final int partitionIndex = sharedState.getFramePartitionIndexes().get(frameIndex);
-        ensurePartitionOpened(partitionIndex);
+        if (canWait && lastOpenedPartitionIndex != partitionIndex) {
+            if (!sharedState.tryEnsurePartitionOpened(partitionIndex)) {
+                return FRAME_PENDING;
+            }
+            lastOpenedPartitionIndex = partitionIndex;
+        } else {
+            ensurePartitionOpened(partitionIndex);
+        }
 
         final int cacheOffset = frameIndex * FRAME_CACHE_LONGS;
         long rowCount = frameTimestampCache.get(cacheOffset + 2);

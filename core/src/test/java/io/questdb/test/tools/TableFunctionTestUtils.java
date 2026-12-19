@@ -38,10 +38,16 @@ import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.EmptyTableRecordCursorFactory;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.test.tools.TestUtils.CursorFunctionFactory;
 import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 
@@ -85,7 +91,7 @@ public final class TableFunctionTestUtils {
             @Nullable RuntimeException closeFailure
     ) throws SqlException {
         final ObjList<FunctionFactoryDescriptor> descriptors = new ObjList<>();
-        descriptors.add(new FunctionFactoryDescriptor(new FunctionFactory() {
+        descriptors.add(new FunctionFactoryDescriptor(new CursorFunctionFactory() {
             @Override
             public int getExecutionRequirements() {
                 return executionRequirements;
@@ -94,11 +100,6 @@ public final class TableFunctionTestUtils {
             @Override
             public String getSignature() {
                 return functionName + "()";
-            }
-
-            @Override
-            public boolean isCursor() {
-                return true;
             }
 
             @Override
@@ -157,7 +158,7 @@ public final class TableFunctionTestUtils {
         engine.getFunctionFactoryCache().getFactories().remove(functionName);
     }
 
-    public static class CloseCountingRecordCursorFactory implements RecordCursorFactory {
+    public static class CloseCountingRecordCursorFactory implements RecordCursorFactory, BatchSourceProvider {
         private final @Nullable RuntimeException closeFailure;
         private final RecordCursorFactory delegate;
         private int closeCount;
@@ -175,6 +176,41 @@ public final class TableFunctionTestUtils {
             if (closeFailure != null) {
                 throw closeFailure;
             }
+        }
+
+        @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Empty table");
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new BatchSource() {
+                @Override
+                public void close() {
+                    CloseCountingRecordCursorFactory.this.close();
+                }
+
+                @Override
+                public BatchView next() {
+                    return null;
+                }
+
+                @Override
+                public void beginOpen(BatchOpen open) {
+                    cursorCount++;
+                }
+
+                @Override
+                public @Nullable Throwable release(@Nullable Throwable failure) {
+                    return failure;
+                }
+
+                @Override
+                public long reportedSize() {
+                    return 0;
+                }
+            };
         }
 
         public int getCloseCount() {

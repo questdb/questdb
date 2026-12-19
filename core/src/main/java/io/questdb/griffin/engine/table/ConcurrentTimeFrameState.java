@@ -31,6 +31,10 @@ import io.questdb.cairo.sql.PageFrame;
 import io.questdb.cairo.sql.PageFrameAddressCache;
 import io.questdb.cairo.sql.PartitionFormat;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.mp.continuation.FiberEventWaitQueue;
+import io.questdb.mp.continuation.FiberWaitCoordinator;
+import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
@@ -41,6 +45,8 @@ import io.questdb.std.Misc;
 import io.questdb.std.QuietCloseable;
 
 import static io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor.populatePartitionTimestamps;
+
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Shared state across all concurrent time frame cursors for a query.
@@ -65,7 +71,9 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
     private final NativeFrameBoundaries frameBoundaries = new NativeFrameBoundaries();
     private final DirectIntList framePartitionIndexes;
     private final DirectLongList frameRowCounts;
-    private final Object openLock = new Object();
+    private final ReentrantLock openLock = new ReentrantLock();
+    private final FiberEventWaitQueue openWaiters = new FiberEventWaitQueue(FiberWaitCoordinator.REASON_PROGRESS);
+    private SqlExecutionContext waitContext;
     private final LongList partitionCeilings = new LongList();
     // Per-partition: first global frame index.
     // Only populated in the non-eager (lazy) path. Not valid after
@@ -96,6 +104,7 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
 
     @Override
     public void close() {
+        waitContext = null;
         Misc.free(addressCache);
         Misc.free(framePartitionIndexes);
         Misc.free(frameRowCounts);
@@ -107,24 +116,64 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
      * uninitialized cache entries with real column addresses.
      */
     public void ensurePartitionOpened(int partitionIndex) {
-        if (partitionOpened.getVolatile(partitionIndex) != 0) { // acquire
+        if (partitionOpened.getVolatile(partitionIndex) == 0) {
+            openLock.lock();
+            try {
+                openPartitionLocked(partitionIndex);
+            } finally {
+                openLock.unlock();
+                openWaiters.fireAll();
+            }
+        }
+    }
+
+    public void setWaitContext(SqlExecutionContext context) {
+        waitContext = context;
+    }
+
+    public boolean tryEnsurePartitionOpened(int partitionIndex) {
+        if (partitionOpened.getVolatile(partitionIndex) != 0) {
+            return true;
+        }
+        if (!openLock.tryLock()) {
+            final TaskWait.Sink sink = waitContext == null ? null : TaskWait.current();
+            if (sink != null) {
+                sink.accept(waitContext.createTaskWait((coordinator, token) -> {
+                    if (!coordinator.armEvent(token, openWaiters)) {
+                        return false;
+                    }
+                    if (!openLock.isLocked() || partitionOpened.getVolatile(partitionIndex) != 0) {
+                        coordinator.fire(token, FiberWaitCoordinator.REASON_PROGRESS);
+                    }
+                    return true;
+                }));
+                return false;
+            }
+            openLock.lock();
+        }
+        try {
+            openPartitionLocked(partitionIndex);
+            return true;
+        } finally {
+            openLock.unlock();
+            openWaiters.fireAll();
+        }
+    }
+
+    private void openPartitionLocked(int partitionIndex) {
+        if (partitionOpened.getVolatile(partitionIndex) != 0) {
             return;
         }
-        synchronized (openLock) {
-            if (partitionOpened.getVolatile(partitionIndex) != 0) {
-                return;
-            }
-            frameCursor.toPartition(partitionIndex);
-            int globalFrame = partitionFirstFrame.getQuick(partitionIndex);
-            PageFrame frame;
-            while ((frame = frameCursor.next()) != null) {
-                addressCache.updateAddresses(globalFrame, frame);
-                globalFrame++;
-            }
-            int expectedEnd = (partitionIndex + 1 < partitionCount) ? partitionFirstFrame.getQuick(partitionIndex + 1) : frameCount;
-            assert globalFrame == expectedEnd : "frame count mismatch for partition " + partitionIndex + ": expected " + expectedEnd + " but got " + globalFrame;
-            partitionOpened.setOrdered(partitionIndex, 1); // release
+        frameCursor.toPartition(partitionIndex);
+        int globalFrame = partitionFirstFrame.getQuick(partitionIndex);
+        PageFrame frame;
+        while ((frame = frameCursor.next()) != null) {
+            addressCache.updateAddresses(globalFrame, frame);
+            globalFrame++;
         }
+        int expectedEnd = (partitionIndex + 1 < partitionCount) ? partitionFirstFrame.getQuick(partitionIndex + 1) : frameCount;
+        assert globalFrame == expectedEnd : "frame count mismatch for partition " + partitionIndex + ": expected " + expectedEnd + " but got " + globalFrame;
+        partitionOpened.setOrdered(partitionIndex, 1); // release
     }
 
     public PageFrameAddressCache getAddressCache() {
@@ -198,6 +247,9 @@ public class ConcurrentTimeFrameState implements QuietCloseable {
         }
 
         // Initialize the address cache structure (no frames added yet)
+        framePartitionIndexes.setMemoryTracker(memoryTracker);
+        frameRowCounts.setMemoryTracker(memoryTracker);
+        addressCache.setMemoryTracker(memoryTracker);
         addressCache.of(metadata, frameCursor);
         framePartitionIndexes.reopen();
         framePartitionIndexes.clear();

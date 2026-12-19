@@ -67,8 +67,6 @@ import org.jetbrains.annotations.Nullable;
 public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
     // Threshold for NaN detection: values with (bits & 0x7FFFFFFFFFFFFFFF) > this are NaN
     private static final long INF_BITS = 0x7FF0000000000000L;
-    // Approximate meters per degree of latitude (constant everywhere on Earth)
-    private static final double METERS_PER_DEG_LAT = 111_320.0;
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -161,8 +159,7 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
             }
 
             // Precompute expensive operations
-            final double cosLat = Math.cos(Math.toRadians(centerLat));
-            final double metersPerDegLon = METERS_PER_DEG_LAT * cosLat;
+            final double metersPerDegLon = GeoCoordinates.metersPerDegreeLongitude(centerLat);
             final double radiusSq = radius * radius;
 
             Misc.free(centerLatFunc);
@@ -184,7 +181,7 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
      * Branchless check if point (lat, lon) is within radius of (centerLat, centerLon).
      * Uses precomputed metersPerDegLon and radiusSq for efficiency.
      */
-    private static boolean isWithinRadius(
+    public static boolean isWithinRadius(
             double lat,
             double lon,
             double centerLat,
@@ -193,7 +190,7 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
             double radiusSq
     ) {
         final double dx = (lon - centerLon) * metersPerDegLon;
-        final double dy = (lat - centerLat) * METERS_PER_DEG_LAT;
+        final double dy = (lat - centerLat) * GeoCoordinates.METERS_PER_DEGREE;
         final double diff = radiusSq - (dx * dx + dy * dy);
 
         // Convert to raw bits for branchless comparison
@@ -254,17 +251,7 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
                 return false;
             }
 
-            // Validate latitude
-            if (lat < -90.0 || lat > 90.0) {
-                throw CairoException.nonCritical().position(latPos)
-                        .put("latitude must be between -90 and 90 [value=").put(lat).put(']');
-            }
-
-            // Validate longitude
-            if (lon < -180.0 || lon > 180.0) {
-                throw CairoException.nonCritical().position(lonPos)
-                        .put("longitude must be between -180 and 180 [value=").put(lon).put(']');
-            }
+            GeoCoordinates.validate(lat, lon, latPos, lonPos);
 
             return isWithinRadius(lat, lon, centerLat, centerLon, metersPerDegLon, radiusSq);
         }
@@ -358,32 +345,11 @@ public class GeoWithinRadiusLatLonFunctionFactory implements FunctionFactory {
                 return false;
             }
 
-            // Validate center latitude
-            if (centerLat < -90.0 || centerLat > 90.0) {
-                throw CairoException.nonCritical().position(centerLatPos)
-                        .put("latitude must be between -90 and 90 [value=").put(centerLat).put(']');
-            }
+            GeoCoordinates.validate(centerLat, centerLon, centerLatPos, centerLonPos);
 
-            // Validate center longitude
-            if (centerLon < -180.0 || centerLon > 180.0) {
-                throw CairoException.nonCritical().position(centerLonPos)
-                        .put("longitude must be between -180 and 180 [value=").put(centerLon).put(']');
-            }
+            GeoCoordinates.validate(lat, lon, latPos, lonPos);
 
-            // Validate point latitude
-            if (lat < -90.0 || lat > 90.0) {
-                throw CairoException.nonCritical().position(latPos)
-                        .put("latitude must be between -90 and 90 [value=").put(lat).put(']');
-            }
-
-            // Validate point longitude
-            if (lon < -180.0 || lon > 180.0) {
-                throw CairoException.nonCritical().position(lonPos)
-                        .put("longitude must be between -180 and 180 [value=").put(lon).put(']');
-            }
-
-            final double cosLat = Math.cos(Math.toRadians(centerLat));
-            final double metersPerDegLon = METERS_PER_DEG_LAT * cosLat;
+            final double metersPerDegLon = GeoCoordinates.metersPerDegreeLongitude(centerLat);
 
             return isWithinRadius(lat, lon, centerLat, centerLon, metersPerDegLon, radius * radius);
         }

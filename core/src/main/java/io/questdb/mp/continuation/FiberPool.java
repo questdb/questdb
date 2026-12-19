@@ -183,7 +183,7 @@ public final class FiberPool {
             return true;
         }
         synchronized (this) {
-            return !isClosed && liveFibers.size() < runtime.getMaxLiveFiberCount();
+            return !isClosed && liveFibers.size() < runtime.getFiberCapacity();
         }
     }
 
@@ -313,7 +313,7 @@ public final class FiberPool {
             retainedFiber.reserve();
             return retainedFiber;
         }
-        if (liveFibers.size() < runtime.getMaxLiveFiberCount()) {
+        if (liveFibers.size() < runtime.getFiberCapacity()) {
             final Fiber fiber = new Fiber(this, beforeWaitFireForTesting);
             fiber.setRegistryIndex(liveFibers.size());
             liveFibers.add(fiber);

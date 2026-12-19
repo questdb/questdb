@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.groupby;
 
+
 public class StdDevGroupByFunctionFactory extends StdDevSampleGroupByFunctionFactory {
     @Override
     public String getSignature() {

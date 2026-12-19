@@ -326,6 +326,32 @@ public class VectFuzzTest {
     }
 
     @Test
+    public void testCountDoubleSkipsNonFinite() throws Exception {
+        // NaN and +/-Infinity are the NULL of DOUBLE, see Numbers.isNull(double); lengths up to 40 cover the
+        // vector loop and the scalar tail
+        TestUtils.assertMemoryLeak(() -> {
+            final double[] pattern = {1.0, Double.NaN, Double.POSITIVE_INFINITY, -0.0, Double.NEGATIVE_INFINITY, Double.MIN_VALUE, Double.MAX_VALUE};
+            final int maxCount = 40;
+            final long ptr = Unsafe.malloc((long) maxCount * Double.BYTES, MemoryTag.NATIVE_DEFAULT);
+            try {
+                for (int count = 0; count <= maxCount; count++) {
+                    long expected = 0;
+                    for (int i = 0; i < count; i++) {
+                        final double value = pattern[(i * 3 + count) % pattern.length];
+                        Unsafe.putDouble(ptr + (long) i * Double.BYTES, value);
+                        if (Numbers.isFinite(value)) {
+                            expected++;
+                        }
+                    }
+                    Assert.assertEquals("count: " + count, expected, Vect.countDouble(ptr, count));
+                }
+            } finally {
+                Unsafe.free(ptr, (long) maxCount * Double.BYTES, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
     public void testDedupTimestampOnly() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             Rnd rnd = TestUtils.generateRandom(null);

@@ -26,6 +26,7 @@ package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.SqlKeywords;
 import io.questdb.griffin.SymbolKeyExtractor;
 import io.questdb.griffin.engine.functions.ArithmeticFunctionFactory;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
@@ -64,6 +65,7 @@ public final class LogicalPlans {
     private static final ExpressionVisitor OUTER_COLUMN_READS = expression -> expression instanceof OuterColumnExpression ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final int RESULT_STABLE = 1;
     private static final int SEQUENCE_STABLE = RESULT_STABLE | ORDER_STABLE;
+    private static final PlanVisitor ROW_ID_SCANS = plan -> plan instanceof ScanPlan scan && scan.isRowIdKept() ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private static final PlanVisitor SOURCE_READ_REBUILDS = plan -> plan instanceof SourceReadPlan || plan instanceof DomainReadPlan
             || plan instanceof AggregatePlan aggregate && aggregate.getReaderCount() > 0
             || plan instanceof JoinPlan join && holdsDecorrelatedStep(join) ? TreeWalk.STOP : TreeWalk.CONTINUE;
@@ -411,6 +413,25 @@ public final class LogicalPlans {
     }
 
     /**
+     * The GROUPING bitmask of arguments whose grouping keys are at {@code argKeyPositions} in a grouping set that groups
+     * by the keys at {@code activeKeys}.
+     */
+    public static int groupingBitmask(IntList argKeyPositions, IntList activeKeys) {
+        int result = 0;
+        for (int a = 0, nArgs = argKeyPositions.size(); a < nArgs; a++) {
+            int keyPos = argKeyPositions.getQuick(a);
+            assert keyPos >= 0;
+            // The key is rolled up (1) when the set does not group by it, active (0)
+            // otherwise. GroupingIdFunctionFactory caps the arguments at 31, so the
+            // result fits an INT however many keys the query has.
+            if (!activeKeys.contains(keyPos)) {
+                result |= 1 << (nArgs - 1 - a);
+            }
+        }
+        return result;
+    }
+
+    /**
      * The index of the first grouping key that is a reference to the column, or -1 when none is.
      */
     public static int groupingColumnIndex(GroupingPlan grouping, int columnId) {
@@ -451,6 +472,14 @@ public final class LogicalPlans {
     }
 
     /**
+     * Whether the input beneath any projections is a filter on a table scan.
+     */
+    public static boolean hasFilteredScanInput(LogicalPlan plan) {
+        plan = skipProjects(plan);
+        return plan instanceof FilterPlan filter && filter.getChild() instanceof ScanPlan;
+    }
+
+    /**
      * True when the expression reads a column of an enclosing LATERAL's outer input.
      */
     public static boolean hasOuterColumn(BoundExpression expression) {
@@ -466,6 +495,13 @@ public final class LogicalPlans {
             }
         }
         return false;
+    }
+
+    /**
+     * True when a scan of the plan {@link ScanPlan#isRowIdKept() keeps its update row ids}.
+     */
+    public static boolean hasRowIdScan(LogicalPlan plan) {
+        return !plan.walkTopDown(ROW_ID_SCANS);
     }
 
     /**
@@ -773,6 +809,18 @@ public final class LogicalPlans {
     }
 
     /**
+     * Whether a temporal join needs key lookup. A sole key equating the designated timestamps adds no lookup key.
+     */
+    public static boolean isKeyedTemporalJoin(JoinInput step, OutputSchema masterOutput, int masterTimestampIndex, int slaveTimestampIndex) {
+        final ObjList<JoinKey> keys = step.getKeys();
+        if (keys.size() != 1) {
+            return keys.size() > 0;
+        }
+        return masterOutput.getColumnIndexById(keys.getQuick(0).getMasterColumnId()) != masterTimestampIndex
+                || step.getInput().getOutput().getColumnIndexById(keys.getQuick(0).getSlaveColumnId()) != slaveTimestampIndex;
+    }
+
+    /**
      * Whether join keys on one column that pair it with a column of {@code typeA} and a column of {@code typeB} match
      * exactly where the key equality of the two columns holds, see {@link #keyEqualityName}, so that one of the keys
      * answers for both there: where the keys match what {@code =} pairs, see {@link #isKeyMatchType}, and for two
@@ -795,6 +843,13 @@ public final class LogicalPlans {
             return isFloatingPoint(typeA) ? EqDoubleKeyFunctionFactory.NAME : "=";
         }
         return ColumnType.isTimestamp(typeA) && ColumnType.isTimestamp(typeB) ? EqTimestampKeyFunctionFactory.NAME : "=";
+    }
+
+    /**
+     * Whether a keyed RIGHT join with a constant-false ON residual can omit its master rows.
+     */
+    public static boolean isMasterEmptied(JoinInput step) {
+        return step.getJoinType() == JoinKind.RIGHT_OUTER && isNeverMatchingKeyedStep(step);
     }
 
     /**
@@ -879,6 +934,17 @@ public final class LogicalPlans {
             default -> false;
         };
         return isPreserved && step.getNullExtension() != JoinNullExtension.BY_ON_RESIDUAL && step.getPostJoinFilter() == null;
+    }
+
+    /**
+     * True when the factory of the relational join step at {@code position} of the join's ordered inputs can keep its
+     * master's designated timestamp: the join leads with its first input, see {@link #isFirstInputLeading}, and the step
+     * neither drops the timestamp, see {@link JoinInput#isMasterTimestampDropped}, nor may emit its rows in another
+     * order than its master's, see {@link JoinInput#isMasterOrderLost}. A markout step designates none.
+     */
+    public static boolean isMasterTimestampKept(JoinPlan join, int position) {
+        final JoinInput step = join.getOrderedInputs().getQuick(position);
+        return isFirstInputLeading(join) && !step.isMasterTimestampDropped() && !step.isMasterOrderLost();
     }
 
     /**
@@ -1002,6 +1068,13 @@ public final class LogicalPlans {
      */
     public static boolean isScanShaped(LogicalPlan plan) {
         return skipProjectsAndFilters(plan) instanceof ScanPlan;
+    }
+
+    /**
+     * Whether a keyed LEFT join with a constant-false ON residual can omit its slave rows.
+     */
+    public static boolean isSlaveEmptied(JoinInput step) {
+        return step.getJoinType() == JoinKind.LEFT_OUTER && isNeverMatchingKeyedStep(step);
     }
 
     /**
@@ -1319,6 +1392,28 @@ public final class LogicalPlans {
     }
 
     /**
+     * How the factory of the join step finds the rows that pass its match filter, see {@link JoinInput#getMatchFilter},
+     * the ON residual that NULL-extends the step, with a row whose keys are all NULL, see {@link NullKeyMatch}: per
+     * slave row when the filter reads only the slave input, per master row when it reads only the master input, either
+     * only when it takes the same value for a row on every evaluation, see {@link #isOrderIndependent}, and per pair of
+     * rows otherwise; null for a step its keys NULL-extend.
+     */
+    public static @Nullable NullKeyMatch nullKeyMatch(JoinInput step) {
+        if (step.getNullExtension() != JoinNullExtension.BY_ON_RESIDUAL) {
+            return null;
+        }
+        final BoundExpression matchFilter = step.getMatchFilter();
+        if (!isOrderIndependent(matchFilter)) {
+            return NullKeyMatch.PER_PAIR;
+        }
+        final int reads = columnReads(matchFilter, step.getSourceOutput());
+        if ((reads & ~READS_OUTPUT_COLUMN) == 0) {
+            return NullKeyMatch.PER_SLAVE_ROW;
+        }
+        return reads == READS_OTHER_COLUMN ? NullKeyMatch.PER_MASTER_ROW : NullKeyMatch.PER_PAIR;
+    }
+
+    /**
      * The join's steps in the order the join runs them, or in binding order before the order is decided.
      */
     public static ObjList<JoinInput> orderedSteps(JoinPlan join) {
@@ -1382,6 +1477,124 @@ public final class LogicalPlans {
     public static int projectedSourceColumnId(ProjectPlan project, int columnId) {
         final ColumnExpression column = passedColumn(project, columnId);
         return column == null ? -1 : column.getColumnId();
+    }
+
+    /**
+     * Whether the projection selects the window or window-join output directly.
+     */
+    public static boolean isWindowOutputProjection(ProjectPlan project) {
+        final LogicalPlan input = project.getChild();
+        return input instanceof WindowPlan window && isWindowOutputProjection(project, window)
+                || input instanceof WindowJoinPlan && isColumnOnlyProjection(project);
+    }
+
+    /**
+     * Whether the projection selects each window function result exactly once, with its original type.
+     */
+    public static boolean isWindowOutputProjection(ProjectPlan project, WindowPlan window) {
+        if (project.hasTimestampDeclaration()) {
+            return false;
+        }
+        final OutputSchema input = window.getOutput();
+        final int functionCount = window.getFunctionColumnIds().size();
+        final int distinctWindowCount = project.getDistinctWindowColumnCount();
+        if (distinctWindowCount >= 0 && distinctWindowCount != functionCount) {
+            return false;
+        }
+        final int firstFunctionIndex = input.getColumnCount() - functionCount;
+        int windowCount = 0;
+        int lastFunctionIndex = -1;
+        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
+            if (!(project.getExpressions().getQuick(i) instanceof ColumnExpression column)) {
+                return false;
+            }
+            final int index = input.getColumnIndexById(column.getColumnId());
+            if (index < 0 || column.isCast() || !column.isDirectReference() || input.getColumnType(index) != project.getOutput().getColumnType(i)) {
+                return false;
+            }
+            if (index >= firstFunctionIndex) {
+                if (distinctWindowCount < 0 && index <= lastFunctionIndex && isColumnSelectedBefore(project, i, column.getColumnId())) {
+                    return false;
+                }
+                lastFunctionIndex = Math.max(lastFunctionIndex, index);
+                if (++windowCount > functionCount) {
+                    return false;
+                }
+            }
+        }
+        return windowCount == functionCount;
+    }
+
+    /**
+     * The direct or filtered scan whose native timestamp is the LATEST BY timestamp. Both IDs may be absent
+     * for a deprecated LATEST BY in physical row order.
+     */
+    public static ScanPlan latestByScan(LatestByPlan latest) {
+        final ScanPlan scan = scanThroughFilter(latest.getChild());
+        return scan != null && scan.getNativeTimestampColumnId() == latest.getTimestampColumnId() ? scan : null;
+    }
+
+    /**
+     * The result column name, including the canonical spelling of count through filters on a count aggregate.
+     */
+    public static CharSequence outputColumnName(LogicalPlan plan, int index) {
+        final CharSequence name = plan.getOutput().getColumnName(index);
+        return skipFilters(plan) instanceof AggregatePlan aggregate && isCount(aggregate) && SqlKeywords.isCountKeyword(name)
+                ? "count" : name;
+    }
+
+    /**
+     * The direct or filtered scan planned to read distinct keys from a posting index, or null.
+     */
+    public static ScanPlan postingDistinctScan(AggregatePlan aggregate) {
+        final ScanPlan scan = scanThroughFilter(aggregate.getChild());
+        return scan != null && scan.getAccessPath() == ScanPlan.AccessPath.POSTING_DISTINCT ? scan : null;
+    }
+
+    /**
+     * Whether the projection selects its input columns under their original names and designates the same timestamp.
+     * The projection may select a subset of the columns in a different order.
+     */
+    public static boolean preservesColumnNamesAndTimestamp(ProjectPlan project) {
+        if (isComputedProjection(project)) {
+            return false;
+        }
+        final int timestampIndex = PhysicalProperties.timestampIndex(project);
+        if (timestampIndex < 0) {
+            return false;
+        }
+        final OutputSchema output = project.getOutput();
+        final OutputSchema input = project.getChild().getOutput();
+        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
+            final int index = input.getColumnIndexById(((ColumnExpression) project.getExpressions().getQuick(i)).getColumnId());
+            if (index < 0 || !Chars.equals(output.getColumnName(i), input.getColumnName(index))
+                    || i == timestampIndex && index != PhysicalProperties.timestampIndex(project.getChild())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The designated timestamp in the projection output, accounting for kept input timestamps
+     * ({@link ProjectPlan#isInputTimestampKept}), the input's actual designated timestamp,
+     * explicit timestamp declarations and requested order. Returns -1 when the output has none.
+     */
+    public static int projectedTimestampIndex(ProjectPlan project, int inputTimestampIndex) {
+        if (project.isInputTimestampKept()) {
+            return inputTimestampIndex;
+        }
+        final LogicalPlan input = project.getChild();
+        final int timestampIndex = requestedTimestampIndex(project, inputTimestampIndex);
+        if (timestampIndex < 0) {
+            return -1;
+        }
+        if (!project.hasTimestampDeclaration() && inputTimestampIndex < 0 && !hasExplicitJoinTimestamp(input)
+                && project.getExpressions().getQuick(timestampIndex) instanceof ColumnExpression timestamp
+                && (input.getOutput().getTimestampIndex() < 0 || timestamp.getColumnId() == input.getOutput().getTimestampColumnId())) {
+            return -1;
+        }
+        return timestampIndex;
     }
 
     /**
@@ -1711,6 +1924,48 @@ public final class LogicalPlans {
     }
 
     /**
+     * Lists a cached window's result columns followed by its remaining source columns in record-chain copy order.
+     * Source -1 denotes the first window function, -2 the second, and so on. The input and optional function
+     * positions index the first occurrence of each column. Unselected physical inputs follow in input order.
+     */
+    public static void windowRecordSources(WindowPlan plan, @Nullable ProjectPlan projection, int inputCount,
+                                           IntList sources, IntList inputPositions, @Nullable IntList functionPositions) {
+        final OutputSchema input = plan.getChild().getOutput();
+        final OutputSchema output = projection == null ? plan.getOutput() : projection.getOutput();
+        final int outputCount = output.getColumnCount();
+        final OutputSchema windowOutput = plan.getOutput();
+        final int firstFunctionIndex = windowOutput.getColumnCount() - plan.getFunctionColumnIds().size();
+        sources.clear();
+        inputPositions.setAll(inputCount, -1);
+        if (functionPositions != null) {
+            functionPositions.setAll(plan.getFunctionColumnIds().size(), -1);
+        }
+        for (int i = 0; i < outputCount; i++) {
+            final int columnId = projection == null ? output.getColumnId(i)
+                    : ((ColumnExpression) projection.getExpressions().getQuick(i)).getColumnId();
+            final int inputIndex = input.getColumnIndexById(columnId);
+            if (inputIndex >= 0) {
+                sources.add(inputIndex);
+                if (inputPositions.getQuick(inputIndex) < 0) {
+                    inputPositions.setQuick(inputIndex, i);
+                }
+            } else {
+                final int function = windowOutput.getColumnIndexById(columnId) - firstFunctionIndex;
+                sources.add(-function - 1);
+                if (functionPositions != null && functionPositions.getQuick(function) < 0) {
+                    functionPositions.setQuick(function, i);
+                }
+            }
+        }
+        for (int i = 0; i < inputCount; i++) {
+            if (inputPositions.getQuick(i) < 0) {
+                inputPositions.setQuick(i, sources.size());
+                sources.add(i);
+            }
+        }
+    }
+
+    /**
      * True when no expression depends on the order of the rows it is evaluated over, see {@link #isOrderIndependent}.
      */
     private static boolean areOrderIndependent(ObjList<? extends BoundExpression> expressions) {
@@ -1847,6 +2102,10 @@ public final class LogicalPlans {
                 || isKeyColumn(call.argumentAt(1), columnId) && SymbolKeyExtractor.isKeyConstant(call.argumentAt(0)));
     }
 
+    private static boolean isNeverMatchingKeyedStep(JoinInput step) {
+        return step.isKeyed() && constantTruth(step.getOnResidual()) == 0;
+    }
+
     /**
      * True when the value of the aggregate function does not depend on the order of its input rows: the function
      * has no order dependence, and its arguments depend on no row order.
@@ -1915,6 +2174,27 @@ public final class LogicalPlans {
     }
 
     /**
+     * The designated timestamp a projection declares over an input whose factory designates
+     * {@code inputTimestampIndex}: its own, else the column its requested order, or the first key of the order a sort
+     * over it requests, reaches when that column is the input's timestamp, passed through or, for a TIMESTAMP column,
+     * computed by calls that keep its order, see {@link #requestedSourceColumnId}.
+     */
+    private static int requestedTimestampIndex(ProjectPlan project, int inputTimestampIndex) {
+        if (!project.getRequestedOrder().isEmpty() && inputTimestampIndex < 0 && hasFilteredScanInput(project)) {
+            return -1;
+        }
+        final SortKeys requestedOrder = project.getRequestedOrder();
+        final int orderColumnId = project.getRequestedOrderColumnId() >= 0 || requestedOrder.isEmpty()
+                ? project.getRequestedOrderColumnId() : requestedOrder.getColumnIds().getQuick(0);
+        final int orderIndex = project.getOutput().getColumnIndexById(orderColumnId);
+        final int inputOrderId = orderIndex >= 0 && ColumnType.isTimestamp(project.getOutput().getColumnType(orderIndex))
+                ? requestedSourceColumnId(project, orderColumnId) : projectedSourceColumnId(project, orderColumnId);
+        return project.getOutput().getTimestampIndex() < 0 && inputOrderId >= 0
+                && inputTimestampIndex == project.getChild().getOutput().getColumnIndexById(inputOrderId)
+                ? project.getOutput().getColumnIndexById(orderColumnId) : project.getOutput().getTimestampIndex();
+    }
+
+    /**
      * A SAMPLE BY reads its input in timestamp order, so it yields the same rows when its input yields the same rows in
      * the same order and every expression it groups by, aggregates, fills with or buckets by is stable.
      */
@@ -1926,7 +2206,6 @@ public final class LogicalPlans {
                 && isStable(sampleBy.getTo()) && isStable(sampleBy.getOffset()) && isStable(sampleBy.getTimezone())
                 ? RESULT_STABLE : 0;
     }
-
     private static int stability(LogicalPlan plan, boolean isParallelGroupByEnabled, IntHashSet readColumnIds) {
         return switch (plan) {
             case ScanPlan scan -> scan.getTableToken().isLiveView() ? 0 : SEQUENCE_STABLE;

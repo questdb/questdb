@@ -24,12 +24,16 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.ParanoiaState;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.IndexType;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.griffin.engine.table.ExtraNullColumnCursorFactory;
@@ -514,8 +518,14 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             ) {
                 final ProjectPlan project = find(compiler.getPlanForTesting(), ProjectPlan.class);
                 Assert.assertTrue(project.getChild() instanceof JoinPlan);
-                Assert.assertTrue(PlanToFactoryRules.isPassThroughProjection(project));
-                Assert.assertTrue(factory.getBaseFactory() instanceof SelectedRecordCursorFactory);
+                Assert.assertTrue(PhysicalProperties.isPassThroughProjection(project));
+                final RecordCursorFactory selection = factory.getBaseFactory();
+                Assert.assertTrue(selection instanceof SelectedRecordCursorFactory);
+                final RecordMetadata join = selection.getBaseFactory().getMetadata();
+                final int timestamp = PhysicalProperties.timestampIndex(project);
+                Assert.assertEquals(timestamp, join.getTimestampIndex());
+                Assert.assertFalse(PhysicalProperties.isPassThroughProjection(project, join, timestamp, join.getTimestampIndex()));
+                Assert.assertTrue(PhysicalProperties.isPassThroughProjection(project, selection.getMetadata(), timestamp, selection.getMetadata().getTimestampIndex()));
             }
             assertQuery(sql)
                     .timestamp("ts")
@@ -703,7 +713,7 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
             final String latest = "SELECT ts, k, x FROM (SELECT a.ts, a.k, b.x FROM u a CROSS JOIN t b) LATEST ON ts PARTITION BY k";
             assertPlanned(engine, sqlExecutionContext, latest, LatestByPlan.class, latestBy -> {
                 Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
-                Assert.assertSame(PlanToFactoryRules.latestByBase(latestBy), PhysicalProperties.randomAccessInput(latestBy));
+                Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy));
             });
             assertPlanned(engine, sqlExecutionContext, "SELECT ts, k, x FROM u LATEST ON ts PARTITION BY k", LatestByPlan.class,
                     latestBy -> Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy)));
@@ -714,6 +724,121 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                         Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy));
                     });
         });
+    }
+
+    @Test
+    public void testMaterializedLatestByOverStreamGroupingAndFillOrdering() throws Exception {
+        final boolean savedParanoia = ParanoiaState.PLAN_PARANOIA_MODE;
+        ParanoiaState.PLAN_PARANOIA_MODE = true;
+        try {
+            assertMemoryLeak(() -> {
+            execute("CREATE TABLE metrics (ts TIMESTAMP, k INT, v DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO metrics VALUES
+                        ('2024-01-01T00:00:00.000000Z', 1, 10.0),
+                        ('2024-01-01T00:30:00.000000Z', 2, 20.0),
+                        ('2024-01-01T01:00:00.000000Z', 1, 30.0),
+                        ('2024-01-01T02:00:00.000000Z', 2, 40.0),
+                        ('2024-01-01T02:15:00.000000Z', 3, 50.0)
+                    """);
+
+            final String latestOverSampleBy = """
+                    SELECT ts, k, s
+                    FROM (SELECT ts, k, sum(v) s FROM metrics SAMPLE BY 1h)
+                    LATEST ON ts PARTITION BY k
+                    """;
+            assertPlanned(engine, sqlExecutionContext, latestOverSampleBy, LatestByPlan.class, latestBy -> {
+                Assert.assertEquals(LatestByPlan.Algorithm.MATERIALIZED, latestBy.getAlgorithm());
+                Assert.assertNull(PhysicalProperties.randomAccessInput(latestBy));
+                Assert.assertEquals(PlanToFactoryRules.InputAccess.ONCE, PlanToFactoryRules.inputAccess(latestBy, 0));
+                Assert.assertFalse(PlanToFactoryRules.isRewoundInput(latestBy, 0));
+            });
+
+            final QueryEngine saved = sqlExecutionContext.getQueryEngine();
+            try {
+                // Verify Legacy LatestByRecordCursorFactory does not recompute on rewind (toTop())
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                try (RecordCursorFactory factory = select(latestOverSampleBy)) {
+                    Assert.assertFalse(factory.isRewindRecomputing());
+                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        int firstPass = 0;
+                        while (cursor.hasNext()) {
+                            firstPass++;
+                        }
+                        Assert.assertEquals(3, firstPass);
+                        cursor.toTop();
+                        int secondPass = 0;
+                        while (cursor.hasNext()) {
+                            secondPass++;
+                        }
+                        Assert.assertEquals(3, secondPass);
+                    }
+                }
+
+                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(mode);
+                    assertQuery(latestOverSampleBy + " ORDER BY k")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    ts\tk\ts
+                                    2024-01-01T01:00:00.000000Z\t1\t30.0
+                                    2024-01-01T02:00:00.000000Z\t2\t40.0
+                                    2024-01-01T02:00:00.000000Z\t3\t50.0
+                                    """);
+                    assertQuery("SELECT ts, k, s FROM (" + latestOverSampleBy + ") LIMIT -2")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\tk\ts
+                                    2024-01-01T02:00:00.000000Z\t2\t40.0
+                                    2024-01-01T02:00:00.000000Z\t3\t50.0
+                                    """);
+                    assertQuery("SELECT ts, sum(v) s FROM metrics GROUP BY ts ORDER BY ts DESC")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .timestampDesc("ts")
+                            .returns("""
+                                    ts\ts
+                                    2024-01-01T02:15:00.000000Z\t50.0
+                                    2024-01-01T02:00:00.000000Z\t40.0
+                                    2024-01-01T01:00:00.000000Z\t30.0
+                                    2024-01-01T00:30:00.000000Z\t20.0
+                                    2024-01-01T00:00:00.000000Z\t10.0
+                                    """);
+                    assertQuery("SELECT ts, sum(v) s FROM metrics WHERE k = 1 SAMPLE BY 1h FILL(LINEAR) ORDER BY ts")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\ts
+                                    2024-01-01T00:00:00.000000Z\t10.0
+                                    2024-01-01T01:00:00.000000Z\t30.0
+                                    """);
+                    assertQuery("SELECT ts, sum(v) s FROM metrics WHERE k = 2 SAMPLE BY 1h FILL(PREV) ORDER BY ts")
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .timestamp("ts")
+                            .returns("""
+                                    ts\ts
+                                    2024-01-01T00:00:00.000000Z\t20.0
+                                    2024-01-01T01:00:00.000000Z\t20.0
+                                    2024-01-01T02:00:00.000000Z\t40.0
+                                    """);
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(saved);
+            }
+        });
+        } finally {
+            ParanoiaState.PLAN_PARANOIA_MODE = savedParanoia;
+        }
     }
 
     @Test
@@ -1037,6 +1162,52 @@ public class PhysicalPropertiesTest extends AbstractCairoTest {
                 Assert.assertEquals(0, PhysicalProperties.timestampIndex(scan));
             }
         });
+    }
+
+    @Test
+    public void testWindowJoinMasterMetadataAtEachStep() {
+        final GenericRecordMetadata nested = new GenericRecordMetadata();
+        nested.add(new TableColumnMetadata("value", ColumnType.INT));
+        final GenericRecordMetadata master = new GenericRecordMetadata();
+        master.add(new TableColumnMetadata("sym", ColumnType.SYMBOL, IndexType.BITMAP, 128, true, null));
+        master.add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP));
+        master.add(new TableColumnMetadata("rec", ColumnType.RECORD, nested));
+        master.setTimestampIndex(1);
+
+        final GenericRecordMetadata joined = new GenericRecordMetadata();
+        joined.add(new TableColumnMetadata("m.sym", ColumnType.SYMBOL, IndexType.BITMAP, 128, true, null));
+        joined.add(new TableColumnMetadata("m.ts", ColumnType.TIMESTAMP));
+        joined.add(new TableColumnMetadata("m.rec", ColumnType.RECORD, nested));
+        joined.add(new TableColumnMetadata("s.ts", ColumnType.TIMESTAMP));
+        joined.setTimestampIndex(3);
+
+        final WindowJoinPlan plan = new WindowJoinPlan();
+        plan.getSteps().add(new WindowJoinStep());
+        plan.getOutput().add(1, "master_sym", ColumnType.SYMBOL, true);
+        plan.getOutput().add(2, "master_ts", ColumnType.TIMESTAMP, true);
+        plan.getOutput().add(3, "master_rec", ColumnType.RECORD, true);
+        final GenericRecordMetadata single = PhysicalProperties.windowJoinMasterMetadata(plan, 0, master, joined);
+        Assert.assertEquals(3, single.getColumnCount());
+        Assert.assertEquals("sym", single.getColumnName(0));
+        Assert.assertEquals(1, single.getTimestampIndex());
+
+        plan.getSteps().add(new WindowJoinStep());
+        final GenericRecordMetadata first = PhysicalProperties.windowJoinMasterMetadata(plan, 0, master, joined);
+        Assert.assertEquals(3, first.getColumnCount());
+        Assert.assertEquals("m.sym", first.getColumnName(0));
+        Assert.assertEquals(1, first.getTimestampIndex());
+
+        final GenericRecordMetadata last = PhysicalProperties.windowJoinMasterMetadata(plan, 1, first, joined);
+        Assert.assertEquals(3, last.getColumnCount());
+        Assert.assertEquals("master_sym", last.getColumnName(0));
+        Assert.assertEquals("master_ts", last.getColumnName(1));
+        Assert.assertEquals("master_rec", last.getColumnName(2));
+        Assert.assertEquals(1, last.getTimestampIndex());
+        Assert.assertEquals(ColumnType.SYMBOL, last.getColumnType(0));
+        Assert.assertEquals(IndexType.BITMAP, last.getColumnIndexType(0));
+        Assert.assertEquals(128, last.getIndexValueBlockCapacity(0));
+        Assert.assertTrue(last.isSymbolTableStatic(0));
+        Assert.assertEquals("value", last.getMetadata(2).getColumnName(0));
     }
 
     @Test

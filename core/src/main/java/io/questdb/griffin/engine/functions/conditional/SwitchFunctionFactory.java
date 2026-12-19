@@ -49,6 +49,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.MultiArgFunction;
+import io.questdb.griffin.engine.functions.SelectedFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.cast.CastStrToGeoHashFunctionFactory;
@@ -69,7 +70,6 @@ import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.ConstantValue;
-import io.questdb.std.BinarySequence;
 import io.questdb.std.BitSet;
 import io.questdb.std.CharSequenceHashSet;
 import io.questdb.std.CharSequenceObjHashMap;
@@ -84,8 +84,8 @@ import io.questdb.std.Long256;
 import io.questdb.std.Long256FromCharSequenceDecoder;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.LongHashSet;
+import io.questdb.std.LongIntHashMap;
 import io.questdb.std.LongList;
-import io.questdb.std.LongObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.NumericException;
@@ -93,19 +93,18 @@ import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
 import io.questdb.std.Transient;
 import io.questdb.std.Uuid;
-import io.questdb.std.str.CharSink;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public class SwitchFunctionFactory implements FunctionFactory {
-    private static final IntMethod GET_BYTE = SwitchFunctionFactory::getByte;
-    private static final IntMethod GET_CHAR = SwitchFunctionFactory::getChar;
+    private static final LongMethod GET_BYTE = SwitchFunctionFactory::getByte;
+    private static final LongMethod GET_CHAR = SwitchFunctionFactory::getChar;
     private static final LongMethod GET_DATE = SwitchFunctionFactory::getDate;
-    private static final IntMethod GET_INT = SwitchFunctionFactory::getInt;
+    private static final LongMethod GET_INT = SwitchFunctionFactory::getInt;
     private static final LongMethod GET_LONG = SwitchFunctionFactory::getLong;
-    private static final IntMethod GET_SHORT = SwitchFunctionFactory::getShort;
+    private static final LongMethod GET_SHORT = SwitchFunctionFactory::getShort;
     // what readBoundEqualityKey() reads a WHEN constant of an equality-keyed switch as
     private static final int EQUALITY_KEY_NULL = 0;
     private static final int EQUALITY_KEY_UNEQUAL = 1;
@@ -1002,7 +1001,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
      * The constant of the key's type the branch of an integer or temporal WHEN constant matches, or null when no
      * key value equals it: a narrowing that is not exact, e.g. 1_000 for a BYTE key, matches nothing, as with =.
      */
-    private static Function getIntegralKey(int keyType, int constantType, long value) {
+    public static @Nullable Function getIntegralKey(int keyType, int constantType, long value) {
         if (!hasIntegralKey(keyType, constantType, value)) {
             return null;
         }
@@ -1024,7 +1023,19 @@ public class SwitchFunctionFactory implements FunctionFactory {
      * the lookup type, which differs from the key type only for a FLOAT key, looked up as DOUBLE. Throws the error of
      * the lookup when the key type has none or the constant does not convert to it.
      */
-    private static Function getKey(
+    public static Function getKey(
+            int keyType,
+            Function constant,
+            int position,
+            int keyPosition,
+            CairoConfiguration configuration,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        final int lookupType = ColumnType.tagOf(keyType) == ColumnType.FLOAT ? ColumnType.DOUBLE : keyType;
+        return getKey(keyType, lookupType, constant, position, keyPosition, configuration, sqlExecutionContext);
+    }
+
+    public static Function getKey(
             int keyType,
             int lookupType,
             Function constant,
@@ -1248,6 +1259,44 @@ public class SwitchFunctionFactory implements FunctionFactory {
             // the only constant of an array or BINARY operand is NULL, see readBoundEqualityKey()
             default -> true;
         };
+    }
+
+    /**
+     * Resolves the 0-based branch index that a {@code NULL} operand matches among {@code whens}, or -1 when no branch
+     * matches, validating every WHEN key against the effective operand type as {@link #newInstance} does.
+     */
+    public static int nullOperandBranch(
+            ObjList<Function> whens,
+            IntList positions,
+            SqlExecutionContext sqlExecutionContext
+    ) throws SqlException {
+        final int count = whens.size();
+        int effectiveType = ColumnType.NULL;
+        for (int i = 0; i < count && ColumnType.isNull(effectiveType); i++) {
+            final Function key = whens.getQuick(i);
+            effectiveType = ArrayConstant.isUntypedEmpty(key) ? doubleArrayTypeOf(key.getType()) : key.getType();
+        }
+        final boolean isEqualityKeyed = isEqualityKeyed(effectiveType);
+        int matched = -1;
+        for (int i = 0; i < count; i++) {
+            final Function constant = whens.getQuick(i);
+            final int pos = positions.getQuick(i);
+            if (!constant.isConstant()) {
+                throw SqlException.$(pos, "constant expected");
+            }
+            if (isEqualityKeyed) {
+                checkEqualityKey(constant.getType(), ArrayConstant.isUntypedEmpty(constant), effectiveType, pos);
+                if (matched < 0 && isNullKey(constant, pos, effectiveType, sqlExecutionContext)) {
+                    matched = i;
+                }
+            } else {
+                if (matched < 0 && constant.isNullConstant()) {
+                    matched = i;
+                }
+                checkConvertibleKey(constant.getType(), effectiveType, pos);
+            }
+        }
+        return matched;
     }
 
     /**
@@ -1593,18 +1642,6 @@ public class SwitchFunctionFactory implements FunctionFactory {
         args.setQuick(keyIndex + 1, Misc.free(args.getQuick(keyIndex + 1)));
     }
 
-    /**
-     * Returns a key that none of the branches has, for the int and long hash maps to mark their empty slots with. A
-     * map reads a slot holding that key as empty, so a branch with the key would never match.
-     */
-    private static long unusedKey(LongList keys) {
-        long key = -1;
-        while (keys.indexOf(key) > -1) {
-            key--;
-        }
-        return key;
-    }
-
     private Function getCharSequenceKeyedFunction(
             ObjList<Function> args,
             IntList argPositions,
@@ -1887,54 +1924,6 @@ public class SwitchFunctionFactory implements FunctionFactory {
         return CaseCommon.getCaseFunction(position, returnType, picker, argsToPoke);
     }
 
-    private Function getIntKeyedFunction(
-            ObjList<Function> args,
-            IntList argPositions,
-            int position,
-            int n,
-            Function keyFunction,
-            int valueType,
-            Function elseBranch,
-            IntMethod intMethod
-    ) throws SqlException {
-        final LongList keys = new LongList();
-        for (int i = 1; i < n; i += 2) {
-            final Function fun = args.getQuick(i);
-            if (fun != null) {
-                keys.add(intMethod.getKey(fun, null));
-            }
-        }
-        final IntObjHashMap<Function> map = new IntObjHashMap<>(8, 0.5, (int) unusedKey(keys));
-        final ObjList<Function> argsToPoke = new ObjList<>();
-        for (int i = 1, k = 0; i < n; i += 2) {
-            if (args.getQuick(i) == null) {
-                removeBranch(args, i);
-                continue;
-            }
-            final int key = (int) keys.getQuick(k++);
-            final int index = map.keyIndex(key);
-            if (index < 0) {
-                throw SqlException.$(argPositions.getQuick(i), "duplicate branch");
-            }
-            map.putAt(index, key, args.getQuick(i + 1));
-            argsToPoke.add(args.getQuick(i + 1));
-        }
-
-        final Function elseB = getElseFunction(valueType, elseBranch);
-        final CaseFunctionPicker picker = record -> {
-            final int index = map.keyIndex(intMethod.getKey(keyFunction, record));
-            if (index < 0) {
-                return map.valueAtQuick(index);
-            }
-            return elseB;
-        };
-
-        argsToPoke.add(elseB);
-        argsToPoke.add(keyFunction);
-
-        return CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
-    }
-
     private Function getKeyedFunction(
             ObjList<Function> args,
             IntList argPositions,
@@ -1946,13 +1935,13 @@ public class SwitchFunctionFactory implements FunctionFactory {
     ) throws SqlException {
         return switch (ColumnType.tagOf(keyFunction.getType())) {
             case ColumnType.CHAR ->
-                    getIntKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_CHAR);
+                    getLongKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_CHAR);
             case ColumnType.INT, ColumnType.IPv4 ->
-                    getIntKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_INT);
+                    getLongKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_INT);
             case ColumnType.BYTE ->
-                    getIntKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_BYTE);
+                    getLongKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_BYTE);
             case ColumnType.SHORT ->
-                    getIntKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_SHORT);
+                    getLongKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_SHORT);
             case ColumnType.LONG ->
                     getLongKeyedFunction(args, argPositions, position, n, keyFunction, returnType, elseBranch, GET_LONG);
             case ColumnType.FLOAT, ColumnType.DOUBLE ->
@@ -1989,36 +1978,25 @@ public class SwitchFunctionFactory implements FunctionFactory {
             Function elseBranch,
             LongMethod longMethod
     ) throws SqlException {
-        final LongList keys = new LongList();
+        final LongKeyIndex map = new LongKeyIndex(n / 2);
+        final ObjList<Function> argsToPoke = new ObjList<>();
         for (int i = 1; i < n; i += 2) {
             final Function fun = args.getQuick(i);
-            if (fun != null) {
-                keys.add(longMethod.getKey(fun, null));
-            }
-        }
-        final LongObjHashMap<Function> map = new LongObjHashMap<>(8, 0.5, unusedKey(keys));
-        final ObjList<Function> argsToPoke = new ObjList<>();
-        for (int i = 1, k = 0; i < n; i += 2) {
-            if (args.getQuick(i) == null) {
+            if (fun == null) {
                 removeBranch(args, i);
                 continue;
             }
-            final long key = keys.getQuick(k++);
-            final int index = map.keyIndex(key);
-            if (index < 0) {
+            final long key = longMethod.getKey(fun, null);
+            if (!map.add(key, argsToPoke.size())) {
                 throw SqlException.$(argPositions.getQuick(i), "duplicate branch");
             }
-            map.putAt(index, key, args.getQuick(i + 1));
             argsToPoke.add(args.getQuick(i + 1));
         }
 
         final Function elseB = getElseFunction(valueType, elseBranch);
         final CaseFunctionPicker picker = record -> {
-            final int index = map.keyIndex(longMethod.getKey(keyFunction, record));
-            if (index < 0) {
-                return map.valueAtQuick(index);
-            }
-            return elseB;
+            final int index = map.get(longMethod.getKey(keyFunction, record));
+            return index >= 0 ? argsToPoke.getQuick(index) : elseB;
         };
         argsToPoke.add(elseB);
         argsToPoke.add(keyFunction);
@@ -2147,37 +2125,28 @@ public class SwitchFunctionFactory implements FunctionFactory {
             Function elseBranch,
             int timestampType
     ) throws SqlException {
-        final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-        final LongList keys = new LongList();
+        final LongKeyIndex map = new LongKeyIndex(n / 2);
+        final ObjList<Function> argsToPoke = new ObjList<>();
+        TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
+        long key;
         for (int i = 1; i < n; i += 2) {
             final Function fun = args.getQuick(i);
-            if (fun != null) {
-                keys.add(driver.from(fun.getTimestamp(null), ColumnType.getTimestampType(fun.getType())));
-            }
-        }
-        final LongObjHashMap<Function> map = new LongObjHashMap<>(8, 0.5, unusedKey(keys));
-        final ObjList<Function> argsToPoke = new ObjList<>();
-        for (int i = 1, k = 0; i < n; i += 2) {
-            if (args.getQuick(i) == null) {
+            if (fun == null) {
                 removeBranch(args, i);
                 continue;
             }
-            final long key = keys.getQuick(k++);
-            final int index = map.keyIndex(key);
-            if (index < 0) {
+            int funType = fun.getType();
+            key = driver.from(fun.getTimestamp(null), ColumnType.getTimestampType(funType));
+            if (!map.add(key, argsToPoke.size())) {
                 throw SqlException.$(argPositions.getQuick(i), "duplicate branch");
             }
-            map.putAt(index, key, args.getQuick(i + 1));
             argsToPoke.add(args.getQuick(i + 1));
         }
 
         final Function elseB = getElseFunction(valueType, elseBranch);
         final CaseFunctionPicker picker = record -> {
-            final int index = map.keyIndex(keyFunction.getTimestamp(record));
-            if (index < 0) {
-                return map.valueAtQuick(index);
-            }
-            return elseB;
+            final int index = map.get(keyFunction.getTimestamp(record));
+            return index >= 0 ? argsToPoke.getQuick(index) : elseB;
         };
         argsToPoke.add(elseB);
         argsToPoke.add(keyFunction);
@@ -2185,9 +2154,33 @@ public class SwitchFunctionFactory implements FunctionFactory {
         return CaseCommon.getCaseFunction(position, valueType, picker, argsToPoke);
     }
 
-    @FunctionalInterface
-    private interface IntMethod {
-        int getKey(Function function, Record record);
+    public static final class LongKeyIndex {
+        private final LongIntHashMap indices;
+        private int nullIndex = -1;
+
+        public LongKeyIndex(int size) {
+            indices = new LongIntHashMap(size, 0.5, Numbers.LONG_NULL);
+        }
+
+        public boolean add(long key, int branch) {
+            if (key == Numbers.LONG_NULL) {
+                if (nullIndex >= 0) {
+                    return false;
+                }
+                nullIndex = branch;
+            } else {
+                final int index = indices.keyIndex(key);
+                if (index < 0) {
+                    return false;
+                }
+                indices.putAt(index, key, branch);
+            }
+            return true;
+        }
+
+        public int get(long key) {
+            return key == Numbers.LONG_NULL ? nullIndex : indices.get(key);
+        }
     }
 
     /**
@@ -2771,7 +2764,7 @@ public class SwitchFunctionFactory implements FunctionFactory {
     /**
      * The key of a switch read through the switch's memoizer, which owns, initializes and closes it.
      */
-    private static final class KeyView implements Function {
+    private static final class KeyView extends SelectedFunction {
         private final MemoizerFunction memo;
 
         private KeyView(MemoizerFunction memo) {
@@ -2779,143 +2772,8 @@ public class SwitchFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public ArrayView getArray(Record rec) {
-            return memo.getArray(rec);
-        }
-
-        @Override
-        public BinarySequence getBin(Record rec) {
-            return memo.getBin(rec);
-        }
-
-        @Override
-        public long getBinLen(Record rec) {
-            return memo.getBinLen(rec);
-        }
-
-        @Override
-        public boolean getBool(Record rec) {
-            return memo.getBool(rec);
-        }
-
-        @Override
-        public byte getByte(Record rec) {
-            return memo.getByte(rec);
-        }
-
-        @Override
-        public char getChar(Record rec) {
-            return memo.getChar(rec);
-        }
-
-        @Override
-        public long getDate(Record rec) {
-            return memo.getDate(rec);
-        }
-
-        @Override
-        public void getDecimal128(Record rec, Decimal128 sink) {
-            memo.getDecimal128(rec, sink);
-        }
-
-        @Override
-        public short getDecimal16(Record rec) {
-            return memo.getDecimal16(rec);
-        }
-
-        @Override
-        public void getDecimal256(Record rec, Decimal256 sink) {
-            memo.getDecimal256(rec, sink);
-        }
-
-        @Override
-        public int getDecimal32(Record rec) {
-            return memo.getDecimal32(rec);
-        }
-
-        @Override
-        public long getDecimal64(Record rec) {
-            return memo.getDecimal64(rec);
-        }
-
-        @Override
-        public byte getDecimal8(Record rec) {
-            return memo.getDecimal8(rec);
-        }
-
-        @Override
-        public double getDouble(Record rec) {
-            return memo.getDouble(rec);
-        }
-
-        @Override
-        public float getFloat(Record rec) {
-            return memo.getFloat(rec);
-        }
-
-        @Override
-        public byte getGeoByte(Record rec) {
-            return memo.getGeoByte(rec);
-        }
-
-        @Override
-        public int getGeoInt(Record rec) {
-            return memo.getGeoInt(rec);
-        }
-
-        @Override
-        public long getGeoLong(Record rec) {
-            return memo.getGeoLong(rec);
-        }
-
-        @Override
-        public short getGeoShort(Record rec) {
-            return memo.getGeoShort(rec);
-        }
-
-        @Override
-        public int getIPv4(Record rec) {
-            return memo.getIPv4(rec);
-        }
-
-        @Override
-        public int getInt(Record rec) {
-            return memo.getInt(rec);
-        }
-
-        @Override
-        public Interval getInterval(Record rec) {
-            return memo.getInterval(rec);
-        }
-
-        @Override
-        public long getLong(Record rec) {
-            return memo.getLong(rec);
-        }
-
-        @Override
-        public long getLong128Hi(Record rec) {
-            return memo.getLong128Hi(rec);
-        }
-
-        @Override
-        public long getLong128Lo(Record rec) {
-            return memo.getLong128Lo(rec);
-        }
-
-        @Override
-        public void getLong256(Record rec, CharSink<?> sink) {
-            memo.getLong256(rec, sink);
-        }
-
-        @Override
-        public Long256 getLong256A(Record rec) {
-            return memo.getLong256A(rec);
-        }
-
-        @Override
-        public Long256 getLong256B(Record rec) {
-            return memo.getLong256B(rec);
+        protected Function select(Record record) {
+            return memo;
         }
 
         @Override
@@ -2924,58 +2782,8 @@ public class SwitchFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public short getShort(Record rec) {
-            return memo.getShort(rec);
-        }
-
-        @Override
-        public CharSequence getStrA(Record rec) {
-            return memo.getStrA(rec);
-        }
-
-        @Override
-        public CharSequence getStrB(Record rec) {
-            return memo.getStrB(rec);
-        }
-
-        @Override
-        public int getStrLen(Record rec) {
-            return memo.getStrLen(rec);
-        }
-
-        @Override
-        public CharSequence getSymbol(Record rec) {
-            return memo.getSymbol(rec);
-        }
-
-        @Override
-        public CharSequence getSymbolB(Record rec) {
-            return memo.getSymbolB(rec);
-        }
-
-        @Override
-        public long getTimestamp(Record rec) {
-            return memo.getTimestamp(rec);
-        }
-
-        @Override
         public int getType() {
             return memo.getType();
-        }
-
-        @Override
-        public Utf8Sequence getVarcharA(Record rec) {
-            return memo.getVarcharA(rec);
-        }
-
-        @Override
-        public Utf8Sequence getVarcharB(Record rec) {
-            return memo.getVarcharB(rec);
-        }
-
-        @Override
-        public int getVarcharSize(Record rec) {
-            return memo.getVarcharSize(rec);
         }
 
         @Override

@@ -27,7 +27,6 @@ package io.questdb.griffin.engine.functions.rnd;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
@@ -50,7 +49,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.std.Vect.BIN_SEARCH_SCAN_UP;
 
-public class RndSymbolZipfNFunctionFactory implements FunctionFactory {
+public class RndSymbolZipfNFunctionFactory implements RndFunctionFactory {
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -102,7 +101,7 @@ public class RndSymbolZipfNFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Symbol newInstance(
             int position,
             @Transient ObjList<Function> args,
             @Transient IntList argPositions,
@@ -140,18 +139,17 @@ public class RndSymbolZipfNFunctionFactory implements FunctionFactory {
             throw SqlException.$(argPositions.getQuick(1), "alpha must be positive");
         }
 
-        final Function result = new Func(symbolCount, alpha);
+        final Symbol result = new Func(symbolCount, alpha);
         Misc.freeObjList(args);
         return result;
     }
 
-    private static final class Func extends SymbolFunction implements Function {
+    private static final class Func extends Symbol {
         private final double alpha;
         private final int count;
         private final DoubleList cumulativeProbabilities;
         private final StringSink sinkA = new StringSink();
         private final StringSink sinkB = new StringSink();
-        private Rnd rnd;
 
         public Func(int count, double alpha) {
             this.count = count;
@@ -176,44 +174,8 @@ public class RndSymbolZipfNFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getInt(Record rec) {
-            return next();
-        }
-
-        @Override
-        public CharSequence getSymbol(Record rec) {
-            int key = next();
-            sinkA.clear();
-            sinkA.put("sym").put(key);
-            return sinkA;
-        }
-
-        @Override
-        public CharSequence getSymbolB(Record rec) {
-            int key = next();
-            sinkB.clear();
-            sinkB.put("sym").put(key);
-            return sinkB;
-        }
-
-        @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
-            this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
-        }
-
-        @Override
-        public boolean isSymbolTableStatic() {
-            return false;
+        public int nextKey(Rnd rnd) {
+            return next(rnd);
         }
 
         @Override
@@ -221,22 +183,6 @@ public class RndSymbolZipfNFunctionFactory implements FunctionFactory {
             Func func = new Func(count, alpha);
             func.rnd = new Rnd(this.rnd.getSeed0(), this.rnd.getSeed1());
             return func;
-        }
-
-        @Override
-        public boolean shouldMemoize() {
-            // Every accessor draws a fresh value, so getInt() and getSymbol() on one row disagree.
-            // A consumer that reads both - an all-symbol UNION resolves the re-symbolised key
-            // against the row's own text - would otherwise see two different values for one row.
-            return true;
-        }
-
-        @Override
-        public boolean supportsKeyValueAccess() {
-            // The dictionary is a fixed list built once per cursor, so getInt() returns an index
-            // and valueOf() resolves it without touching text. A key consumer (QWP egress) should
-            // therefore take the key path and encode each distinct value once, not once per row.
-            return true;
         }
 
         @Override
@@ -264,7 +210,7 @@ public class RndSymbolZipfNFunctionFactory implements FunctionFactory {
             return sinkA;
         }
 
-        private int next() {
+        private int next(Rnd rnd) {
             // Generate random value between 0 and 1
             double u = rnd.nextDouble();
             int idx = cumulativeProbabilities.binarySearch(u, BIN_SEARCH_SCAN_UP);

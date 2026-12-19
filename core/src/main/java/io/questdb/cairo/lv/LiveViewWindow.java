@@ -42,6 +42,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.cairo.vm.api.MemoryR;
 import io.questdb.griffin.SqlException;
@@ -53,12 +54,14 @@ import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
+import io.questdb.std.Vect;
 import io.questdb.std.datetime.MicrosecondClock;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -303,12 +306,16 @@ public class LiveViewWindow implements QuietCloseable {
     // not consumed them yet. What it decides is whether dropping the dirty set also hands
     // the backing memory back - see clearCheckpointDirtyAnchorMap.
     private boolean hasCheckpointEvictionsRecorded;
+    private boolean advancedAnchorState;
     private long lastCompactedFrontier = Long.MIN_VALUE;
     // Highest anchor value seen (the current bucket); prevFrontier is the bucket
     // before it. A sweep keeps partitions whose last anchor value is >= prevFrontier
     // (the current and previous buckets) and drops older ones.
     private long maxAnchorValue;
     private long prevFrontier = Long.MIN_VALUE;
+    private final LiveViewStatePageReader privateStateReader = new LiveViewStatePageReader();
+    private final LiveViewStatePageWriter privateStateWriter = new LiveViewStatePageWriter();
+    private @Nullable MemoryCARW privateStateScratch;
     // Reusable second anchor map for the frontier sweep; ping-pongs with anchorMap
     // so a sweep never allocates. Allocated once on the first sweep.
     private Map scratchAnchorMap;
@@ -534,6 +541,36 @@ public class LiveViewWindow implements QuietCloseable {
             @Nullable LiveViewWindowStatePlan windowStatePlan,
             @Nullable MemoryTracker memoryTracker
     ) {
+        return build(
+                configuration,
+                asm,
+                windowName,
+                projectedMetadata,
+                partitionColumnIndexes,
+                anchorExpression,
+                functions,
+                isAnchorMonotone,
+                checkpointAnchorPlan,
+                windowStatePlan,
+                memoryTracker,
+                true
+        );
+    }
+
+    public static LiveViewWindow build(
+            @NotNull CairoConfiguration configuration,
+            @NotNull BytecodeAssembler asm,
+            @NotNull String windowName,
+            @NotNull RecordMetadata projectedMetadata,
+            @NotNull IntList partitionColumnIndexes,
+            @NotNull Function anchorExpression,
+            @NotNull ObjList<WindowFunction> functions,
+            boolean isAnchorMonotone,
+            @Nullable LiveViewCheckpointAnchorPlan checkpointAnchorPlan,
+            @Nullable LiveViewWindowStatePlan windowStatePlan,
+            @Nullable MemoryTracker memoryTracker,
+            boolean allowRuntimeFusion
+    ) {
         int n = partitionColumnIndexes.size();
         if (n == 0) {
             throw CairoException.nonCritical()
@@ -598,7 +635,7 @@ public class LiveViewWindow implements QuietCloseable {
         // Both settings publish the same root shape under the same manifest, so a view
         // sealed under either restores under the other.
         LiveViewWindowStatePlan compiledPlan =
-                configuration.isSqlWindowMapFusionEnabled() ? storagePlan : null;
+                allowRuntimeFusion && configuration.isSqlWindowMapFusionEnabled() ? storagePlan : null;
         ColumnTypes fusedValueTypes = compiledPlan == null ? null : fusedMapValueTypes(compiledPlan);
         RecordSink fusedKeySink = fusedValueTypes == null
                 ? null
@@ -692,6 +729,18 @@ public class LiveViewWindow implements QuietCloseable {
         anchorMap.clear();
         tombstoneCount = 0;
         resetFrontier();
+        if (checkpointWindowStatePlan == null && checkpointStoragePlan != null) {
+            for (int p = 0, n = checkpointStoragePlan.getProjectionCount(); p < n; p++) {
+                if (!checkpointStoragePlan.isDurableProjection(p)) {
+                    continue;
+                }
+                final WindowFunction fn = checkpointStoragePlan.getProjectionFunction(p);
+                if (fn instanceof LiveViewKernelCall kc && kc.hasSharedStateOwner()) {
+                    continue;
+                }
+                fn.onCheckpointRestoreBegin();
+            }
+        }
     }
 
     /**
@@ -807,6 +856,7 @@ public class LiveViewWindow implements QuietCloseable {
         Misc.free(anchorMap);
         Misc.free(checkpointDirtyAnchorMap);
         Misc.free(scratchAnchorMap);
+        privateStateScratch = Misc.free(privateStateScratch);
     }
 
     /**
@@ -1519,6 +1569,10 @@ public class LiveViewWindow implements QuietCloseable {
         return windowName;
     }
 
+    boolean hasAdvancedAnchorState() {
+        return advancedAnchorState;
+    }
+
     /**
      * Borrows the compiled partition-key schema for synchronous checkpoint work. This
      * window owns the immutable array; package-internal callers must not mutate it or
@@ -1561,6 +1615,7 @@ public class LiveViewWindow implements QuietCloseable {
      * window will process. Called once per refresh cycle by the wrapping cursor.
      */
     public void init(RecordCursor baseCursor, SqlExecutionContext executionContext) throws SqlException {
+        advancedAnchorState = false;
         anchorExpression.init(baseCursor, executionContext);
     }
 
@@ -1701,6 +1756,7 @@ public class LiveViewWindow implements QuietCloseable {
         MapKey key = anchorMap.withKey();
         key.put(record, partitionKeySink);
         MapValue value = key.createValue();
+        advancedAnchorState = true;
 
         final boolean isNewPartition = value.isNew();
         if (isNewPartition) {
@@ -2050,14 +2106,35 @@ public class LiveViewWindow implements QuietCloseable {
                 continue;
             }
             final LiveViewAccumulatorProjection projection = plan.getProjection(p);
-            final Map map = plan.getProjectionFunction(p).getPartitionMap();
+            final WindowFunction fn = plan.getProjectionFunction(p);
+            if (fn instanceof LiveViewKernelCall kc && kc.hasSharedStateOwner()) {
+                continue;
+            }
+            final Map map = fn.getPartitionMap();
             if (map == null || !map.isOpen()) {
                 continue;
             }
             final MapKey key = map.withKey();
             LiveViewSnapshotKeyCodec.readKey(key, keySource, 0, partitionKeyTypes);
             final MapValue value = key.createValue();
-            if (projection.isPartitionKeyGuarded()) {
+            if (fn instanceof LiveViewKernelCall kc) {
+                if (projection.isPartitionKeyGuarded()) {
+                    if (!isPartitionKeyNullResolved) {
+                        isPartitionKeyNullResolved = true;
+                        isPartitionKeyNull = LiveViewSnapshotKeyCodec.isLeadingKeyColumnNull(
+                                keySource,
+                                0,
+                                partitionKeyTypes
+                        );
+                    }
+                    final MemoryCARW scratch = privateStateScratch();
+                    scratch.truncate();
+                    scratch.putLong(isPartitionKeyNull ? 0L : payload.getLong(projection.getNonNullCountFieldOffset()));
+                    kc.restoreCheckpointState(privateStateReader.of(scratch, 0, Long.BYTES), 0, value);
+                } else {
+                    kc.restoreCheckpointState(payload, projection.getFunctionStateOffset(), value);
+                }
+            } else if (projection.isPartitionKeyGuarded()) {
                 if (!isPartitionKeyNullResolved) {
                     isPartitionKeyNullResolved = true;
                     isPartitionKeyNull = LiveViewSnapshotKeyCodec.isLeadingKeyColumnNull(
@@ -2073,6 +2150,10 @@ public class LiveViewWindow implements QuietCloseable {
                         0,
                         isPartitionKeyNull ? 0L : payload.getLong(projection.getNonNullCountFieldOffset())
                 );
+                final int tombstoneIndex = fn.getTombstoneValueIndex();
+                if (tombstoneIndex >= 0) {
+                    value.putByte(tombstoneIndex, (byte) 0);
+                }
             } else {
                 projection.getFunctionComponent().restoreStateFrom(
                         payload,
@@ -2080,10 +2161,10 @@ public class LiveViewWindow implements QuietCloseable {
                         value,
                         0
                 );
-            }
-            final int tombstoneIndex = plan.getProjectionFunction(p).getTombstoneValueIndex();
-            if (tombstoneIndex >= 0) {
-                value.putByte(tombstoneIndex, (byte) 0);
+                final int tombstoneIndex = fn.getTombstoneValueIndex();
+                if (tombstoneIndex >= 0) {
+                    value.putByte(tombstoneIndex, (byte) 0);
+                }
             }
         }
     }
@@ -3022,6 +3103,16 @@ public class LiveViewWindow implements QuietCloseable {
             final MapValue source = findPrivateComponentValue(plan, c, keyBuffer);
             if (source == null) {
                 component.resetStateInto(payload, entryStateBytes, offset);
+            } else if (plan.getContributor(c) instanceof LiveViewKernelCall kernelCall) {
+                final MemoryCARW scratch = privateStateScratch();
+                scratch.truncate();
+                final long written = privateStateWriter.of(scratch, component.getStateLength()).freeze(kernelCall, source);
+                if (written != component.getStateLength()) {
+                    throw CairoException.critical(0)
+                            .put("live view checkpoint component state length mismatch [expected=")
+                            .put(component.getStateLength()).put(", actual=").put(written).put(']');
+                }
+                Vect.memcpy(payload + offset, scratch.addressOf(0), written);
             } else {
                 // A private partition map lays the component's fields out from slot 0 -
                 // the same equality the durable image rests on, and the plan already
@@ -3030,6 +3121,17 @@ public class LiveViewWindow implements QuietCloseable {
             }
         }
         return handle;
+    }
+
+    private MemoryCARW privateStateScratch() {
+        if (privateStateScratch == null) {
+            privateStateScratch = Vm.getCARWInstance(
+                    LiveViewCheckpointContracts.MAX_INLINE_LEAF_STATE_BYTES,
+                    Integer.MAX_VALUE,
+                    MemoryTag.NATIVE_DEFAULT
+            );
+        }
+        return privateStateScratch;
     }
 
     /**

@@ -31,7 +31,6 @@ import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.cairo.sql.SymbolTable;
@@ -46,13 +45,14 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
+import io.questdb.std.QuietCloseable;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory.advanceRingIndex;
 
-class LeadLagSymbolFunctionFactoryHelper {
+public final class LeadLagSymbolFunctionFactoryHelper {
 
     static void checkDefaultValue(Function defaultValue, int position, String functionName) throws SqlException {
         if (!defaultValue.isNullConstant()) {
@@ -76,7 +76,7 @@ class LeadLagSymbolFunctionFactoryHelper {
         // Hold copies of values resolved through a table-less argument; see valueBOf()/valueOf().
         private final StringSink sinkA = new StringSink();
         private final StringSink sinkB = new StringSink();
-        private final NullIncludingSymbolTable.Slot staticSymbolTable = new NullIncludingSymbolTable.Slot();
+        private final io.questdb.cairo.sql.NullIncludingSymbolTable.Slot staticSymbolTable = new io.questdb.cairo.sql.NullIncludingSymbolTable.Slot();
         // Resolves keys through a symbol table this function owns rather than through the
         // argument. A non-cached dictionary keeps a single A/B pair of buffers per table, so
         // resolving through the argument's table would let the source column, or any other
@@ -168,7 +168,7 @@ class LeadLagSymbolFunctionFactoryHelper {
                 // column returned. Give it buffers of its own.
                 return new CopyingSymbolTable(arg);
             }
-            return offset > 0 && arg.isSymbolTableStatic() ? NullIncludingSymbolTable.wrapOwned(table, false) : table;
+            return offset > 0 && arg.isSymbolTableStatic() ? io.questdb.cairo.sql.NullIncludingSymbolTable.wrapOwned(table, false) : table;
         }
 
         @Override
@@ -350,7 +350,7 @@ class LeadLagSymbolFunctionFactoryHelper {
             long count = 0;
 
             if (mapValue.isNew()) {
-                startOffset = memory.appendAddressFor(offset * Integer.BYTES) - memory.getPageAddress(0);
+                startOffset = LeadLagWindowFunctionFactoryHelper.allocatePartitionRing(mapValue, memory, offset * Integer.BYTES);
                 firstIdx = 0;
             } else {
                 startOffset = mapValue.getLong(0);
@@ -363,7 +363,6 @@ class LeadLagSymbolFunctionFactoryHelper {
                 count++;
             }
 
-            mapValue.putLong(0, startOffset);
             mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
@@ -520,7 +519,7 @@ class LeadLagSymbolFunctionFactoryHelper {
             long count = 0;
 
             if (mapValue.isNew()) {
-                startOffset = memory.appendAddressFor(offset * Integer.BYTES) - memory.getPageAddress(0);
+                startOffset = LeadLagWindowFunctionFactoryHelper.allocatePartitionRing(mapValue, memory, offset * Integer.BYTES);
                 firstIdx = 0;
             } else {
                 startOffset = mapValue.getLong(0);
@@ -533,7 +532,6 @@ class LeadLagSymbolFunctionFactoryHelper {
                 count++;
             }
 
-            mapValue.putLong(0, startOffset);
             mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
@@ -699,13 +697,13 @@ class LeadLagSymbolFunctionFactoryHelper {
     }
 
     // Resolves keys through a table-less argument into buffers of its own; see
-    // BaseSymbolWindowFunction.newSymbolTable().
-    private static class CopyingSymbolTable implements SymbolTable {
-        private final SymbolFunction arg;
+    // BaseSymbolWindowFunction.newSymbolTable(). The batch engine's lag() and lead() share it.
+    public static final class CopyingSymbolTable implements SymbolTable {
+        private final SymbolTable arg;
         private final StringSink sinkA = new StringSink();
         private final StringSink sinkB = new StringSink();
 
-        private CopyingSymbolTable(SymbolFunction arg) {
+        public CopyingSymbolTable(SymbolTable arg) {
             this.arg = arg;
         }
 

@@ -125,6 +125,14 @@ public final class IntervalAnalysis implements Mutable {
     }
 
     /**
+     * Whether the intervals read {@code conjunct}, a conjunct of the analysed predicate: they implement it, or narrow
+     * the rows by it while the residual keeps it, see {@link IntervalExtractor#isIntervalBound}.
+     */
+    public boolean isIntervalBound(BoundExpression conjunct) {
+        return extractor.isIntervalBound(conjunct);
+    }
+
+    /**
      * Whether the intervals are an empty set, so the scan reads no row.
      */
     public boolean isIntrinsicFalse() {

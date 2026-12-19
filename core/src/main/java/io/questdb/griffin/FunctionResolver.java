@@ -29,6 +29,7 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.MillisTimestampDriver;
+import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.FunctionArray;
 import io.questdb.cairo.sql.BindVariableService;
 import io.questdb.cairo.sql.Function;
@@ -41,6 +42,7 @@ import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
 import io.questdb.griffin.engine.functions.array.ArrayCreateFunctionFactory;
 import io.questdb.griffin.engine.functions.bind.IndexedParameterLinkFunction;
 import io.questdb.griffin.engine.functions.bind.NamedParameterLinkFunction;
+import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.BooleanSubQueryFunction;
 import io.questdb.griffin.engine.functions.cast.AbstractCastToLong256Function;
 import io.questdb.griffin.engine.functions.cast.CastByteToDecimalFunctionFactory;
@@ -73,6 +75,7 @@ import io.questdb.griffin.engine.functions.columns.BinColumn;
 import io.questdb.griffin.engine.functions.columns.BooleanColumn;
 import io.questdb.griffin.engine.functions.columns.ByteColumn;
 import io.questdb.griffin.engine.functions.columns.CharColumn;
+import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.functions.columns.DateColumn;
 import io.questdb.griffin.engine.functions.columns.DecimalColumn;
 import io.questdb.griffin.engine.functions.columns.DoubleColumn;
@@ -122,6 +125,7 @@ import io.questdb.griffin.engine.functions.constants.IntConstant;
 import io.questdb.griffin.engine.functions.constants.Long128Constant;
 import io.questdb.griffin.engine.functions.constants.Long256Constant;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.engine.functions.constants.NullArrayConstant;
 import io.questdb.griffin.engine.functions.constants.NullConstant;
 import io.questdb.griffin.engine.functions.constants.ShortConstant;
 import io.questdb.griffin.engine.functions.constants.StrConstant;
@@ -129,9 +133,12 @@ import io.questdb.griffin.engine.functions.constants.SymbolConstant;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory;
+import io.questdb.griffin.engine.functions.window.FollowingRowsFrame;
 import io.questdb.griffin.model.ComparedInstant;
 import io.questdb.griffin.plan.logical.BindVariableExpression;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
@@ -169,6 +176,20 @@ import static io.questdb.griffin.SqlKeywords.*;
  * {@link #createFunction}).
  */
 public class FunctionResolver implements Mutable, SwitchFunctionFactory.EqualityFactory {
+    private static final ObjList<FunctionFactoryDescriptor> CONJUNCTION;
+
+    static {
+        try {
+            CONJUNCTION = new ObjList<>(new FunctionFactoryDescriptor(new AndFunctionFactory()));
+        } catch (SqlException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    public static FunctionFactoryDescriptor intrinsicConjunction() {
+        return CONJUNCTION.getQuick(0);
+    }
+
     private static final boolean ASSERTIONS_ENABLED = FunctionResolver.class.desiredAssertionStatus();
     private static final int CAPTURED_ADMINISTRATIVE = 0;
     private static final int CAPTURED_NON_DETERMINISTIC = 1;
@@ -192,6 +213,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     private int executionRequirementPosition = -1;
     private RequirementFact firstNonDeterministicCall;
     private int nonDeterministicCallIndex = -1;
+    private int returnedArgumentIndex = -1;
 
     public FunctionResolver(CairoConfiguration configuration, FunctionFactoryCache functionFactoryCache) {
         this.configuration = configuration;
@@ -293,7 +315,8 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             case ColumnType.LONG -> LongColumn.newInstance(index);
             case ColumnType.FLOAT -> FloatColumn.newInstance(index);
             case ColumnType.DOUBLE -> DoubleColumn.newInstance(index);
-            case ColumnType.STRING ->
+            // a text array of the pgwire metadata functions reads as its text
+            case ColumnType.STRING, ColumnType.ARRAY_STRING ->
                 // we cannot use a pooled StrColumn instance, because it is not thread-safe
                     new StrColumn(index);
             case ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE ->
@@ -329,8 +352,8 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     public static void validateColumnType(int position, int columnType) throws SqlException {
         switch (ColumnType.tagOf(columnType)) {
             case ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
-                 ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.VARCHAR,
-                 ColumnType.VARCHAR_SLICE, ColumnType.SYMBOL, ColumnType.BINARY, ColumnType.DATE,
+                 ColumnType.LONG, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING, ColumnType.ARRAY_STRING,
+                 ColumnType.VARCHAR, ColumnType.VARCHAR_SLICE, ColumnType.SYMBOL, ColumnType.BINARY, ColumnType.DATE,
                  ColumnType.TIMESTAMP, ColumnType.GEOBYTE, ColumnType.GEOSHORT, ColumnType.GEOINT,
                  ColumnType.GEOLONG, ColumnType.NULL, ColumnType.LONG256, ColumnType.LONG128, ColumnType.UUID,
                  ColumnType.IPv4, ColumnType.INTERVAL, ColumnType.ARRAY, ColumnType.DECIMAL8, ColumnType.DECIMAL16,
@@ -488,7 +511,10 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * argument is constant or runtime constant and at least one is runtime constant, so only the topmost node of
      * such a subtree is wrapped.
      */
-    public static void wrapRuntimeConstants(ObjList<Function> args) {
+    public void wrapRuntimeConstants(ObjList<Function> args) {
+        if (executionRequirements.getLiveWalProgressPosition() >= 0) {
+            return;
+        }
         wrapRuntimeConstantsInternal(null, args);
     }
 
@@ -500,6 +526,23 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
     public static void wrapRuntimeConstants(FunctionExpression call, ObjList<Function> args) {
         assert call != null;
         wrapRuntimeConstantsInternal(call, args);
+    }
+
+    public static boolean hasMixedRuntimeConstants(FunctionExpression call) {
+        if (call.getArgumentCount() < 2) {
+            return false;
+        }
+        boolean allConstOrRuntimeConst = true;
+        boolean anyRuntimeConst = false;
+        for (int i = 0, n = call.getArgumentCount(); i < n; i++) {
+            final int flags = call.argumentAt(i).getFunctionFlags();
+            if ((flags & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) == 0) {
+                allConstOrRuntimeConst = false;
+            } else if ((flags & BoundExpression.RUNTIME_CONSTANT) != 0) {
+                anyRuntimeConst = true;
+            }
+        }
+        return anyRuntimeConst && !allConstOrRuntimeConst;
     }
 
     /**
@@ -592,6 +635,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         firstNonDeterministicCall = null;
         nonDeterministicCallIndex = -1;
         isCursorFunctionInstantiated = false;
+        returnedArgumentIndex = -1;
         equalityArgs.clear();
         equalityPositions.clear();
         equalityResolution.clear();
@@ -1229,6 +1273,8 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                     .I$();
             function = overload.isSwitch()
                     ? ((SwitchFunctionFactory) factory).newInstance(position, args, argPositions, configuration, equalityFactory(), executionContext)
+                    : factory instanceof AbstractWindowFunctionFactory.RowsFrames
+                    ? FollowingRowsFrame.newInstance(factory, position, args, argPositions, configuration, executionContext)
                     : factory.newInstance(position, args, argPositions, configuration, executionContext);
         } catch (SqlException | ImplicitCastException e) {
             // Best-effort cleanup: keep closing args even if one close() throws, and fold any
@@ -1272,11 +1318,22 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             }
         }
         executionRequirements.add(factory.getExecutionRequirements(), getRequirementPosition(position));
+        returnedArgumentIndex = -1;
         if (args != null) {
+            for (int i = 0, n = args.size(); i < n; i++) {
+                if (args.getQuick(i) == function) {
+                    returnedArgumentIndex = i;
+                    break;
+                }
+            }
             args.clear(); // To enforce that args are not used after this point
         }
         if (ColumnType.isCursor(function.getType())) {
             isCursorFunctionInstantiated = true;
+        } else if (ColumnType.isArray(function.getType()) && executionContext.getQueryEngine() == QueryEngine.BATCH
+                && returnedArgumentIndex < 0
+                && !(function instanceof ConstantFunction) && function.isConstant() && function.extendedOps() == null) {
+            return functionToConstant(function, position, true);
         }
         return function;
     }
@@ -1300,7 +1357,9 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                 throw th;
             }
         }
-        return cast != null && cast.isConstant() ? functionToConstant(cast, position) : cast;
+        return cast != null && cast.isConstant()
+                ? functionToConstant(cast, position, executionContext.getQueryEngine() == QueryEngine.BATCH)
+                : cast;
     }
 
     /**
@@ -1365,30 +1424,37 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      * evaluation carries {@code position}, the position of the call, unless a nested call already positioned it.
      */
     public Function functionToConstant(Function function, int position) {
-        Function newFunction;
-        try {
-            newFunction = functionToConstant0(function);
-        } catch (ImplicitCastException e) {
-            Misc.free(function, e);
-            throw e.getPosition() == 0 ? e.position(position) : e;
-        } catch (Throwable th) {
-            Misc.free(function, th);
-            throw th;
-        }
-
-        // Sometimes functionToConstant0 returns same instance as passed in parameter
-        if (newFunction != function) {
-            // and we want to close underlying function only in case it's different form returned newFunction
-            try {
-                function.close();
-            } catch (Throwable th) {
-                Misc.free(newFunction, th);
-                throw th;
-            }
-        }
-        return newFunction;
+        return functionToConstant(function, position, false);
     }
 
+    public boolean hasIntrinsicColumnEquality(int leftType, int rightType) {
+        argTypes.clear();
+        argTypes.add(leftType);
+        argTypes.add(rightType);
+        argTraits.clear();
+        argTraits.add(0);
+        argTraits.add(0);
+        final FunctionFactoryDescriptor equality = OverloadResolver.resolve(functionFactoryCache.getOverloadList("="),
+                argTypes, argTraits, false, false, argDistancesA, argDistancesB);
+        return equality == null || equality.isEquality();
+    }
+
+    public boolean hasIntrinsicIntegerCall(CharSequence name, BoundExpression left, BoundExpression right) {
+        argTypes.clear();
+        argTraits.clear();
+        if (left != null) {
+            argTypes.add(left.getDataType());
+            argTraits.add((left.getFunctionFlags() & BoundExpression.CONSTANT) != 0 ? OverloadResolver.ARG_CONSTANT : 0);
+        }
+        if (right != null) {
+            argTypes.add(right.getDataType());
+            argTraits.add((right.getFunctionFlags() & BoundExpression.CONSTANT) != 0 ? OverloadResolver.ARG_CONSTANT : 0);
+        }
+        final ObjList<FunctionFactoryDescriptor> overloads = functionFactoryCache.getOverloadList(name);
+        final FunctionFactoryDescriptor overload = overloads == null ? null : OverloadResolver.resolve(overloads,
+                argTypes, argTraits, false, false, argDistancesA, argDistancesB);
+        return overload != null && overload.isIntrinsic();
+    }
     /**
      * The first call or SHOW statement admitted since the capture {@code mark} began that needs the Enterprise
      * security context of the caller, see {@link #beginRequirementCapture()}, or null.
@@ -1423,6 +1489,14 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
      */
     public @Nullable RequirementFact getFirstNonDeterministicCall() {
         return firstNonDeterministicCall;
+    }
+
+    /**
+     * The index of the argument the function the last {@link #createFunction} built is, when its factory returned one
+     * of its arguments, otherwise -1.
+     */
+    public int getReturnedArgumentIndex() {
+        return returnedArgumentIndex;
     }
 
     /**
@@ -1545,6 +1619,9 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         if (fromType == castToType) {
             return arg0;
         }
+        if (ColumnType.isArrayWithWeakDims(fromType) && arg0 instanceof ColumnExpression) {
+            return null;
+        }
 
         if (arg0 instanceof ConstantExpression constant && constant.isNull() && ColumnType.isSymbolOrStringOrVarchar(castToType)) {
             return planNodes.constants.next().ofNullOfType(castToType, position)
@@ -1631,7 +1708,32 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             PlanNodePools planNodes,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        final ObjList<FunctionFactoryDescriptor> overload = functionFactoryCache.getOverloadList(name);
+        return selectOverloadBound(name, position, args, argPositions, planNodes, sqlExecutionContext, functionFactoryCache.getOverloadList(name));
+    }
+
+    public FunctionFactoryDescriptor selectConjunctionBound(
+            int position,
+            @Nullable @Transient ObjList<BoundExpression> args,
+            @Nullable @Transient IntList argPositions,
+            PlanNodePools planNodes,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        FunctionFactoryDescriptor overload;
+        do {
+            overload = selectOverloadBound("and", position, args, argPositions, planNodes, executionContext, CONJUNCTION);
+        } while (overload == null);
+        return overload;
+    }
+
+    private @Nullable FunctionFactoryDescriptor selectOverloadBound(
+            CharSequence name,
+            int position,
+            @Nullable @Transient ObjList<BoundExpression> args,
+            @Nullable @Transient IntList argPositions,
+            PlanNodePools planNodes,
+            SqlExecutionContext sqlExecutionContext,
+            @Nullable ObjList<FunctionFactoryDescriptor> overload
+    ) throws SqlException {
         if (overload == null) {
             throw invalidFunctionBound(name, position, args);
         }
@@ -1698,6 +1800,9 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         final int castToType = args.getQuick(1).getType();
         if (fromType == castToType) {
             return arg0;
+        }
+        if (ColumnType.isArrayWithWeakDims(fromType) && arg0 instanceof ColumnFunction) {
+            return null;
         }
 
         // A NULL constant casts to a NULL string, as a NULL value does at runtime. The casts to text fold a constant
@@ -1784,7 +1889,25 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             @Nullable @Transient IntList argPositions,
             SqlExecutionContext sqlExecutionContext
     ) throws SqlException {
-        final ObjList<FunctionFactoryDescriptor> overload = functionFactoryCache.getOverloadList(name);
+        return selectOverload(name, position, args, argPositions, sqlExecutionContext, functionFactoryCache.getOverloadList(name));
+    }
+
+    public FunctionFactoryDescriptor selectConjunction(int position, ObjList<Function> args, IntList argPositions, SqlExecutionContext executionContext) throws SqlException {
+        FunctionFactoryDescriptor overload;
+        do {
+            overload = selectOverload("and", position, args, argPositions, executionContext, CONJUNCTION);
+        } while (overload == null);
+        return overload;
+    }
+
+    private FunctionFactoryDescriptor selectOverload(
+            CharSequence name,
+            int position,
+            @Nullable ObjList<Function> args,
+            @Nullable IntList argPositions,
+            SqlExecutionContext sqlExecutionContext,
+            @Nullable ObjList<FunctionFactoryDescriptor> overload
+    ) throws SqlException {
         if (overload == null) {
             throw invalidFunction(name, position, args);
         }
@@ -1998,6 +2121,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                 return planNodes.cursors.next().ofBoolean(
                         cursor,
                         BoundExpression.RUNTIME_CONSTANT
+                                | BoundExpression.SCALAR_SUBQUERY
                                 | (cursor.getFunctionFlags() & (BoundExpression.STABLE_WITHIN_EXECUTION | BoundExpression.NON_DETERMINISTIC))
                 );
             }
@@ -2557,20 +2681,11 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             RuntimeConstFunction.foldBoundaryArgs(args, n);
             return;
         }
-        boolean isAllConstOrRuntimeConst = true;
-        boolean hasRuntimeConst = false;
-        for (int i = 0; i < n; i++) {
-            final int flags = call.argumentAt(i).getFunctionFlags();
-            if ((flags & BoundExpression.RUNTIME_CONSTANT) != 0) {
-                hasRuntimeConst = true;
-            } else if ((flags & BoundExpression.CONSTANT) == 0) {
-                isAllConstOrRuntimeConst = false;
-            }
-        }
-        if (hasRuntimeConst && !isAllConstOrRuntimeConst) {
+        if (hasMixedRuntimeConstants(call)) {
             for (int i = 0; i < n; i++) {
                 final Function arg = args.getQuick(i);
-                if (RuntimeConstFunction.isFoldable(arg, call.argumentAt(i).getFunctionFlags())) {
+                if (RuntimeConstFunction.isFoldable(arg, call.argumentAt(i).getFunctionFlags())
+                        && !SqlExecutionRequirements.requiresLiveWalProgress(call.argumentAt(i))) {
                     args.setQuick(i, RuntimeConstFunction.newInstance(arg));
                 }
             }
@@ -2683,7 +2798,7 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
             }
             case ColumnType.CHAR -> {
                 if (toType == ColumnType.SYMBOL) {
-                    return new CastCharToSymbolFunctionFactory.Func(function);
+                    return new CastCharToSymbolFunctionFactory.Func(function, position);
                 } else if (ColumnType.isDecimal(toType)) {
                     return CastStrToDecimalFunctionFactory.newInstance(
                             sqlExecutionContext.getDecimal256(), position, toType, function
@@ -2741,7 +2856,32 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
         return equalityResolver;
     }
 
-    private Function functionToConstant0(Function function) {
+    private Function functionToConstant(Function function, int position, boolean materializeArrayViews) {
+        Function newFunction;
+        try {
+            newFunction = functionToConstant0(function, materializeArrayViews);
+        } catch (ImplicitCastException e) {
+            Misc.free(function, e);
+            throw e.getPosition() == 0 ? e.position(position) : e;
+        } catch (Throwable th) {
+            Misc.free(function, th);
+            throw th;
+        }
+
+        // Sometimes functionToConstant0 returns same instance as passed in parameter
+        if (newFunction != function) {
+            // and we want to close underlying function only in case it's different form returned newFunction
+            try {
+                function.close();
+            } catch (Throwable th) {
+                Misc.free(newFunction, th);
+                throw th;
+            }
+        }
+        return newFunction;
+    }
+
+    private Function functionToConstant0(Function function, boolean materializeArrayViews) {
         int type = function.getType();
         return switch (ColumnType.tagOf(type)) {
             case ColumnType.INT -> {
@@ -2813,8 +2953,10 @@ public class FunctionResolver implements Mutable, SwitchFunctionFactory.Equality
                 if (function instanceof ArrayConstant) {
                     yield function;
                 }
-                if (function.getArray(null) instanceof FunctionArray array) {
-                    yield new ArrayConstant(array);
+                final ArrayView array = function.getArray(null);
+                if (array instanceof FunctionArray || materializeArrayViews && array != null
+                        && ColumnType.isSupportedArrayElementType(ColumnType.decodeArrayElementType(type))) {
+                    yield array.isNull() ? new NullArrayConstant(type) : new ArrayConstant(array);
                 }
                 yield function;
             }

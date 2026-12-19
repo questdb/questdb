@@ -135,6 +135,11 @@ public class ModeVarcharGroupByFunction extends VarcharFunction implements Unary
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }
@@ -173,7 +178,7 @@ public class ModeVarcharGroupByFunction extends VarcharFunction implements Unary
 
     @Override
     public void setNull(MapValue mapValue) {
-        mapValue.putLong(valueIndex, LONG_NULL);
+        mapValue.putLong(valueIndex, 0);
     }
 
     @Override

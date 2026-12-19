@@ -1,0 +1,147 @@
+# name: test/sql/windowfunctions/test_window_rows_following.test
+# description: Window frames that end at a bounded FOLLOWING offset
+# group: [window]
+#
+# The expected values follow PostgreSQL and DuckDB, which evaluate these frames the same way, and are computed by
+# hand. QuestDB differs deliberately:
+# - It evaluates the bounded FOLLOWING end of ROWS frames only. A RANGE or GROUPS frame that ends at an offset
+#   FOLLOWING, a frame that starts FOLLOWING, a frame that starts at an offset PRECEDING and ends UNBOUNDED FOLLOWING,
+#   and EXCLUDE CURRENT ROW with a frame that ends FOLLOWING fail, where PostgreSQL and DuckDB evaluate them.
+# - sum() and avg() of an INT column are DOUBLE, where PostgreSQL returns BIGINT and NUMERIC.
+# - A ROWS frame bound counts at most 2147483646 rows, so that a frame and its current row fit an int; PostgreSQL
+#   takes any BIGINT offset.
+# - IGNORE NULLS follows DuckDB, which writes it inside the call, first_value(v IGNORE NULLS); QuestDB writes it after
+#   the call. PostgreSQL has no IGNORE NULLS.
+
+statement ok
+CREATE TABLE t (id INT, p SYMBOL, v INT);
+
+statement ok
+INSERT INTO t VALUES (1, 'a', 10), (2, 'b', NULL), (3, 'a', 20), (4, 'a', NULL), (5, 'b', 5), (6, 'a', 30), (7, 'b', -5), (8, 'c', 7);
+
+# a frame around the current row
+query IRIIII
+SELECT id, sum(v) OVER w, count(v) OVER w, count(*) OVER w, min(v) OVER w, max(v) OVER w
+FROM t WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) ORDER BY id
+----
+1 10.000000 1 2 10 10
+2 30.000000 2 3 10 20
+3 20.000000 1 3 20 20
+4 25.000000 2 3 5 20
+5 35.000000 2 3 5 30
+6 30.000000 3 3 -5 30
+7 32.000000 3 3 -5 30
+8 2.000000 2 2 -5 7
+
+# frames that start at the current row, in partitions of four, three and one row
+query IRRIIII
+SELECT id, sum(v) OVER w, avg(v) OVER w, count(v) OVER w, count(*) OVER w, first_value(v) OVER w, last_value(v) OVER w
+FROM t WINDOW w AS (PARTITION BY p ORDER BY id ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) ORDER BY id
+----
+1 30.000000 15.000000 2 3 10 NULL
+2 0.000000 0.000000 2 3 NULL -5
+3 50.000000 25.000000 2 3 20 30
+4 30.000000 30.000000 1 2 NULL 30
+5 0.000000 0.000000 2 2 5 -5
+6 30.000000 30.000000 1 1 30 30
+7 -5.000000 -5.000000 1 1 -5 -5
+8 7.000000 7.000000 1 1 7 7
+
+# frames that start at the partition's first row
+query IRI
+SELECT id, sum(v) OVER w, max(v) OVER w
+FROM t WINDOW w AS (PARTITION BY p ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) ORDER BY id
+----
+1 30.000000 20
+2 5.000000 5
+3 30.000000 20
+4 60.000000 30
+5 0.000000 5
+6 60.000000 30
+7 0.000000 5
+8 7.000000 7
+
+# frames longer than their partitions
+query IRII
+SELECT id, avg(v) OVER w, count(v) OVER w, nth_value(v, 2) OVER w
+FROM t WINDOW w AS (PARTITION BY p ORDER BY id ROWS BETWEEN 2 PRECEDING AND 5 FOLLOWING) ORDER BY id
+----
+1 20.000000 3 20
+2 0.000000 2 5
+3 20.000000 3 20
+4 20.000000 3 20
+5 0.000000 2 5
+6 25.000000 2 NULL
+7 0.000000 2 5
+8 7.000000 1 NULL
+
+# every row of more rows than a batch: x - 1, x and x + 1, without x - 1 in the first row and x + 1 in the last
+query II
+SELECT count(*), sum(CASE WHEN s = CASE WHEN x = 1 THEN 3 WHEN x = 10000 THEN 19999 ELSE 3 * x END THEN 1 ELSE 0 END)
+FROM (SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) s FROM long_sequence(10000))
+----
+10000 10000
+
+statement error
+SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM t
+----
+db error: ERROR: frame end supports _number_ PRECEDING and CURRENT ROW only
+
+
+statement error
+SELECT sum(v) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t
+----
+db error: ERROR: frame end supports _number_ PRECEDING and CURRENT ROW only
+
+
+statement error
+SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM t
+----
+db error: ERROR: frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only
+
+
+statement error
+SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND UNBOUNDED FOLLOWING) FROM t
+----
+db error: ERROR: frame end supports UNBOUNDED FOLLOWING only when frame start is UNBOUNDED PRECEDING
+
+
+statement error
+SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 3000000000 PRECEDING AND CURRENT ROW) FROM t
+----
+db error: ERROR: frame start exceeds maximum supported size [rows=3000000000, max=2147483646]
+
+
+statement ok
+CREATE TABLE ln (id INT, v INT);
+
+statement ok
+INSERT INTO ln VALUES (1, NULL), (2, NULL), (3, 5), (4, NULL), (5, 7), (6, NULL);
+
+# the first and the last value of the rows up to the current one: none before the first row that holds one
+query IIIII
+SELECT id, first_value(v) IGNORE NULLS OVER (ORDER BY id), last_value(v) IGNORE NULLS OVER (ORDER BY id),
+    first_value(v) IGNORE NULLS OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+    last_value(v) IGNORE NULLS OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+FROM ln ORDER BY id
+----
+1 NULL NULL NULL NULL
+2 NULL NULL NULL NULL
+3 5 5 5 5
+4 5 5 5 5
+5 5 7 5 7
+6 5 7 5 7
+
+# the whole result, and the rows up to the next one
+query IIIII
+SELECT id, first_value(v) IGNORE NULLS OVER (), last_value(v) IGNORE NULLS OVER (),
+    first_value(v) IGNORE NULLS OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING),
+    last_value(v) IGNORE NULLS OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING)
+FROM ln ORDER BY id
+----
+1 5 7 NULL NULL
+2 5 7 5 5
+3 5 7 5 5
+4 5 7 5 7
+5 5 7 5 7
+6 5 7 5 7

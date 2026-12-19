@@ -35,6 +35,8 @@ import org.jetbrains.annotations.NotNull;
  */
 public class ExplainModel implements ExecutionModel, Mutable, Sinkable {
     public static final ObjectFactory<ExplainModel> FACTORY = ExplainModel::new;
+    public static final int FORMAT_ALL = 4;
+    public static final int FORMAT_BASIC = 3;
     public static final int FORMAT_JSON = 2;
     public static final int FORMAT_TEXT = 1;
     private int format;
@@ -83,6 +85,11 @@ public class ExplainModel implements ExecutionModel, Mutable, Sinkable {
     @Override
     public void toSink(@NotNull CharSink<?> sink) {
         sink.putAscii("EXPLAIN");
-        sink.putAscii(" (FORMAT ").putAscii(format == FORMAT_TEXT ? "TEXT" : "JSON").putAscii(") ");
+        sink.putAscii(" (FORMAT ").putAscii(switch (format) {
+            case FORMAT_ALL -> "ALL";
+            case FORMAT_BASIC -> "BASIC";
+            case FORMAT_JSON -> "JSON";
+            default -> "TEXT";
+        }).putAscii(") ");
     }
 }

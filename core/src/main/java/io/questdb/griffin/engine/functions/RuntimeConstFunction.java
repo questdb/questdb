@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.table.WaitWalFunction;
@@ -149,9 +150,9 @@ public interface RuntimeConstFunction extends UnaryFunction {
      * (bind variables, {@code now()}) already cache their value, so wrapping them only adds overhead.
      */
     static boolean isFoldable(Function function) {
-        // O(1) gates first; the two recursive predicates (isConstant/isRuntimeConstant walk the whole
-        // arg subtree) run last, so a non-composite or non-foldable-type arg never pays for them.
-        return isFoldableShape(function) && !function.isConstant() && function.isRuntimeConstant();
+        // O(1) gates first; the recursive predicates (isConstant, isRuntimeConstant and isStableWithinExecution walk
+        // the whole arg subtree) run last, so a non-composite or non-foldable-type arg never pays for them.
+        return isFoldableShape(function) && !function.isConstant() && function.isRuntimeConstant() && function.isStableWithinExecution();
     }
 
     /**
@@ -159,7 +160,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
      * {@code functionFlags}, the {@link BoundExpression} flags it was built from.
      */
     static boolean isFoldable(Function function, int functionFlags) {
-        return (functionFlags & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT)) == BoundExpression.RUNTIME_CONSTANT
+        return (functionFlags & (BoundExpression.CONSTANT | BoundExpression.RUNTIME_CONSTANT | BoundExpression.STABLE_WITHIN_EXECUTION))
+                == (BoundExpression.RUNTIME_CONSTANT | BoundExpression.STABLE_WITHIN_EXECUTION)
                 && isFoldableShape(function);
     }
 
@@ -362,6 +364,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getBool(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -443,6 +447,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getByte(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -524,6 +530,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getChar(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -609,6 +617,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getDate(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (!isText && RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -693,6 +703,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getDouble(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -774,6 +786,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getFloat(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -856,6 +870,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getGeoByte(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -938,6 +954,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getGeoInt(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -1020,6 +1038,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getGeoLong(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -1102,6 +1122,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getGeoShort(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -1183,6 +1205,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getIPv4(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -1269,6 +1293,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             // Numbers.intToLong maps INT_NULL to LONG_NULL.
             try {
                 value = arg.getInt(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -1350,6 +1376,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getLong(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -1431,6 +1459,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getShort(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -1517,6 +1547,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             arg.init(symbolTableSource, executionContext);
             try {
                 value = arg.getTimestamp(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (!isText && RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;
@@ -1611,6 +1643,8 @@ public interface RuntimeConstFunction extends UnaryFunction {
             try {
                 lo = arg.getLong128Lo(null);
                 hi = arg.getLong128Hi(null);
+            } catch (QueryPendingException e) {
+                throw e;
             } catch (Throwable th) {
                 if (RuntimeConstFunction.isDeferrable(th)) {
                     hasInitError = true;

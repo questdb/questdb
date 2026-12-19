@@ -48,6 +48,10 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -61,7 +65,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.engine.table.ShowCreateTableRecordCursorFactory.inVolumeToSink;
 
-public class ShowCreateMatViewRecordCursorFactory extends AbstractRecordCursorFactory {
+public class ShowCreateMatViewRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     public static final int N_DDL_COL = 0;
     private static final RecordMetadata METADATA;
     // the view a SHOW written in a view reads the materialized view through, see
@@ -83,9 +87,19 @@ public class ShowCreateMatViewRecordCursorFactory extends AbstractRecordCursorFa
     }
 
     @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("show_create_materialized_view").detail("of", tableToken.getTableName());
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         return cursor.of(executionContext, tableToken, tokenPosition, tableFunctionView);
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override

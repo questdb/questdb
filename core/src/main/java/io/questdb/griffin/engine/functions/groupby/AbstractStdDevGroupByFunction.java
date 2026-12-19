@@ -99,6 +99,11 @@ public abstract class AbstractStdDevGroupByFunction extends DoubleFunction imple
 
     // Chan et al. [CGL82; CGL83]
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public void merge(MapValue destValue, MapValue srcValue) {
         long srcCount = srcValue.getLong(valueIndex + 2);
         if (srcCount == 0) {

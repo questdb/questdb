@@ -27,12 +27,10 @@ package io.questdb.griffin.engine.functions.array;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.DirectArray;
-import io.questdb.cairo.arr.FlatArrayView;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.sql.WeakDimsArrayFunction;
-import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -91,23 +89,12 @@ public class DoubleArrayMultiplyScalarFunctionFactory implements FunctionFactory
 
         @Override
         public ArrayView getArray(Record rec) {
-            ArrayView arr = arrayArg.getArray(rec);
-            if (arr.isNull()) {
+            final ArrayView input = arrayArg.getArray(rec);
+            if (input.isNull()) {
                 array.ofNull();
                 return array;
             }
-
-            final double scalarValue = scalarArg.getDouble(rec);
-            final MemoryA memory = array.copyShapeAndStartMemoryA(arr);
-            if (arr.isVanilla()) {
-                FlatArrayView flatView = arr.flatView();
-                for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
-                    memory.putDouble(flatView.getDoubleAtAbsIndex(i) * scalarValue);
-                }
-            } else {
-                calculateRecursive(arr, 0, 0, scalarValue, memory);
-            }
-            return array;
+            return DoubleArrayMath.MUL.scalar(input, scalarArg.getDouble(rec), false, array);
         }
 
         @Override
@@ -140,23 +127,6 @@ public class DoubleArrayMultiplyScalarFunctionFactory implements FunctionFactory
         @Override
         public boolean isThreadSafe() {
             return false;
-        }
-
-        private static void calculateRecursive(ArrayView view, int dim, int flatIndex, double scalarValue, MemoryA memOut) {
-            final int count = view.getDimLen(dim);
-            final int stride = view.getStride(dim);
-            final boolean atDeepestDim = dim == view.getDimCount() - 1;
-            if (atDeepestDim) {
-                for (int i = 0; i < count; i++) {
-                    memOut.putDouble(view.getDouble(flatIndex) * scalarValue);
-                    flatIndex += stride;
-                }
-            } else {
-                for (int i = 0; i < count; i++) {
-                    calculateRecursive(view, dim + 1, flatIndex, scalarValue, memOut);
-                    flatIndex += stride;
-                }
-            }
         }
     }
 }

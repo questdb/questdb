@@ -24,6 +24,7 @@
 
 package io.questdb.test.cairo.lv;
 
+import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
@@ -50,15 +51,22 @@ import io.questdb.cairo.security.AllowAllSecurityContext;
 import io.questdb.cairo.security.ReadOnlySecurityContext;
 import io.questdb.cairo.sql.ColumnMapping;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.WindowSPI;
 import io.questdb.cairo.wal.WalPurgeJob;
 import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchTestHooks;
+import io.questdb.griffin.batch.ReadPathPolicy;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.functions.window.BaseWindowFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.CharSequenceLongHashMap;
 import io.questdb.std.Chars;
 import io.questdb.std.FilesFacade;
@@ -71,6 +79,7 @@ import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
+import io.questdb.test.mp.TestWorkerPool;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
@@ -79,6 +88,8 @@ import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -185,6 +196,130 @@ public class LiveViewTest extends AbstractLiveViewTest {
                     e.getMessage().contains(expectedMessageFragment)
             );
         }
+    }
+
+    private void assertBatchRefreshOfFilteredInput(String predicate, boolean isJitCompiled) throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE lim AS (SELECT 1L m FROM long_sequence(1))");
+            final AtomicInteger generations = new AtomicInteger();
+            final AtomicInteger compiles = new AtomicInteger();
+            engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
+                @Override
+                public void onGenerate() {
+                    generations.incrementAndGet();
+                }
+
+                @Override
+                public void onJitCompile() {
+                    compiles.incrementAndGet();
+                }
+
+                @Override
+                public void onJitSerialize() {
+                }
+            });
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS " +
+                        "SELECT ts, x, count(*) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn " +
+                        "FROM base WHERE " + predicate);
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                engine.getBatchTestHooks().setCompileObserver(null);
+            }
+            Assert.assertTrue((isJitCompiled ? compiles : generations).get() > 0);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("""
+                        INSERT INTO base VALUES
+                            ('2026-01-01T00:00:01.000000Z', 1, 'a'), ('2026-01-01T00:00:02.000000Z', 2, 'b'),
+                            ('2026-01-01T00:00:03.000000Z', 3, 'a'), ('2026-01-01T00:00:04.000000Z', 4, 'a')
+                        """);
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+            }
+            Assert.assertFalse(engine.getLiveViewRegistry().getViewInstance("lv").isInvalid());
+            assertQuery("SELECT ts, x, rn FROM lv ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tx\trn
+                            2026-01-01T00:00:02.000000Z\t2\t1
+                            2026-01-01T00:00:03.000000Z\t3\t1
+                            2026-01-01T00:00:04.000000Z\t4\t2
+                            """);
+        });
+    }
+
+    /**
+     * Seeds a live view over a filtered and projected base on the batch engine, with a refresh job and a query pool of
+     * {@code workers}, checks its rows against the query it stands for, and returns the overloads the batch kernels of
+     * the refresh job's compile selected.
+     */
+    private int assertPlanSplitLiveViewInput(int workers) throws Exception {
+        final AtomicInteger selections = new AtomicInteger();
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base SELECT (x * 30_000_000L)::TIMESTAMP, x, ('k' || (x % 3))::SYMBOL FROM long_sequence(30_000)");
+            drainWalQueue();
+            final Thread owner = Thread.currentThread();
+            final Set<Thread> threads = ConcurrentHashMap.newKeySet();
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    threads.add(Thread.currentThread());
+                    return true;
+                }
+            });
+            final TestWorkerPool pool = new TestWorkerPool("plan-split-lv", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+            WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+            pool.start(LOG);
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, workers)) {
+                // the arms of the filter's CASE cast to their common DECIMAL type, an overload the first build of the
+                // filter selects, and the input projection names the partition key
+                final String view = "SELECT ts, x, g AS s, count(*) OVER (PARTITION BY s ORDER BY ts ROWS 7 PRECEDING) c FROM base "
+                        + "WHERE x % 17 = 1 AND CASE WHEN x % 2 = 0 THEN x::DECIMAL(30, 2) ELSE x::DECIMAL(25, 1) END > 0";
+                execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM BEGINNING AS " + view + " AND test_latched_counter()");
+                engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
+                    @Override
+                    public void onGenerate() {
+                    }
+
+                    @Override
+                    public void onJitCompile() {
+                    }
+
+                    @Override
+                    public void onJitSerialize() {
+                    }
+
+                    @Override
+                    public void onOverloadSelection() {
+                        selections.incrementAndGet();
+                    }
+                });
+                try {
+                    driveSeedToCompletion(job, "lv");
+                } finally {
+                    engine.getBatchTestHooks().setCompileObserver(null);
+                }
+                if (workers > 1) {
+                    Assert.assertTrue("filter executed by " + threads, threads.size() > 1);
+                } else {
+                    Assert.assertEquals(Set.of(owner), threads);
+                }
+                assertSqlCursors(view, "SELECT * FROM lv");
+                assertNoRefreshFaults("lv");
+            } finally {
+                pool.halt();
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+            execute("DROP LIVE VIEW lv");
+            execute("DROP TABLE base");
+        });
+        return selections.get();
     }
 
     private void assertRebaseWalReachesSuspensionCheck(TableToken token) {
@@ -886,6 +1021,17 @@ public class LiveViewTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testPlanSplitLiveViewInputDescribesEachStageOnce() throws Exception {
+        // the batch engine describes the filter and the projection of a live view's input once, and builds them for
+        // each driver of a parallel read of the base from that description: four drivers select as many overloads as
+        // one, as no driver selects one of its own, and they read the rows a serial read reads
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
+        final int serial = assertPlanSplitLiveViewInput(1);
+        Assert.assertTrue("the compile selects no overload", serial > 0);
+        Assert.assertEquals(serial, assertPlanSplitLiveViewInput(4));
+    }
+
+    @Test
     public void testQueryOverAViewWhoseTableGrowsItsSymbolCapacityPlansAgainstThePooledReader() throws Exception {
         // The view's table starts at cairo.default.symbol.capacity whatever the base declares, so
         // the WAL apply that takes it past the auto-scale threshold rewrites its SYMBOL column.
@@ -977,6 +1123,55 @@ public class LiveViewTest extends AbstractLiveViewTest {
                             """);
             assertNoRefreshFaults("lv");
         });
+    }
+
+    @Test
+    public void testRefreshUnderBatchEngine() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS " +
+                        "SELECT ts, x, count(*) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn FROM base");
+                Assert.assertEquals(QueryEngine.BATCH, sqlExecutionContext.getQueryEngine());
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("""
+                        INSERT INTO base VALUES
+                            ('2026-01-01T00:00:01.000000Z', 1, 'a'), ('2026-01-01T00:00:02.000000Z', 2, 'b'),
+                            ('2026-01-01T00:00:03.000000Z', 3, 'a'), ('2026-01-01T00:00:04.000000Z', 4, 'a')
+                        """);
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+            }
+            Assert.assertFalse(engine.getLiveViewRegistry().getViewInstance("lv").isInvalid());
+            assertQuery("SELECT ts, x, rn FROM lv ORDER BY ts")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("""
+                            ts\tx\trn
+                            2026-01-01T00:00:01.000000Z\t1\t1
+                            2026-01-01T00:00:02.000000Z\t2\t1
+                            2026-01-01T00:00:03.000000Z\t3\t2
+                            2026-01-01T00:00:04.000000Z\t4\t3
+                            """);
+        });
+    }
+
+    @Test
+    public void testRefreshUnderBatchEngineCompilesInputFilterWithoutPlanCache() throws Exception {
+        // a live view's input stages belong to no cached plan: its JIT filter compiles without a plan's artifact cache
+        assertBatchRefreshOfFilteredInput("x > 1", true);
+    }
+
+    @Test
+    public void testRefreshUnderBatchEngineGeneratesFilterSubqueryWithoutPlanCache() throws Exception {
+        // the sub-query of a live view's input filter generates without a plan's artifact cache, as its filter does
+        assertBatchRefreshOfFilteredInput("x > (SELECT max(m) FROM lim)", false);
     }
 
     @Test
@@ -3807,6 +4002,11 @@ public class LiveViewTest extends AbstractLiveViewTest {
             drainWalQueue();
             try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
                 drainJob(job);
+                final var plan = engine.getLiveViewRegistry().getViewInstance("lv").getCompiledPlan();
+                Assert.assertNotNull(plan.getFilter());
+                Assert.assertFalse(plan.getPageFrameFactory().usesIndex());
+                Assert.assertFalse(plan.getPageFrameFactory().isIntervalScan());
+                Assert.assertEquals(RecordCursorFactory.SCAN_DIRECTION_FORWARD, plan.getPageFrameFactory().getScanDirection());
             }
             drainWalQueue();
 
@@ -4458,6 +4658,72 @@ public class LiveViewTest extends AbstractLiveViewTest {
                     "        Row backward scan\n" +
                     "        Frame backward scan on: lv\n");
             execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testExplicitReadModeMapsTheReadsOfALiveView() throws Exception {
+        // the batch engine reads a live view through its in-memory tier and the frames of its table, which it maps
+        // whatever its read mode, see ReadPathPolicy.Reason#LIVE_VIEW
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_MODE, "io");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, x LONG, g SYMBOL) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 100ms START FROM NOW AS " +
+                    "SELECT ts, x, count(*) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn FROM base");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("""
+                        INSERT INTO base VALUES
+                            ('2026-01-01T00:00:01.000000Z', 1, 'a'), ('2026-01-01T00:00:02.000000Z', 2, 'b'),
+                            ('2026-01-01T00:00:03.000000Z', 3, 'a'), ('2026-01-01T00:00:04.000000Z', 4, 'a')
+                        """);
+                drainWalQueue();
+                driveRefreshToQuiescence(job);
+            }
+            final ObjList<String> built = new ObjList<>();
+            engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
+                @Override
+                public void onGenerate() {
+                }
+
+                @Override
+                public void onJitCompile() {
+                }
+
+                @Override
+                public void onJitSerialize() {
+                }
+
+                @Override
+                public void onScanBuild(ReadPathPolicy.Path path, ReadPathPolicy.Reason reason) {
+                    synchronized (built) {
+                        built.add(path.name() + ' ' + reason.name());
+                    }
+                }
+            });
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                assertQuery("SELECT ts, x, rn FROM lv ORDER BY ts")
+                        .noLeakCheck()
+                        .timestamp("ts")
+                        .expectSize()
+                        .noRandomAccess()
+                        .returns("""
+                                ts	x	rn
+                                2026-01-01T00:00:01.000000Z	1	1
+                                2026-01-01T00:00:02.000000Z	2	1
+                                2026-01-01T00:00:03.000000Z	3	2
+                                2026-01-01T00:00:04.000000Z	4	3
+                                """);
+            } finally {
+                engine.getBatchTestHooks().setCompileObserver(null);
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            }
+            synchronized (built) {
+                Assert.assertTrue(built.size() > 0);
+                for (int i = 0, n = built.size(); i < n; i++) {
+                    Assert.assertEquals("MAPPED LIVE_VIEW", built.getQuick(i));
+                }
+            }
         });
     }
 

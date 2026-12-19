@@ -36,8 +36,10 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.constants.TimestampConstant;
@@ -522,14 +524,18 @@ public class EqSymTimestampFunctionFactoryTest extends AbstractCairoTest {
                 try (RecordCursorFactory factory = select("SELECT stamp::SYMBOL = 1::" + timestamp + " AS matches FROM x")) {
                     new QueryAssertion(engine, factory).withContext(sqlExecutionContext).expectSize().returns("matches\ntrue\n");
                     execute("UPDATE x SET stamp = 'invalid'");
-                    try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
-                        Assert.assertTrue(cursor.hasNext());
-                        for (int i = 0; i < 2; i++) {
-                            try {
-                                cursor.getRecord().getBool(0);
-                                Assert.fail("expected invalid timestamp");
-                            } catch (ImplicitCastException e) {
-                                TestUtils.assertContains(e.getFlyweightMessage(), "inconvertible value: `invalid` [SYMBOL -> " + timestamp + "]");
+                    final boolean batch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                    for (int i = 0; i < 2; i++) {
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            if (batch) {
+                                final ImplicitCastException ex = Assert.assertThrows(ImplicitCastException.class, cursor::hasNext);
+                                TestUtils.assertContains(ex.getFlyweightMessage(), "inconvertible value: `invalid` [SYMBOL -> " + timestamp + "]");
+                            } else {
+                                Assert.assertTrue(cursor.hasNext());
+                                for (int read = 0; read < 2; read++) {
+                                    final ImplicitCastException ex = Assert.assertThrows(ImplicitCastException.class, () -> cursor.getRecord().getBool(0));
+                                    TestUtils.assertContains(ex.getFlyweightMessage(), "inconvertible value: `invalid` [SYMBOL -> " + timestamp + "]");
+                                }
                             }
                         }
                     }
@@ -554,9 +560,13 @@ public class EqSymTimestampFunctionFactoryTest extends AbstractCairoTest {
                 final String query = "SELECT stamp, stamp = 1::" + timestamp + " AS eq, stamp != 1::" + timestamp + " AS ne FROM ("
                         + "SELECT stamp::SYMBOL AS stamp FROM x UNION ALL SELECT stamp::SYMBOL AS stamp FROM y)";
                 try (RecordCursorFactory factory = select(query)) {
-                    Assert.assertEquals(UnionSymbolCastRecordCursorFactory.class, factory.getBaseFactory().getBaseFactory().getClass());
+                    final boolean batch = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH;
+                    final Class<?> projection = batch ? BatchRecordCursorFactory.class : VirtualRecordCursorFactory.class;
+                    if (!batch) {
+                        Assert.assertEquals(UnionSymbolCastRecordCursorFactory.class, factory.getBaseFactory().getBaseFactory().getClass());
+                    }
                     new QueryAssertion(engine, factory).withContext(sqlExecutionContext)
-                            .withBaseFactoryClass(VirtualRecordCursorFactory.class)
+                            .withBaseFactoryClass(projection)
                             .columnType(0, ColumnType.SYMBOL).noRandomAccess().expectSize()
                             .returns("""
                                     stamp\teq\tne
@@ -566,7 +576,7 @@ public class EqSymTimestampFunctionFactoryTest extends AbstractCairoTest {
                     execute("UPDATE x SET stamp = '2'");
                     execute("UPDATE y SET stamp = '1'");
                     new QueryAssertion(engine, factory).withContext(sqlExecutionContext)
-                            .withBaseFactoryClass(VirtualRecordCursorFactory.class)
+                            .withBaseFactoryClass(projection)
                             .columnType(0, ColumnType.SYMBOL).noRandomAccess().expectSize()
                             .returns("""
                                     stamp\teq\tne

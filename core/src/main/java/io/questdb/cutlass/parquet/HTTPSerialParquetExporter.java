@@ -35,9 +35,12 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.text.CopyExportContext;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchExecution;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -45,7 +48,7 @@ import io.questdb.network.PeerIsSlowToReadException;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
-import io.questdb.std.str.StringSink;
+import io.questdb.std.QuietCloseable;
 
 import org.jetbrains.annotations.Nullable;
 
@@ -80,6 +83,10 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
     public void clearExportResources() {
         final boolean isCutOff = isSuspended;
         isSuspended = false;
+        Throwable cleanupFailure = null;
+        if (exportMode == ParquetExportMode.BATCH_COLUMNS && materializer != null) {
+            cleanupFailure = Misc.clearBestEffort(cleanupFailure, task.getStreamPartitionParquetExporter());
+        }
         exportMode = null;
         final RecordCursor fullCursor = this.fullCursor;
         this.fullCursor = null;
@@ -92,7 +99,7 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
         // The decoded Parquet frames of the materializer charge the memory tracker of the cursor's query,
         // and closing the cursor ends the query and returns the tracker to its pool: free them first. A
         // failed export's writer still points at them, but only to drop its frames.
-        Throwable cleanupFailure = Misc.clearBestEffort(null, materializer);
+        cleanupFailure = Misc.clearBestEffort(cleanupFailure, materializer);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, fullCursor);
         cleanupFailure = Misc.freeBestEffort(cleanupFailure, streamingPfc);
         try {
@@ -143,28 +150,32 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
                 copyExportContext.updateStatus(phase, CopyExportRequestTask.Status.FINISHED, null, Numbers.INT_NULL, null, 0, task.getTableName(), task.getCopyID());
 
                 try (SqlCompiler compiler = cairoEngine.getSqlCompiler()) {
-                    int timestampIndex = createOp.getTimestampIndex();
-                    boolean descending = timestampIndex > -1 && createOp.getSelectSqlScanDirection() == SCAN_DIRECTION_BACKWARD;
-                    CharSequence sql = task.getTableName();
-                    if (descending) {
-                        StringSink sink = Misc.getThreadLocalSink();
-                        sink.put(sql).put(" order by ").put(createOp.getColumnName(timestampIndex)).put(" desc");
-                        sql = sink;
-                    }
-                    // in security context that doesn't allow database modifications we would allow
-                    // temp table creation and selection in this particular setting.
-                    SecurityContext sec = parentSqlExecutionContext.swapSecurityContext(AllowAllSecurityContext.INSTANCE);
-                    PageFrameCursor pageFrameCursor;
+                    final boolean descending = createOp.getTimestampIndex() >= 0 && createOp.getSelectSqlScanDirection() == SCAN_DIRECTION_BACKWARD;
+                    final PageFrameCursor frames;
+                    final QuietCloseable framesOwner;
+                    final SecurityContext previous = parentSqlExecutionContext.swapSecurityContext(AllowAllSecurityContext.INSTANCE);
+                    // the export streams the page frames of the temp table's scan, which explicit reads have none of
+                    final boolean wasPageFrameRead = parentSqlExecutionContext.isPageFrameRead();
+                    parentSqlExecutionContext.setPageFrameRead(true);
                     try {
-                        CompiledQuery cc = compiler.compile(sql, parentSqlExecutionContext);
+                        final CompiledQuery cc = compiler.compile(task.getTableName(), parentSqlExecutionContext);
                         factory = cc.getRecordCursorFactory();
-                        assert factory.supportsPageFrameCursor(); // simple temp table must support page frame cursor
-                        pageFrameCursor = factory.getPageFrameCursor(parentSqlExecutionContext, ORDER_ASC);
+                        if (ParquetExportMode.unwrapFactory(factory) instanceof BatchRecordCursorFactory batch) {
+                            // the frames of the temp table's scan, in an execution of the plan they hold until they close
+                            final BatchExecution.Frames opened = batch.openFrames(parentSqlExecutionContext);
+                            frames = opened.getPageFrameCursor();
+                            framesOwner = opened;
+                        } else {
+                            frames = factory.getPageFrameCursor(parentSqlExecutionContext, ORDER_ASC);
+                            framesOwner = frames;
+                        }
                     } finally {
-                        parentSqlExecutionContext.swapSecurityContext(sec);
+                        parentSqlExecutionContext.setPageFrameRead(wasPageFrameRead);
+                        parentSqlExecutionContext.swapSecurityContext(previous);
                     }
-                    task.setUpStreamPartitionParquetExporter(factory, pageFrameCursor, factory.getMetadata(), descending);
-                    factory = null; // transfer ownership to the task
+                    final RecordCursorFactory owner = factory;
+                    factory = null;
+                    task.setUpStreamPartitionParquetExporter(owner, frames, framesOwner, descending);
                 }
             }
 
@@ -173,10 +184,10 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
             entry.setPhase(phase);
             assert exportMode != null;
             switch (exportMode) {
-                case PAGE_FRAME_BACKED, CURSOR_BASED -> processHybridStreamExport();
+                case BATCH_COLUMNS, PAGE_FRAME_BACKED, CURSOR_BASED -> processHybridStreamExport();
                 case DIRECT_PAGE_FRAME, TABLE_READER, TEMP_TABLE -> processStreamExport();
             }
-        } catch (PeerIsSlowToReadException e) {
+        } catch (PeerIsSlowToReadException | QueryPendingException e) {
             isSuspended = true;
             throw e;
         } catch (Throwable e) {
@@ -230,7 +241,7 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
     }
 
     public void resumeCursorTimer() {
-        if (exportMode == ParquetExportMode.CURSOR_BASED) {
+        if (exportMode == ParquetExportMode.CURSOR_BASED || exportMode == ParquetExportMode.BATCH_COLUMNS) {
             if (fullCursor != null) {
                 fullCursor.resumeTimer();
             }
@@ -239,6 +250,12 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
             if (pageFrameCursor != null) {
                 pageFrameCursor.resumeTimer();
             }
+        }
+    }
+
+    public void setDeliveryBlocked(boolean blocked) {
+        if (exportMode == ParquetExportMode.BATCH_COLUMNS && fullCursor != null) {
+            fullCursor.setDeliveryBlocked(blocked);
         }
     }
 
@@ -259,7 +276,7 @@ public class HTTPSerialParquetExporter extends BaseParquetExporter {
     }
 
     public void suspendCursorTimer() {
-        if (exportMode == ParquetExportMode.CURSOR_BASED) {
+        if (exportMode == ParquetExportMode.CURSOR_BASED || exportMode == ParquetExportMode.BATCH_COLUMNS) {
             if (fullCursor != null) {
                 fullCursor.suspendTimer();
             }

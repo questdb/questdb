@@ -24,10 +24,17 @@
 
 package io.questdb.test.griffin;
 
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.PartitionBy;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.mp.SOCountDownLatch;
 import io.questdb.std.Os;
 import io.questdb.test.AbstractCairoTest;
@@ -41,6 +48,69 @@ import java.util.concurrent.atomic.AtomicReference;
 import static io.questdb.test.tools.TestUtils.createSqlExecutionCtx;
 
 public class InsertAsSelectTest extends AbstractCairoTest {
+    @Test
+    public void testCopyFailureAndCancellationLeaveTheTargetUnchanged() throws Exception {
+        // INSERT AS SELECT and CREATE TABLE AS SELECT close the source cursor before they commit. A row that
+        // fails midway, or a cancellation, commits nothing, releases the cursor, and leaves the table, or for
+        // CTAS no table, as it was; the same statement then succeeds.
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE dst (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO dst VALUES (0, '2024-01-01')");
+            final String insert = "INSERT INTO dst SELECT x, dateadd('s', x::INT, '2024-01-01') FROM long_sequence(5_000) WHERE test_fault()";
+            final String ctas = "CREATE TABLE ctas AS (SELECT x, dateadd('s', x::INT, '2024-01-01') ts FROM long_sequence(5_000) WHERE test_fault()) "
+                    + "TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL";
+            for (String sql : new String[]{insert, ctas}) {
+                TestFaultFunctionFactory.armToFailAfter(3_000);
+                try {
+                    execute(sql);
+                    Assert.fail(sql);
+                } catch (Throwable e) {
+                    TestUtils.assertContains(e.getMessage(), "test_fault");
+                } finally {
+                    TestFaultFunctionFactory.disarm();
+                }
+                Assert.assertEquals(1, TestFaultFunctionFactory.faultsTriggered());
+            }
+            assertQuery("SELECT count() c FROM dst").noLeakCheck().expectSize().noRandomAccess().returns("c\n1\n");
+            Assert.assertNull(engine.getTableTokenIfExists("ctas"));
+
+            // the cancellation lands midway, after 3,000 rows
+            try (SqlExecutionContextImpl cancelled = createSqlExecutionCtx(engine, 1)) {
+                final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine, 1);
+                cancelled.with(breaker);
+                final TestLatchedCounterFunctionFactory.Callback cancelAfter3000 = new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record record, int count) {
+                        if (count == 3_000) {
+                            breaker.cancel();
+                        }
+                        return true;
+                    }
+                };
+                for (String sql : new String[]{insert, ctas}) {
+                    TestLatchedCounterFunctionFactory.reset(cancelAfter3000);
+                    try {
+                        execute(sql.replace("test_fault()", "test_latched_counter()"), cancelled);
+                        Assert.fail(sql);
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.getFlyweightMessage().toString(), e.isCancellation());
+                    }
+                    breaker.reset();
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+            Assert.assertNull(engine.getTableTokenIfExists("ctas"));
+            assertQuery("SELECT count() c FROM dst").noLeakCheck().expectSize().noRandomAccess().returns("c\n1\n");
+
+            execute(insert);
+            execute(ctas);
+            assertQuery("SELECT count() c, max(x) m FROM dst").noLeakCheck().expectSize().noRandomAccess().returns("c\tm\n5001\t5000\n");
+            assertQuery("SELECT count() c, max(x) m FROM ctas").noLeakCheck().expectSize().noRandomAccess().returns("c\tm\n5000\t5000\n");
+        });
+    }
+
     @Test
     public void testInsertAsSelectLateralOverTableFunctionWithSubqueryArgument() throws Exception {
         assertMemoryLeak(() -> {

@@ -25,13 +25,12 @@
 package io.questdb.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.RecordSinkFactory;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.map.RecordValueSinkFactory;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.griffin.SqlKeywords;
-import io.questdb.std.Chars;
 import io.questdb.std.IntHashSet;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -101,7 +100,7 @@ public final class PlanToFactoryRules {
         if (aggregate.getAlgorithm() == AggregatePlan.Algorithm.HASH_JOIN) {
             return AggregateFactory.GROUP_BY;
         }
-        if (postingDistinctScan(aggregate) != null) {
+        if (LogicalPlans.postingDistinctScan(aggregate) != null) {
             return AggregateFactory.POSTING_DISTINCT;
         }
         if (horizonRead(aggregate) != null) {
@@ -167,6 +166,22 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * Whether every column of {@code plan} that legacy row copies cannot hold is a RECORD column, which the batch
+     * engine's {@code ColumnBuffer} copies directly.
+     */
+    public static boolean isBatchRecordCopy(LogicalPlan plan) {
+        final OutputSchema schema = plan.getOutput();
+        final boolean isEmpty = PhysicalProperties.isKnownEmpty(plan);
+        for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
+            final int type = schema.getColumnType(i);
+            if (!isCopyCarried(type, isEmpty) && ColumnType.tagOf(type) != ColumnType.RECORD) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * The index of the first column of the output of the first {@code inputCount} ordered inputs of the join, at least
      * two, that a copy of their rows cannot carry, see {@link #isCopyCarried}; -1 when a copy carries every column. The
      * join of the inputs may return rows even when one of them returns none, so the copy holds values of every column.
@@ -218,13 +233,10 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The name the generator's factory gives column {@code index} of the plan: a count aggregate, read through
-     * filters, names its column {@code count} under any spelling of that name.
+     * See {@link LogicalPlans#outputColumnName}.
      */
     public static CharSequence factoryColumnName(LogicalPlan plan, int index) {
-        final CharSequence name = plan.getOutput().getColumnName(index);
-        return LogicalPlans.skipFilters(plan) instanceof AggregatePlan aggregate && LogicalPlans.isCount(aggregate) && SqlKeywords.isCountKeyword(name)
-                ? "count" : name;
+        return LogicalPlans.outputColumnName(plan, index);
     }
 
     /**
@@ -260,7 +272,7 @@ public final class PlanToFactoryRules {
      */
     public static LogicalPlan generatedPlan(LogicalPlan plan) {
         while (true) {
-            if (plan instanceof ProjectPlan project && isPassThroughProjection(project)) {
+            if (plan instanceof ProjectPlan project && PhysicalProperties.isPassThroughProjection(project)) {
                 plan = project.getChild();
             } else if (plan instanceof FilterPlan filter && !isFusedFilter(filter)
                     && filter.getPredicate() instanceof ConstantExpression constant && constant.getLongValue() != 0) {
@@ -282,6 +294,12 @@ public final class PlanToFactoryRules {
         return plan instanceof ProjectPlan project && projectionFactory(project) == ProjectionFactory.WINDOW ? (WindowPlan) project.getChild() : null;
     }
 
+    /** See {@link LogicalPlans#windowRecordSources}. */
+    public static void windowRecordSources(WindowPlan plan, @Nullable ProjectPlan projection, int inputCount,
+                                           IntList sources, IntList inputPositions, @Nullable IntList functionPositions) {
+        LogicalPlans.windowRecordSources(plan, projection, inputCount, sources, inputPositions, functionPositions);
+    }
+
     /**
      * The window join under a column-only projection of its output, which the window join factory builds; null
      * otherwise.
@@ -297,9 +315,9 @@ public final class PlanToFactoryRules {
     public static boolean hasAdvisedInput(LogicalPlan plan) {
         plan = LogicalPlans.skipProjects(plan);
         if (plan instanceof WindowPlan) {
-            return hasNativeFilterInput(plan.inputAt(0));
+            return LogicalPlans.hasFilteredScanInput(plan.inputAt(0));
         }
-        return hasNativeFilterInput(plan) || hasOrderedJoinMasterInput(plan);
+        return LogicalPlans.hasFilteredScanInput(plan) || hasOrderedJoinMasterInput(plan);
     }
 
     /**
@@ -318,11 +336,10 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * True when the plan, under any projections, filters a table scan, so the scan's access path serves the filter.
+     * See {@link LogicalPlans#hasFilteredScanInput}.
      */
     public static boolean hasNativeFilterInput(LogicalPlan plan) {
-        plan = LogicalPlans.skipProjects(plan);
-        return plan instanceof FilterPlan filter && filter.getChild() instanceof ScanPlan;
+        return LogicalPlans.hasFilteredScanInput(plan);
     }
 
     /**
@@ -331,7 +348,7 @@ public final class PlanToFactoryRules {
     public static boolean hasOrderedJoinMasterInput(LogicalPlan plan) {
         plan = LogicalPlans.skipProjects(plan);
         return plan instanceof JoinPlan join && LogicalPlans.isMasterOrderPreserved(join)
-                && hasNativeFilterInput(join.getOrderedInputs().getQuick(0).getInput());
+                && LogicalPlans.hasFilteredScanInput(join.getOrderedInputs().getQuick(0).getInput());
     }
 
     /**
@@ -459,8 +476,8 @@ public final class PlanToFactoryRules {
                 case null -> isPrevRowRead(fill) ? InputAccess.MAYBE_BY_ROW_ID : InputAccess.ONCE;
             };
             case LatestByPlan latest -> switch (latest.getAlgorithm()) {
-                case MATERIALIZED -> InputAccess.REREAD;
                 case LIGHT, ASCENDING_LIGHT -> InputAccess.BY_ROW_ID;
+                case MATERIALIZED -> InputAccess.ONCE;
                 case null -> InputAccess.ONCE;
             };
             case LimitPlan limit -> limit.getApplication() == LimitPlan.Application.OPERATOR
@@ -539,25 +556,10 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * True when the factory of the plan, which reads its input again, see {@link #inputAccess}, gives its own consumer
-     * the row ids of the input's rows, so it has random access exactly where its input does: a LATEST BY that keeps a
-     * copy of the latest row of each key and reads its base again for the rows at their positions.
-     */
-    public static boolean isInputRowIdPassedOn(LogicalPlan plan) {
-        return plan instanceof LatestByPlan latest && latest.getAlgorithm() == LatestByPlan.Algorithm.MATERIALIZED;
-    }
-
-    /**
-     * True when the projection passes the planned columns of its input through: it selects every input column, in
-     * order, under the name and type the input's output schema gives it, and designates the input's timestamp. The
-     * planner looks through such a projection for a filter, a scan or page frames. It is a fact of the plan, not of the
-     * factories: the factory of a join of several inputs, directly or under nodes that forward its columns, names
-     * them qualifier.name, so the generator keeps a selection over it, see {@link #isProjectionElided}; such a join
-     * exposes a filter, a scan or page frames no more than the selection does.
+     * See {@link PhysicalProperties#isPassThroughProjection(ProjectPlan)}.
      */
     public static boolean isPassThroughProjection(ProjectPlan project) {
-        return isColumnPassThrough(project, null, PhysicalProperties.timestampIndex(project),
-                PhysicalProperties.timestampIndex(project.getChild()));
+        return PhysicalProperties.isPassThroughProjection(project);
     }
 
     /**
@@ -566,7 +568,7 @@ public final class PlanToFactoryRules {
      * designates the timestamp the factory designates.
      */
     public static boolean isProjectionElided(ProjectPlan project, RecordMetadata layout, int timestampIndex, int inputTimestampIndex) {
-        return isColumnPassThrough(project, layout, timestampIndex, inputTimestampIndex);
+        return PhysicalProperties.isPassThroughProjection(project, layout, timestampIndex, inputTimestampIndex);
     }
 
     /**
@@ -583,25 +585,17 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * True when the temporal join step matches on keys: a sole key pairing the master's designated timestamp, at
-     * {@code masterTimestampIndex} of {@code masterOutput}, with the slave's, at {@code slaveTimestampIndex}, adds no
-     * key, and the generator drops it.
+     * See {@link LogicalPlans#isKeyedTemporalJoin}.
      */
     public static boolean isKeyedTemporalJoin(JoinInput step, OutputSchema masterOutput, int masterTimestampIndex, int slaveTimestampIndex) {
-        final ObjList<JoinKey> keys = step.getKeys();
-        if (keys.size() != 1) {
-            return keys.size() > 0;
-        }
-        return masterOutput.getColumnIndexById(keys.getQuick(0).getMasterColumnId()) != masterTimestampIndex
-                || step.getInput().getOutput().getColumnIndexById(keys.getQuick(0).getSlaveColumnId()) != slaveTimestampIndex;
+        return LogicalPlans.isKeyedTemporalJoin(step, masterOutput, masterTimestampIndex, slaveTimestampIndex);
     }
 
     /**
-     * Whether the generator hash-joins an empty master to the step's input instead of the join's master: a keyed RIGHT
-     * join whose ON residual is constant false, so no master row matches and the join emits each slave row once.
+     * See {@link LogicalPlans#isMasterEmptied}.
      */
     public static boolean isMasterEmptied(JoinInput step) {
-        return step.getJoinType() == JoinKind.RIGHT_OUTER && isNeverMatchingKeyedStep(step);
+        return LogicalPlans.isMasterEmptied(step);
     }
 
     /**
@@ -804,14 +798,10 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * True when the factory of the relational join step at {@code position} of the join's ordered inputs can keep its
-     * master's designated timestamp: the join leads with its first input, see {@link LogicalPlans#isFirstInputLeading},
-     * and the step neither drops the timestamp, see {@link JoinInput#isMasterTimestampDropped}, nor may emit its rows in
-     * another order than its master's, see {@link JoinInput#isMasterOrderLost}. A markout step designates none.
+     * See {@link LogicalPlans#isMasterTimestampKept}.
      */
     public static boolean isMasterTimestampKept(JoinPlan join, int position) {
-        final JoinInput step = join.getOrderedInputs().getQuick(position);
-        return LogicalPlans.isFirstInputLeading(join) && !step.isMasterTimestampDropped() && !step.isMasterOrderLost();
+        return LogicalPlans.isMasterTimestampKept(join, position);
     }
 
     /**
@@ -918,11 +908,7 @@ public final class PlanToFactoryRules {
      * True when the generator builds a projection factory for the plan, which a parallel top-K can build over itself.
      */
     public static boolean isPeelableProjection(LogicalPlan plan) {
-        if (!(plan instanceof ProjectPlan project)) {
-            return false;
-        }
-        final ProjectionFactory factory = projectionFactory(project);
-        return factory == ProjectionFactory.VIRTUAL || factory == ProjectionFactory.SELECTION;
+        return plan instanceof ProjectPlan project && !LogicalPlans.isWindowOutputProjection(project);
     }
 
     /**
@@ -961,11 +947,10 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * Whether the generator hash-joins the master to an empty slave instead of the step's input: a keyed LEFT join
-     * whose ON residual is constant false, so no slave row matches and the join emits each master row once.
+     * See {@link LogicalPlans#isSlaveEmptied}.
      */
     public static boolean isSlaveEmptied(JoinInput step) {
-        return step.getJoinType() == JoinKind.LEFT_OUTER && isNeverMatchingKeyedStep(step);
+        return LogicalPlans.isSlaveEmptied(step);
     }
 
     /**
@@ -1078,41 +1063,10 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * A projection the window factory can emit directly: plain column references that select every
-     * window output once, at unchanged types.
+     * See {@link LogicalPlans#isWindowOutputProjection(ProjectPlan, WindowPlan)}.
      */
     public static boolean isWindowOutputProjection(ProjectPlan project, WindowPlan window) {
-        if (project.hasTimestampDeclaration()) {
-            return false;
-        }
-        final OutputSchema input = window.getOutput();
-        final int functionCount = window.getFunctionColumnIds().size();
-        final int distinctWindowCount = project.getDistinctWindowColumnCount();
-        if (distinctWindowCount >= 0 && distinctWindowCount != functionCount) {
-            return false;
-        }
-        final int firstFunctionIndex = input.getColumnCount() - functionCount;
-        int windowCount = 0;
-        int lastFunctionIndex = -1;
-        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            if (!(project.getExpressions().getQuick(i) instanceof ColumnExpression column)) {
-                return false;
-            }
-            final int index = input.getColumnIndexById(column.getColumnId());
-            if (index < 0 || column.isCast() || !column.isDirectReference() || input.getColumnType(index) != project.getOutput().getColumnType(i)) {
-                return false;
-            }
-            if (index >= firstFunctionIndex) {
-                if (distinctWindowCount < 0 && index <= lastFunctionIndex && LogicalPlans.isColumnSelectedBefore(project, i, column.getColumnId())) {
-                    return false;
-                }
-                lastFunctionIndex = Math.max(lastFunctionIndex, index);
-                if (++windowCount > functionCount) {
-                    return false;
-                }
-            }
-        }
-        return windowCount == functionCount;
+        return LogicalPlans.isWindowOutputProjection(project, window);
     }
 
     /**
@@ -1124,12 +1078,10 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The table scan a LATEST BY reads directly, optionally through one filter, which the generator builds the LATEST
-     * BY into; null otherwise.
+     * See {@link LogicalPlans#latestByScan}.
      */
     public static ScanPlan latestByScan(LatestByPlan latest) {
-        final ScanPlan scan = LogicalPlans.scanThroughFilter(latest.getChild());
-        return scan != null && scan.getNativeTimestampColumnId() == latest.getTimestampColumnId() ? scan : null;
+        return LogicalPlans.latestByScan(latest);
     }
 
     /**
@@ -1312,25 +1264,10 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * How the factory of the join step finds the rows that pass its match filter, see {@link JoinInput#getMatchFilter},
-     * the ON residual that NULL-extends the step, with a row whose keys are all NULL, see {@link NullKeyMatch}: per
-     * slave row when the filter reads only the slave input, per master row when it reads only the master input, either
-     * only when it takes the same value for a row on every evaluation, see {@link LogicalPlans#isOrderIndependent}, and
-     * per pair of rows otherwise; null for a step its keys NULL-extend.
+     * See {@link LogicalPlans#nullKeyMatch}.
      */
     public static NullKeyMatch nullKeyMatch(JoinInput step) {
-        if (step.getNullExtension() != JoinNullExtension.BY_ON_RESIDUAL) {
-            return null;
-        }
-        final BoundExpression matchFilter = step.getMatchFilter();
-        if (!LogicalPlans.isOrderIndependent(matchFilter)) {
-            return NullKeyMatch.PER_PAIR;
-        }
-        final int reads = LogicalPlans.columnReads(matchFilter, step.getSourceOutput());
-        if ((reads & ~LogicalPlans.READS_OUTPUT_COLUMN) == 0) {
-            return NullKeyMatch.PER_SLAVE_ROW;
-        }
-        return reads == LogicalPlans.READS_OTHER_COLUMN ? NullKeyMatch.PER_MASTER_ROW : NullKeyMatch.PER_PAIR;
+        return LogicalPlans.nullKeyMatch(step);
     }
 
     /**
@@ -1355,35 +1292,17 @@ public final class PlanToFactoryRules {
     }
 
     /**
-     * The scan of a posting index the generator builds a DISTINCT of the aggregate's single SYMBOL key from, read
-     * directly or through one filter, whose predicate the scan's intervals implement whole; null otherwise.
+     * See {@link LogicalPlans#postingDistinctScan}.
      */
     public static ScanPlan postingDistinctScan(AggregatePlan aggregate) {
-        final ScanPlan scan = LogicalPlans.scanThroughFilter(aggregate.getChild());
-        return scan != null && scan.getAccessPath() == ScanPlan.AccessPath.POSTING_DISTINCT ? scan : null;
+        return LogicalPlans.postingDistinctScan(aggregate);
     }
 
     /**
-     * The designated timestamp of the factory of a projection over an input whose factory designates
-     * {@code inputTimestampIndex}: the input's for a selection that keeps it, see {@link ProjectPlan#isInputTimestampKept},
-     * else the one it declares, else the column its requested order reaches when that column is the input's timestamp,
-     * else the timestamp it selects, lost when that column only passes through an input that designates none.
+     * See {@link LogicalPlans#projectedTimestampIndex}.
      */
     public static int projectedTimestampIndex(ProjectPlan project, int inputTimestampIndex) {
-        if (project.isInputTimestampKept()) {
-            return inputTimestampIndex;
-        }
-        final LogicalPlan input = project.getChild();
-        final int timestampIndex = requestedTimestampIndex(project, inputTimestampIndex);
-        if (timestampIndex < 0) {
-            return -1;
-        }
-        if (!project.hasTimestampDeclaration() && inputTimestampIndex < 0 && !LogicalPlans.hasExplicitJoinTimestamp(input)
-                && project.getExpressions().getQuick(timestampIndex) instanceof ColumnExpression timestamp
-                && (input.getOutput().getTimestampIndex() < 0 || timestamp.getColumnId() == input.getOutput().getTimestampColumnId())) {
-            return -1;
-        }
-        return timestampIndex;
+        return LogicalPlans.projectedTimestampIndex(project, inputTimestampIndex);
     }
 
     /**
@@ -1392,12 +1311,8 @@ public final class PlanToFactoryRules {
      * when it computes a column and a selection otherwise.
      */
     public static ProjectionFactory projectionFactory(ProjectPlan project) {
-        final LogicalPlan input = project.getChild();
-        if (input instanceof WindowPlan window && isWindowOutputProjection(project, window)) {
-            return ProjectionFactory.WINDOW;
-        }
-        if (input instanceof WindowJoinPlan && LogicalPlans.isColumnOnlyProjection(project)) {
-            return ProjectionFactory.WINDOW_JOIN;
+        if (!isPeelableProjection(project)) {
+            return project.getChild() instanceof WindowPlan ? ProjectionFactory.WINDOW : ProjectionFactory.WINDOW_JOIN;
         }
         return LogicalPlans.isComputedProjection(project) ? ProjectionFactory.VIRTUAL : ProjectionFactory.SELECTION;
     }
@@ -1469,8 +1384,10 @@ public final class PlanToFactoryRules {
             case JoinPlan join -> index == 0 || isSlaveRereadOnRewind(join.getOrderedInputs().getQuick(index));
             case SetOperationPlan operation -> index == 0 || operation.getOperation().isUnion();
             case AggregatePlan aggregate -> !isRowComputedOnce(aggregate);
+            case LatestByPlan latest ->
+                    latestByScan(latest) != null || latest.getAlgorithm() != LatestByPlan.Algorithm.MATERIALIZED;
             case DistinctPlan _, DomainReadPlan _, FillPlan _, FilterPlan _, FunctionSourcePlan _, GuardedReadPlan _,
-                 HorizonJoinPlan _, LatestByPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SortPlan _,
+                 HorizonJoinPlan _, LimitPlan _, ProjectPlan _, SampleByPlan _, ScanPlan _, SortPlan _,
                  SourceReadPlan _,
                  WindowJoinPlan _, WindowPlan _ -> true;
         };
@@ -1526,7 +1443,7 @@ public final class PlanToFactoryRules {
      * {@code count()}, or a column directly.
      */
     public static boolean isVectorAggregate(FunctionExpression call) {
-        if (!call.isAggregate() || (call.getFunctionFlags() & BoundExpression.VECTOR_AGGREGATE) == 0) {
+        if (!call.isAggregate() || !call.getOverload().isIntrinsic() || (call.getFunctionFlags() & BoundExpression.VECTOR_AGGREGATE) == 0) {
             return false;
         }
         final int count = call.getArgumentCount();
@@ -1548,6 +1465,16 @@ public final class PlanToFactoryRules {
             return column;
         }
         return null;
+    }
+
+    /** See {@link PhysicalProperties#windowJoinMasterMetadata}. */
+    public static GenericRecordMetadata windowJoinMasterMetadata(
+            WindowJoinPlan plan,
+            int stepIndex,
+            RecordMetadata masterMetadata,
+            RecordMetadata joinMetadata
+    ) {
+        return PhysicalProperties.windowJoinMasterMetadata(plan, stepIndex, masterMetadata, joinMetadata);
     }
 
     /**
@@ -1671,11 +1598,6 @@ public final class PlanToFactoryRules {
     private static boolean isNullKeyRead(int reads) {
         return (reads & KEY_TABLE_PER_MASTER_ROW) != 0 && (reads & KEY_TABLE_PER_SLAVE_ROW) != 0;
     }
-
-    private static boolean isNeverMatchingKeyedStep(JoinInput step) {
-        return step.isKeyed() && LogicalPlans.constantTruth(step.getOnResidual()) == 0;
-    }
-
     /**
      * Whether the input yields the same values each time a join reads a row of it again by its row id: the input holds
      * copies of its rows, or every computation in it is stable, see {@link LogicalPlans#isResultStable}, as a factory
@@ -1774,37 +1696,6 @@ public final class PlanToFactoryRules {
         final ColumnExpression column = LogicalPlans.endpointColumn(aggregate);
         return column != null && ColumnType.isTimestamp(column.getDataType()) && aggregate.getChild() instanceof LimitPlan limit
                 && limit.getHi() == null && limit.getLo() instanceof ConstantExpression lo && LogicalPlans.limitValue(lo) == 1;
-    }
-
-    /**
-     * True when the projection selects every column of {@code layout}, or of the input's output schema when null, in
-     * order and under its name and type, designating the timestamp at {@code inputTimestampIndex}. A SELECT list over
-     * GROUP BY keeps the key spelling when it only changes the name case.
-     */
-    private static boolean isColumnPassThrough(ProjectPlan project, @Nullable RecordMetadata layout, int timestampIndex, int inputTimestampIndex) {
-        if (projectionFactory(project) != ProjectionFactory.SELECTION) {
-            return false;
-        }
-        final LogicalPlan input = project.getChild();
-        final OutputSchema output = project.getOutput();
-        final OutputSchema inputOutput = input.getOutput();
-        if (output.getColumnCount() != (layout == null ? inputOutput.getColumnCount() : layout.getColumnCount())
-                || timestampIndex != inputTimestampIndex) {
-            return false;
-        }
-        final boolean isKeySpellingKept = LogicalPlans.skipFilters(input) instanceof AggregatePlan aggregate
-                && aggregate.hasKeySpellingKept() && !(aggregate.getChild() instanceof HorizonJoinPlan);
-        for (int i = 0, n = project.getExpressions().size(); i < n; i++) {
-            final ColumnExpression column = (ColumnExpression) project.getExpressions().getQuick(i);
-            final CharSequence name = output.getColumnName(i);
-            final CharSequence inputName = layout == null ? factoryColumnName(input, i) : layout.getColumnName(i);
-            if (inputOutput.getColumnIndexById(column.getColumnId()) != i
-                    || output.getColumnType(i) != (layout == null ? inputOutput.getColumnType(i) : layout.getColumnType(i))
-                    || !(isKeySpellingKept ? Chars.equalsIgnoreCase(name, inputName) : Chars.equals(name, inputName))) {
-                return false;
-            }
-        }
-        return true;
     }
 
     /**
@@ -1946,28 +1837,6 @@ public final class PlanToFactoryRules {
         return step.getAlgorithm() == JoinInput.Algorithm.LIGHT_HASH && step.getBuildSide() == BuildSide.SMALLER
                 ? KEY_TABLE_PER_MASTER_ROW | KEY_TABLE_PER_SLAVE_ROW : KEY_TABLE_PER_MASTER_ROW;
     }
-
-    /**
-     * The designated timestamp a projection declares over an input whose factory designates
-     * {@code inputTimestampIndex}: its own, else the column its requested order, or the first key of the order a sort
-     * over it requests, reaches when that column is the input's timestamp, passed through or, for a TIMESTAMP column,
-     * computed by calls that keep its order, see {@link LogicalPlans#requestedSourceColumnId}.
-     */
-    private static int requestedTimestampIndex(ProjectPlan project, int inputTimestampIndex) {
-        if (!project.getRequestedOrder().isEmpty() && inputTimestampIndex < 0 && hasNativeFilterInput(project)) {
-            return -1;
-        }
-        final SortKeys requestedOrder = project.getRequestedOrder();
-        final int orderColumnId = project.getRequestedOrderColumnId() >= 0 || requestedOrder.isEmpty()
-                ? project.getRequestedOrderColumnId() : requestedOrder.getColumnIds().getQuick(0);
-        final int orderIndex = project.getOutput().getColumnIndexById(orderColumnId);
-        final int inputOrderId = orderIndex >= 0 && ColumnType.isTimestamp(project.getOutput().getColumnType(orderIndex))
-                ? LogicalPlans.requestedSourceColumnId(project, orderColumnId) : LogicalPlans.projectedSourceColumnId(project, orderColumnId);
-        return project.getOutput().getTimestampIndex() < 0 && inputOrderId >= 0
-                && inputTimestampIndex == project.getChild().getOutput().getColumnIndexById(inputOrderId)
-                ? project.getOutput().getColumnIndexById(orderColumnId) : project.getOutput().getTimestampIndex();
-    }
-
     private static LogicalPlan timestampDeclarationBase(LogicalPlan plan) {
         return LogicalPlans.isTimestampDeclarationOnly(plan) ? plan.inputAt(0) : plan;
     }

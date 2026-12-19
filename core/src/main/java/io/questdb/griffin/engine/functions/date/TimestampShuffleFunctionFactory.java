@@ -168,9 +168,5 @@ public class TimestampShuffleFunctionFactory implements FunctionFactory {
             sink.val("timestamp_shuffle(").val(start).val(',').val(end).val(')');
         }
 
-        @Override
-        public void toTop() {
-            rnd.reset();
-        }
     }
 }

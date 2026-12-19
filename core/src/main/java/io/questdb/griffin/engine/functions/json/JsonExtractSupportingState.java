@@ -58,26 +58,37 @@ public class JsonExtractSupportingState extends SqlExecutionResource implements 
     // Only set for types that require UTF-8 storage: VARCHAR, TIMESTAMP, DATE or IPV4 parsing.
     public @Nullable DirectUtf8Sink destUtf8Sink;
     public DirectUtf8Sequence jsonSeq = null;
-    public SimdJsonParser parser = new SimdJsonParser(true);
-    public SimdJsonResult simdJsonResult = new SimdJsonResult(true);
+    public SimdJsonParser parser;
+    public SimdJsonResult simdJsonResult;
     private DirectUtf8Sink jsonSink = null;
     private @Nullable MemoryTracker memoryTracker;
 
-    JsonExtractSupportingState(@Nullable DirectUtf8Sink destUtf8Sink, boolean useUtf6Sink) {
+    JsonExtractSupportingState(@Nullable DirectUtf8Sink destUtf8Sink, boolean useUtf16Sink) {
         this.destUtf8Sink = destUtf8Sink;
-        this.destUtf16Sink = useUtf6Sink ? new StringSink() : null;
+        try {
+            destUtf16Sink = useUtf16Sink ? new StringSink() : null;
+            parser = new SimdJsonParser(true);
+            simdJsonResult = new SimdJsonResult(true);
+        } catch (Throwable th) {
+            close();
+            throw th;
+        }
     }
 
-    public static DirectUtf8Sink varcharConstantToJsonPointer(Function fn) {
-        final Utf8Sequence seq = fn.getVarcharA(null);
+    public static DirectUtf8Sink varcharConstantToJsonPointer(Utf8Sequence seq) {
         if (seq == null) {
             return null;
         }
         try (DirectUtf8Sink path = new DirectUtf8Sink(seq.size())) {
             path.put(seq);
             final DirectUtf8Sink pointer = new DirectUtf8Sink(seq.size());
-            SimdJsonParser.convertJsonPathToPointer(path, pointer);
-            return pointer;
+            try {
+                SimdJsonParser.convertJsonPathToPointer(path, pointer);
+                return pointer;
+            } catch (Throwable th) {
+                Misc.free(pointer, th);
+                throw th;
+            }
         }
     }
 
@@ -148,8 +159,8 @@ public class JsonExtractSupportingState extends SqlExecutionResource implements 
 
     public DirectUtf8Sequence initPaddedJson(@NotNull Utf8Sequence json) {
         simdJsonResult.reopen();
-        if (json.tailPadding() >= SimdJsonParser.SIMDJSON_PADDING) {
-            jsonSeq = (DirectUtf8Sequence) json;
+        if (json instanceof DirectUtf8Sequence direct && direct.tailPadding() >= SimdJsonParser.SIMDJSON_PADDING) {
+            jsonSeq = direct;
         } else {
             initPaddedJsonSlow(json);
         }
@@ -160,6 +171,12 @@ public class JsonExtractSupportingState extends SqlExecutionResource implements 
         assert destUtf8Sink != null;
         destUtf8Sink.reopen(requiredCapacity);
         return destUtf8Sink;
+    }
+
+    public void reopen() {
+        if (destUtf8Sink != null) {
+            destUtf8Sink.reopen();
+        }
     }
 
     private void initPaddedJsonSlow(@NotNull Utf8Sequence json) {

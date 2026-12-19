@@ -93,6 +93,26 @@ public abstract class BaseParquetExporter {
             long batchSize,
             CopyExportRequestTask.Phase phase
     ) throws Exception {
+        if (mat.hasBatch()) {
+            while (true) {
+                if (circuitBreaker.checkIfTrippedOrYield()) {
+                    throw CopyExportException.instance(phase, -1).put("cancelled by user").setInterruption(true).setCancellation(true);
+                }
+                final long groupOffset = exporter.getTotalRows() % batchSize;
+                if (exporter.getRowsWrittenToRowGroups() == exporter.getTotalRows()) {
+                    mat.releaseBatchFrames();
+                }
+                final int rows = mat.buildColumnDataFromBatch(columnData, batchSize - groupOffset);
+                if (rows == 0) {
+                    break;
+                }
+                exporter.writeHybridFrame(columnData, rows);
+            }
+            final long rows = exporter.getTotalRows();
+            exporter.finishExport();
+            mat.releaseBatchFrames();
+            return rows;
+        }
         long previousRowsWritten = exporter.getRowsWrittenToRowGroups();
         for (; ; ) {
             long rowCount;

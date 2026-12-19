@@ -71,7 +71,7 @@ import io.questdb.griffin.engine.functions.columns.LongColumn;
 import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.griffin.engine.functions.window.BasePartitionedWindowFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.MemoryTracker;
@@ -2177,7 +2177,7 @@ public class LiveViewCheckpointIncrementalSealTest extends AbstractLiveViewTest 
     private static ObjList<WindowFunction> windowFunctions(LiveViewInstance instance) {
         RecordCursorFactory factory = instance.getCompiledFactory();
         while (factory != null) {
-            if (factory instanceof WindowRecordCursorFactory windowFactory) {
+            if (factory instanceof IncrementalWindowFactory windowFactory) {
                 return windowFactory.getWindowFunctions();
             }
             if (factory instanceof QueryProgress) {
@@ -2186,7 +2186,7 @@ public class LiveViewCheckpointIncrementalSealTest extends AbstractLiveViewTest 
             }
             break;
         }
-        throw new IllegalStateException("compiled factory does not contain a WindowRecordCursorFactory");
+        throw new IllegalStateException("compiled factory does not contain a IncrementalWindowFactory");
     }
 
     private LiveViewWindow anchorWindow() {

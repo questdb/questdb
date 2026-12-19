@@ -67,7 +67,7 @@ public class SpreadBpsFunctionFactory implements FunctionFactory {
             final double b = bid.getDouble(rec);
             final double a = ask.getDouble(rec);
 
-            return FinanceUtils.spread(b, a) / FinanceUtils.mid(b, a) * 10_000;
+            return FinanceUtils.spreadBps(b, a);
         }
 
         @Override

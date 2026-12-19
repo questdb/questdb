@@ -77,8 +77,18 @@ public class BorrowedArray extends MutableArray implements Mutable {
         assert (dataEntryPtr + (long) dims * Integer.BYTES) <= dataLim : "dataEntryPtr + shapeSize > dataLim";
         resetToDefaultStrides();
 
+        if (elemType == ColumnType.UNDEFINED) {
+            assert flatViewLength == 0;
+            borrowedFlatView().of(0, elemType, 0);
+            return this;
+        }
         // Get the values ptr / len from the data.
         final long unalignedValuesOffset = offset + ((long) dims * Integer.BYTES);
+        if (elemType == ColumnType.VARCHAR) {
+            assert dataAddr + unalignedValuesOffset + (long) flatViewLength * Integer.BYTES <= dataLim;
+            borrowedFlatView().of(dataAddr + unalignedValuesOffset, elemType, flatViewLength);
+            return this;
+        }
         final long bytesToSkipForAlignment = bytesToSkipForAlignment(unalignedValuesOffset, elemSize);
         final long valuesPtr = dataAddr + unalignedValuesOffset + bytesToSkipForAlignment;
         assert valuesPtr + (long) flatViewLength * elemSize <= dataLim;

@@ -530,7 +530,7 @@ public class IntGroupByFunctionBatchTest extends AbstractGroupByFunctionBatchTes
     public void testSumIntBatchZeroCountKeepsExistingValue() {
         SumIntGroupByFunction function = new SumIntGroupByFunction(IntColumn.newInstance(COLUMN_INDEX));
         try (SimpleMapValue value = prepare(function)) {
-            value.putLong(0, 55);
+            function.setLong(value, 55);
 
             function.computeBatch(value, 0, 0, 0);
 

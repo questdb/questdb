@@ -146,7 +146,7 @@ public class ToTimezoneTimestampFunctionFactory implements FunctionFactory, Mono
      * The rules of the named time zone a constant spells, null when it spells a fixed offset; raises the errors for
      * a NULL or unknown time zone.
      */
-    static @Nullable TimeZoneRules constantZoneRules(@Nullable CharSequence tz, int timezonePos, int timestampType) throws SqlException {
+    public static @Nullable TimeZoneRules constantZoneRules(@Nullable CharSequence tz, int timezonePos, int timestampType) throws SqlException {
         if (tz == null) {
             throw SqlException.$(timezonePos, "timezone must not be null");
         }

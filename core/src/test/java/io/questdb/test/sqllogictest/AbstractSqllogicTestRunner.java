@@ -24,6 +24,7 @@
 
 package io.questdb.test.sqllogictest;
 
+import io.questdb.griffin.QueryEngine;
 import io.questdb.network.NetworkError;
 import io.questdb.std.Chars;
 import io.questdb.std.Files;
@@ -36,6 +37,7 @@ import io.questdb.std.str.Utf8s;
 import io.questdb.test.AbstractBootstrapTest;
 import io.questdb.test.Sqllogictest;
 import io.questdb.test.TestServerMain;
+import io.questdb.test.cairo.Overrides;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
@@ -104,7 +106,9 @@ public abstract class AbstractSqllogicTestRunner extends AbstractBootstrapTest {
                             HTTP_ENABLED.getEnvVarName(), "false",
                             LINE_TCP_ENABLED.getEnvVarName(), "false",
                             TELEMETRY_DISABLE_COMPLETELY.getEnvVarName(), "true",
-                            CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED.getEnvVarName(), String.valueOf(parallelReadParquet)
+                            CAIRO_SQL_PARALLEL_READ_PARQUET_ENABLED.getEnvVarName(), String.valueOf(parallelReadParquet),
+                            // the engine axis runs the files on the batch engine
+                            CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), (Overrides.IS_ENGINE_AXIS_ENABLED ? QueryEngine.BATCH : QueryEngine.LEGACY).getName()
                     );
                     serverMain.start();
                     break;

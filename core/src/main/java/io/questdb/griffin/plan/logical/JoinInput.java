@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.LongIntHashMap;
 import io.questdb.std.Numbers;
@@ -149,6 +150,14 @@ public final class JoinInput implements PlanFactSource {
         keys.add(keyPool.next().of(masterId, slaveId, masterName, slaveName, position));
         if (joinType == JoinKind.CROSS) {
             joinType = JoinKind.INNER;
+        }
+    }
+
+    void ownNames() {
+        output.ownNames();
+        bindingAlias = Chars.toString(bindingAlias);
+        for (int i = 0, n = keys.size(); i < n; i++) {
+            keys.getQuick(i).ownNames();
         }
     }
 
@@ -564,6 +573,14 @@ public final class JoinInput implements PlanFactSource {
      */
     public boolean isKeyed() {
         return keys.size() > 0;
+    }
+
+    public boolean isMarkout() {
+        return getAlgorithm() == Algorithm.MARKOUT;
+    }
+
+    public boolean visitsNewestMatchFirst() {
+        return getAlgorithm() == Algorithm.LIGHT_HASH;
     }
 
     /**

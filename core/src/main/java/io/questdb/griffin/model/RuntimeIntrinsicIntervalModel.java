@@ -37,6 +37,13 @@ public interface RuntimeIntrinsicIntervalModel extends QuietCloseable, Plannable
 
     LongList calculateIntervals(SqlExecutionContext sqlExecutionContext) throws SqlException;
 
+    /**
+     * Releases any cursor-scoped state that dynamic bound functions kept open across a pending
+     * {@link #calculateIntervals(SqlExecutionContext)} call.
+     */
+    default void cursorClosed() {
+    }
+
     TimestampDriver getTimestampDriver();
 
     /**

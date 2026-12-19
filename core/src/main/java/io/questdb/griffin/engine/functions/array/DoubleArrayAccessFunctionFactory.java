@@ -206,11 +206,11 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
         }
         final int nArgs = argsCopy.size() - 1;
         if (nArgs > nDims) {
-            final int offendingArg = Math.min(nDims, argPositions.size() - 1);
+            final int prefix = arrayArg instanceof IndexedSlice slice ? slice.indexPrefix() : 0;
             throw SqlException
-                    .position(argPositions.get(offendingArg))
-                    .put("too many array access arguments [nDims=").put(nDims)
-                    .put(", nArgs=").put(nArgs)
+                    .position(argPositions.get(Math.min(nDims + prefix, argPositions.size() - 1)))
+                    .put("too many array access arguments [nDims=").put(nDims + prefix)
+                    .put(", nArgs=").put(nArgs + prefix)
                     .put(']');
         }
         boolean indexArgsAreConstant = true;
@@ -257,6 +257,152 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
         return new AccessDoubleArrayConstantIndexFunction(arrayArg, indexArgs, argPositionsCopy);
     }
 
+    public interface IndexedSlice {
+        int indexPrefix();
+    }
+
+    public interface Indexes {
+        boolean isRange(int index);
+        Interval range(int index, Record record);
+        long value(int index, Record record);
+    }
+
+    private record FunctionIndexes(ObjList<Function> args) implements Indexes {
+        @Override
+        public boolean isRange(int index) {
+            return ColumnType.isInterval(args.getQuick(index).getType());
+        }
+
+        @Override
+        public Interval range(int index, Record record) {
+            return args.getQuick(index).getInterval(record);
+        }
+
+        @Override
+        public long value(int index, Record record) {
+            return args.getQuick(index).getLong(record);
+        }
+    }
+
+    public static double element(ArrayView array, Indexes indices, IntList positions, Record rec) {
+        if (array.isNull()) {
+            return Double.NaN;
+        }
+        int flatIndex = 0;
+        for (int i = 1, n = positions.size(); i < n; i++) {
+            long pgIndexAtDimLong = indices.value(i, rec);
+            if (pgIndexAtDimLong == Numbers.LONG_NULL) {
+                return Double.NaN;
+            }
+            if (pgIndexAtDimLong == 0) {
+                throw CairoException.nonCritical()
+                        .position(positions.getQuick(i))
+                        .put("array index must be non-zero [dim=").put(i)
+                        .put(", index=").put(pgIndexAtDimLong)
+                        .put(']');
+            }
+            int pgIndexAtDim = (int) pgIndexAtDimLong;
+            if (pgIndexAtDim != pgIndexAtDimLong) {
+                throw CairoException.nonCritical().position(positions.getQuick(i))
+                        .put("int overflow on array index [dim=").put(i)
+                        .put(", index=").put(pgIndexAtDimLong)
+                        .put(']');
+            }
+            int indexDelta = flatIndexDelta(array, i - 1, pgIndexAtDim);
+            if (indexDelta == Numbers.INT_NULL) {
+                return Double.NaN;
+            }
+            flatIndex += indexDelta;
+        }
+        return array.getDouble(flatIndex);
+    }
+
+    public static ArrayView slice(ArrayView array, DerivedArrayView derivedArray, Indexes indices, IntList positions, Record rec) {
+        derivedArray.of(array);
+        if (derivedArray.isNull()) {
+            return derivedArray;
+        }
+        int dim = 0;
+        for (int i = 1, n = positions.size(); i < n; i++) {
+            final int argPos = positions.getQuick(i);
+            final int dimLen = derivedArray.getDimLen(dim);
+            if (indices.isRange(i)) {
+                Interval range = indices.range(i, rec);
+                long loLong = range.getLo();
+                long hiLong = range.getHi();
+                if (loLong == Numbers.LONG_NULL || hiLong == Numbers.LONG_NULL) {
+                    derivedArray.ofNull();
+                    return derivedArray;
+                }
+                int lo = toIndex(loLong, dim, dimLen, argPos, "lower");
+                int hi = toIndex(hiLong, dim, dimLen, argPos, "upper");
+                derivedArray.slice(dim++, lo, hi);
+            } else {
+                long pgIndexLong = indices.value(i, rec);
+                if (pgIndexLong == Numbers.LONG_NULL) {
+                    derivedArray.ofNull();
+                    return derivedArray;
+                }
+                if (pgIndexLong == 0) {
+                    throw CairoException.nonCritical()
+                            .position(argPos)
+                            .put("array index must be non-zero [dim=").put(dim + 1)
+                            .put(", index=").put(pgIndexLong)
+                            .put(']');
+                }
+                int pgIndex = (int) pgIndexLong;
+                if (pgIndex != pgIndexLong) {
+                    throw CairoException.nonCritical().position(argPos)
+                            .put("int overflow on array index [dim=").put(i)
+                            .put(", index=").put(pgIndexLong)
+                            .put(']');
+                }
+                int index;
+                if (pgIndex < 0) {
+                    index = pgIndex + dimLen; // This automatically accounts for 1-based indexing
+                    if (index < 0) {
+                        derivedArray.ofNull();
+                        return derivedArray;
+                    }
+                } else {
+                    // Decrement the index in the argument because Postgres uses 1-based array indexing
+                    index = pgIndex - 1;
+                }
+                derivedArray.subArray(dim, index);
+                if (derivedArray.isNull()) {
+                    return derivedArray;
+                }
+            }
+        }
+        return derivedArray;
+    }
+
+    private static int toIndex(long indexLong, int dim, int dimLen, int argPos, String boundName) {
+        if (indexLong == Long.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        // the "a:b" operator only accepts INT, guaranteeing narrowing cast success
+        int index = (int) indexLong;
+        assert index == indexLong : "int overflow on interval " + boundName + " bound: " + indexLong;
+        if (index < 0) {
+            index += dimLen; // This automatically accounts for 1-based indexing
+            if (index < 0) {
+                index = 0;
+            }
+        } else if (index > 0) {
+            // Decrement the index in the argument because Postgres uses 1-based array indexing
+            index--;
+        } else {
+            throw CairoException.nonCritical()
+                    .position(argPos)
+                    .put("array slice bounds must be non-zero [dim=").put(dim + 1)
+                    .put(", ")
+                    .put(boundName)
+                    .put("Bound=").put(index)
+                    .put(']');
+        }
+        return index;
+    }
     @Override
     public int resolveResultType(
             int position,
@@ -544,12 +690,14 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
     }
 
     private static class AccessDoubleArrayFunction extends DoubleFunction implements MultiArgFunction {
+        private final Indexes indices;
         private final IntList allArgPositions;
         private final ObjList<Function> allArgs; // holds [arrayArg, indexArgs...]
         private final Function arrayArg;
 
         private AccessDoubleArrayFunction(Function arrayArg, ObjList<Function> allArgs, IntList allArgPositions) {
             this.arrayArg = arrayArg;
+            this.indices = new FunctionIndexes(allArgs);
             this.allArgs = allArgs;
             this.allArgPositions = allArgPositions;
         }
@@ -561,37 +709,7 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
 
         @Override
         public double getDouble(Record rec) {
-            ArrayView array = arrayArg.getArray(rec);
-            if (array.isNull()) {
-                return Double.NaN;
-            }
-            int flatIndex = 0;
-            for (int i = 1, n = allArgs.size(); i < n; i++) {
-                long pgIndexAtDimLong = allArgs.getQuick(i).getLong(rec);
-                if (pgIndexAtDimLong == Numbers.LONG_NULL) {
-                    return Double.NaN;
-                }
-                if (pgIndexAtDimLong == 0) {
-                    throw CairoException.nonCritical()
-                            .position(allArgPositions.getQuick(i))
-                            .put("array index must be non-zero [dim=").put(i)
-                            .put(", index=").put(pgIndexAtDimLong)
-                            .put(']');
-                }
-                int pgIndexAtDim = (int) pgIndexAtDimLong;
-                if (pgIndexAtDim != pgIndexAtDimLong) {
-                    throw CairoException.nonCritical().position(allArgPositions.getQuick(i))
-                            .put("int overflow on array index [dim=").put(i)
-                            .put(", index=").put(pgIndexAtDimLong)
-                            .put(']');
-                }
-                int indexDelta = flatIndexDelta(array, i - 1, pgIndexAtDim);
-                if (indexDelta == Numbers.INT_NULL) {
-                    return Double.NaN;
-                }
-                flatIndex += indexDelta;
-            }
-            return array.getDouble(flatIndex);
+            return element(arrayArg.getArray(rec), indices, allArgPositions, rec);
         }
 
         @Override
@@ -607,6 +725,7 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
     }
 
     private static class SliceDoubleArrayFunction extends ArrayFunction implements MultiArgFunction {
+        private final Indexes indices;
         private final IntList allArgPositions;
         private final ObjList<Function> allArgs; // holds [arrayArg, rangeArgs...]
         private final Function arrayArg;
@@ -614,6 +733,7 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
 
         public SliceDoubleArrayFunction(Function arrayArg, int type, ObjList<Function> allArgs, IntList allArgPositions) {
             this.arrayArg = arrayArg;
+            this.indices = new FunctionIndexes(allArgs);
             this.allArgs = allArgs;
             this.allArgPositions = allArgPositions;
             this.type = type;
@@ -626,65 +746,7 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
 
         @Override
         public ArrayView getArray(Record rec) {
-            ArrayView array = arrayArg.getArray(rec);
-            derivedArray.of(array);
-            if (derivedArray.isNull()) {
-                return derivedArray;
-            }
-            int dim = 0;
-            for (int i = 1, n = allArgs.size(); i < n; i++) {
-                final Function rangeFn = allArgs.getQuick(i);
-                final int argPos = allArgPositions.getQuick(i);
-                final int dimLen = derivedArray.getDimLen(dim);
-                if (ColumnType.isInterval(rangeFn.getType())) {
-                    Interval range = rangeFn.getInterval(rec);
-                    long loLong = range.getLo();
-                    long hiLong = range.getHi();
-                    if (loLong == Numbers.LONG_NULL || hiLong == Numbers.LONG_NULL) {
-                        derivedArray.ofNull();
-                        return derivedArray;
-                    }
-                    int lo = toIndex(loLong, dim, dimLen, argPos, "lower");
-                    int hi = toIndex(hiLong, dim, dimLen, argPos, "upper");
-                    derivedArray.slice(dim++, lo, hi);
-                } else {
-                    long pgIndexLong = rangeFn.getLong(rec);
-                    if (pgIndexLong == Numbers.LONG_NULL) {
-                        derivedArray.ofNull();
-                        return derivedArray;
-                    }
-                    if (pgIndexLong == 0) {
-                        throw CairoException.nonCritical()
-                                .position(argPos)
-                                .put("array index must be non-zero [dim=").put(dim + 1)
-                                .put(", index=").put(pgIndexLong)
-                                .put(']');
-                    }
-                    int pgIndex = (int) pgIndexLong;
-                    if (pgIndex != pgIndexLong) {
-                        throw CairoException.nonCritical().position(argPos)
-                                .put("int overflow on array index [dim=").put(i)
-                                .put(", index=").put(pgIndexLong)
-                                .put(']');
-                    }
-                    int index;
-                    if (pgIndex < 0) {
-                        index = pgIndex + dimLen; // This automatically accounts for 1-based indexing
-                        if (index < 0) {
-                            derivedArray.ofNull();
-                            return derivedArray;
-                        }
-                    } else {
-                        // Decrement the index in the argument because Postgres uses 1-based array indexing
-                        index = pgIndex - 1;
-                    }
-                    derivedArray.subArray(dim, index);
-                    if (derivedArray.isNull()) {
-                        return derivedArray;
-                    }
-                }
-            }
-            return derivedArray;
+            return slice(arrayArg.getArray(rec), derivedArray, indices, allArgPositions, rec);
         }
 
         @Override
@@ -703,31 +765,6 @@ public class DoubleArrayAccessFunctionFactory implements FunctionFactory {
             sink.val(']');
         }
 
-        private int toIndex(long indexLong, int dim, int dimLen, int argPos, String boundName) {
-            if (indexLong == Long.MAX_VALUE) {
-                return Integer.MAX_VALUE;
-            }
-            // the "a:b" operator only accepts INT, guaranteeing narrowing cast success
-            int index = (int) indexLong;
-            assert index == indexLong : "int overflow on interval " + boundName + " bound: " + indexLong;
-            if (index < 0) {
-                index += dimLen; // This automatically accounts for 1-based indexing
-                if (index < 0) {
-                    index = 0;
-                }
-            } else if (index > 0) {
-                // Decrement the index in the argument because Postgres uses 1-based array indexing
-                index--;
-            } else {
-                throw CairoException.nonCritical()
-                        .position(argPos)
-                        .put("array slice bounds must be non-zero [dim=").put(dim + 1)
-                        .put(", ")
-                        .put(boundName)
-                        .put("Bound=").put(index)
-                        .put(']');
-            }
-            return index;
-        }
+
     }
 }

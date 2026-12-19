@@ -42,6 +42,10 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
@@ -338,7 +342,7 @@ public class QueryActivityFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class QueryActivityCursorFactory extends AbstractRecordCursorFactory {
+    private static class QueryActivityCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
 
         private final QueryActivityCursor cursor;
 
@@ -348,9 +352,19 @@ public class QueryActivityFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("query_activity");
+        }
+
+        @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) {
             cursor.of(executionContext);
             return cursor;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

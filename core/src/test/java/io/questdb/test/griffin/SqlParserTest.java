@@ -122,7 +122,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows between current row and 4+3 following) from xyz")
                     .noLeakCheck()
-                    .fails(85, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                    .assertsPlanContaining("avg(c) over (partition by [b] rows between current row and 7 following)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts groups between current row and 4+3 following) from xyz")
                     .noLeakCheck()
                     .fails(87, "frame end supports _number_ PRECEDING and CURRENT ROW only");
@@ -315,7 +315,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows between 10 preceding and 10 following) from xyz")
                     .noLeakCheck()
-                    .fails(85, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                    .assertsPlanContaining("avg(c) over (partition by [b] rows between 10 preceding and 10 following)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts groups between 10 preceding and 10 following) from xyz")
                     .noLeakCheck()
                     .fails(87, "frame end supports _number_ PRECEDING and CURRENT ROW only");
@@ -931,7 +931,7 @@ public class SqlParserTest extends AbstractSqlParserTest {
             execute("CREATE TABLE xyz (a INT, b INT, c INT, ts TIMESTAMP) TIMESTAMP(ts)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts rows between unbounded preceding and 10 following) from xyz")
                     .noLeakCheck()
-                    .fails(92, "frame end supports _number_ PRECEDING and CURRENT ROW only");
+                    .assertsPlanContaining("avg(c) over (partition by [b] rows between unbounded preceding and 10 following)");
             assertQuery("select a,b, avg(c) over (partition by b order by ts groups between unbounded preceding and 10 following) from xyz")
                     .noLeakCheck()
                     .fails(94, "frame end supports _number_ PRECEDING and CURRENT ROW only");
@@ -7065,6 +7065,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
     }
 
     @Test
+    public void testExplainWithAllFormat() throws Exception {
+        assertModel(
+                "EXPLAIN (FORMAT ALL) ",
+                "explain (format all) select * from x", ExecutionModel.EXPLAIN,
+                modelOf("x").col("x", ColumnType.INT)
+        );
+    }
+
+    @Test
     public void testExplainWithBadFormat() throws Exception {
         assertSyntaxError(
                 "explain (format xyz) select * from x", 16, "unexpected explain format found",
@@ -7092,6 +7101,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
     public void testExplainWithBadSql2() throws Exception {
         assertSyntaxError(
                 "explain select 1))", 16, "unexpected token [)]",
+                modelOf("x").col("x", ColumnType.INT)
+        );
+    }
+
+    @Test
+    public void testExplainWithBasicFormat() throws Exception {
+        assertModel(
+                "EXPLAIN (FORMAT BASIC) ",
+                "explain (format BASIC) select * from x", ExecutionModel.EXPLAIN,
                 modelOf("x").col("x", ColumnType.INT)
         );
     }
@@ -7145,6 +7163,15 @@ public class SqlParserTest extends AbstractSqlParserTest {
         assertModel(
                 "EXPLAIN (FORMAT TEXT) ",
                 "explain (format text ) select * from x", ExecutionModel.EXPLAIN,
+                modelOf("x").col("x", ColumnType.INT)
+        );
+    }
+
+    @Test
+    public void testExplainWithTypicalFormat() throws Exception {
+        assertModel(
+                "EXPLAIN (FORMAT TEXT) ",
+                "explain (format Typical) select * from x", ExecutionModel.EXPLAIN,
                 modelOf("x").col("x", ColumnType.INT)
         );
     }

@@ -31,22 +31,22 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.cairo.lv.LiveViewCheckpointContracts.HighBoundTag;
 import io.questdb.cairo.lv.LiveViewCheckpointOutputKeyDomain;
-import io.questdb.cairo.lv.LiveViewCheckpointRowsBounds;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsBounds.ScanBudgetStatus;
+import io.questdb.cairo.lv.LiveViewCheckpointRowsBounds;
 import io.questdb.cairo.lv.LiveViewCheckpointRowsPlan;
+import io.questdb.cairo.lv.LiveViewCompiledPlan;
 import io.questdb.cairo.lv.LiveViewSnapshotKeyCodec;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.LiveViewCompileMode;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.engine.QueryProgress;
-import io.questdb.griffin.engine.table.PageFrameRecordCursorFactory;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -325,6 +325,22 @@ public class LiveViewCheckpointRowsBoundsTest extends AbstractCairoTest {
             Assert.assertEquals(4, bounds.forwardScanRows);
             Assert.assertEquals(groupTs(17), bounds.dependencyLowTs);
             Assert.assertEquals(3, bounds.backwardScanRows);
+        });
+    }
+
+    @Test
+    public void testIndexedPredecessorsAcrossBatches() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, sym SYMBOL INDEX, x LONG) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base SELECT x::TIMESTAMP, CASE WHEN x % 2 = 0 THEN 'a' ELSE 'b' END, x FROM long_sequence(18000)");
+            drainWalQueue();
+            // Both keys enter the replacement interval. Each reverse seek spans two batches and stops mid-frame.
+            final Bounds result = discover(partitionedView(3000), 8000, 8000, 8001);
+            Assert.assertEquals(HighBoundTag.FINITE, result.highBoundTag);
+            Assert.assertEquals(14002, result.highTsExclusive);
+            Assert.assertEquals(2000, result.dependencyLowTs);
+            Assert.assertEquals(6000, result.backwardScanRows);
+            Assert.assertEquals(2, result.indexedKeyLookups);
         });
     }
 
@@ -664,18 +680,26 @@ public class LiveViewCheckpointRowsBoundsTest extends AbstractCairoTest {
             // rows, and the row the forward pass stops on to learn H.
             setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_ROWS, 0);
             setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_SCAN_MAX_KEYS, 0);
-            final Bounds unfiltered = discover(partitionedView(3), groupTs(20), groupTs(20), groupTs(20));
-            final Bounds filtered = discover(filteredView(3), groupTs(20), groupTs(20), groupTs(20));
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine engine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(engine);
+                    final Bounds unfiltered = discover(partitionedView(3), groupTs(20), groupTs(20), groupTs(20));
+                    final Bounds filtered = discover(filteredView(3), groupTs(20), groupTs(20), groupTs(20));
 
-            Assert.assertEquals(ScanBudgetStatus.WITHIN, unfiltered.scanBudgetStatus);
-            Assert.assertEquals(8, unfiltered.forwardScanRows);
-            Assert.assertEquals(6, unfiltered.backwardScanRows);
-            Assert.assertEquals(15, unfiltered.scanRows);
+                    Assert.assertEquals(ScanBudgetStatus.WITHIN, unfiltered.scanBudgetStatus);
+                    Assert.assertEquals(8, unfiltered.forwardScanRows);
+                    Assert.assertEquals(6, unfiltered.backwardScanRows);
+                    Assert.assertEquals(15, unfiltered.scanRows);
 
-            Assert.assertEquals(ScanBudgetStatus.WITHIN, filtered.scanBudgetStatus);
-            Assert.assertEquals(4, filtered.forwardScanRows);
-            Assert.assertEquals(3, filtered.backwardScanRows);
-            Assert.assertEquals(15, filtered.scanRows);
+                    Assert.assertEquals(ScanBudgetStatus.WITHIN, filtered.scanBudgetStatus);
+                    Assert.assertEquals(4, filtered.forwardScanRows);
+                    Assert.assertEquals(3, filtered.backwardScanRows);
+                    Assert.assertEquals(15, filtered.scanRows);
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
         });
     }
 
@@ -991,25 +1015,21 @@ public class LiveViewCheckpointRowsBoundsTest extends AbstractCairoTest {
     private static class View implements AutoCloseable {
         private final SqlCompiler compiler;
         private final RecordCursorFactory factory;
-        private final Function filter;
-        private final PageFrameRecordCursorFactory pageFrameFactory;
+        private final LiveViewCompiledPlan compiled;
         private final LiveViewCheckpointRowsPlan plan;
 
-        private View(SqlCompiler compiler, RecordCursorFactory factory) {
+        private View(SqlCompiler compiler, RecordCursorFactory factory) throws Exception {
             this.compiler = compiler;
             this.factory = factory;
             RecordCursorFactory root = factory;
             while (root instanceof QueryProgress) {
                 root = root.getBaseFactory();
             }
-            Assert.assertTrue(root.getClass().getName(), root instanceof WindowRecordCursorFactory);
-            final WindowRecordCursorFactory windowFactory = (WindowRecordCursorFactory) root;
+            Assert.assertTrue(root.getClass().getName(), root instanceof IncrementalWindowFactory);
+            final IncrementalWindowFactory windowFactory = (IncrementalWindowFactory) root;
             this.plan = windowFactory.getCheckpointRowsPlan();
             Assert.assertNotNull("the view must carry a finite ROWS plan", plan);
-            final RecordCursorFactory filterFactory = windowFactory.getBaseFactory();
-            this.filter = filterFactory.getFilter();
-            this.pageFrameFactory = (PageFrameRecordCursorFactory)
-                    (filter != null ? filterFactory.getBaseFactory() : filterFactory);
+            this.compiled = LiveViewCompiledPlan.of(factory, 0);
         }
 
         @Override
@@ -1036,9 +1056,8 @@ public class LiveViewCheckpointRowsBoundsTest extends AbstractCairoTest {
         ) throws Exception {
             bounds.discover(
                     plan,
-                    pageFrameFactory,
+                    compiled,
                     sqlExecutionContext,
-                    filter,
                     viewLowerBoundTs,
                     outputLowTs,
                     changeLowTs,

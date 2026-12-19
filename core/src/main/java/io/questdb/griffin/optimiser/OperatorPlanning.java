@@ -30,6 +30,7 @@ import io.questdb.cairo.IndexType;
 import io.questdb.cairo.SampleBySortStrategy;
 import io.questdb.cairo.sql.TableAccessInfo;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
@@ -777,7 +778,12 @@ final class OperatorPlanning implements Mutable {
         if (PlanToFactoryRules.isWindowKeepFlag(filter)) {
             return FilterPlan.Algorithm.WINDOW_KEEP_FLAG;
         }
-        return context.isParallelFilterEnabled() && isPageFrameInput ? FilterPlan.Algorithm.PARALLEL : FilterPlan.Algorithm.SERIAL;
+        return isParallelFilterEnabled(filter) && isPageFrameInput ? FilterPlan.Algorithm.PARALLEL : FilterPlan.Algorithm.SERIAL;
+    }
+
+    private boolean isParallelFilterEnabled(FilterPlan filter) {
+        return context.isParallelFilterEnabled()
+                && !(filter.getPredicate().isVolatile() && LogicalPlans.hasUpdateScan(filter.getChild()));
     }
 
     /**
@@ -888,7 +894,8 @@ final class OperatorPlanning implements Mutable {
         final SqlExecutionContext executionContext = context.getExecutionContext();
         final ObjList<BoundExpression> keys = grouping.getGroupingExpressions();
         final ObjList<FunctionExpression> aggregates = grouping.getAggregates();
-        if (!executionContext.isStreamGroupByEnabled() || !LogicalPlans.isResultStable(base, context.isParallelGroupByEnabled(), null)) {
+        if (!executionContext.isStreamGroupByEnabled()
+                || !LogicalPlans.isResultStable(base, context.isParallelGroupByEnabled(), null)) {
             return false;
         }
         for (int i = 0, n = aggregates.size(); i < n; i++) {
@@ -1060,7 +1067,7 @@ final class OperatorPlanning implements Mutable {
      * {@link #isParallelResidual} decides, recorded on the scan.
      */
     private void planFilter(FilterPlan filter) {
-        final boolean isParallelEnabled = context.isParallelFilterEnabled();
+        final boolean isParallelEnabled = isParallelFilterEnabled(filter);
         if (!PlanToFactoryRules.isFusedFilter(filter)) {
             final FilterPlan.Algorithm algorithm = filterAlgorithm(filter, isKnownYes(PhysicalProperties.supportsPageFrameCursor(filter.getChild())));
             filter.setAlgorithm(algorithm);
@@ -1488,8 +1495,13 @@ final class OperatorPlanning implements Mutable {
      * consumer reads, see {@link RowCopyPlanning#copyInput}.
      */
     private SortPlan.Algorithm sortAlgorithm(LogicalPlan input) throws SqlException {
-        return RowCopyPlanning.isRandomAccess(input) ? SortPlan.Algorithm.LIGHT
-                : RowCopyPlanning.copyFallback(input, SortPlan.Algorithm.MATERIALIZED, SortPlan.Algorithm.LIGHT, "sort");
+        if (RowCopyPlanning.isRandomAccess(input)) {
+            return SortPlan.Algorithm.LIGHT;
+        }
+        if (context.getExecutionContext().getQueryEngine() == QueryEngine.BATCH && PlanToFactoryRules.isBatchRecordCopy(input)) {
+            return SortPlan.Algorithm.MATERIALIZED;
+        }
+        return RowCopyPlanning.copyFallback(input, SortPlan.Algorithm.MATERIALIZED, SortPlan.Algorithm.LIGHT, "sort");
     }
 
     /**

@@ -136,6 +136,55 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         );
     }
 
+    /**
+     * Decodes the row range through {@code progress}, which the decode context holds for the duration of the
+     * decode.
+     */
+    @Override
+    public void decodeRowGroup(
+            RowGroupBuffers rowGroupBuffers,
+            DirectIntList columns,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            ParquetDecodeProgress progress
+    ) {
+        assert ptr != 0;
+        if (decodeContextPtr == 0) {
+            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
+        }
+        final long context = decodeContextPtr;
+        progress.bind(context);
+        try {
+            decodeRowGroup(rowGroupBuffers, columns, rowGroupIndex, rowLo, rowHi);
+        } finally {
+            ParquetDecodeProgress.unbind(context);
+        }
+    }
+
+    @Override
+    public long windowPageBytes(
+            long allocator,
+            DirectIntList columns,
+            int rowGroupIndex,
+            int rowLo,
+            int rowHi,
+            ParquetDecodeProgress progress
+    ) {
+        assert ptr != 0;
+        if (decodeContextPtr == 0) {
+            decodeContextPtr = createDecodeContext(fileAddr, fileSize);
+        }
+        final long context = decodeContextPtr;
+        progress.bind(context);
+        try {
+            return windowPageBytes(ptr, context, allocator, columns.getAddress(), (int) (columns.size() >>> 1), rowGroupIndex,
+                    rowLo, rowHi);
+        } finally {
+            ParquetDecodeProgress.unbind(context);
+        }
+    }
+
     public void decodeRowGroupWithRowFilter(
             RowGroupBuffers rowGroupBuffers,
             int columnOffset,
@@ -234,6 +283,11 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
         return fileSize;
     }
 
+    @Override
+    public boolean isDecodeProgressSupported() {
+        return true;
+    }
+
     public Metadata metadata() {
         assert ptr != 0;
         return metadata;
@@ -330,6 +384,17 @@ public class ParquetFileDecoder implements ParquetDecoder, ParquetRowGroupSkippe
             long decoderPtr,
             long decodeContextPtr,
             long rowGroupBuffersPtr,
+            long columnsPtr,
+            int columnCount,
+            int rowGroup,
+            int rowLo,
+            int rowHi
+    ) throws CairoException;
+
+    private static native long windowPageBytes(
+            long decoderPtr,
+            long decodeContextPtr,
+            long allocator,
             long columnsPtr,
             int columnCount,
             int rowGroup,

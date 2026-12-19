@@ -29,7 +29,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinFunction;
@@ -38,7 +37,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
-public class RndBinFunctionFactory implements FunctionFactory {
+public class RndBinFunctionFactory implements RndFunctionFactory {
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BINARY;
@@ -60,11 +59,11 @@ public class RndBinFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+    public Binary newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return new FixLenFunction();
     }
 
-    private static final class FixLenFunction extends BinFunction implements Function {
+    private static final class FixLenFunction extends BinFunction implements Binary {
         private final Sequence sequence = new Sequence();
 
         public FixLenFunction() {
@@ -73,6 +72,12 @@ public class RndBinFunctionFactory implements FunctionFactory {
 
         @Override
         public BinarySequence getBin(Record rec) {
+            return nextBinary(sequence.rnd);
+        }
+
+        @Override
+        public BinarySequence nextBinary(Rnd random) {
+            sequence.rnd = random;
             return sequence;
         }
 
@@ -84,16 +89,6 @@ public class RndBinFunctionFactory implements FunctionFactory {
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.sequence.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

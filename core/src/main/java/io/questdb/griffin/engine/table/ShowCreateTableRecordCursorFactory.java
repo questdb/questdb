@@ -44,10 +44,15 @@ import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.table.parquet.ParquetCompression;
 import io.questdb.griffin.engine.table.parquet.ParquetEncoding;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8Sequence;
@@ -55,7 +60,7 @@ import io.questdb.std.str.Utf8Sink;
 import io.questdb.std.str.Utf8StringSink;
 import org.jetbrains.annotations.NotNull;
 
-public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFactory {
+public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     public static final int N_DDL_COL = 0;
     private static final RecordMetadata METADATA;
     // the view a SHOW written in a view reads the table through, see SqlExecutionContext.isTableFunctionVisible()
@@ -73,6 +78,11 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
         this.tableToken = tableToken;
         this.tokenPosition = tokenPosition;
         this.tableFunctionView = tableFunctionView;
+    }
+
+    @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("show_create_table").detail("of", tableToken.getTableName());
     }
 
     public static void inVolumeToSink(CairoConfiguration configuration, CairoTable table, CharSink<?> sink) {
@@ -114,6 +124,11 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
     // complete SELECT, where leading/trailing whitespace is never significant, so this only normalizes
     // the dump's indentation; a trailing string or identifier literal ends in a quote (> ' '), so no
     // character inside a literal is ever stripped.
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
+    }
+
     public static void putTrimmed(Utf8Sink sink, CharSequence text) {
         int lo = 0;
         int hi = text.length();

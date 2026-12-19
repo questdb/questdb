@@ -47,6 +47,72 @@ import org.jetbrains.annotations.Nullable;
 public class DoubleArrayDotProductFunctionFactory implements FallibleFunctionFactory {
     private static final String FUNCTION_NAME = "dot_product";
 
+    public static void requireDimensions(int dimsLeft, int dimsRight, int leftArgPos) throws SqlException {
+        if (dimsLeft > 0 && dimsRight > 0 && dimsLeft != dimsRight) {
+            throw SqlException.position(leftArgPos)
+                    .put("arrays have different number of dimensions [dimsLeft=").put(dimsLeft)
+                    .put(", dimsRight=").put(dimsRight).put(']');
+        }
+    }
+
+    public static double dot(ArrayView left, ArrayView right, int leftArgPos) {
+        if (left.isNull() || right.isNull()) {
+            return 0d;
+        }
+
+        if (left.shapeDiffers(right)) {
+            throw CairoException.nonCritical().position(leftArgPos)
+                    .put("arrays have different shapes [leftShape=").put(left.shapeToString())
+                    .put(", rightShape=").put(right.shapeToString())
+                    .put(']');
+        }
+        if (left.isVanilla() && right.isVanilla()) {
+            double value = 0d;
+            for (int i = 0, n = left.getFlatViewLength(); i < n; i++) {
+                double leftVal = left.getDouble(i);
+                double rightVal = right.getDouble(i);
+                if (Numbers.isFinite(leftVal) && Numbers.isFinite(rightVal)) {
+                    value += leftVal * rightVal;
+                }
+            }
+            return value;
+        } else {
+            return applyRecursive(0, left, 0, right, 0, 0);
+        }
+    }
+
+    private static double applyRecursive(
+            int dim,
+            ArrayView left,
+            int flatIndexLeft,
+            ArrayView right,
+            int flatIndexRight,
+            double sum
+    ) {
+        final int count = left.getDimLen(dim);
+        final int strideLeft = left.getStride(dim);
+        final int strideRight = right.getStride(dim);
+        final boolean atDeepestDim = dim == left.getDimCount() - 1;
+        if (atDeepestDim) {
+            for (int i = 0; i < count; i++) {
+                double leftVal = left.getDouble(flatIndexLeft);
+                double rightVal = right.getDouble(flatIndexRight);
+                if (Numbers.isFinite(leftVal) && Numbers.isFinite(rightVal)) {
+                    sum += leftVal * rightVal;
+                }
+                flatIndexLeft += strideLeft;
+                flatIndexRight += strideRight;
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                sum = applyRecursive(dim + 1, left, flatIndexLeft, right, flatIndexRight, sum);
+                flatIndexLeft += strideLeft;
+                flatIndexRight += strideRight;
+            }
+        }
+        return sum;
+    }
+
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -101,11 +167,7 @@ public class DoubleArrayDotProductFunctionFactory implements FallibleFunctionFac
             this.leftArgPos = leftArgPos;
             final int dimsLeft = ColumnType.decodeWeakArrayDimensionality(leftArg.getType());
             final int dimsRight = ColumnType.decodeWeakArrayDimensionality(rightArg.getType());
-            if (dimsLeft > 0 && dimsRight > 0 && dimsLeft != dimsRight) {
-                throw SqlException.position(leftArgPos)
-                        .put("arrays have different number of dimensions [dimsLeft=").put(dimsLeft)
-                        .put(", dimsRight=").put(dimsRight).put(']');
-            }
+            requireDimensions(dimsLeft, dimsRight, leftArgPos);
         }
 
         @Override
@@ -117,29 +179,7 @@ public class DoubleArrayDotProductFunctionFactory implements FallibleFunctionFac
         public double getDouble(Record rec) {
             ArrayView left = leftArg.getArray(rec);
             ArrayView right = rightArg.getArray(rec);
-            if (left.isNull() || right.isNull()) {
-                return 0d;
-            }
-
-            if (left.shapeDiffers(right)) {
-                throw CairoException.nonCritical().position(leftArgPos)
-                        .put("arrays have different shapes [leftShape=").put(left.shapeToString())
-                        .put(", rightShape=").put(right.shapeToString())
-                        .put(']');
-            }
-            if (left.isVanilla() && right.isVanilla()) {
-                double value = 0d;
-                for (int i = 0, n = left.getFlatViewLength(); i < n; i++) {
-                    double leftVal = left.getDouble(i);
-                    double rightVal = right.getDouble(i);
-                    if (Numbers.isFinite(leftVal) && Numbers.isFinite(rightVal)) {
-                        value += leftVal * rightVal;
-                    }
-                }
-                return value;
-            } else {
-                return applyRecursive(0, left, 0, right, 0, 0);
-            }
+            return dot(left, right, leftArgPos);
         }
 
         @Override
@@ -165,43 +205,7 @@ public class DoubleArrayDotProductFunctionFactory implements FallibleFunctionFac
             // so that the number of dimensions is only available at init() time
             final int dimsLeft = ColumnType.decodeKnownArrayDimensionality(leftArg.getType());
             final int dimsRight = ColumnType.decodeKnownArrayDimensionality(rightArg.getType());
-            if (dimsLeft > 0 && dimsRight > 0 && dimsLeft != dimsRight) {
-                throw SqlException.position(leftArgPos)
-                        .put("arrays have different number of dimensions [dimsLeft=").put(dimsLeft)
-                        .put(", dimsRight=").put(dimsRight).put(']');
-            }
-        }
-
-        private static double applyRecursive(
-                int dim,
-                ArrayView left,
-                int flatIndexLeft,
-                ArrayView right,
-                int flatIndexRight,
-                double sum
-        ) {
-            final int count = left.getDimLen(dim);
-            final int strideLeft = left.getStride(dim);
-            final int strideRight = right.getStride(dim);
-            final boolean atDeepestDim = dim == left.getDimCount() - 1;
-            if (atDeepestDim) {
-                for (int i = 0; i < count; i++) {
-                    double leftVal = left.getDouble(flatIndexLeft);
-                    double rightVal = right.getDouble(flatIndexRight);
-                    if (Numbers.isFinite(leftVal) && Numbers.isFinite(rightVal)) {
-                        sum += leftVal * rightVal;
-                    }
-                    flatIndexLeft += strideLeft;
-                    flatIndexRight += strideRight;
-                }
-            } else {
-                for (int i = 0; i < count; i++) {
-                    sum = applyRecursive(dim + 1, left, flatIndexLeft, right, flatIndexRight, sum);
-                    flatIndexLeft += strideLeft;
-                    flatIndexRight += strideRight;
-                }
-            }
-            return sum;
+            requireDimensions(dimsLeft, dimsRight, leftArgPos);
         }
     }
 }

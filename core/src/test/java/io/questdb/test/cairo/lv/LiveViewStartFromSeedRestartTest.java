@@ -25,17 +25,26 @@
 package io.questdb.test.cairo.lv;
 
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.lv.LiveViewCheckpointLayout;
 import io.questdb.cairo.lv.LiveViewCheckpointMetaStore;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewState;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.std.FilesFacade;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.str.LPSZ;
 import io.questdb.std.str.Path;
 import io.questdb.std.str.Utf8s;
 import io.questdb.test.std.TestFilesFacadeImpl;
+import io.questdb.test.tools.TestUtils;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -101,6 +110,211 @@ public class LiveViewStartFromSeedRestartTest extends AbstractLiveViewTest {
     @Before
     public void pinClockBelowTestData() {
         setCurrentMicros(0L);
+    }
+
+    @Test
+    public void testPartitionMapLimitInForwardAppliedAndSeedBatches() throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_IN_MEMORY_BUFFER_INITIAL_BYTES, 1024);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_IN_MEMORY_BUFFER_GROWTH_BYTES, 0);
+        setProperty(PropertyKey.CAIRO_SQL_MAP_KEY_CAPACITY, 16);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 100_000);
+        assertMemoryLeak(() -> {
+            final String reference = "select ts,g,count(*) over (partition by g order by ts rows 3 preceding) n from base";
+            for (int path = 0; path < 3; path++) {
+                final boolean dedup = path == 1;
+                final boolean seed = path == 2;
+                setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 256 * 1024);
+                execute("create table base (ts timestamp,g int) timestamp(ts) partition by day wal"
+                        + (dedup ? " dedup upsert keys(ts,g)" : ""));
+                final String insert = "insert into base select (1000000+" + (dedup ? "x/2" : "x") + ")::timestamp,"
+                        + (dedup ? "x/2" : "x") + " from long_sequence(16000)";
+                if (seed) {
+                    execute(insert);
+                    drainWalQueue();
+                }
+                execute("create live view lv flush every 100ms in memory 100ms start from " + (seed ? "beginning" : "now") + " as " + reference);
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    if (!seed) {
+                        execute("insert into base values (1,1)");
+                        driveRefreshToQuiescence(job);
+                        execute(insert);
+                        drainWalQueue();
+                    }
+                    final LiveViewInstance view = engine.getLiveViewRegistry().getViewInstance("lv");
+                    driveRefreshToQuiescence(job);
+                    Assert.assertTrue("path " + path, view.isInvalid());
+                    TestUtils.assertContains(view.getInvalidationReason(), "query memory limit exceeded");
+                    TestUtils.assertContains(view.getInvalidationReason(), "memoryTag=" + MemoryTag.NATIVE_UNORDERED_MAP);
+                }
+                execute("drop live view lv");
+                // A quota invalidation is persistent. Recreate the view under a sufficient allowance.
+                setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 64 * 1024 * 1024);
+                execute("create live view lv flush every 100ms in memory 100ms start from beginning as " + reference);
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    driveSeedToCompletion(job, "lv");
+                    driveRefreshToQuiescence(job);
+                    assertNoRefreshFaults("lv");
+                    assertSqlCursors(reference, "select * from lv");
+                }
+                execute("drop live view lv");
+                execute("drop table base");
+                setCurrentMicros(0);
+            }
+        });
+    }
+
+    @Test
+    public void testFailureAfterAnchorResetBeforeFirstWindowFunctionAdvances() throws Exception {
+        assertMemoryLeak(() -> {
+            final AtomicBoolean fail = new AtomicBoolean();
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    if (fail.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected first function failure after anchor reset");
+                    }
+                    return true;
+                }
+            });
+            try {
+                execute("create table base (ts timestamp,g int,x long) timestamp(ts) partition by day wal");
+                execute("create live view lv flush every 100ms start from now as "
+                        + "select ts,sum(case when test_latched_counter() then x else 0 end) over w s from base "
+                        + "window w as (partition by g order by ts anchor expression timestamp_floor('1s',ts))");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    final LiveViewInstance view = engine.getLiveViewRegistry().getViewInstance("lv");
+                    execute("insert into base values (1,1,3),(2,1,4)");
+                    driveRefreshToQuiescence(job);
+                    execute("insert into base values (1000001,1,9)");
+                    drainWalQueue();
+                    setCurrentMicros(currentMicros + 200_000);
+                    fail.set(true);
+                    job.processNotificationsForTest();
+                    Assert.assertFalse(fail.get());
+                    Assert.assertEquals(1, view.getRefreshFaultCount());
+                    Assert.assertEquals(3, view.getO3ReplayScanRows());
+                    assertQuery("select s from lv order by ts").noLeakCheck().expectSize().returns("s\n3.0\n7.0\n9.0\n");
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
+    public void testFirstOutputProjectionFailureRecoversForwardAppliedAndSeedBatches() throws Exception {
+        assertFirstWindowFailure("case when count(*) over w > 0 then test_latched_counter() else false end seen");
+    }
+
+    @Test
+    public void testSecondWindowFunctionFailsBeforeFirstRowIsReturned() throws Exception {
+        assertFirstWindowFailure("sum(case when test_latched_counter() then x else 0 end) over w second_sum");
+    }
+
+    private void assertFirstWindowFailure(String expression) throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 100_000);
+        assertMemoryLeak(() -> {
+            final AtomicBoolean fail = new AtomicBoolean();
+            TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                @Override
+                public boolean onGet(Record rec, int count) {
+                    if (fail.compareAndSet(true, false)) {
+                        throw CairoException.critical(0).put("injected first window row failure");
+                    }
+                    return true;
+                }
+            });
+            try {
+                final String reference = "select ts, x, count(*) over w n, "
+                        + expression + " from base window w as (partition by g order by ts rows 100 preceding)";
+                for (int path = 0; path < 3; path++) {
+                    final boolean dedup = path == 1;
+                    final boolean seed = path == 2;
+                    execute("create table base (ts timestamp,g int,x long) timestamp(ts) partition by day wal"
+                            + (dedup ? " dedup upsert keys(ts,g)" : ""));
+                    final String insert = "insert into base select (1000000+" + (dedup ? "x/2" : "x")
+                            + ")::timestamp,1,x from long_sequence(16)";
+                    if (seed) {
+                        execute(insert);
+                        drainWalQueue();
+                    }
+                    execute("create live view lv flush every 100ms start from " + (seed ? "beginning" : "now") + " as " + reference);
+                    final LiveViewInstance view = engine.getLiveViewRegistry().getViewInstance("lv");
+                    try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                        if (!seed) {
+                            execute("insert into base values (1,1,99)");
+                            driveRefreshToQuiescence(job);
+                            execute(insert);
+                            drainWalQueue();
+                        }
+                        setCurrentMicros(currentMicros + 200_000);
+                        fail.set(true);
+                        for (int i = 0; fail.get() && i < 8; i++) {
+                            job.processNotificationsForTest();
+                        }
+                        Assert.assertFalse("the first window row must throw", fail.get());
+                        Assert.assertEquals(1, view.getRefreshFaultCount());
+                        if (seed) {
+                            Assert.assertFalse("the failed turn must rearm the seed", view.isSeedResumeAttempted());
+                        } else {
+                            Assert.assertTrue("the failed turn must rebuild from the base", view.getO3ReplayScanRows() >= 9);
+                        }
+                        driveRefreshToQuiescence(job);
+                        Assert.assertFalse(view.isInvalid());
+                        Assert.assertFalse(view.isWindowStateDirty());
+                        assertSqlCursors(reference, "select * from lv");
+                    }
+                    execute("drop live view lv");
+                    execute("drop table base");
+                    setCurrentMicros(0);
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
+    public void testWriterAllocationInsideForwardAppliedAndSeedBatches() throws Exception {
+        final FailingOutputAllocation ff = new FailingOutputAllocation();
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, 16_384);
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 100_000);
+        assertMemoryLeak(ff, () -> {
+            for (int path = 0; path < 3; path++) {
+                final boolean dedup = path == 1;
+                final boolean seed = path == 2;
+                final String reference = "select ts,g,label,sum(x) over (partition by g order by ts rows 3 preceding) s from base";
+                execute("create table base (ts timestamp,g symbol,label varchar,x long) timestamp(ts) partition by day wal"
+                        + (dedup ? " dedup upsert keys(ts,g)" : ""));
+                final String insert = "insert into base select (1000000+" + (dedup ? "x/2" : "x")
+                        + ")::timestamp,'g','" + "a".repeat(9000) + "'::varchar,x from long_sequence(16)";
+                if (seed) {
+                    execute(insert);
+                    drainWalQueue();
+                }
+                execute("create live view lv flush every 100ms start from " + (seed ? "beginning" : "now") + " as " + reference);
+                final LiveViewInstance view = engine.getLiveViewRegistry().getViewInstance("lv");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    if (!seed) {
+                        execute("insert into base values (1,'g','first',3)");
+                        driveRefreshToQuiescence(job);
+                        execute(insert);
+                        drainWalQueue();
+                    }
+                    setCurrentMicros(currentMicros + 200_000);
+                    ff.arm();
+                    driveRefreshToQuiescence(job);
+                    Assert.assertTrue("target view WAL data allocation must fail, path " + path, ff.failed());
+                    Assert.assertTrue("the failed append must reach refresh recovery", view.getRefreshFaultCount() > 0);
+                    Assert.assertFalse(view.isInvalid());
+                    Assert.assertFalse(view.isWindowStateDirty());
+                    assertSqlCursors(reference, "select * from lv");
+                }
+                execute("drop live view lv");
+                execute("drop table base");
+                setCurrentMicros(0);
+            }
+        });
     }
 
     @Test
@@ -258,7 +472,11 @@ public class LiveViewStartFromSeedRestartTest extends AbstractLiveViewTest {
                 assertSeedTurn("turn 4, the replay", instance, 4, 4, 1);
 
                 runSeedTurn(job);
-                assertSeedTurn("turn 5, new output past the floor", instance, 6, 6, 0);
+                // The turn crosses a partition seam. A batch that begins at the seam
+                // folds both of its rows before the turn can park again.
+                final long rows = instance.getLvRowsTotal();
+                Assert.assertTrue("two new rows, plus at most the final row of the fold", rows == 6 || rows == 7);
+                assertSeedTurn("turn 5, new output past the floor", instance, rows, rows, 0);
 
                 runSeedTurn(job);
                 Assert.assertEquals(
@@ -511,6 +729,45 @@ public class LiveViewStartFromSeedRestartTest extends AbstractLiveViewTest {
 
             assertSeededRows();
             execute("DROP LIVE VIEW lv");
+        });
+    }
+
+    @Test
+    public void testFreshEngineResumesSeedWithOtherQueryEngine() throws Exception {
+        setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_ROWS, 1);
+        assertMemoryLeak(() -> {
+            createCutBaseAndView();
+            final boolean startedBatch = configuration.getSqlQueryEngine() == QueryEngine.BATCH;
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                final LiveViewInstance view = driveSeedTurnsToOffset(job, 2);
+                Assert.assertEquals(2, view.getSeedCheckpointDataOffset());
+                Assert.assertEquals(startedBatch, view.getCompiledPlan().getWindowFactory().getBatchWindow() != null);
+            }
+            engine.getLiveViewRegistry().clear();
+            engine.releaseAllReaders();
+            engine.releaseAllWriters();
+            engine.releaseInactive();
+            engine.closeNameRegistry();
+            setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, startedBatch ? "legacy" : "batch");
+            try (CairoEngine restarted = new CairoEngine(configuration);
+                 SqlExecutionContextImpl context = new SqlExecutionContextImpl(restarted, 1).with(AllowAllSecurityContext.INSTANCE)) {
+                restarted.load();
+                restarted.buildViewGraphs();
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, restarted, 1)) {
+                    final LiveViewInstance view = restarted.getLiveViewRegistry().getViewInstance("lv");
+                    Assert.assertEquals(2, durableSeedCursorOffset(view));
+                    job.run();
+                    Assert.assertEquals(3, view.getSeedDataOffset());
+                    Assert.assertEquals(!startedBatch, view.getCompiledPlan().getWindowFactory().getBatchWindow() != null);
+                    drainJob(job);
+                    TestUtils.drainWalQueue(restarted);
+                    Assert.assertNotEquals(LiveViewState.SEED_STATE_SEEDING, view.getStateReader().getSeedState());
+                    Assert.assertEquals(0, view.getRefreshFaultCount());
+                    Assert.assertEquals(EXPECTED_SEEDED, TestUtils.printSqlToString(restarted, context, "select * from lv", sink));
+                }
+            } finally {
+                engine.reloadTableNames();
+            }
         });
     }
 

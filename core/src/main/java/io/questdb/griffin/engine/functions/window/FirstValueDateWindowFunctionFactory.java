@@ -47,7 +47,7 @@ import io.questdb.std.ObjList;
  * stored value through {@code getDate()}; {@link WindowDateFunction} derives the rest. Two-pass shapes need
  * no accessor at all.
  */
-public class FirstValueDateWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class FirstValueDateWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
     private static final String SIGNATURE = FirstValueWindowFunctionFactoryHelper.NAME + "(M)";
 
     @Override
@@ -228,8 +228,8 @@ public class FirstValueDateWindowFunctionFactory extends AbstractWindowFunctionF
 
     static final class NotNullWholeResultSetDate extends FirstValueWindowFunctionFactoryHelper.FirstNotNullValueOverWholeResultSetBase implements WindowDateFunction {
 
-        NotNullWholeResultSetDate(Function arg) {
-            super(arg);
+        NotNullWholeResultSetDate(Function arg, boolean isUpToCurrentRow) {
+            super(arg, isUpToCurrentRow);
         }
 
         @Override

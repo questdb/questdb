@@ -29,6 +29,7 @@ import io.questdb.cairo.RowExpiryCleanupJob;
 import io.questdb.cairo.RowExpiryUtil;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.TableMetadata;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -324,7 +325,8 @@ public class RowExpiryWindowTest extends AbstractCairoTest {
             sink.clear();
             printSql("EXPLAIN SELECT k FROM mv WHERE k = 'A' " +
                     "UNION ALL SELECT k FROM mv WHERE k = 'B'", sink);
-            Assert.assertEquals(2, countOccurrences(sink.toString(), "Index forward scan on: k"));
+            final String indexScan = sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? "Index Scan" : "Index forward scan on: k";
+            Assert.assertEquals(sink.toString(), 2, countOccurrences(sink.toString(), indexScan));
         });
     }
 

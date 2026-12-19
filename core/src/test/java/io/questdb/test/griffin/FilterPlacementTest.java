@@ -393,14 +393,17 @@ public class FilterPlacementTest extends AbstractCairoTest {
 
     private static void assertAggregateAlgorithm(AggregatePlan.Algorithm expected, String sql) throws Exception {
         assertPlanned(engine, sqlExecutionContext, sql, AggregatePlan.class, aggregate -> Assert.assertEquals(expected, aggregate.getAlgorithm()));
+        PlanShape.assertSameRows(engine, sqlExecutionContext, sql);
     }
 
     private static void assertJoinAlgorithm(JoinInput.Algorithm expected, String sql) throws Exception {
         assertPlanned(engine, sqlExecutionContext, sql, JoinPlan.class, join -> Assert.assertEquals(expected, join.getOrderedInputs().getQuick(1).getAlgorithm()));
+        PlanShape.assertSameRows(engine, sqlExecutionContext, sql);
     }
 
     private static void assertSortAlgorithm(SortPlan.Algorithm expected, String sql) throws Exception {
         assertPlanned(engine, sqlExecutionContext, sql, SortPlan.class, sort -> Assert.assertEquals(expected, sort.getAlgorithm()));
+        PlanShape.assertSameRows(engine, sqlExecutionContext, sql);
     }
 
     private static void createCoveringTable() throws Exception {

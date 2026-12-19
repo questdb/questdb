@@ -100,6 +100,10 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
         return new ArrayIndexOfFunc(arrayArg, arrayArgPos, valueArg);
     }
 
+    public static int position(ArrayView array, double value) {
+        final int index = Numbers.isNull(value) ? linearSearchNaN(array) : linearSearchValue(array, value);
+        return index == Numbers.INT_NULL ? Numbers.INT_NULL : index + 1;
+    }
     private static void checkOneDimensional(ArrayView array, int position) {
         if (array.getDimCount() != 1) {
             throw CairoException.nonCritical().position(position).put("array is not one-dimensional");
@@ -164,8 +168,7 @@ public class DoubleArrayPositionFunctionFactory implements FunctionFactory {
             }
             checkOneDimensional(array, arrayArgPos);
             double value = valueArg.getDouble(rec);
-            int index = Numbers.isNull(value) ? linearSearchNaN(array) : linearSearchValue(array, value);
-            return Numbers.INT_NULL == index ? Numbers.INT_NULL : index + 1;
+            return position(array, value);
         }
 
         @Override

@@ -561,13 +561,8 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
 
     @Test
     public void testProjectionBatchListsBreachLimitAtOpen() throws Exception {
-        // The serial cursor opens the row id list and the timestamp list of a batch at 200 master
-        // rows each: the small page frame budget of 1,000 over 5 offsets and one slave. That is
-        // 1,600 bytes per list, so a 2,400-byte limit admits one list and breaches on the other,
-        // inside getCursor(). The join has no key, so the open charges the tracker for nothing
-        // else. Without the binding of either list the remaining one fits the limit and
-        // getCursor() returns, tripping the Assert.fail.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2_400L);
+        // The slave frame directory uses 2,048 bytes. The first 200-row list fits and the second breaches.
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2_048L + 2_400);
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(2, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
             TestUtils.execute(pool, (engine, compiler, ctx) -> {
@@ -578,7 +573,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
                         HORIZON JOIN prices p RANGE FROM -2s TO 2s STEP 1s AS h
                         """, ctx).getRecordCursorFactory()) {
                     TestUtils.assertFactoryInTree(factory, HorizonJoinProjectionRecordCursorFactory.class);
-                    assertOpenBreachesOn(factory, ctx, "used=1600, size=1600, memoryTag=" + MemoryTag.NATIVE_DEFAULT + ']');
+                    assertOpenBreachesOn(factory, ctx, "used=3648, size=1600, memoryTag=" + MemoryTag.NATIVE_DEFAULT + ']');
                 }
             }, configuration, LOG);
         });
@@ -586,12 +581,8 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
 
     @Test
     public void testProjectionBatchSlotsBreachLimit() throws Exception {
-        // A batch of 200 master rows holds one slave row id per row and offset: 1,000 slots, or
-        // 8,000 bytes, which the cursor allocates when it reads the first batch. A 4 KiB limit
-        // admits the two 1,600-byte lists that the open allocates and breaches on the slots. The
-        // join has no key, so the cursor charges the tracker for nothing else. Without the binding
-        // the slots escape the limit and the query completes, tripping the Assert.fail.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 4 * 1024L);
+        // The slave directory and two 200-row lists fit at open. The 1,000 slots of the first batch need another 8,000 bytes.
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 8 * 1024L);
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(2, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));
             TestUtils.execute(pool, (engine, compiler, ctx) -> {
@@ -616,8 +607,7 @@ public class SyncHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
         // nearly all 200,000 distinct keys. Holding them takes the map 8 MiB. Under the 1 MiB
         // limit it breaches at about 23,000 keys, when it rehashes to 65,536 entries of 16 bytes
         // plus one for the zero key, a block of 1,048,592 bytes. The memory tag names the map as
-        // the allocation that breached: the batch lists, the only other structures this cursor
-        // charges, carry NATIVE_DEFAULT and take 11,200 bytes. Without the binding the map
+        // the allocation that breached. The batch lists and frame directory use NATIVE_DEFAULT. Without the binding the map
         // escapes the limit and the query completes, tripping the Assert.fail.
         setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024 * 1024L);
         assertMemoryLeak(() -> {

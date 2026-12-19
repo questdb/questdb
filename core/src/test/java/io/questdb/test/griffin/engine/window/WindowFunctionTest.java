@@ -2702,7 +2702,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     assertQuery("select #FUNCT_NAME over (partition by i rows between 10 following and 20 following) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
                             .noLeakCheck()
                             .fails(73, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
-                    assertQuery("select #FUNCT_NAME over (partition by i rows between current row and 10 following) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                    // a frame that ends at an offset FOLLOWING has a hole without the current row
+                    assertQuery("select #FUNCT_NAME over (partition by i rows between current row and 10 following exclude current row) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
                             .noLeakCheck()
                             .fails(89, "frame end supports _number_ PRECEDING and CURRENT ROW only");
                 }
@@ -4539,7 +4540,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts rows between 10 following and 20 following) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
                             .noLeakCheck()
                             .fails(95, "frame start supports UNBOUNDED PRECEDING, _number_ PRECEDING and CURRENT ROW only");
-                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts rows between 10 preceding and 1 following) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
+                    // a frame that ends at an offset FOLLOWING has a hole without the current row
+                    assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts rows between 10 preceding and 1 following exclude current row) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
                             .noLeakCheck()
                             .fails(111, "frame end supports _number_ PRECEDING and CURRENT ROW only");
                     assertQuery("select ts, i, j, #FUNCT_NAME over (partition by i order by ts rows between 10 preceding and unbounded following) from tab".replace("#FUNCT_NAME", func).replace("#COLUMN", column))
@@ -4724,6 +4726,8 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     "min(d) over (order by ts rows unbounded preceding) " +
                     "from tab")
                     .timestamp("ts")
+                    // every function evaluates in one pass over the rows in timestamp order, so the window streams
+                    .noRandomAccess()
                     .expectSize()
                     .noLeakCheck()
                     .returns(replaceTimestampSuffix("""
@@ -4737,6 +4741,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             1970-01-01T00:00:00.000007Z\t1\t2\t1.8571428571428572\t13.0\t1\t1\t2\t2\t7\t7\t7\t7\t4.0\t0.0
                             """));
 
+            // the first row in (i, j) order holds no value, so its frame has no first non-null value
             assertQuery("select ts, i, j, " +
                     "avg(j) over (order by i, j rows unbounded preceding), " +
                     "sum(j) over (order by i, j rows unbounded preceding), " +
@@ -4758,7 +4763,7 @@ public class WindowFunctionTest extends AbstractCairoTest {
                             ts\ti\tj\tavg\tsum\tfirst_value\tfirst_value_ignore_nulls\tlast_value\tlast_value_ignore_nulls\tcount\tcount1\tcount2\tcount3\tmax\tmin
                             1970-01-01T00:00:00.000001Z\t0\t1\t1.0\t1.0\tnull\t1\t1\t1\t2\t2\t2\t2\t1\t1
                             1970-01-01T00:00:00.000002Z\t0\t2\t1.5\t3.0\tnull\t1\t2\t2\t3\t3\t3\t3\t2\t1
-                            1970-01-01T00:00:00.000003Z\t0\tnull\tnull\tnull\tnull\t1\tnull\tnull\t1\t1\t1\t1\tnull\tnull
+                            1970-01-01T00:00:00.000003Z\t0\tnull\tnull\tnull\tnull\tnull\tnull\tnull\t1\t1\t1\t1\tnull\tnull
                             1970-01-01T00:00:00.000004Z\t1\t4\t1.8\t9.0\tnull\t1\t4\t4\t7\t7\t7\t7\t4\t0
                             1970-01-01T00:00:00.000005Z\t1\t0\t1.0\t3.0\tnull\t1\t0\t0\t5\t5\t5\t5\t2\t0
                             1970-01-01T00:00:00.000006Z\t1\tnull\t1.5\t3.0\tnull\t1\tnull\t2\t4\t4\t4\t4\t2\t1
@@ -12375,21 +12380,19 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testNthValueLongRejectsFrameOverflow() throws Exception {
-        // Long-type analogue of testNthValueRejectsFrameOverflow. Both throw sites in
-        // NthValueLongWindowFunctionFactory.newInstance reject |rowsLo| > Integer.MAX_VALUE
-        // and |rowsHi| > Integer.MAX_VALUE before allocating the buffer.
+        // Long-type analogue of testNthValueRejectsFrameOverflow.
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val long) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 2_147_483_648 preceding and current row) nv from tab")
                     .noLeakCheck()
-                    .fails(56, "frame start exceeds maximum supported size of 2147483647");
+                    .fails(56, "frame start exceeds maximum supported size [rows=2147483648, max=2147483646]");
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between unbounded preceding and 2_147_483_648 preceding) nv from tab")
                     .noLeakCheck()
-                    .fails(80, "frame end exceeds maximum supported size of 2147483647");
+                    .fails(80, "frame end exceeds maximum supported size [rows=2147483648, max=2147483646]");
         });
     }
 
@@ -14025,12 +14028,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
     @Test
     public void testNthValueRejectsFollowing() throws Exception {
         // FOLLOWING bounds are not in the FRAME_FUNCTIONS rejection loop because nth_value
-        // lives in WINDOW_ONLY_FUNCTIONS. Cover the path explicitly.
+        // lives in WINDOW_ONLY_FUNCTIONS. Cover the path explicitly: a frame that ends at an
+        // offset FOLLOWING has a hole without the current row.
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
-                    "rows between current row and 1 following) from tab")
+                    "rows between current row and 1 following exclude current row) from tab")
                     .noLeakCheck()
                     .fails(74, "frame end supports _number_ PRECEDING and CURRENT ROW only");
         });
@@ -14038,9 +14042,9 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testNthValueRejectsFrameOverflow() throws Exception {
-        // ROWS frame bounds map to int-sized ring-buffer indices. NthValueDoubleWindowFunctionFactory
-        // explicitly rejects |rowsLo| > Integer.MAX_VALUE and |rowsHi| > Integer.MAX_VALUE before
-        // attempting to allocate the buffer.
+        // ROWS frame bounds map to int-sized ring-buffer indices. The window context rejects a
+        // bound of more rows than WindowContext.MAX_ROWS_FRAME_BOUND at its literal, before any
+        // function builds a buffer.
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val double) timestamp(ts)", timestampType.getTypeName());
 
@@ -14048,13 +14052,13 @@ public class WindowFunctionTest extends AbstractCairoTest {
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 2_147_483_648 preceding and current row) nv from tab")
                     .noLeakCheck()
-                    .fails(56, "frame start exceeds maximum supported size of 2147483647");
+                    .fails(56, "frame start exceeds maximum supported size [rows=2147483648, max=2147483646]");
 
             // rowsLo = unbounded (skips its own check), |rowsHi| = 2^31 > Integer.MAX_VALUE.
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between unbounded preceding and 2_147_483_648 preceding) nv from tab")
                     .noLeakCheck()
-                    .fails(80, "frame end exceeds maximum supported size of 2147483647");
+                    .fails(80, "frame end exceeds maximum supported size [rows=2147483648, max=2147483646]");
         });
     }
 
@@ -15653,21 +15657,19 @@ public class WindowFunctionTest extends AbstractCairoTest {
 
     @Test
     public void testNthValueTimestampRejectsFrameOverflow() throws Exception {
-        // Timestamp-type analogue of testNthValueRejectsFrameOverflow. Both throw sites
-        // in NthValueTimestampWindowFunctionFactory.newInstance reject
-        // |rowsLo|/|rowsHi| > Integer.MAX_VALUE before allocating the buffer.
+        // Timestamp-type analogue of testNthValueRejectsFrameOverflow.
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp("create table tab (ts #TIMESTAMP, val timestamp) timestamp(ts)", timestampType.getTypeName());
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between 2_147_483_648 preceding and current row) nv from tab")
                     .noLeakCheck()
-                    .fails(56, "frame start exceeds maximum supported size of 2147483647");
+                    .fails(56, "frame start exceeds maximum supported size [rows=2147483648, max=2147483646]");
 
             assertQuery("select nth_value(val, 1) over (order by ts " +
                     "rows between unbounded preceding and 2_147_483_648 preceding) nv from tab")
                     .noLeakCheck()
-                    .fails(80, "frame end exceeds maximum supported size of 2147483647");
+                    .fails(80, "frame end exceeds maximum supported size [rows=2147483648, max=2147483646]");
         });
     }
 
@@ -17293,6 +17295,73 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     42,
                     "'rows', 'range', 'groups', 'cumulative' or ')' expected"
             );
+        });
+    }
+
+    @Test
+    public void testOuterOrderByNonDesignatedTimestampOverTimestampWindow() throws Exception {
+        // The window orders by the designated timestamp ts; the query orders its rows by c1, another TIMESTAMP column,
+        // so the result follows c1 (NULL first), not the window's input order.
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("create table tab (c1 timestamp, v long, ts #TIMESTAMP) timestamp(ts)", timestampType.getTypeName());
+            execute("""
+                    insert into tab values
+                    ('2024-02-07', 1, 1),
+                    ('2024-01-03', 2, 2),
+                    (null, 3, 3),
+                    ('2024-01-02', 4, 4)
+                    """);
+            final String ordered = """
+                    v	c1	rn
+                    3		3
+                    4	2024-01-02T00:00:00.000000Z	4
+                    2	2024-01-03T00:00:00.000000Z	2
+                    1	2024-02-07T00:00:00.000000Z	1
+                    """;
+            assertQuery("SELECT v, c1, row_number() OVER (ORDER BY ts) rn FROM tab ORDER BY c1")
+                    .timestamp("c1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(ordered);
+            assertQuery("SELECT v, c1, row_number() OVER (ORDER BY ts) rn FROM tab ORDER BY c1 LIMIT 2")
+                    .timestamp("c1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v	c1	rn
+                            3		3
+                            4	2024-01-02T00:00:00.000000Z	4
+                            """);
+            assertQuery("SELECT v, c1, row_number() OVER (ORDER BY ts) rn FROM tab ORDER BY c1 LIMIT -2")
+                    .timestamp("c1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v	c1	rn
+                            2	2024-01-03T00:00:00.000000Z	2
+                            1	2024-02-07T00:00:00.000000Z	1
+                            """);
+            assertQuery("SELECT * FROM (SELECT v, c1, row_number() OVER (ORDER BY ts) rn FROM tab ORDER BY c1) TIMESTAMP(c1)")
+                    .timestamp("c1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns(ordered);
+            assertQuery("SELECT v, c1, rank() OVER (ORDER BY ts) rn FROM tab ORDER BY c1, v LIMIT 2")
+                    .timestamp("c1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            v	c1	rn
+                            3		3
+                            4	2024-01-02T00:00:00.000000Z	4
+                            """);
+            assertQuery("SELECT v, c1, ts, row_number() OVER (ORDER BY ts) rn FROM tab ORDER BY c1 LIMIT 2")
+                    .timestamp("c1")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("v\tc1\tts\trn\n"
+                            + "3\t\t" + replaceTimestampSuffix("1970-01-01T00:00:00.000003Z", timestampType.getTypeName()) + "\t3\n"
+                            + "4\t2024-01-02T00:00:00.000000Z\t" + replaceTimestampSuffix("1970-01-01T00:00:00.000004Z", timestampType.getTypeName()) + "\t4\n");
         });
     }
 
@@ -20466,15 +20535,16 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     "from tab")
                     .noLeakCheck()
                     .timestamp("ts")
-                    .supportsRandomAccess(true)
-                    .expectSize(false)
-                    .withPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
-                            """
-                                      unorderedFunctions: [first_value(j) over (),first_value(j) ignore nulls over (),last_value(j) over (range between unbounded preceding and current row),last_value(j) ignore nulls over (rows between unbounded preceding and current row),avg(j) over (rows between unbounded preceding and current row),sum(j) over (rows between unbounded preceding and current row),count(*) over (rows between unbounded preceding and current row),count(j) over (rows between unbounded preceding and current row),count(sym) over (rows between unbounded preceding and current row),count(c) over (rows between unbounded preceding and current row),max(j) over (rows between unbounded preceding and current row),min(j) over (rows between unbounded preceding and current row)]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tab
-                                    """)
+                    // every function evaluates in one pass over the rows in timestamp order, so the window streams
+                    .noRandomAccess()
+                    .expectSize(true)
+                    .withPlan("""
+                            Window
+                              functions: [first_value(j) over (),first_value(j) ignore nulls over (),last_value(j) over (range between unbounded preceding and current row),last_value(j) ignore nulls over (rows between unbounded preceding and current row),avg(j) over (rows between unbounded preceding and current row),sum(j) over (rows between unbounded preceding and current row),count(*) over (rows between unbounded preceding and current row),count(j) over (rows between unbounded preceding and current row),count(sym) over (rows between unbounded preceding and current row),count(c) over (rows between unbounded preceding and current row),max(j) over (rows between unbounded preceding and current row),min(j) over (rows between unbounded preceding and current row)]
+                                PageFrame
+                                    Row forward scan
+                                    Frame forward scan on: tab
+                            """)
                     .returns("ts\ti\tj\tfirst_value\tfirst_value_ignore_nulls\tlast_value\tlast_value_ignore_nulls\tavg\tsum\tcount\tcount1\tcount2\tcount3\tmax\tmin\n");
 
             assertQuery("select ts, i, j, " +
@@ -20493,15 +20563,16 @@ public class WindowFunctionTest extends AbstractCairoTest {
                     "from tab order by ts desc")
                     .noLeakCheck()
                     .timestampDesc("ts")
-                    .supportsRandomAccess(true)
-                    .expectSize(false)
-                    .withPlan((isCacheLightWindowEnabled ? "CachedWindowLight\n" : "CachedWindow\n") +
-                            """
-                                      unorderedFunctions: [first_value(j) over (),first_value(j) ignore nulls over (),last_value(j) over (range between unbounded preceding and current row),last_value(j) ignore nulls over (rows between unbounded preceding and current row),avg(j) over (rows between unbounded preceding and current row),sum(j) over (rows between unbounded preceding and current row),count(*) over (rows between unbounded preceding and current row),count(j) over (rows between unbounded preceding and current row),count(sym) over (rows between unbounded preceding and current row),count(c) over (rows between unbounded preceding and current row),max(j) over (rows between unbounded preceding and current row),min(j) over (rows between unbounded preceding and current row)]
-                                        PageFrame
-                                            Row backward scan
-                                            Frame backward scan on: tab
-                                    """)
+                    // every function evaluates in one pass over the rows in timestamp order, so the window streams
+                    .noRandomAccess()
+                    .expectSize(true)
+                    .withPlan("""
+                            Window
+                              functions: [first_value(j) over (),first_value(j) ignore nulls over (),last_value(j) over (range between unbounded preceding and current row),last_value(j) ignore nulls over (rows between unbounded preceding and current row),avg(j) over (rows between unbounded preceding and current row),sum(j) over (rows between unbounded preceding and current row),count(*) over (rows between unbounded preceding and current row),count(j) over (rows between unbounded preceding and current row),count(sym) over (rows between unbounded preceding and current row),count(c) over (rows between unbounded preceding and current row),max(j) over (rows between unbounded preceding and current row),min(j) over (rows between unbounded preceding and current row)]
+                                PageFrame
+                                    Row backward scan
+                                    Frame backward scan on: tab
+                            """)
                     .returns("ts\ti\tj\tfirst_value\tfirst_value_ignore_nulls\tlast_value\tlast_value_ignore_nulls\tavg\tsum\tcount\tcount1\tcount2\tcount3\tmax\tmin\n");
 
             assertQuery("select ts, i, j, " +

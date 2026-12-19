@@ -76,7 +76,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
     //   [8..15]  field_name_len (long)
     //   [16..19] column_type (int)
     //   [20..23] max_size (int)
-    //   [24..31] sink ptr (long)
+    //   [24..31] sink ptr (long), unused: bulk extraction writes every string value to one sink
     static final int COLUMN_DESC_COLUMN_TYPE_OFFSET = 16;
     static final int COLUMN_DESC_FIELD_NAME_LEN_OFFSET = 8;
     static final int COLUMN_DESC_FIELD_NAME_OFFSET = 0;
@@ -99,7 +99,6 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
     private static final long UTF8_BOM_LE = 0xBF_BB_EFL;
     private final int columnCount;
     private final DirectUtf8Sink[] columnNameSinks;
-    private final ObjList<CharSequence> columnNames;
     private final boolean countOnly;
     private final Function function;
     private final int maxJsonValueSize;
@@ -131,9 +130,11 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
             int maxJsonValueSize
     ) {
         this.function = function;
-        this.columnNames = columnNames;
         this.maxJsonValueSize = maxJsonValueSize;
         this.columnCount = columnTypes.size();
+        if (columnCount == 0 || columnNames.size() != columnCount) {
+            throw new IllegalArgumentException("JSON UNNEST requires a name and type for each output column");
+        }
         this.countOnly = false;
         this.jsonSink = null;
         this.columnNameSinks = new DirectUtf8Sink[columnCount];
@@ -150,15 +151,12 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
             for (int i = 0; i < columnCount; i++) {
                 CharSequence name = SqlUtil.toColumnName(columnNames.getQuick(i));
                 @SuppressWarnings("resource") DirectUtf8Sink nameSink = new DirectUtf8Sink(name.length());
-                nameSink.put(name);
                 columnNameSinks[i] = nameSink;
+                nameSink.put(name);
             }
 
-            // Allocate and populate native column descriptors.
-            // The sink pointer is set to 0 (null) because bulk extraction
-            // uses a shared string buffer instead of per-column sinks.
             this.descsPtr = Unsafe.calloc(
-                    (long) columnCount * COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT
+                    (long) columnCount * COLUMN_DESC_SIZE + Long.BYTES, MemoryTag.NATIVE_DEFAULT
             );
             for (int i = 0; i < columnCount; i++) {
                 long base = descsPtr + (long) i * COLUMN_DESC_SIZE;
@@ -177,14 +175,13 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
                 Unsafe.putLong(base + COLUMN_DESC_SINK_OFFSET, 0);
             }
         } catch (Throwable th) {
-            close();
+            Misc.free(this, th);
             throw th;
         }
     }
 
     private JsonUnnestSource(Function function) {
         this.function = function;
-        this.columnNames = null;
         this.maxJsonValueSize = 0;
         this.columnCount = 0;
         this.countOnly = true;
@@ -245,7 +242,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         }
         if (descsPtr != 0) {
             try {
-                descsPtr = Unsafe.free(descsPtr, (long) columnCount * COLUMN_DESC_SIZE, MemoryTag.NATIVE_DEFAULT);
+                descsPtr = Unsafe.free(descsPtr, (long) columnCount * COLUMN_DESC_SIZE + Long.BYTES, MemoryTag.NATIVE_DEFAULT);
             } catch (Throwable th) {
                 if (failure == null) {
                     failure = th;
@@ -268,7 +265,17 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         initPaddedJson(json);
         result.reopen();
         nativeParseCount++;
-        return parser.countArrayElements(jsonSeq, result);
+        final int count = parser.countArrayElements(jsonSeq, result);
+        if (result.getError() == SimdJsonError.MEMALLOC) {
+            parser.close();
+            throw CairoException.nonCritical().setOutOfMemory(true).put("could not allocate JSON UNNEST parser");
+        }
+        return count;
+    }
+
+    @Override
+    public void cursorClosed() {
+        clear();
     }
 
     @Override
@@ -390,8 +397,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
             return Numbers.LONG_NULL;
         }
         long resultBase = bulkResultBase(sourceCol, elementIndex);
-        int error = Unsafe.getInt(resultBase + COLUMN_RESULT_ERROR_OFFSET);
-        if (error != SimdJsonError.SUCCESS) {
+        if (!hasStringResult(resultBase)) {
             return Numbers.LONG_NULL;
         }
         int type = Unsafe.getInt(resultBase + COLUMN_RESULT_TYPE_OFFSET);
@@ -455,9 +461,16 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         // Combined call: counts elements, determines object vs scalar type,
         // and extracts all elements in a single parse when the buffer is
         // large enough. Returns negative count if buffer needs to grow.
+        // Without a tracker the native sink grows as it books the values; with one, this method
+        // grows the buffer through DirectUtf8Sink.reserve(), so that the tracker admits the growth
+        // before native memory is allocated.
+        final long requiredCapacityPtr = memoryTracker != null ? requiredCapacityAddress() : 0;
+        if (requiredCapacityPtr != 0) {
+            Unsafe.putLong(requiredCapacityPtr, 0);
+        }
+        stringBuf.clear();
         int len;
-        NativeByteSink nativeSink = stringBuf.borrowDirectByteSink();
-        try {
+        try (NativeByteSink nativeSink = stringBuf.borrowDirectByteSink()) {
             nativeParseCount++;
             len = parser.queryAndExtractArray(
                     jsonSeq,
@@ -466,15 +479,21 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
                     bulkResultsPtr,
                     columnCount,
                     bulkResultsCapacity,
-                    nativeSink.ptr()
+                    nativeSink.ptr(),
+                    requiredCapacityPtr
             );
-            if (result.getError() != SimdJsonError.SUCCESS || len == 0) {
-                this.jsonSeq = null;
-                return 0;
-            }
+        }
+        if (result.getError() == SimdJsonError.MEMALLOC) {
+            parser.close();
+            throw CairoException.nonCritical().setOutOfMemory(true).put("could not allocate JSON UNNEST parser");
+        }
+        if (result.getError() != SimdJsonError.SUCCESS || len == 0) {
+            this.jsonSeq = null;
+            return 0;
+        }
+        long required = requiredCapacityPtr != 0 ? Unsafe.getLong(requiredCapacityPtr) : 0;
+        if (len < 0 || required > 0) {
             if (len < 0) {
-                // Buffer too small — grow and fall back to extraction-only
-                // call (second parse) since we can't reuse the borrow.
                 len = -len;
                 Unsafe.free(
                         bulkResultsPtr,
@@ -490,19 +509,36 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
                         memoryTracker
                 );
                 bulkResultsCapacity = len;
-                boolean isObjectArray = columnCount > 1
-                        || result.getType() == SimdJsonType.OBJECT;
-                nativeSink.close();
-                stringBuf.clear();
-                nativeSink = stringBuf.borrowDirectByteSink();
-                nativeParseCount++;
-                parser.extractAllArrayElements(
-                        jsonSeq, isObjectArray, descsPtr, bulkResultsPtr,
-                        columnCount, len, nativeSink.ptr()
-                );
             }
-        } finally {
-            nativeSink.close();
+            final boolean isObjectArray = columnCount > 1 || result.getType() == SimdJsonType.OBJECT;
+            do {
+                if (required > 0) {
+                    if (required > Integer.MAX_VALUE) {
+                        throw CairoException.nonCritical().setOutOfMemory(true).put("JSON UNNEST string buffer exceeds 2 GiB");
+                    }
+                    stringBuf.clear();
+                    stringBuf.reserve(required);
+                } else {
+                    stringBuf.clear();
+                }
+                if (requiredCapacityPtr != 0) {
+                    Unsafe.putLong(requiredCapacityPtr, 0);
+                }
+                try (NativeByteSink nativeSink = stringBuf.borrowDirectByteSink()) {
+                    nativeParseCount++;
+                    parser.extractAllArrayElements(
+                            jsonSeq,
+                            isObjectArray,
+                            descsPtr,
+                            bulkResultsPtr,
+                            columnCount,
+                            len,
+                            nativeSink.ptr(),
+                            requiredCapacityPtr
+                    );
+                }
+                required = requiredCapacityPtr != 0 ? Unsafe.getLong(requiredCapacityPtr) : 0;
+            } while (required > 0);
         }
         this.currentElementCount = len;
         return len;
@@ -613,8 +649,7 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
             return null;
         }
         long resultBase = bulkResultBase(sourceCol, elementIndex);
-        int error = Unsafe.getInt(resultBase + COLUMN_RESULT_ERROR_OFFSET);
-        if (error != SimdJsonError.SUCCESS) {
+        if (!hasStringResult(resultBase)) {
             return null;
         }
         int type = Unsafe.getInt(resultBase + COLUMN_RESULT_TYPE_OFFSET);
@@ -631,6 +666,14 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
         long base = stringBuf.ptr();
         varcharView.of(base + offset, base + offset + length, jsonSeq.isAscii());
         return varcharView;
+    }
+
+    private static boolean hasStringResult(long resultBase) {
+        final int error = Unsafe.getInt(resultBase + COLUMN_RESULT_ERROR_OFFSET);
+        if (error == SimdJsonError.MEMALLOC) {
+            throw CairoException.nonCritical().setOutOfMemory(true).put("could not allocate JSON UNNEST string buffer");
+        }
+        return error == SimdJsonError.SUCCESS;
     }
 
     private void initPaddedJson(Utf8Sequence json) {
@@ -656,12 +699,23 @@ public class JsonUnnestSource implements UnnestSource, QuietCloseable {
     }
 
     private CairoException overflowError(int sourceCol, int elementIndex) {
-        return CairoException.nonCritical()
+        return new ValueTooLargeException()
                 .put("JSON UNNEST: value exceeds maximum size of ")
                 .put(maxJsonValueSize)
                 .put(" bytes for column '")
-                .put(SqlUtil.toColumnName(columnNames.getQuick(sourceCol)))
+                .put(columnNameSinks[sourceCol])
                 .put("' at array index ")
                 .put(elementIndex);
+    }
+
+    // a long after the column descriptors receives the string capacity that the extraction requests
+    private long requiredCapacityAddress() {
+        return descsPtr + (long) columnCount * COLUMN_DESC_SIZE;
+    }
+
+    public static final class ValueTooLargeException extends CairoException {
+        private ValueTooLargeException() {
+            errno = NON_CRITICAL;
+        }
     }
 }

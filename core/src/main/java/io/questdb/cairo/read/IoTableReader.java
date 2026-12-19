@@ -1,0 +1,641 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+
+package io.questdb.cairo.read;
+
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.PartitionGeometry;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableReaderMetadata;
+import io.questdb.cairo.TableUtils;
+import io.questdb.std.Files;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.IntList;
+import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.LPSZ;
+import io.questdb.std.str.Path;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * Opens the native partitions of a table reader's snapshot for explicit reads of their column files: it resolves each
+ * column's file and top from the snapshot as the reader would, and opens the files, through the page cache or past it,
+ * without mapping them. It finds the rows of a timestamp interval with reads of the designated timestamp column, which
+ * it opens alone for a search. The reader stays the caller's.
+ * <p>
+ * The opens of the files of a partition and the searches of the rows of an interval run as tasks of the caller's
+ * queue, see {@link FileTask}, on the threads of its pool, so that the thread that claims the rows of a partition
+ * waits for them with saved state rather than for the disk: the completion of each task runs the reader's listener.
+ * A task takes from the snapshot what it needs as it is submitted, so it reads nothing of the table reader, and a task
+ * its owner lets go of while it runs lets go of what it holds as it completes: no thread waits for a task. Partitions
+ * are bound and searched by one thread at a time; their files open on any thread.
+ */
+public final class IoTableReader implements QuietCloseable {
+    private static final Runnable NO_LISTENER = () -> {
+    };
+    private static final int SEARCH_BLOCK_BYTES = Files.DIRECT_IO_ALIGNMENT;
+    private final IntList columnIndexes = new IntList();
+    private final String dbRoot;
+    private final FilesFacade ff;
+    private final long gapBytes;
+    // learns that an open or a search completed, on the thread that ran it
+    private final Runnable listener;
+    private final ObjList<IoPartition> partitions = new ObjList<>();
+    // the paths the opens that run at once build, one each, which a closed reader frees as the opens return them
+    private final ObjList<Path> sparePaths = new ObjList<>();
+    private boolean isDirect;
+    private boolean isPathsClosed;
+    private @Nullable FileReadQueue queue;
+    // the columns of the read whose files the partitions it binds open, every column when null
+    private @Nullable IntHashSet readColumns;
+    private TableReader reader;
+    // the search of the rows of an interval, which a clear that finds it in progress hands to it, see clear()
+    private @Nullable Search search;
+    private int timestampIndex = -1;
+
+    public IoTableReader(CairoConfiguration configuration) {
+        this(configuration, NO_LISTENER);
+    }
+
+    /**
+     * The reader whose opens and searches run {@code listener} as they complete, see {@link FileTask#complete()}.
+     */
+    public IoTableReader(CairoConfiguration configuration, Runnable listener) {
+        this.ff = configuration.getFilesFacade();
+        this.dbRoot = configuration.getDbRoot();
+        this.gapBytes = configuration.getBatchReadLateGapBytes();
+        this.listener = listener;
+    }
+
+    /**
+     * Takes a reference to the files of partition {@code partitionIndex}, and starts to open them unless they are
+     * open, see {@link IoPartition#getPendingOpen()}.
+     */
+    public IoPartition acquirePartition(int partitionIndex) {
+        IoPartition partition = partitions.getQuiet(partitionIndex);
+        // a partition whose last release handed the open in progress the close of its files stays with that open
+        if (partition == null || !partition.acquire(partitionIndex, queue)) {
+            partition = new IoPartition(this, ff, columnIndexes);
+            partitions.extendAndSet(partitionIndex, partition);
+            final boolean isAcquired = partition.acquire(partitionIndex, queue);
+            assert isAcquired;
+        }
+        return partition;
+    }
+
+    /**
+     * Lets go of the search, closing the designated timestamp file it opened, also when the close fails, or hands a
+     * search in progress the close of that file; forgets the snapshot. Every partition must have been released, but for
+     * the references of released windows whose reads are in flight: the reader forgets such a partition, whose last read
+     * closes its files, and opens the partition anew, as it does one whose last release handed its open in progress the
+     * close of the files, see {@link #acquirePartition}.
+     */
+    public void clear() {
+        for (int i = 0, n = partitions.size(); i < n; i++) {
+            final IoPartition partition = partitions.getQuick(i);
+            if (partition != null) {
+                assert partition.isHeldByReadsAlone() : "partition still read";
+                if (partition.isOpen()) {
+                    partitions.setQuick(i, null);
+                }
+            }
+        }
+        try {
+            if (search != null && !search.release()) {
+                search = null;
+            }
+        } finally {
+            reader = null;
+            queue = null;
+            readColumns = null;
+        }
+    }
+
+    @Override
+    public void close() {
+        try {
+            clear();
+        } finally {
+            partitions.clear();
+            search = Misc.free(search);
+            synchronized (sparePaths) {
+                isPathsClosed = true;
+                Misc.freeObjListAndClear(sparePaths);
+            }
+        }
+    }
+
+    /**
+     * The piece of the composite partition that holds {@code row}, or -1 for a partition of one piece.
+     */
+    public int findPiece(IoPartition partition, long row) {
+        final PartitionGeometry geometry = partition.getGeometry();
+        return geometry != null ? geometry.findPieceByRow(partition.getPartitionIndex(), row) : -1;
+    }
+
+    /**
+     * The first row of {@code [rowLo, rowHi)} of partition {@code partitionIndex} whose designated timestamp is above
+     * {@code timestamp}, or at least {@code timestamp} when {@code isAtLeast}; {@code rowHi} when there is none. The
+     * search reads the designated timestamp file on this thread, which it opens alone. The file stays open for the
+     * searches of the partition that follow, until a search of another partition or {@link #clear()}. No search of
+     * {@link #searchInterval} may be in flight.
+     */
+    public long findRow(int partitionIndex, long timestamp, long rowLo, long rowHi, boolean isAtLeast) {
+        return prepareSearch(partitionIndex, reader.getPartitionRowCountFromMetadata(partitionIndex)).find(timestamp, rowLo, rowHi, isAtLeast);
+    }
+
+    /**
+     * The columns of the read, which the partitions open.
+     */
+    public int getColumnCount() {
+        return columnIndexes.size();
+    }
+
+    public CharSequence getColumnName(int columnIndex) {
+        return reader.getMetadata().getColumnName(columnIndexes.getQuick(columnIndex));
+    }
+
+    public int getColumnType(int columnIndex) {
+        return reader.getMetadata().getColumnType(columnIndexes.getQuick(columnIndex));
+    }
+
+    /**
+     * The largest gap between two ranges of a column file that one read of selected rows spans, see {@link ExtentPlan}.
+     */
+    public long getGapBytes() {
+        return gapBytes;
+    }
+
+    public int getPartitionCount() {
+        return reader.getPartitionCount();
+    }
+
+    /**
+     * The row past the last row of {@code piece} of the partition, see {@link #findPiece}: the rows of the partition
+     * for a partition of one piece.
+     */
+    public long getPieceRowHi(IoPartition partition, int piece) {
+        if (piece < 0) {
+            return partition.getRowCount();
+        }
+        final PartitionGeometry geometry = partition.getGeometry();
+        final int partitionIndex = partition.getPartitionIndex();
+        return geometry.getPieceCumulativeLo(partitionIndex, piece) + geometry.getPieceRowCount(partitionIndex, piece);
+    }
+
+    /**
+     * The first row of {@code piece} of the partition, see {@link #findPiece}: 0 for a partition of one piece.
+     */
+    public long getPieceRowLo(IoPartition partition, int piece) {
+        return piece < 0 ? 0 : partition.getGeometry().getPieceCumulativeLo(partition.getPartitionIndex(), piece);
+    }
+
+    /**
+     * What a partition row of {@code piece} of the partition adds to become a file row, see {@link #findPiece}: 0 for
+     * a partition of one piece.
+     */
+    public long getPieceShift(IoPartition partition, int piece) {
+        return piece < 0 ? 0 : partition.getGeometry().getPieceShift(partition.getPartitionIndex(), piece);
+    }
+
+    /**
+     * The alignment of the offsets and lengths of the reads of column files: a block of the device for reads past the
+     * page cache, a long for reads through it.
+     */
+    public long getReadAlignment() {
+        return isDirect ? Files.DIRECT_IO_ALIGNMENT : Long.BYTES;
+    }
+
+    /**
+     * The row past the last row of the interval of the last {@link #searchInterval}, which completed; throws what failed
+     * the search.
+     */
+    public long getSearchRowHi() {
+        search.check();
+        return search.rowHi;
+    }
+
+    /**
+     * The first row of the interval of the last {@link #searchInterval}, which completed; throws what failed the search.
+     */
+    public long getSearchRowLo() {
+        search.check();
+        return search.rowLo;
+    }
+
+    public TableReader getTableReader() {
+        return reader;
+    }
+
+    /**
+     * As {@link #of(TableReader, IntList, boolean, boolean, FileReadQueue)}, opening and searching on the calling thread.
+     */
+    public void of(TableReader reader, IntList columnIndexes, boolean isSearching, boolean isDirect) {
+        of(reader, columnIndexes, isSearching, isDirect, null);
+    }
+
+    /**
+     * Binds the snapshot of {@code reader}, which shares the partitions of the snapshot, for reads of
+     * {@code columnIndexes}, the reader's indexes of the columns of the read, through the page cache or, when
+     * {@code isDirect}, past it. With {@code isSearching}, it finds rows with {@link #findRow} and
+     * {@link #searchInterval}. The opens and the searches of intervals run as tasks of {@code queue}, or on the calling
+     * thread without one.
+     */
+    public void of(TableReader reader, IntList columnIndexes, boolean isSearching, boolean isDirect, @Nullable FileReadQueue queue) {
+        clear();
+        // the drivers read the geometry of a composite partition concurrently, which only the snapshot freezes
+        assert reader.getSharedPartitions() != null : "reader shares no snapshot";
+        this.reader = reader;
+        this.isDirect = isDirect;
+        this.queue = queue;
+        this.columnIndexes.clear();
+        this.columnIndexes.addAll(columnIndexes);
+        timestampIndex = isSearching ? reader.getMetadata().getTimestampIndex() : -1;
+        assert !isSearching || timestampIndex > -1;
+    }
+
+    /**
+     * Leaves the files of the columns of the read that {@code readColumns} lacks closed in the partitions the reader
+     * binds from now on, as no window reads them: their tops still bound the rows of a window. Every column's files
+     * open when {@code readColumns} is null, as they do after {@link #of}.
+     */
+    public void setReadColumns(@Nullable IntHashSet readColumns) {
+        this.readColumns = readColumns;
+    }
+
+    /**
+     * Starts the search of the rows of partition {@code partitionIndex}, of {@code rowCount} rows, whose designated
+     * timestamps lie in {@code [timestampLo, timestampHi]}, see {@link #findRow}, as a task of the reader's queue, and
+     * returns it; the caller waits for it before it takes its rows, see {@link #getSearchRowLo()}. One search runs at a
+     * time.
+     */
+    public FileTask searchInterval(int partitionIndex, long rowCount, long timestampLo, long timestampHi) {
+        // a scan that searches intervals binds a queue, see of
+        assert queue != null : "interval searched without a queue";
+        final Search search = prepareSearch(partitionIndex, rowCount);
+        search.of(queue, timestampLo, timestampHi);
+        queue.submit(search);
+        return search;
+    }
+
+    /**
+     * Binds {@code partition}, which is closed, to partition {@code partitionIndex} of the snapshot, with the geometry
+     * that the snapshot froze when the partition is composite, and with the top, name, type and file txn of each of its
+     * columns, which the open of its files reads. It throws, as it allocates the geometry, before it changes the
+     * partition.
+     */
+    void bind(IoPartition partition, int partitionIndex) {
+        final long rowCount = reader.getPartitionRowCountFromMetadata(partitionIndex);
+        final @Nullable PartitionGeometry geometry = reader.getTxFile().isPartitionComposite(partitionIndex)
+                ? reader.getGeometry(partitionIndex) : null;
+        final long fileRowCount = reader.getFileRowCount(partitionIndex, rowCount);
+        final long timestamp = reader.getPartitionTimestampByIndex(partitionIndex);
+        final TableReaderMetadata metadata = reader.getMetadata();
+        partition.of(partitionIndex, rowCount, fileRowCount, geometry, reader.getTableToken().getDirName(), metadata.getTimestampType(),
+                reader.getPartitionedBy(), timestamp, reader.getTxFile().getPartitionNameTxn(partitionIndex), isDirect);
+        final IntList boundIndexes = partition.getColumnIndexes();
+        for (int i = 0, n = boundIndexes.size(); i < n; i++) {
+            final int columnIndex = boundIndexes.getQuick(i);
+            partition.addColumn(reader.getColumnFileTop(timestamp, columnIndex, fileRowCount), metadata.getColumnName(columnIndex),
+                    metadata.getColumnType(columnIndex), reader.getColumnFileTxn(timestamp, columnIndex), readColumns == null || readColumns.contains(i));
+        }
+    }
+
+    void onTaskComplete() {
+        listener.run();
+    }
+
+    /**
+     * Opens the files of {@code partition}, those of the columns that the read reads and the partition holds a file of,
+     * on the thread that runs the open, from what the bind of the partition took from the snapshot; the files it opened
+     * stay with the partition when an open fails.
+     */
+    void openFiles(IoPartition partition) {
+        final Path path = takePath();
+        try {
+            path.of(dbRoot).concat(partition.getDirName());
+            TableUtils.setPathForNativePartition(path, partition.getTimestampType(), partition.getPartitionBy(), partition.getPartitionTimestamp(),
+                    partition.getNameTxn());
+            final int partitionPathLen = path.size();
+            final long fileRowCount = partition.getFileRowCount();
+            for (int i = 0, n = partition.getColumnIndexes().size(); i < n; i++) {
+                if (!partition.isRead(i) || partition.getTop(i) >= fileRowCount) {
+                    continue;
+                }
+                final String name = partition.getColumnName(i);
+                final long txn = partition.getColumnTxn(i);
+                final long dataFd = open(ff, TableUtils.dFile(path.trimTo(partitionPathLen), name, txn), partition.isDirect());
+                long auxFd = -1;
+                if (ColumnType.isVarSize(partition.getColumnType(i))) {
+                    try {
+                        auxFd = open(ff, TableUtils.iFile(path.trimTo(partitionPathLen), name, txn), partition.isDirect());
+                    } catch (Throwable th) {
+                        ff.close(dataFd);
+                        throw th;
+                    }
+                }
+                partition.setFiles(i, dataFd, auxFd);
+            }
+        } finally {
+            returnPath(path);
+        }
+    }
+
+    /**
+     * Opens {@code file} for reads through the page cache or, when {@code isDirect}, past it, outside the descriptor
+     * cache in either case: the reads share no mapping with other readers of the file, and the cache would copy the
+     * path of every file it holds no descriptor of yet, which an execution opens anew.
+     */
+    private static long open(FilesFacade ff, LPSZ file, boolean isDirect) {
+        final long fd = isDirect ? ff.openRODirect(file) : ff.openRONoCache(file);
+        if (fd < 0) {
+            throw CairoException.critical(ff.errno()).put("could not open column file [path=").put(file).put(']');
+        }
+        return fd;
+    }
+
+    /**
+     * The search, idle, bound to the rows of partition {@code partitionIndex}, of {@code rowCount} rows, and to the file
+     * of its designated timestamp, from the snapshot.
+     */
+    private Search prepareSearch(int partitionIndex, long rowCount) {
+        assert timestampIndex > -1 : "reader binds no search";
+        if (search == null) {
+            search = new Search(ff, listener);
+        }
+        final Search prepared = search;
+        assert !prepared.isPending() : "search runs";
+        prepared.partitionIndex = partitionIndex;
+        prepared.rowCount = rowCount;
+        prepared.isDirect = isDirect;
+        prepared.tableName = reader.getTableToken().getTableName();
+        final long fileRowCount = reader.getFileRowCount(partitionIndex, rowCount);
+        final long timestamp = reader.getPartitionTimestampByIndex(partitionIndex);
+        prepared.top = reader.getColumnFileTop(timestamp, timestampIndex, fileRowCount);
+        final LongList pieces = prepared.pieces;
+        pieces.clear();
+        if (reader.getTxFile().isPartitionComposite(partitionIndex)) {
+            final PartitionGeometry geometry = reader.getGeometry(partitionIndex);
+            for (int i = 0, n = geometry.getPieceCount(partitionIndex); i < n; i++) {
+                pieces.add(geometry.getPieceCumulativeLo(partitionIndex, i) + geometry.getPieceRowCount(partitionIndex, i),
+                        geometry.getPieceShift(partitionIndex, i));
+            }
+        }
+        if (prepared.fdPartitionIndex != partitionIndex) {
+            final Path path = prepared.path;
+            path.of(dbRoot).concat(reader.getTableToken().getDirName());
+            TableUtils.setPathForNativePartition(path, reader.getMetadata().getTimestampType(), reader.getPartitionedBy(), timestamp,
+                    reader.getTxFile().getPartitionNameTxn(partitionIndex));
+            TableUtils.dFile(path, reader.getMetadata().getColumnName(timestampIndex), reader.getColumnFileTxn(timestamp, timestampIndex));
+        }
+        return prepared;
+    }
+
+    private void returnPath(Path path) {
+        synchronized (sparePaths) {
+            if (isPathsClosed) {
+                path.close();
+            } else {
+                sparePaths.add(path);
+            }
+        }
+    }
+
+    private Path takePath() {
+        synchronized (sparePaths) {
+            if (sparePaths.size() > 0) {
+                return sparePaths.popLast();
+            }
+        }
+        return new Path();
+    }
+
+    /**
+     * The search of the rows of an interval of a partition, see {@link #searchInterval}, or of a timestamp, see
+     * {@link #findRow}, on the thread that runs it, from what {@link #prepareSearch} took from the snapshot. It keeps
+     * the file of the designated timestamp it opened for the searches of the partition that follow, until a search of
+     * another partition or its release.
+     */
+    private static final class Search extends FileTask implements QuietCloseable {
+        private final FilesFacade ff;
+        private final Runnable listener;
+        // the designated timestamp file the search opens, see prepareSearch
+        private final Path path = new Path();
+        // the row past the last row and the shift of each piece of a composite partition, empty for one piece
+        private final LongList pieces = new LongList();
+        private long block;
+        // the file and the aligned offset of the block the search read last, -1 for none
+        private long blockFd = -1;
+        private long blockOffset = -1;
+        private long blockRaw;
+        private @Nullable Throwable failure;
+        private long fd = -1;
+        // the partition whose designated timestamp file the search holds open, -1 for none
+        private int fdPartitionIndex = -1;
+        private boolean isDirect;
+        // whether a release let go of the search while it ran, which closes the file and frees the search as it completes
+        private boolean isHandedOff;
+        private int partitionIndex;
+        // the queue the search runs from, null when idle
+        private @Nullable FileReadQueue queue;
+        private long rowCount;
+        private long rowHi;
+        private long rowLo;
+        private String tableName;
+        private long timestampHi;
+        private long timestampLo;
+        // the file rows before the first row of the designated timestamp file
+        private long top;
+
+        private Search(FilesFacade ff, Runnable listener) {
+            this.ff = ff;
+            this.listener = listener;
+        }
+
+        @Override
+        public void close() {
+            Misc.free(path);
+            if (blockRaw != 0) {
+                blockRaw = Unsafe.free(blockRaw, 2L * SEARCH_BLOCK_BYTES, MemoryTag.NATIVE_TABLE_READER);
+                block = 0;
+            }
+            closeFile();
+        }
+
+        @Override
+        protected void complete() {
+            synchronized (this) {
+                final FileReadQueue released = queue;
+                queue = null;
+                if (isHandedOff) {
+                    // a failed close reaches the pool, which logs it
+                    try {
+                        close();
+                    } finally {
+                        final FileTask.ReleaseObserver observer = released.getTaskReleaseObserver();
+                        if (observer != null) {
+                            observer.onSettled(this);
+                        }
+                    }
+                    return;
+                }
+            }
+            listener.run();
+        }
+
+        @Override
+        protected void execute() {
+            try {
+                rowLo = find(timestampLo, 0, rowCount, true);
+                rowHi = find(timestampHi, 0, rowCount, false);
+            } catch (Throwable th) {
+                failure = th;
+            }
+        }
+
+        private void check() {
+            assert !isPending() : "search read before it completed";
+            CairoException.rethrowCleanupFailure(failure);
+        }
+
+        private void closeFile() {
+            final long closed = fd;
+            fd = -1;
+            fdPartitionIndex = -1;
+            if (closed != -1 && !ff.close(closed)) {
+                throw CairoException.critical(ff.errno()).put("could not close column file [fd=").put(closed).put(']');
+            }
+        }
+
+        /**
+         * The first row of {@code [lo, hi)} whose designated timestamp is above {@code timestamp}, or at least
+         * {@code timestamp} when {@code isAtLeast}.
+         */
+        private long find(long timestamp, long lo, long hi, boolean isAtLeast) {
+            if (fdPartitionIndex != partitionIndex) {
+                closeFile();
+                fd = open(ff, path.$(), isDirect);
+                fdPartitionIndex = partitionIndex;
+            }
+            if (blockRaw == 0) {
+                blockRaw = Unsafe.malloc(2L * SEARCH_BLOCK_BYTES, MemoryTag.NATIVE_TABLE_READER);
+                block = (blockRaw + SEARCH_BLOCK_BYTES - 1) & -SEARCH_BLOCK_BYTES;
+            }
+            // a descriptor of a closed partition may name another file now
+            blockFd = -1;
+            while (lo < hi) {
+                final long mid = (lo + hi) >>> 1;
+                final long value = readTimestamp(mid);
+                if (value < timestamp || !isAtLeast && value == timestamp) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo;
+        }
+
+        private void of(@Nullable FileReadQueue queue, long timestampLo, long timestampHi) {
+            this.queue = queue;
+            this.timestampLo = timestampLo;
+            this.timestampHi = timestampHi;
+            failure = null;
+        }
+
+        /**
+         * Reads the aligned block that holds the timestamp of {@code row}, which serves the probes of a search that fall
+         * in the same block, and suits a descriptor opened past the page cache.
+         */
+        private long readTimestamp(long row) {
+            final long offset = (row + shiftOf(row) - top) << 3;
+            final long alignedOffset = offset & -SEARCH_BLOCK_BYTES;
+            if (blockFd != fd || blockOffset != alignedOffset) {
+                blockFd = -1;
+                final long bytes = ff.read(fd, block, SEARCH_BLOCK_BYTES, alignedOffset);
+                if (bytes < offset - alignedOffset + Long.BYTES) {
+                    throw CairoException.critical(bytes < 0 ? ff.errno() : 0).put("could not read designated timestamp [table=")
+                            .put(tableName)
+                            .put(", partitionIndex=").put(partitionIndex)
+                            .put(", offset=").put(alignedOffset)
+                            .put(", size=").put(SEARCH_BLOCK_BYTES)
+                            .put(", read=").put(bytes)
+                            .put(']');
+                }
+                blockFd = fd;
+                blockOffset = alignedOffset;
+            }
+            return Unsafe.getLong(block + offset - alignedOffset);
+        }
+
+        /**
+         * Lets go of the search, on the owner's thread: takes it back when no thread started it and closes its file;
+         * false when it runs, which then closes the file and frees itself as it completes.
+         */
+        private synchronized boolean release() {
+            if (isPending() && !queue.cancel(this)) {
+                isHandedOff = true;
+                final FileTask.ReleaseObserver observer = queue.getTaskReleaseObserver();
+                if (observer != null) {
+                    observer.onHandOff(this);
+                }
+                return false;
+            }
+            queue = null;
+            closeFile();
+            return true;
+        }
+
+        /**
+         * What row {@code row} of the partition adds to become a file row: the shift of the first piece that ends past it,
+         * or of the last piece, as {@link PartitionGeometry#findPieceByRow} finds it.
+         */
+        private long shiftOf(long row) {
+            final int count = pieces.size() / 2;
+            if (count == 0) {
+                return 0;
+            }
+            int lo = 0;
+            int hi = count - 1;
+            int found = count - 1;
+            while (lo <= hi) {
+                final int mid = (lo + hi) >>> 1;
+                if (pieces.getQuick(2 * mid) > row) {
+                    found = mid;
+                    hi = mid - 1;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            return pieces.getQuick(2 * found + 1);
+        }
+    }
+}

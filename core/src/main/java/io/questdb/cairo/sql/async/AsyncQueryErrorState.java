@@ -43,13 +43,14 @@ public final class AsyncQueryErrorState {
     private volatile boolean hasError;
     private int interruptionReason = SqlExecutionCircuitBreaker.STATE_OK;
     private boolean isOutOfMemory;
+    private boolean isSourceRetentionExpired;
     private Throwable retainedError;
 
     public AsyncQueryErrorState() {
         this(DEFAULT_UNEXPECTED_ERROR_MESSAGE);
     }
 
-    AsyncQueryErrorState(String unexpectedErrorMessage) {
+    public AsyncQueryErrorState(String unexpectedErrorMessage) {
         this.unexpectedErrorMessage = unexpectedErrorMessage;
     }
 
@@ -69,7 +70,8 @@ public final class AsyncQueryErrorState {
                     .position(errorMessagePosition)
                     .put(errorMessage)
                     .setInterruptionReason(interruptionReason)
-                    .setOutOfMemory(isOutOfMemory);
+                    .setOutOfMemory(isOutOfMemory)
+                    .setSourceRetentionExpired(isSourceRetentionExpired);
         };
     }
 
@@ -80,6 +82,7 @@ public final class AsyncQueryErrorState {
         errorMessagePosition = 0;
         interruptionReason = SqlExecutionCircuitBreaker.STATE_OK;
         isOutOfMemory = false;
+        isSourceRetentionExpired = false;
         retainedError = null;
         hasError = false;
     }
@@ -100,6 +103,7 @@ public final class AsyncQueryErrorState {
             errorMessagePosition = e.getPosition();
             interruptionReason = e.getInterruptionReason();
             isOutOfMemory = e.isOutOfMemory();
+            isSourceRetentionExpired = e.isSourceRetentionExpired();
         } else if (th instanceof TableReferenceOutOfDateException e) {
             retainedError = e;
             copyFlyweightMessage(e);

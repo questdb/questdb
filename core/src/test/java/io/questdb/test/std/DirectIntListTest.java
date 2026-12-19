@@ -115,6 +115,35 @@ public class DirectIntListTest {
     }
 
     @Test
+    public void testEnsureCapacity() {
+        try (DirectIntList list = new DirectIntList(0, MemoryTag.NATIVE_DEFAULT, true)) {
+            // a closed list allocates the room asked for
+            list.ensureCapacity(1_000);
+            Assert.assertEquals(1_000, list.getCapacity());
+            for (int i = 0; i < 1_000; i++) {
+                list.add(i);
+            }
+            Assert.assertEquals(1_000, list.getCapacity());
+            // room that is left asks for nothing, and none asked for grows nothing
+            list.removeLast();
+            list.ensureCapacity(1);
+            list.ensureCapacity(0);
+            Assert.assertEquals(1_000, list.getCapacity());
+            // a full list grows to twice its capacity, or to its capacity and the room asked for where that is more, as
+            // a DirectLongList does
+            list.add(999);
+            list.ensureCapacity(10);
+            Assert.assertEquals(2_000, list.getCapacity());
+            list.ensureCapacity(3_000);
+            Assert.assertEquals(5_000, list.getCapacity());
+            Assert.assertEquals(1_000, list.size());
+            for (int i = 0; i < 1_000; i++) {
+                Assert.assertEquals(i, list.get(i));
+            }
+        }
+    }
+
+    @Test
     public void testMemoryTracker() {
         final long tagBaseline = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_INDEX_READER);
         try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(64L);

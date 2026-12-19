@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
@@ -1996,6 +1997,82 @@ public class GroupingSetsTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGroupingSetsAvgOverColumnTopKeyMatchesUnionAllReference() throws Exception {
+        // Bug from concurrent fiber fuzzing (seeds 509385841374666, 1795689384184): the UNION ALL reference of GROUPING
+        // SETS ((c4), (), (ts), ()) returned avg(k) 4.824522713807302E15 for the NULL c4 group, where k is in [0, 15].
+        // c4 was added after the first rows, so the vectorized GROUP BY c4 of the reference adds the NULL key as it wraps
+        // up, and it wrote the NULL key's average of k into the slot that still held the key's sum as a long.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES (1, '2024-01-01T00:00'), (NULL, '2024-01-01T01:00'), (4, '2024-01-01T02:00')");
+            execute("ALTER TABLE t ADD COLUMN c4 INT");
+            execute("""
+                    INSERT INTO t VALUES
+                    (6, '2024-01-02T00:00', NULL),
+                    (3, '2024-01-02T01:00', 7),
+                    (NULL, '2024-01-02T02:00', 7),
+                    (8, '2024-01-02T03:00', NULL),
+                    (2, '2024-01-03T00:00', 9),
+                    (5, '2024-01-03T01:00', NULL)""");
+            // NULL c4: the three rows before c4 existed and three rows of a NULL c4; avg skips a NULL k
+            final double nullKeyAvg = (1 + 4 + 6 + 8 + 5) / 5.0;
+            final double totalAvg = (1 + 4 + 6 + 3 + 8 + 2 + 5) / 7.0;
+            final String expected = """
+                    e0\te1\ta0
+                    null\t\t%s
+                    null\t\t%s
+                    null\t\t%s
+                    null\t2024-01-01T00:00:00.000000Z\t1.0
+                    null\t2024-01-01T01:00:00.000000Z\tnull
+                    null\t2024-01-01T02:00:00.000000Z\t4.0
+                    null\t2024-01-02T00:00:00.000000Z\t6.0
+                    null\t2024-01-02T01:00:00.000000Z\t3.0
+                    null\t2024-01-02T02:00:00.000000Z\tnull
+                    null\t2024-01-02T03:00:00.000000Z\t8.0
+                    null\t2024-01-03T00:00:00.000000Z\t2.0
+                    null\t2024-01-03T01:00:00.000000Z\t5.0
+                    7\t\t3.0
+                    9\t\t2.0
+                    """.formatted(totalAvg, totalAvg, nullKeyAvg);
+            Assert.assertTrue(totalAvg < nullKeyAvg);
+            final String keyBranch = "SELECT c4 AS e0, NULL::TIMESTAMP AS e1, avg(k) AS a0 FROM t";
+            final String totalBranch = "SELECT NULL::INT AS e0, NULL::TIMESTAMP AS e1, a0 FROM (SELECT avg(k) AS a0, count() AS n0 FROM t)";
+            final String[] queries = {
+                    "SELECT c4 AS e0, ts AS e1, avg(k) AS a0 FROM t GROUP BY GROUPING SETS ((c4), (), (ts), ()) ORDER BY e0, e1, a0",
+                    // the reference the fuzzer builds, one plain GROUP BY a set
+                    "SELECT * FROM (" + keyBranch + " UNION ALL " + totalBranch
+                            + " UNION ALL SELECT NULL::INT AS e0, ts AS e1, avg(k) AS a0 FROM t UNION ALL " + totalBranch + ") ORDER BY e0, e1, a0"
+            };
+            for (boolean isParquet : new boolean[]{false, true}) {
+                if (isParquet) {
+                    // the first day's Parquet file holds c4, NULL in each of its rows
+                    execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                }
+                for (QueryEngine queryEngine : QueryEngine.values()) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    try {
+                        for (int mode = 0; mode < 2; mode++) {
+                            sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
+                            if (queryEngine == QueryEngine.LEGACY) {
+                                // the parallel pass reaches the vectorized GROUP BY of the bug
+                                assertQuery(keyBranch).withContext(sqlExecutionContext).noLeakCheck()
+                                        .assertsPlanContaining("GroupBy vectorized: " + (mode == 1));
+                            }
+                            for (String query : queries) {
+                                assertQuery(query).withContext(sqlExecutionContext).noLeakCheck().inferRandomAccess().sizeMayVary()
+                                        .returns(expected);
+                            }
+                        }
+                    } finally {
+                        sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
     public void testGroupingSetsExplicit() throws Exception {
         assertMemoryLeak(() -> {
             execute(
@@ -3803,6 +3880,76 @@ public class GroupingSetsTest extends AbstractCairoTest {
                                 2024-01-02T00:00:00.000000Z\t2\t5.0
                                 2024-01-02T00:00:00.000000Z\t2\t5.0
                                 """);
+            }
+        });
+    }
+
+    @Test
+    public void testRollupOverShortColumnTopMatchesGroupByOfEachSet() throws Exception {
+        // a SHORT column added after the first rows reads 0 in them, which every grouping set counts, and so does the
+        // plain GROUP BY of a set, which the vectorized group by reads frame by frame
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k1 SYMBOL, k2 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t VALUES ('a', 'x', '2024-01-01T00:00'), ('b', 'x', '2024-01-01T01:00'), ('a', 'y', '2024-01-01T02:00')");
+            execute("ALTER TABLE t ADD COLUMN v SHORT");
+            execute("""
+                    INSERT INTO t VALUES
+                    ('a', 'x', '2024-01-02T00:00', 10),
+                    ('b', 'y', '2024-01-02T01:00', -20),
+                    ('a', 'y', '2024-01-02T02:00', 30),
+                    ('b', 'x', '2024-01-03T00:00', 6)""");
+            final String values = "sum(v) s, avg(v) a, min(v) mn, max(v) mx, count() n";
+            // a: 0, 0, 10, 30; b: 0, -20, 6; every row: the seven
+            final String rollupExpected = """
+                    k1\ts\ta\tmn\tmx\tn
+                    \t26\t3.7142857142857144\t-20\t30\t7
+                    a\t40\t10.0\t0\t30\t4
+                    b\t-14\t-4.666666666666667\t-20\t6\t3
+                    """;
+            final String[][] queries = {
+                    {
+                            "SELECT k1, " + values + " FROM t GROUP BY ROLLUP(k1) ORDER BY k1",
+                            "SELECT * FROM (SELECT k1, " + values + " FROM t GROUP BY k1 UNION ALL SELECT NULL::SYMBOL k1, " + values
+                                    + " FROM t) ORDER BY k1"
+                    },
+                    {
+                            "SELECT k1, k2, " + values + " FROM t GROUP BY ROLLUP(k1, k2) ORDER BY k1, k2",
+                            "SELECT * FROM (SELECT k1, k2, " + values + " FROM t GROUP BY k1, k2 UNION ALL SELECT k1, NULL::SYMBOL k2, " + values
+                                    + " FROM t GROUP BY k1 UNION ALL SELECT NULL::SYMBOL k1, NULL::SYMBOL k2, " + values + " FROM t) ORDER BY k1, k2"
+                    },
+                    {
+                            "SELECT k1, k2, " + values + " FROM t GROUP BY CUBE(k1, k2) ORDER BY k1, k2",
+                            "SELECT * FROM (SELECT k1, k2, " + values + " FROM t GROUP BY k1, k2 UNION ALL SELECT k1, NULL::SYMBOL k2, " + values
+                                    + " FROM t GROUP BY k1 UNION ALL SELECT NULL::SYMBOL k1, k2, " + values + " FROM t GROUP BY k2 UNION ALL "
+                                    + "SELECT NULL::SYMBOL k1, NULL::SYMBOL k2, " + values + " FROM t) ORDER BY k1, k2"
+                    },
+                    {
+                            "SELECT k2, " + values + " FROM t GROUP BY GROUPING SETS ((k2), ()) ORDER BY k2",
+                            "SELECT * FROM (SELECT k2, " + values + " FROM t GROUP BY k2 UNION ALL SELECT NULL::SYMBOL k2, " + values
+                                    + " FROM t) ORDER BY k2"
+                    }
+            };
+            for (boolean isParquet : new boolean[]{false, true}) {
+                if (isParquet) {
+                    // the first day's Parquet file holds v, NULL in each of its rows
+                    execute("ALTER TABLE t CONVERT PARTITION TO PARQUET LIST '2024-01-01'");
+                }
+                for (QueryEngine queryEngine : QueryEngine.values()) {
+                    sqlExecutionContext.setQueryEngine(queryEngine);
+                    try {
+                        for (int mode = 0; mode < 2; mode++) {
+                            sqlExecutionContext.setParallelGroupByEnabled(mode == 1);
+                            assertQuery(queries[0][0]).withContext(sqlExecutionContext).noLeakCheck().inferRandomAccess().sizeMayVary()
+                                    .returns(rollupExpected);
+                            for (String[] query : queries) {
+                                assertSqlCursors(query[1], query[0]);
+                            }
+                        }
+                    } finally {
+                        sqlExecutionContext.setParallelGroupByEnabled(configuration.isSqlParallelGroupByEnabled());
+                        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                }
             }
         });
     }

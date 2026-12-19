@@ -68,6 +68,14 @@ public class LeadLagWindowFunctionFactoryHelper {
     public static final String LAG_NAME = "lag";
     public static final String LEAD_NAME = "lead";
 
+    static long allocatePartitionRing(MapValue value, MemoryARW memory, long bytes) {
+        final long start = memory.appendAddressFor(bytes) - memory.getPageAddress(0);
+        value.putLong(0, start);
+        value.putLong(1, 0);
+        value.putLong(2, 0);
+        return start;
+    }
+
     // Validates shared lead/lag window context, arity, offset, and default-value window check,
     // returning the validated non-negative offset.
     static long validateBindWindow(
@@ -111,7 +119,6 @@ public class LeadLagWindowFunctionFactoryHelper {
 
         return offset;
     }
-
     static Function newInstance(int position,
                                 ObjList<Function> args,
                                 IntList argPositions,
@@ -179,7 +186,7 @@ public class LeadLagWindowFunctionFactoryHelper {
                         configuration,
                         partitionByKeyTypes,
                         liveView ? LeadLagWindowFunctionFactoryHelper.LAG_COLUMN_TYPES_LV
-                                : LeadLagWindowFunctionFactoryHelper.LAG_COLUMN_TYPES
+                                : LeadLagWindowFunctionFactoryHelper.LAG_COLUMN_TYPES, false, !liveView
                 );
                 mem = Vm.getCARWInstance(configuration.getSqlWindowStorePageSize(),
                         configuration.getSqlWindowStoreMaxPages(), MemoryTag.NATIVE_CIRCULAR_BUFFER
@@ -328,18 +335,7 @@ public class LeadLagWindowFunctionFactoryHelper {
 
         @Override
         public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(", ").val(offset).val(", ");
-            if (defaultValue != null) {
-                sink.val(defaultValue);
-            } else {
-                sink.val("NULL");
-            }
-            sink.val(')');
-            if (ignoreNulls) {
-                sink.val(" ignore nulls");
-            }
-            sink.val(" over ()");
+            LiveViewWindowFunctionPlan.lag(getName(), offset, ignoreNulls).toPlan(sink, arg, defaultValue, null);
         }
 
         @Override
@@ -357,7 +353,7 @@ public class LeadLagWindowFunctionFactoryHelper {
         protected abstract boolean computeNext0(Record record);
     }
 
-    abstract static class BaseLagOverPartitionFunction extends BasePartitionedWindowFunction {
+    abstract static class BaseLagOverPartitionFunction extends LiveViewWindowFunctionPlan.Partitioned {
         // Ring slot width in bytes. All four typed lag variants (Double / Long /
         // Date / Timestamp) store 8-byte values; snapshot/restore treats the
         // ring as a raw byte blob and copies it slot-by-slot via memory.getLong /
@@ -373,13 +369,6 @@ public class LeadLagWindowFunctionFactoryHelper {
         // Map's key shape.
         private final ArrayColumnTypes keyColumnTypes;
         private final boolean liveView;
-        // Full value-layout (including the tombstone slot) describing the Map's
-        // value shape. Null for non-live-view compiles.
-        private final ArrayColumnTypes mapValueTypes;
-        // Value-slot index of the per-partition tombstone byte. -1 for non-LV
-        // compiles where the slot is omitted.
-        // Count of partitions with the tombstone bit set. Single-writer
-        // (refresh worker), not volatile.
 
         public BaseLagOverPartitionFunction(Map map,
                                             VirtualRecord partitionByRecord,
@@ -397,30 +386,13 @@ public class LeadLagWindowFunctionFactoryHelper {
             this.memory = memory;
             this.ignoreNulls = ignoreNulls;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = partitionByKeyTypes.getColumnCount(); i < n; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, n = LAG_COLUMN_TYPES_LV.getColumnCount(); i < n; i++) {
-                    valueTypesCopy.add(LAG_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 3;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 3 : -1;
         }
 
         @Override
-        public void close() {
-            super.close();
+        protected void closeWindowMemory() {
             Misc.free(memory);
-            Misc.free(defaultValue);
         }
 
         @Override
@@ -434,7 +406,7 @@ public class LeadLagWindowFunctionFactoryHelper {
             long count = 0;
 
             if (mapValue.isNew()) {
-                startOffset = memory.appendAddressFor(offset * RING_SLOT_BYTES) - memory.getPageAddress(0);
+                startOffset = allocatePartitionRing(mapValue, memory, offset * RING_SLOT_BYTES);
                 firstIdx = 0;
                 // Live mode keeps a tombstone byte in the value slots; write it
                 // explicitly so the two-pass snapshot walk sees the same byte both
@@ -452,7 +424,6 @@ public class LeadLagWindowFunctionFactoryHelper {
                 firstIdx = advanceRingIndex(firstIdx, offset);
                 count++;
             }
-            mapValue.putLong(0, startOffset);
             mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }
@@ -488,9 +459,7 @@ public class LeadLagWindowFunctionFactoryHelper {
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : LAG_COLUMN_TYPES.getColumnCount();
+            return (liveView ? LAG_COLUMN_TYPES_LV : LAG_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -646,22 +615,13 @@ public class LeadLagWindowFunctionFactoryHelper {
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(", ").val(offset).val(", ");
-            if (defaultValue != null) {
-                sink.val(defaultValue);
-            } else {
-                sink.val("NULL");
-            }
-            sink.val(')');
-            if (ignoreNulls) {
-                sink.val(" ignore nulls");
-            }
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.lag(getName(), offset, ignoreNulls);
+        }
+
+        @Override
+        protected Function secondPlanArgument() {
+            return defaultValue;
         }
 
         @Override
@@ -894,7 +854,7 @@ public class LeadLagWindowFunctionFactoryHelper {
             long count = 0;
 
             if (mapValue.isNew()) {
-                startOffset = memory.appendAddressFor(offset * Double.BYTES) - memory.getPageAddress(0);
+                startOffset = allocatePartitionRing(mapValue, memory, offset * Double.BYTES);
                 firstIdx = 0;
             } else {
                 startOffset = mapValue.getLong(0);
@@ -907,7 +867,6 @@ public class LeadLagWindowFunctionFactoryHelper {
                 count++;
             }
 
-            mapValue.putLong(0, startOffset);
             mapValue.putLong(1, firstIdx);
             mapValue.putLong(2, count);
         }

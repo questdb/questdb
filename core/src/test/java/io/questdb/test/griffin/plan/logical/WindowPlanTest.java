@@ -25,14 +25,40 @@
 package io.questdb.test.griffin.plan.logical;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.IntList;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class WindowPlanTest {
+    @Test
+    public void testCachedRecordSourcesFollowProjectionAndKeepFirstPositions() {
+        final WindowPlan window = window(source());
+        final ProjectPlan project = new ProjectPlan().of(window, 0);
+        final int[] selected = {2, 5, 2, 4};
+        for (int i = 0; i < selected.length; i++) {
+            project.getExpressions().add(new ColumnExpression().of(selected[i], ColumnType.LONG, 0));
+            project.getOutput().add(10 + i, "col" + i, ColumnType.LONG, true);
+        }
+        final IntList sources = new IntList();
+        final IntList inputPositions = new IntList();
+        final IntList functionPositions = new IntList();
+        // Physical slot 3 is absent from the logical input.
+        LogicalPlans.windowRecordSources(window, project, 4, sources, inputPositions, functionPositions);
+        Assert.assertArrayEquals(new int[]{1, -2, 1, -1, 0, 2, 3}, sources.toArray());
+        Assert.assertArrayEquals(new int[]{4, 0, 5, 6}, inputPositions.toArray());
+        Assert.assertArrayEquals(new int[]{3, 1}, functionPositions.toArray());
+
+        LogicalPlans.windowRecordSources(window, null, 3, sources, inputPositions, null);
+        Assert.assertArrayEquals(new int[]{0, 1, 2, -1, -2}, sources.toArray());
+        Assert.assertArrayEquals(new int[]{0, 1, 2}, inputPositions.toArray());
+    }
+
     @Test
     public void testDeriveOutputFollowsInputAndKeepsResultAttributes() {
         final FunctionSourcePlan source = source();

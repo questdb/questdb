@@ -166,7 +166,7 @@ final class AggregateRewrite implements OptimiserPass {
             return true;
         }
         // ArithmeticFunctionFactory covers only integer +, -, *, and unary -; keep /, %, and floating/narrow arithmetic.
-        final String name = call.getName();
+        final String name = call.getIntrinsicName();
         if (name.length() != 1) {
             return false;
         }

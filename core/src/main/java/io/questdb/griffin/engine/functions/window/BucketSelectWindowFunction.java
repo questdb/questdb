@@ -550,6 +550,11 @@ class BucketSelectWindowFunction extends BaseWindowFunction implements Reopenabl
     }
 
     @Override
+    public void setCircuitBreaker(SqlExecutionCircuitBreaker circuitBreaker) {
+        this.circuitBreaker = circuitBreaker;
+    }
+
+    @Override
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
         this.memoryTracker = tracker;
         selected.setMemoryTracker(tracker);

@@ -174,7 +174,6 @@ final class FilterFactoryGenerator implements Mutable {
     private static boolean isMasterSuffixInput(GenerationFrame frame, OutputSchema input) {
         return frame.masterSuffixLimit != null && frame.masterSuffixScan.getOutput() == input;
     }
-
     private void clearJitScratch(Throwable failure) {
         final boolean hasPrimary = failure != null;
         failure = Misc.clearBestEffort(failure, jitIRSerializer);

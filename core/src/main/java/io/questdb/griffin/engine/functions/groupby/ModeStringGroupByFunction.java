@@ -134,6 +134,11 @@ public class ModeStringGroupByFunction extends StrFunction implements UnaryFunct
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }
@@ -172,7 +177,7 @@ public class ModeStringGroupByFunction extends StrFunction implements UnaryFunct
 
     @Override
     public void setNull(MapValue mapValue) {
-        mapValue.putLong(valueIndex, LONG_NULL);
+        mapValue.putLong(valueIndex, 0);
     }
 
     @Override

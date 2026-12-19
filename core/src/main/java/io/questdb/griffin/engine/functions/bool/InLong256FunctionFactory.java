@@ -161,7 +161,7 @@ public final class InLong256FunctionFactory implements MembershipFunctionFactory
         return new InLong256RuntimeConstFunction(functions, positions, set, parsed);
     }
 
-    private static void addToSet(Function func, int position, Long256HashSet set, Long256Impl parsed) throws SqlException {
+    public static void addToSet(Function func, int position, Long256HashSet set, Long256Impl parsed) throws SqlException {
         switch (ColumnType.tagOf(func.getType())) {
             case ColumnType.STRING, ColumnType.VARCHAR, ColumnType.SYMBOL -> {
                 final CharSequence text = func.getStrA(null);

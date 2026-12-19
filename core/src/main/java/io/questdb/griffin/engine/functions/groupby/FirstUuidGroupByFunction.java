@@ -44,8 +44,8 @@ public class FirstUuidGroupByFunction extends UuidFunction implements GroupByFun
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         mapValue.putLong128(valueIndex + 1, arg.getLong128Lo(record), arg.getLong128Hi(record));
+        mapValue.putLong(valueIndex, rowId);
     }
 
     @Override
@@ -95,6 +95,11 @@ public class FirstUuidGroupByFunction extends UuidFunction implements GroupByFun
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

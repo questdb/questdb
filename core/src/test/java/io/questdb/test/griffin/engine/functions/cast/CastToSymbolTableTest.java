@@ -33,6 +33,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
@@ -44,14 +45,17 @@ import io.questdb.griffin.engine.functions.cast.CastLongToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastStrToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.cast.CastVarcharToSymbolFunctionFactory;
 import io.questdb.griffin.engine.functions.constants.Constants;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
 import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.LimitedMemoryTracker;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
@@ -179,6 +183,61 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testConsumersHoldingAValueAcrossRowsReadItUnchanged() throws Exception {
+        // A consumer that keeps the value of one row while the cast resolves other keys - lag() and lead(), a
+        // filter comparing them, a sort comparing aggregates, a join on the cast - reads what a stored SYMBOL
+        // column of the same text gives. The cast used to hand out one reused flyweight per buffer, so the kept
+        // value turned into the next key's text.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x id, x % 7 k, (x * 31) % 11 v, ((x * 31) % 11)::STRING::SYMBOL s FROM long_sequence(200))");
+            final String[][] queries = {
+                    {"SELECT id, c, lag(c) OVER () p, lead(c) OVER () n FROM (SELECT id, #C# c FROM t)", null},
+                    {"SELECT id, c, p FROM (SELECT id, c, lag(c) OVER () p FROM (SELECT id, #C# c FROM t)) WHERE c = trim(p)", null},
+                    {"SELECT k, first(c) f, last(c) l, min(c) mn, max(c) mx FROM (SELECT k, #C# c FROM t) ORDER BY mn, mx, f, l, k", null},
+                    {"SELECT a.id, a.c, b.id FROM (SELECT id, #C# c FROM t) a JOIN (SELECT id, #C# c FROM t WHERE id < 12) b ON a.c = b.c ORDER BY 1, 3", null},
+                    {"SELECT c, count() FROM (SELECT #C# c FROM t) ORDER BY c", null}
+            };
+            for (String[] q : queries) {
+                assertSqlCursors(q[0].replace("#C#", "s"), q[0].replace("#C#", "v::SYMBOL"));
+            }
+        });
+    }
+
+    @Test
+    public void testDictionaryLimitErrorPointsAtTheCast() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table numbers as (select x from long_sequence(30_000))");
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    for (String type : new String[]{"long", "int", "double", "float", "short", "char", "date", "timestamp", "string"}) {
+                        for (String cast : new String[]{"(x::" + type + ")::symbol", "cast(x::" + type + " as symbol)"}) {
+                            final String sql = "select 1 a, " + cast + " k from numbers";
+                            final int castPosition = cast.startsWith("cast") ? sql.indexOf("cast") : sql.indexOf(")::symbol") + 1;
+                            try (RecordCursorFactory factory = select(sql)) {
+                                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 262_144L);
+                                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                    while (cursor.hasNext()) {
+                                        cursor.getRecord().getInt(1);
+                                    }
+                                    Assert.fail(queryEngine + " " + sql + " exceeded the budget");
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                                    Assert.assertEquals(queryEngine + " " + sql, castPosition, e.getPosition());
+                                } finally {
+                                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+            }
+        });
+    }
+
+    @Test
     public void testFreeingTheHandedOutTableLeavesTheColumnReadable() throws Exception {
         // The regression proper. Read the column, take the view the way a worker would, free it,
         // then read the column again. Pre-fix the second read answered NULL on every row, because
@@ -286,6 +345,95 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
                         TestUtils.assertEquals(record.getSymA(0), table.valueOf(key));
                         TestUtils.assertEquals(record.getSymA(0), table.valueBOf(key));
                     }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNumericDictionaryCanRetryAnUnpublishedKey() throws Exception {
+        assertMemoryLeak(() -> {
+            try (LimitedMemoryTracker tracker = new LimitedMemoryTracker(32_768);
+                 CastLongToSymbolFunctionFactory.Func function = new CastLongToSymbolFunctionFactory.Func(LongConstant.NULL, 0)) {
+                sqlExecutionContext.setMemoryTracker(tracker);
+                try {
+                    function.init(null, sqlExecutionContext);
+                    int next = 0;
+                    try {
+                        while (next < 10_000) {
+                            Assert.assertEquals(next, function.intern(next));
+                            next++;
+                        }
+                        Assert.fail("expected dictionary growth to exceed the query limit");
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.isOutOfMemory());
+                    }
+                    Assert.assertTrue(next > 0);
+                    Assert.assertNull(function.valueOf(next));
+                    final SymbolTable snapshot = function.newSymbolTable();
+                    for (int i = 0; i < next; i++) {
+                        Assert.assertEquals(i, function.intern(i));
+                        TestUtils.assertEquals(Integer.toString(i), snapshot.valueOf(i));
+                    }
+                    tracker.setLimit(0);
+                    Assert.assertEquals(next, function.intern(-31));
+                    final CharSequence a = function.valueOf(next);
+                    final CharSequence b = function.valueBOf(0);
+                    for (int i = next + 1; i < next + 5_000; i++) {
+                        Assert.assertEquals(i, function.intern(i));
+                    }
+                    TestUtils.assertEquals("-31", a);
+                    TestUtils.assertEquals("0", b);
+                    function.cursorClosed();
+                    Assert.assertEquals(0, tracker.getUsed());
+                    function.init(null, sqlExecutionContext);
+                    Assert.assertEquals(0, function.intern(42));
+                    TestUtils.assertEquals("42", function.valueOf(0));
+                    TestUtils.assertEquals("0", snapshot.valueOf(0));
+                    function.cursorClosed();
+                    Assert.assertEquals(0, tracker.getUsed());
+                } finally {
+                    sqlExecutionContext.setMemoryTracker(null);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testNumericDictionaryHonoursQueryLimitAndClosesWithCursor() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table numbers as (select x from long_sequence(30_000))");
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    for (String type : new String[]{"long", "int", "double", "float", "short", "char", "date", "timestamp"}) {
+                        final String sql = "select (x::" + type + ")::symbol k from numbers";
+                        try (RecordCursorFactory factory = select(sql)) {
+                            final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS);
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 262_144L);
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                while (cursor.hasNext()) {
+                                    cursor.getRecord().getInt(0);
+                                }
+                                Assert.fail(queryEngine + " " + sql + " exceeded the budget");
+                            } catch (CairoException e) {
+                                Assert.assertTrue(e.isOutOfMemory());
+                                TestUtils.assertContains(e.getFlyweightMessage(), "query memory limit exceeded");
+                                TestUtils.assertContains(e.getFlyweightMessage(), "memoryTag=" + MemoryTag.NATIVE_FUNC_RSS);
+                            } finally {
+                                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                            }
+                            Assert.assertEquals(sql, before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS));
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                Assert.assertTrue(cursor.hasNext());
+                                Assert.assertEquals(0, cursor.getRecord().getInt(0));
+                                Assert.assertTrue(sql, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS) > before);
+                            }
+                            Assert.assertEquals(sql, before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS));
+                        }
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
                 }
             }
         });
@@ -402,6 +550,127 @@ public class CastToSymbolTableTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testTextAndKeyReadsGiveTheSameValue() throws Exception {
+        // The text a row reads and the value its key resolves to agree for every value class, including the
+        // neighbours of each type's NULL encoding: LONG and INT MIN+1, CHAR 1, the zeros of both signs. A DOUBLE
+        // renders as its shortest decimal that parses back to it, a FLOAT as Float.toString() renders it.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE v (l LONG, i INT, sh SHORT, b BYTE, c CHAR, d DOUBLE, f FLOAT, dt DATE, ts TIMESTAMP)");
+            execute("""
+                    INSERT INTO v VALUES
+                    (null, null, 0, 0, null, null, null, null, null),
+                    (0, 0, -1, -1, 'a', 0.0, 0.0::float, 0::date, 0::timestamp),
+                    (-9_223_372_036_854_775_807, -2_147_483_647, -32_768, -128, 'й', -0.0, (-0.0)::float, -1::date, -1::timestamp),
+                    (9_223_372_036_854_775_807, 2_147_483_647, 32_767, 127, '€', 4.9E-324, 1.401298464324817E-45::float, 253_402_300_799_999::date, 253_402_300_799_999_999::timestamp),
+                    (-1, -1, 1, 1, '\u0001', 1.7976931348623157E308, 3.4028234663852886E38::float, -86_400_000::date, -86_400_000_000::timestamp),
+                    (0, 0, 0, 0, 'a', 1e308 * 10, (1e308 * 10)::float, 0::date, 0::timestamp),
+                    (0, 0, 0, 0, 'a', -1e308 * 10, (-1e308 * 10)::float, 0::date, 0::timestamp),
+                    (0, 0, 0, 0, 'a', -0.0, 0.0::float, 0::date, 0::timestamp)
+                    """);
+            final String[] columns = {"l", "i", "sh", "b", "c", "d", "f", "dt", "ts"};
+            final String[][] expected = {
+                    {null, "0", "-9223372036854775807", "9223372036854775807", "-1", "0", "0", "0"},
+                    {null, "0", "-2147483647", "2147483647", "-1", "0", "0", "0"},
+                    {"0", "-1", "-32768", "32767", "1", "0", "0", "0"},
+                    {"0", "-1", "-128", "127", "1", "0", "0", "0"},
+                    {null, "a", "й", "€", "\u0001", "a", "a", "a"},
+                    {null, "0.0", "-0.0", "5.0E-324", "1.7976931348623157E308", null, null, "-0.0"},
+                    {null, "0.0", "-0.0", "1.4E-45", "3.4028235E38", null, null, "0.0"},
+                    {null, "0", "-1", "253402300799999", "-86400000", "0", "0", "0"},
+                    {null, "0", "-1", "253402300799999999", "-86400000000", "0", "0", "0"},
+            };
+            // The batch engine interns the decoded values of a column instead of reading rows.
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    for (int c = 0; c < columns.length; c++) {
+                        final String sql = "SELECT " + columns[c] + "::symbol k FROM v";
+                        try (
+                                RecordCursorFactory factory = select(sql);
+                                RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                        ) {
+                            final SymbolTable table = cursor.getSymbolTable(0);
+                            final Record record = cursor.getRecord();
+                            int row = 0;
+                            while (cursor.hasNext()) {
+                                final String value = expected[c][row++];
+                                TestUtils.assertEquals(queryEngine + " " + sql, value, record.getSymA(0));
+                                TestUtils.assertEquals(queryEngine + " " + sql, value, record.getSymB(0));
+                                final int key = record.getInt(0);
+                                Assert.assertEquals(queryEngine + " " + sql, value == null, key == SymbolTable.VALUE_IS_NULL);
+                                TestUtils.assertEquals(queryEngine + " " + sql, value, table.valueOf(key));
+                            }
+                            Assert.assertEquals(queryEngine + " " + sql, expected[c].length, row);
+                        }
+                    }
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testTextReadsHoldNoDictionary() throws Exception {
+        // The table writer of INSERT and CREATE TABLE AS SELECT, the wire protocols and text comparisons read
+        // the cast's text and mint no key. The cast then holds no dictionary and charges the query nothing,
+        // so a statement that fits the query memory limit without the cast fits it with the cast. The two
+        // text accessors keep separate values, as for any text function.
+        final String[][] casts = {
+                {"long", "x::string"},
+                {"int", "x::int::string"},
+                {"short", "x::short::string"},
+                {"byte", "x::byte::string"},
+                {"char", "x::char::string"},
+                {"double", "x::double::string"},
+                {"float", "x::float::string"},
+                {"date", "x::string"},
+                {"timestamp", "x::string"},
+        };
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (x LONG, k SYMBOL)");
+            final StringSink previous = new StringSink();
+            for (String[] cast : casts) {
+                final String symbol = "(x::" + cast[0] + ")::symbol";
+                final String sql = "SELECT " + symbol + " k, " + cast[1] + " s FROM long_sequence(30_000)";
+                final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 64L);
+                try {
+                    execute("INSERT INTO t SELECT x, " + symbol + " FROM long_sequence(30_000)");
+                    try (
+                            RecordCursorFactory factory = select(sql);
+                            RecordCursor cursor = factory.getCursor(sqlExecutionContext)
+                    ) {
+                        final Record record = cursor.getRecord();
+                        CharSequence a = null;
+                        while (cursor.hasNext()) {
+                            final CharSequence b = record.getSymB(0);
+                            if (a != null) {
+                                TestUtils.assertEquals(sql, previous, a);
+                            }
+                            TestUtils.assertEquals(sql, record.getStrA(1), b);
+                            a = record.getSymA(0);
+                            TestUtils.assertEquals(sql, record.getStrA(1), a);
+                            previous.clear();
+                            previous.put(a);
+                        }
+                        Assert.assertEquals(sql, before, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS));
+                    }
+                } finally {
+                    setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0L);
+                }
+                assertQuery("SELECT count() matching FROM t WHERE k::string = " + cast[1])
+                        .expectSize()
+                        .noRandomAccess()
+                        .returns("""
+                                matching
+                                30000
+                                """);
+                execute("TRUNCATE TABLE t");
+            }
+        });
+    }
     @Test
     public void testViewFollowsTheCachedFactoryAcrossExecutions() throws Exception {
         // A cached factory keeps its cast between executions, and each execution mints its keys anew.

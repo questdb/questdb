@@ -137,6 +137,11 @@ class AvgDecimal128GroupByFunction extends Decimal128Function implements GroupBy
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
     }

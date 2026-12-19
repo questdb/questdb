@@ -45,7 +45,9 @@ import io.questdb.cairo.lv.LiveViewEvent;
 import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
+import io.questdb.cairo.pool.PoolListener;
 import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.std.Files;
@@ -71,7 +73,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
-
 /**
  * Correctness suite for live views over a DEDUP-enabled base table. Such a view
  * takes the coupled, applied-reader refresh path: instead of appending the base's
@@ -1364,6 +1365,57 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
             assertDepartureRestoresTwice(DEPARTED_ROW_THEN_LATE_ROW, "('2026-01-01T00:03:00.000000Z', 'a', 4.0)", """
                     2026-01-01T00:03:00.000000Z\ta\t4.0\t8.5
                     """);
+        });
+    }
+
+    @Test
+    public void testForwardAppendAtLastTimestampOpensNoViewWriter() throws Exception {
+        // A frontier at Long.MAX_VALUE has no successor, so the cheap append of the applied-reader cycle has an empty
+        // forward range: it neither opens the view's WalWriter nor runs the incremental window cursor, and still
+        // advances the watermarks. Designated timestamps end before the year 10000, so only a frontier a checkpoint
+        // restores reaches it; forceSetLatestSeenTs() puts it there. The TRUNCATE commit has no DATA commit to
+        // overlap the frontier, so the cycle takes the forward path.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (sym SYMBOL, val INT, ts TIMESTAMP, g SYMBOL) " +
+                    "TIMESTAMP(ts) PARTITION BY HOUR WAL DEDUP UPSERT KEYS(ts, sym)");
+            execute("CREATE LIVE VIEW lv FLUSH EVERY 1s START FROM NOW AS " +
+                    "SELECT sym, val, ts, count(*) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1_000_000 PRECEDING AND CURRENT ROW) AS rn FROM base");
+            try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                execute("INSERT INTO base (sym, val, ts) VALUES ('a', 10, '2026-01-01T00:00:01.000000Z')");
+                drainWalQueue();
+                drainJob(job);
+                drainWalQueue();
+
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                Assert.assertNotNull(instance);
+                instance.forceSetLatestSeenTs(Long.MAX_VALUE);
+                final long processedBefore = instance.getLastProcessedSeqTxn();
+                setCurrentMicros(2_000_000L);
+                execute("TRUNCATE TABLE base");
+                drainWalQueue();
+                final AtomicInteger viewWriters = new AtomicInteger();
+                engine.setPoolListener((factoryType, thread, tableToken, event, segment, position) -> {
+                    if (factoryType == PoolListener.SRC_WAL_WRITER && instance.getLiveViewToken().equals(tableToken)
+                            && (event == PoolListener.EV_GET || event == PoolListener.EV_CREATE)) {
+                        viewWriters.incrementAndGet();
+                    }
+                });
+                try {
+                    drainJob(job);
+                } finally {
+                    engine.setPoolListener(null);
+                }
+                drainWalQueue();
+                Assert.assertEquals(0, viewWriters.get());
+                Assert.assertTrue(instance.getLastProcessedSeqTxn() > processedBefore);
+                Assert.assertEquals(Long.MAX_VALUE, instance.getLatestSeenTs());
+            }
+            assertQuery("SELECT sym, val, ts FROM lv")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .returns("sym\tval\tts\na\t10\t2026-01-01T00:00:01.000000Z\n");
+            execute("DROP LIVE VIEW lv");
         });
     }
 
@@ -3699,6 +3751,8 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
             for (boolean isFused : new boolean[]{false, true}) {
                 try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 4)
                         .with(AllowAllSecurityContext.INSTANCE, null, null, -1, null)) {
+                    // The fused-plan assertions below target the legacy hash join group by.
+                    context.setQueryEngine(QueryEngine.LEGACY);
                     context.setParallelGroupByEnabled(true);
                     context.setParallelHashJoinGroupByEnabled(isFused);
                     for (String[] query : new String[][]{{innerSql, innerExpected}, {leftSql, leftExpected}}) {
@@ -3768,6 +3822,8 @@ public class LiveViewDedupBaseTest extends AbstractLiveViewTest {
                 for (int workerCount : new int[]{1, 4}) {
                     try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, workerCount)
                             .with(AllowAllSecurityContext.INSTANCE, null, null, -1, null)) {
+                        // The fused-plan assertions below target the legacy hash join group by.
+                        context.setQueryEngine(QueryEngine.LEGACY);
                         context.setParallelGroupByEnabled(true);
                         context.setParallelHashJoinGroupByEnabled(isFused);
                         for (String[] query : symbolKeyQueries) {

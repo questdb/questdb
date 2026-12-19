@@ -241,6 +241,7 @@ public final class PlanVerifier {
     private final ExpressionVisitor conjunctMatch = conjunct -> conjunct == expectedConjunct ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private BoundExpression expressionRoot;
     private OutputSchema expressionScope;
+    private boolean isBatchEngine;
     private LogicalPlan node;
     private String pass;
     private LogicalPlan root;
@@ -296,6 +297,7 @@ public final class PlanVerifier {
     }
 
     public void clear() {
+        isBatchEngine = false;
         clearWalkState();
         joinScope.clearAndTrim();
         occurrences.clear();
@@ -305,6 +307,10 @@ public final class PlanVerifier {
     /**
      * Fails when the plan is not at {@code stage}, the stage {@code pass} requires, see {@link LogicalPlan#getStage}.
      */
+    public void setBatchEngine(boolean isBatchEngine) {
+        this.isBatchEngine = isBatchEngine;
+    }
+
     public void requireStage(LogicalPlan root, PlanStage stage, String pass) {
         if (root.getStage() != stage) {
             throw failure(STAGE, -1, stage.name(), root, pass, root);
@@ -460,6 +466,7 @@ public final class PlanVerifier {
                 readColumn(output, indexColumnId);
             }
             predicate(output, scan.getResidual());
+            predicate(output, scan.getIntervalPredicate());
             predicate(output, scan.getFrameResidual());
             for (int i = 0, n = scan.getIndexKeys().size(); i < n; i++) {
                 expression(output, scan.getIndexKeys().getQuick(i));
@@ -1090,7 +1097,7 @@ public final class PlanVerifier {
         }
         // LATEST BY over a table reads the table's designated timestamp whether or not the scan projects it
         checkedReadIds.add(timestampId);
-        final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
+        final ScanPlan scan = LogicalPlans.latestByScan(latest);
         if (scan == null || scan.getNativeTimestampColumnId() != timestampId) {
             fail(UNRESOLVED_COLUMN, timestampId);
         }
@@ -1201,7 +1208,7 @@ public final class PlanVerifier {
             case LimitPlan limit -> limit(limit);
         }
         if (stage.isRewritten()) {
-            failIfViolated(PhysicalChoiceVerifier.check(plan, isPlanned()));
+            failIfViolated(PhysicalChoiceVerifier.check(plan, isPlanned(), isBatchEngine));
             failIfViolated(PhysicalChoiceVerifier.keptInputTimestamps(plan, plan == root));
         }
         site = null;

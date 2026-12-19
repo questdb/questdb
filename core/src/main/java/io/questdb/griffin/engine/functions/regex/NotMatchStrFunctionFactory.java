@@ -39,7 +39,6 @@ import io.questdb.griffin.engine.functions.constants.BooleanConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.NullValue;
-import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
@@ -47,8 +46,6 @@ import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.regex.Matcher;
-import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
 
 public class NotMatchStrFunctionFactory implements FunctionFactory {
     @Override
@@ -106,13 +103,9 @@ public class NotMatchStrFunctionFactory implements FunctionFactory {
             return BooleanConstant.FALSE;
         }
 
-        try {
-            Matcher matcher = Pattern.compile(Chars.toString(regex)).matcher("");
-            Misc.free(args.getQuick(1));
-            return new NoMatchStrFunction(value, matcher);
-        } catch (PatternSyntaxException e) {
-            throw SqlException.$(argPositions.getQuick(1) + e.getIndex() + 1, e.getMessage());
-        }
+        final Matcher matcher = RegexUtils.createMatcher(regex, argPositions.getQuick(1));
+        Misc.free(args.getQuick(1));
+        return new NoMatchStrFunction(value, matcher);
     }
 
     private static class NoMatchStrFunction extends BooleanFunction implements UnaryFunction {

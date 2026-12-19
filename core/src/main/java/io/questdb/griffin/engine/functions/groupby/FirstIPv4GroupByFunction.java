@@ -63,8 +63,8 @@ public class FirstIPv4GroupByFunction extends IPv4Function implements GroupByFun
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         mapValue.putInt(valueIndex + 1, arg.getIPv4(record));
+        mapValue.putLong(valueIndex, rowId);
     }
 
     @Override
@@ -153,6 +153,11 @@ public class FirstIPv4GroupByFunction extends IPv4Function implements GroupByFun
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

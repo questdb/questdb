@@ -524,10 +524,11 @@ final class PhysicalChoiceVerifier {
      * computes no rows again where a copy could hold them, see {@link #isRecomputedOnRewind}. A node the generator
      * builds into the node's factory carries no copy, see {@link PlanToFactoryRules#isInlineInputCopied}.
      */
-    private static String inputReads(LogicalPlan plan, boolean isPlanned) {
+    private static String inputReads(LogicalPlan plan, boolean isPlanned, boolean isBatchEngine) {
         for (int i = 0, n = PlanToFactoryRules.accessedInputCount(plan); i < n; i++) {
             final LogicalPlan input = PlanToFactoryRules.accessedInput(plan, i);
-            if (PlanToFactoryRules.isInputRowCopied(plan, i) && PlanToFactoryRules.copyRejectedColumn(input) >= 0) {
+            if (PlanToFactoryRules.isInputRowCopied(plan, i) && PlanToFactoryRules.copyRejectedColumn(input) >= 0
+                    && !(isBatchEngine && plan instanceof SortPlan && PlanToFactoryRules.isBatchRecordCopy(input))) {
                 return PlanVerifier.INPUT_COPY;
             }
             final PlanToFactoryRules.InputAccess access = PlanToFactoryRules.inputAccess(plan, i);
@@ -617,7 +618,7 @@ final class PhysicalChoiceVerifier {
      * The invariant that a physical choice operator planning records on the node breaks, or null: the choices of the node
      * and of the parts it owns, and the timestamps and the order they read from its inputs.
      */
-    static String check(LogicalPlan plan, boolean isPlanned) {
+    static String check(LogicalPlan plan, boolean isPlanned, boolean isBatchEngine) {
         final String copy = outputCopy(plan);
         if (copy != null) {
             return copy;
@@ -644,7 +645,7 @@ final class PhysicalChoiceVerifier {
         if (violation != null) {
             return violation;
         }
-        final String inputRead = inputReads(plan, isPlanned);
+        final String inputRead = inputReads(plan, isPlanned, isBatchEngine);
         if (inputRead != null) {
             return inputRead;
         }
@@ -868,7 +869,7 @@ final class PhysicalChoiceVerifier {
             case TEMPORAL, FULL_FAT_TEMPORAL -> joinType == JoinKind.ASOF || joinType == JoinKind.LT;
             case TEMPORAL_TIME_FRAME ->
                     !isLinear(step) && (joinType == JoinKind.ASOF || joinType == JoinKind.LT && position > 0
-                            && !PlanToFactoryRules.isKeyedTemporalJoin(step, join.getOrderedInputs().getQuick(position - 1).getOutput(),
+                            && !LogicalPlans.isKeyedTemporalJoin(step, join.getOrderedInputs().getQuick(position - 1).getOutput(),
                             PhysicalProperties.masterTimestampIndex(join, position), PhysicalProperties.timestampIndex(step.getInput())))
                             && !isUnsatisfied(PhysicalProperties.supportsTimeFrameCursor(step.getInput()), isPlanned);
             case TEMPORAL_STOLEN_FILTER ->
@@ -921,7 +922,7 @@ final class PhysicalChoiceVerifier {
         }
         final JoinInput.TimeFrameScan scan = step.getTimeFrameScan();
         final boolean hasScanChoice = algorithm == JoinInput.Algorithm.TEMPORAL_TIME_FRAME && joinType == JoinKind.ASOF && position > 0
-                && PlanToFactoryRules.isKeyedTemporalJoin(step, join.getOrderedInputs().getQuick(position - 1).getOutput(),
+                && LogicalPlans.isKeyedTemporalJoin(step, join.getOrderedInputs().getQuick(position - 1).getOutput(),
                 PhysicalProperties.masterTimestampIndex(join, position), PhysicalProperties.timestampIndex(step.getInput()));
         if (scan == null && isPlanned && hasScanChoice) {
             return PlanVerifier.CHOICE_UNPLANNED;
@@ -986,7 +987,7 @@ final class PhysicalChoiceVerifier {
      */
     static String latestBy(LatestByPlan latest, boolean isPlanned) {
         final LatestByPlan.Algorithm algorithm = latest.getAlgorithm();
-        final boolean isScanned = PlanToFactoryRules.latestByScan(latest) != null;
+        final boolean isScanned = LogicalPlans.latestByScan(latest) != null;
         if (algorithm != null && isScanned) {
             return PlanVerifier.LATEST_BY_ALGORITHM;
         }
@@ -1045,8 +1046,8 @@ final class PhysicalChoiceVerifier {
             case INTERPOLATE -> true;
             case FIRST_LAST_INDEX ->
                     OperatorPlanning.firstLastIndexScan(sample, PlanToFactoryRules.sampleByBase(sample)) != null;
-            case FILL_NONE -> OperatorPlanning.isFillNone(sample);
-            case FILL_VALUE -> !OperatorPlanning.isFillNone(sample);
+            case FILL_NONE -> sample.isFillNone();
+            case FILL_VALUE -> !sample.isFillNone();
         };
         return isValid ? null : PlanVerifier.SAMPLE_BY_ALGORITHM;
     }

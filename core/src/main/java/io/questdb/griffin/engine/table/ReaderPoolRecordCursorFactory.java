@@ -41,10 +41,16 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.std.ConcurrentHashMap;
+import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
+import io.questdb.std.ObjList;
 
-public final class ReaderPoolRecordCursorFactory extends AbstractRecordCursorFactory {
+public final class ReaderPoolRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     private static final int CURRENT_TXN_COLUMN_INDEX = 3;
     private static final int LAST_ACCESS_TIMESTAMP_COLUMN_INDEX = 2;
     private static final RecordMetadata METADATA;
@@ -58,6 +64,11 @@ public final class ReaderPoolRecordCursorFactory extends AbstractRecordCursorFac
     }
 
     @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("reader_pool");
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) {
         // The pool lists every table with a pooled reader, including those the principal may not see,
         // so it is an admin-only diagnostic. Authorized per execution, since compiled factories are shared.
@@ -66,6 +77,11 @@ public final class ReaderPoolRecordCursorFactory extends AbstractRecordCursorFac
         ReaderPoolCursor readerPoolCursor = new ReaderPoolCursor(cairoEngine.getConfiguration().getPoolSegmentSize());
         cairoEngine.getReaderPoolEntries(readerPoolCursor);
         return readerPoolCursor;
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override

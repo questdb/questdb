@@ -356,6 +356,10 @@ final class CorrelatedChainRewriter {
         LogicalPlan input = source;
         for (int i = chain.size() - 1; i >= chainBase; i--) {
             final LogicalPlan node = chain.getQuick(i);
+            if (node instanceof AggregatePlan aggregate && isImplicitlyKeyedByOuterColumns(aggregate)) {
+                input = compensation.includeEmptyGroups(aggregate, input, base);
+                compensation.recordScalar(aggregate);
+            }
             node.replaceInput(0, input);
             if (node instanceof FilterPlan filter) {
                 final BoundExpression predicate = keys.dropEqualities(filter.getPredicate());
@@ -363,9 +367,6 @@ final class CorrelatedChainRewriter {
                     continue;
                 }
                 filter.of(input, predicate, filter.getPosition());
-            }
-            if (node instanceof AggregatePlan aggregate && isImplicitlyKeyedByOuterColumns(aggregate)) {
-                compensation.recordScalar(aggregate);
             }
             final ProjectPlan scalar = isUncompensated || i != chainBase ? null : compensation.compensableScalar(input);
             if (node instanceof LimitPlan limit) {

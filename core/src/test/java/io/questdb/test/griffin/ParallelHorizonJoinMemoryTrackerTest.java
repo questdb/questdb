@@ -936,13 +936,11 @@ public class ParallelHorizonJoinMemoryTrackerTest extends AbstractCairoTest {
 
     @Test
     public void testProjectionTailSlotsBreachLimit() throws Exception {
-        // The master frames hold 200 rows: the small page frame budget of 1,000 over 5 offsets and
-        // one slave. A task budget of 500 lets a task match 100 of them, and the owner thread
-        // matches the other 100 into its tail list: 500 slots, or 4,000 bytes. The join has no key
-        // and reads native partitions, so the query charges the tracker for nothing else, and a
-        // 1 KiB limit breaches on the tail list. Without the binding the list escapes the limit
-        // and the query completes, tripping the Assert.fail.
-        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 1024L);
+        // The shared frame directory takes 2,816 bytes, and each of the six time-frame cursors (the owner's,
+        // the output's and one per worker) caches two timestamps for each of the 20 slave frames, 320 bytes.
+        // The task emits 100 master rows, then the owner's 500 tail slots need 4,000 bytes, exceeding the
+        // remaining 1 KiB.
+        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 2_816L + 6 * 320 + 1024);
         setProperty(PropertyKey.CAIRO_SQL_PAGE_FRAME_MAX_ROWS, 500);
         assertMemoryLeak(() -> {
             final WorkerPool pool = new TestWorkerPool(4, TestUtils.getWorkerPoolMode(TestUtils.generateRandom(LOG)));

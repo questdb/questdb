@@ -45,6 +45,21 @@ public class FlushQueryCacheFunctionFactory implements FunctionFactory {
     private static final Log LOG = LogFactory.getLog("flush-query-cache");
     private static final String SIGNATURE = "flush_query_cache()";
 
+    public static boolean flush(MessageBus messageBus) {
+        while (true) {
+            final long pubCursor = messageBus.getQueryCacheEventPubSeq().next();
+            if (pubCursor > -1) {
+                messageBus.getQueryCacheEventPubSeq().done(pubCursor);
+                return true;
+            } else if (pubCursor == -1) {
+                // Queue is full
+                LOG.error().$("cannot publish flush query cache event due to a full queue").$();
+                return false;
+            }
+            Os.pause();
+        }
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.BOOLEAN;
@@ -53,6 +68,11 @@ public class FlushQueryCacheFunctionFactory implements FunctionFactory {
     @Override
     public Constness getConstness() {
         return Constness.ROW;
+    }
+
+    @Override
+    public boolean isNonDeterministic() {
+        return true;
     }
 
     @Override
@@ -80,18 +100,12 @@ public class FlushQueryCacheFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            while (true) {
-                final long pubCursor = messageBus.getQueryCacheEventPubSeq().next();
-                if (pubCursor > -1) {
-                    messageBus.getQueryCacheEventPubSeq().done(pubCursor);
-                    return true;
-                } else if (pubCursor == -1) {
-                    // Queue is full
-                    LOG.error().$("cannot publish flush query cache event due to a full queue").$();
-                    return false;
-                }
-                Os.pause();
-            }
+            return flush(messageBus);
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return true;
         }
 
         @Override

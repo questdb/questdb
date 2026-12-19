@@ -36,7 +36,6 @@ import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.OrderedMap;
 import io.questdb.cairo.map.Unordered4Map;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
@@ -580,6 +579,52 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
                         }
                     }
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testHorizonParallelBatchLookupSwitchesAfterADeepScan() throws Exception {
+        // 1,500 lookups a row apart from row 10,000 on alternate between the common key, which every row holds, and
+        // the rare key, which no row holds. No gap reaches the min gap (1,024), so a helper of the projection factories
+        // switches by the window check alone, once the window's gap passes the min gap at lookup 1,025: until then each
+        // rare lookup scans back to row 0, as the cache restarts at every position. A batch join's helper switches at
+        // lookup 1, after the first rare lookup read 10,001 rows, more than the min gap times the switch factor
+        // (8,192): from there on each lookup reads the row of its gap forward, and the rare key, which the first scan
+        // found in no row, costs no scan. The backward rows of a batch helper count on across toTop()
+        assertMemoryLeak(() -> {
+            final SlaveCursor cursor = new SlaveCursor(new long[]{20_000}, row -> COMMON_KEY);
+            final LongList positions = new LongList();
+            final IntList keys = new IntList();
+            for (int i = 0; i < 1_500; i++) {
+                positions.add(10_000 + i);
+                keys.add(i % 2 == 0 ? RARE_KEY : COMMON_KEY);
+            }
+            try (Map map = newMap()) {
+                Assert.assertEquals(1_025, firstForwardScanLookup(newHelper(true), cursor, map, positions, keys));
+                final HorizonJoinTimeFrameHelper projection = newHelper(true);
+                final long[] projectionRows = lookup(projection, cursor, map, positions, keys);
+                long projectionBackwardRows = 0;
+                for (int i = 0, n = positions.size(); i < n; i++) {
+                    final long expected = i % 2 == 0 && i <= 1_024 ? positions.getQuick(i) + 1 : 1;
+                    Assert.assertEquals("rows of lookup " + i, expected, projectionRows[i]);
+                    if (i <= 1_024) {
+                        projectionBackwardRows += expected;
+                    }
+                }
+                Assert.assertEquals(projectionBackwardRows, projection.getBackwardScanRows());
+
+                Assert.assertEquals(1, firstForwardScanLookup(newBatchHelper(), cursor, map, positions, keys));
+                final HorizonJoinTimeFrameHelper batch = newBatchHelper();
+                final long[] batchRows = lookup(batch, cursor, map, positions, keys);
+                for (int i = 0, n = positions.size(); i < n; i++) {
+                    Assert.assertEquals("rows of lookup " + i, i == 0 ? 10_001 : 1, batchRows[i]);
+                }
+                Assert.assertEquals(10_001, batch.getBackwardScanRows());
+                batch.toTop();
+                map.clear();
+                lookupWithoutReset(batch, cursor, map, positions, keys);
+                Assert.assertEquals(20_002, batch.getBackwardScanRows());
             }
         });
     }
@@ -1193,7 +1238,20 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
 
             masterRecord.key = keys.getQuick(i);
             final long keyReadCount = cursor.keyReadCount;
-            final long matchRowId = helper.findKeyedAsOfMatch(asOfRowId, masterRecord, MASTER_KEY_SINK, SLAVE_KEY_SINK, map, null, SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER);
+            final SqlExecutionCircuitBreaker breaker = SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER;
+            final long matchRowId;
+            if ((i & 1) == 0) {
+                helper.beginKeyedMatch(asOfRowId, masterRecord, MASTER_KEY_SINK, map, null);
+                boolean done;
+                do {
+                    final long before = cursor.keyReadCount;
+                    done = helper.stepKeyedMatch(1, masterRecord, MASTER_KEY_SINK, SLAVE_KEY_SINK, map, breaker);
+                    Assert.assertTrue(cursor.keyReadCount - before <= 1);
+                } while (!done);
+                matchRowId = helper.getMatchRowId();
+            } else {
+                matchRowId = helper.findKeyedAsOfMatch(asOfRowId, masterRecord, MASTER_KEY_SINK, SLAVE_KEY_SINK, map, null, breaker);
+            }
             scannedRows[i] = cursor.keyReadCount - keyReadCount;
             Assert.assertEquals(
                     "match of lookup " + i + " [position=" + position + ", key=" + masterRecord.key + ']',
@@ -1202,6 +1260,13 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
             );
         }
         return scannedRows;
+    }
+
+    /**
+     * A helper as a batch join's frame lookup builds it, with the production defaults of the thresholds.
+     */
+    private static HorizonJoinTimeFrameHelper newBatchHelper() {
+        return HorizonJoinTimeFrameHelper.forBatchJoin(configuration, 1, null, null, null);
     }
 
     /**
@@ -1230,7 +1295,6 @@ public class HorizonJoinTimeFrameHelperForwardScanTest extends AbstractCairoTest
         );
         return cursor.keyReadCount - keyReadCount;
     }
-
     private static HorizonJoinTimeFrameHelper newHelper(boolean isWindowSwitchEnabled) {
         return new HorizonJoinTimeFrameHelper(
                 configuration,

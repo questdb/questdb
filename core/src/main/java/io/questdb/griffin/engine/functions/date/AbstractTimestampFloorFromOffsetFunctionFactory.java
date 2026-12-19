@@ -58,6 +58,7 @@ import io.questdb.std.datetime.millitime.Dates;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.LongUnaryOperator;
 /**
  * Shared base for {@link TimestampFloorFromOffsetFunctionFactory} and
  * {@link TimestampFloorFromOffsetUtcFunctionFactory}.
@@ -73,7 +74,7 @@ import org.jetbrains.annotations.Nullable;
  * Subclasses provide {@link #getName()} and {@link #isReturnUtc()} to
  * control these two aspects.
  */
-abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
+public abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements FunctionFactory, MonotonicTimestampFunctionFactory {
     private static final long MIN_GAP_MINUTES = 15;
     private static final long MIN_GAP_SECONDS = MIN_GAP_MINUTES * 60;
     private static final long MIN_GAP_MILLIS = MIN_GAP_SECONDS * 1000;
@@ -215,6 +216,33 @@ abstract class AbstractTimestampFloorFromOffsetFunctionFactory implements Functi
             Misc.free(timezoneFunc);
         }
         return result;
+    }
+
+    public static LongUnaryOperator columnFloor(
+            TimestampDriver driver,
+            CharSequence units,
+            int unitPosition,
+            long origin,
+            CharSequence offsetText,
+            int offsetPosition,
+            CharSequence zone,
+            int zonePosition,
+            boolean utc
+    ) throws SqlException {
+        final int stride = CommonUtils.getStrideMultiple(units, unitPosition);
+        final char unit = CommonUtils.getStrideUnit(units, unitPosition);
+        validateUnit(unit, unitPosition);
+        final long effectiveOrigin = effectiveOrigin(origin, constantOffset(offsetText, offsetPosition, driver));
+        final TimeZoneRules rules = constantZoneRules(zone, zonePosition, driver);
+        final TimestampDriver.TimestampFloorWithOriginMethod floor = driver.getTimestampFloorWithOriginMethod(unit);
+        if (rules != null && !rules.hasFixedOffset()) {
+            return timestamp -> floorWithTz(timestamp, rules, floor, stride, effectiveOrigin, utc, unit);
+        }
+        final long tzOffset = constantZoneOffset(zone, rules, driver);
+        if (tzOffset != 0) {
+            return timestamp -> floorAtFixedOffset(timestamp, tzOffset, floor, stride, effectiveOrigin, utc);
+        }
+        return timestamp -> floor.floor(timestamp, stride, effectiveOrigin);
     }
 
     @Override

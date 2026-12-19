@@ -29,7 +29,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
@@ -38,7 +38,7 @@ import io.questdb.std.ObjList;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
-public class TestMatchFunctionFactory implements FunctionFactory {
+public class TestMatchFunctionFactory implements RecordFreeFunctionFactory {
 
     private static final String SIGNATURE = "test_match()";
     private static final AtomicInteger closeCount = new AtomicInteger();
@@ -93,7 +93,7 @@ public class TestMatchFunctionFactory implements FunctionFactory {
         return new TestMatchFunction();
     }
 
-    private static class TestMatchFunction extends BooleanFunction {
+    private static class TestMatchFunction extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
 
         @Override
         public void close() {
@@ -102,6 +102,11 @@ public class TestMatchFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
+            return getBool();
+        }
+
+        @Override
+        public boolean getBool() {
             return true;
         }
 

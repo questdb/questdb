@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.regex;
 
+
 public class LikeStrFunctionFactory extends AbstractLikeStrFunctionFactory {
     @Override
     public String getSignature() {

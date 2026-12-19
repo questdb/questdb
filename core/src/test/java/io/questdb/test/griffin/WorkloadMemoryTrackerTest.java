@@ -81,6 +81,39 @@ public class WorkloadMemoryTrackerTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testMatViewRefreshComputedSymbolMintsNoKey() throws Exception {
+        // the refresh writes the text of a cast to SYMBOL, as legacy's refresh does, so the cast builds no dictionary:
+        // 100,000 distinct 100-character values would take more than 20 MiB of dictionary, while the map of the
+        // 100,000 buckets of the SAMPLE BY takes less than 10 MiB on both engines and a batch of the text less than 1 MiB
+        node1.setProperty(PropertyKey.CAIRO_MAT_VIEW_REFRESH_MEMORY_LIMIT_BYTES, 20L << 20);
+        // a refresh that breaches the limit fails the view instead of retrying with smaller steps
+        node1.setProperty(PropertyKey.CAIRO_MAT_VIEW_MAX_REFRESH_RETRIES, 0);
+        node1.setProperty(PropertyKey.CAIRO_MAT_VIEW_PARALLEL_SQL_ENABLED, false);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (k LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO base SELECT x, timestamp_sequence('2024-01-01T00:00:00.000000Z', 1_000_000) FROM long_sequence(100_000)");
+            final String view = "SELECT ts, lpad(k::VARCHAR, 100, '0')::symbol ks FROM (SELECT ts, last(k) k FROM base SAMPLE BY 1s)";
+            for (String engine : new String[]{"legacy", "batch"}) {
+                node1.setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, engine);
+                execute("CREATE MATERIALIZED VIEW mv_" + engine + " AS (" + view + ") PARTITION BY DAY");
+                drainWalAndMatViewQueues();
+                assertQuery("SELECT view_status, invalidation_reason FROM materialized_views WHERE view_name = 'mv_" + engine + "'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("view_status\tinvalidation_reason\n" +
+                                "valid\t\n");
+            }
+            assertSqlCursors("SELECT ts, ks FROM mv_legacy", "SELECT ts, ks FROM mv_batch");
+            assertQuery("SELECT count_distinct(ks) c, min(ks) = lpad('1', 100, '0') lo, max(ks) = lpad('100000', 100, '0') hi FROM mv_batch")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("c\tlo\thi\n" +
+                            "100000\ttrue\ttrue\n");
+        });
+    }
+
+    @Test
     public void testMatViewRefreshFailsOnLargeKeySet() throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE base (k SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");

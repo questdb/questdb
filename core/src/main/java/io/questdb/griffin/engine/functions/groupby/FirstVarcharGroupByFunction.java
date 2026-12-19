@@ -55,8 +55,8 @@ public class FirstVarcharGroupByFunction extends VarcharFunction implements Grou
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         final Utf8Sequence val = arg.getVarcharA(record);
+        mapValue.putLong(valueIndex, rowId);
         if (val == null) {
             mapValue.putLong(valueIndex + 1, 0);
             mapValue.putBool(valueIndex + 2, true);
@@ -70,8 +70,8 @@ public class FirstVarcharGroupByFunction extends VarcharFunction implements Grou
     @Override
     public void computeNext(MapValue mapValue, Record record, long rowId) {
         if (rowId < mapValue.getLong(valueIndex)) {
-            mapValue.putLong(valueIndex, rowId);
             final Utf8Sequence val = arg.getVarcharA(record);
+            mapValue.putLong(valueIndex, rowId);
             if (val == null) {
                 mapValue.putLong(valueIndex + 1, 0);
                 mapValue.putBool(valueIndex + 2, true);
@@ -130,6 +130,11 @@ public class FirstVarcharGroupByFunction extends VarcharFunction implements Grou
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

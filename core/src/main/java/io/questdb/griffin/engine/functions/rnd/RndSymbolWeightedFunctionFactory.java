@@ -27,7 +27,6 @@ package io.questdb.griffin.engine.functions.rnd;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
@@ -49,7 +48,7 @@ import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.std.Vect.BIN_SEARCH_SCAN_UP;
 
-public class RndSymbolWeightedFunctionFactory implements FunctionFactory {
+public class RndSymbolWeightedFunctionFactory implements RndFunctionFactory {
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -124,7 +123,7 @@ public class RndSymbolWeightedFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Symbol newInstance(
             int position,
             @Transient ObjList<Function> args,
             @Transient IntList argPositions,
@@ -185,17 +184,16 @@ public class RndSymbolWeightedFunctionFactory implements FunctionFactory {
             throw SqlException.$(position, "total weight must be positive");
         }
 
-        final Function result = new Func(symbols, weights);
+        final Symbol result = new Func(symbols, weights);
         Misc.freeObjList(args);
         return result;
     }
 
-    private static final class Func extends SymbolFunction implements Function {
+    private static final class Func extends Symbol {
         private final int count;
         private final DoubleList cumulativeProbabilities;
         private final ObjList<String> symbols;
         private final DoubleList weights;
-        private Rnd rnd;
 
         public Func(ObjList<String> symbols, DoubleList weights) {
             this.symbols = symbols;
@@ -220,38 +218,8 @@ public class RndSymbolWeightedFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getInt(Record rec) {
-            return next();
-        }
-
-        @Override
-        public CharSequence getSymbol(Record rec) {
-            return symbols.getQuick(next());
-        }
-
-        @Override
-        public CharSequence getSymbolB(Record rec) {
-            return getSymbol(rec);
-        }
-
-        @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
-            this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
-        }
-
-        @Override
-        public boolean isSymbolTableStatic() {
-            return false;
+        public int nextKey(Rnd rnd) {
+            return next(rnd);
         }
 
         @Override
@@ -259,22 +227,6 @@ public class RndSymbolWeightedFunctionFactory implements FunctionFactory {
             Func func = new Func(symbols, weights);
             func.rnd = new Rnd(this.rnd.getSeed0(), this.rnd.getSeed1());
             return func;
-        }
-
-        @Override
-        public boolean shouldMemoize() {
-            // Every accessor draws a fresh value, so getInt() and getSymbol() on one row disagree.
-            // A consumer that reads both - an all-symbol UNION resolves the re-symbolised key
-            // against the row's own text - would otherwise see two different values for one row.
-            return true;
-        }
-
-        @Override
-        public boolean supportsKeyValueAccess() {
-            // The dictionary is a fixed list built once per cursor, so getInt() returns an index
-            // and valueOf() resolves it without touching text. A key consumer (QWP egress) should
-            // therefore take the key path and encode each distinct value once, not once per row.
-            return true;
         }
 
         @Override
@@ -299,7 +251,7 @@ public class RndSymbolWeightedFunctionFactory implements FunctionFactory {
             return symbolKey > -1 ? symbols.getQuick(symbolKey) : null;
         }
 
-        private int next() {
+        private int next(Rnd rnd) {
             // Generate random value between 0 and 1
             double u = rnd.nextDouble();
             int idx = cumulativeProbabilities.binarySearch(u, BIN_SEARCH_SCAN_UP);

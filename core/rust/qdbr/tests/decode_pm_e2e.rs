@@ -270,6 +270,7 @@ fn run_e2e_pipeline(parquet_bytes: &[u8]) {
                 rg_idx,
                 true,
                 false,
+                None,
             )
             .unwrap_or_else(|e| {
                 panic!(
@@ -416,6 +417,7 @@ fn run_e2e_pipeline_multi(parquet_bytes: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) 
                 rg_idx,
                 true,
                 false,
+                None,
             )
             .unwrap_or_else(|e| {
                 panic!(
@@ -1084,6 +1086,7 @@ fn e2e_multiple_row_groups() {
             rg_idx,
             true,
             false,
+            None,
         )
         .unwrap_or_else(|e| panic!("decode rg {}: {}", rg_idx, e));
 
@@ -1190,6 +1193,7 @@ fn run_e2e_filtered<const FILL_NULLS: bool>(parquet_bytes: &[u8], rows_filter: &
         col_name,
         0,
         false,
+        None,
     )
     .expect("decode_column_chunk_filtered_with_params");
 

@@ -144,6 +144,24 @@ final class SumNormalisation implements OptimiserPass {
         return TreeWalk.CONTINUE;
     }
 
+    private boolean canBindNormalisedSum(FunctionExpression operation, ColumnExpression column, BoundExpression literal,
+                                         ColumnExpression result, boolean isColumnOnLeft) {
+        if (!context.hasIntrinsicIntegerCall("sum", column, null)) {
+            return false;
+        }
+        final String name = operation.getIntrinsicName();
+        BoundExpression term = literal;
+        if (!"*".equals(name)) {
+            final int type = column.getDataType();
+            final BoundExpression countArg = type == ColumnType.INT || type == ColumnType.LONG ? column : null;
+            if (!context.hasIntrinsicIntegerCall("count", countArg, null) || !context.hasIntrinsicIntegerCall("*", result, literal)) {
+                return false;
+            }
+            term = result;
+        }
+        return context.hasIntrinsicIntegerCall(name, isColumnOnLeft ? result : term, isColumnOnLeft ? term : result);
+    }
+
     /**
      * Indexes how the projection reads each column: {@link #selectionHeads} and {@link #nextSelections} chain, in
      * order, the expressions that select a column unchanged, as a whole value; {@link #nestedReads} holds the columns
@@ -228,6 +246,9 @@ final class SumNormalisation implements OptimiserPass {
             final int columnId = column.getColumnId();
             final int columnIndex = input.getColumnIndexById(columnId);
             final int position = sum.getPosition();
+            if (!canBindNormalisedSum(operation, column, literal, context.columnAt(output, keyCount + i, position), isColumnOnLeft)) {
+                continue;
+            }
             final FunctionExpression columnSum = bindAggregate("sum", position, context.columnAt(input, columnIndex, column.getPosition()), input);
             int sumIndex = findAggregate(grouping, columnSum);
             if (sumIndex < 0) {

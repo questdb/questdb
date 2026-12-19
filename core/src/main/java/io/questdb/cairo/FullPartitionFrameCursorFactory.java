@@ -76,7 +76,9 @@ public class FullPartitionFrameCursorFactory extends AbstractPartitionFrameCurso
         authorizeSelect(executionContext, columnIndexes);
         final TableReader reader = getReader(executionContext);
         try {
-            reader.setActiveColumns(columnIndexes);
+            if (reader.sharedPartitions == null) {
+                reader.setActiveColumns(columnIndexes);
+            }
             if (order == ORDER_ASC || ((order == ORDER_ANY || order < 0) && baseOrder != ORDER_DESC)) {
                 if (fwdCursor == null) {
                     fwdCursor = new FullFwdPartitionFrameCursor();
@@ -91,7 +93,7 @@ public class FullPartitionFrameCursorFactory extends AbstractPartitionFrameCurso
             }
             return bwdCursor.of(reader);
         } catch (Throwable th) {
-            Misc.free(reader);
+            reader.releaseFrameCursor(th);
             throw th;
         }
     }
@@ -134,7 +136,9 @@ public class FullPartitionFrameCursorFactory extends AbstractPartitionFrameCurso
         authorizeSelect(executionContext, columnIndexes);
         final TableReader reader = getReader(executionContext);
         try {
-            reader.setActiveColumns(columnIndexes);
+            if (reader.sharedPartitions == null) {
+                reader.setActiveColumns(columnIndexes);
+            }
             if (fwdRangeCursor == null) {
                 fwdRangeIntervals = new LongList(2);
                 fwdRangeIntervalModel = new RuntimeIntervalModel(
@@ -151,7 +155,7 @@ public class FullPartitionFrameCursorFactory extends AbstractPartitionFrameCurso
             stampRange(fwdRangeIntervals, timestampLo, timestampHi);
             return fwdRangeCursor.of(reader, executionContext);
         } catch (Throwable th) {
-            Misc.free(reader);
+            reader.releaseFrameCursor(th);
             throw th;
         }
     }
@@ -185,7 +189,9 @@ public class FullPartitionFrameCursorFactory extends AbstractPartitionFrameCurso
         authorizeSelect(executionContext, columnIndexes);
         final TableReader reader = getReader(executionContext);
         try {
-            reader.setActiveColumns(columnIndexes);
+            if (reader.sharedPartitions == null) {
+                reader.setActiveColumns(columnIndexes);
+            }
             if (bwdRangeCursor == null) {
                 bwdRangeIntervals = new LongList(2);
                 bwdRangeIntervalModel = new RuntimeIntervalModel(
@@ -202,7 +208,7 @@ public class FullPartitionFrameCursorFactory extends AbstractPartitionFrameCurso
             stampRange(bwdRangeIntervals, timestampLo, timestampHi);
             return bwdRangeCursor.of(reader, executionContext);
         } catch (Throwable th) {
-            Misc.free(reader);
+            reader.releaseFrameCursor(th);
             throw th;
         }
     }

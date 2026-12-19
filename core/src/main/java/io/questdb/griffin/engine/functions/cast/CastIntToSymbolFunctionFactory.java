@@ -28,7 +28,6 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.constants.SymbolConstant;
@@ -64,21 +63,17 @@ public class CastIntToSymbolFunctionFactory implements FunctionFactory {
             return result;
         }
         Misc.free(args.getQuick(1));
-        return new Func(arg);
+        return new Func(arg, position);
     }
 
     private static class Func extends AbstractCastToSymbolFunction {
-        public Func(Function arg) {
-            super(arg);
+        public Func(Function arg, int position) {
+            super(arg, Numbers.INT_NULL, position);
         }
 
         @Override
-        public int getInt(Record rec) {
-            final int value = arg.getInt(rec);
-            if (value == Numbers.INT_NULL) {
-                return SymbolTable.VALUE_IS_NULL;
-            }
-            return getInt0(value);
+        protected long keyOf(Record rec) {
+            return arg.getInt(rec);
         }
     }
 }

@@ -39,7 +39,7 @@ import org.jetbrains.annotations.TestOnly;
  * Note: methods like attr(), meta(), child() etc. expect a complete value while
  * calls to val() can be chained to produce a single entry.
  */
-public interface PlanSink {
+public interface PlanSink extends PlanLines {
 
     PlanSink attr(CharSequence name);
 
@@ -54,10 +54,6 @@ public interface PlanSink {
     void end();
 
     SqlExecutionContext getExecutionContext();
-
-    CharSequence getLine(int idx);
-
-    int getLineCount();
 
     /**
      * Returns the metadata that {@link #putColumnName(int)} resolves column indexes against, or
@@ -75,8 +71,6 @@ public interface PlanSink {
     boolean getUseBaseMetadata();
 
     PlanSink meta(CharSequence name);
-
-    void of(RecordCursorFactory factory, SqlExecutionContext executionContext);
 
     PlanSink optAttr(CharSequence name, CharSequence value);
 

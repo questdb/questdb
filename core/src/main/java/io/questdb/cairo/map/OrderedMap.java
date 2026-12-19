@@ -140,6 +140,11 @@ public class OrderedMap implements Map, Reopenable {
     private long initialHeapSize;
     private int initialKeyCapacity;
     private long kPos;      // Current key-value memory pointer (contains searched key / pending key-value pair).
+    private long compactIntOffsets;
+    private long compactIntBase;
+    private int compactIntCapacity;
+    private int indexedPrefix;
+    private boolean triedCompactInts;
     private int keyCapacity;
     private int mask;
     // Per-query native memory tracker bound by the owning factory at cursor start.
@@ -340,6 +345,8 @@ public class OrderedMap implements Map, Reopenable {
 
     @Override
     public void clear() {
+        releaseCompactInts();
+        triedCompactInts = false;
         kPos = heapAddr;
         free = (int) (keyCapacity * loadFactor);
         size = 0;
@@ -349,6 +356,8 @@ public class OrderedMap implements Map, Reopenable {
 
     @Override
     public void close() {
+        releaseCompactInts();
+        triedCompactInts = false;
         if (heapAddr != 0) {
             offsetsAddr = Unsafe.free(offsetsAddr, (long) keyCapacity << 3, listMemoryTag, memoryTracker);
             keyCapacity = 0;
@@ -368,6 +377,43 @@ public class OrderedMap implements Map, Reopenable {
         if (batchEmptyValueStart != 0) {
             batchEmptyValueStart = Unsafe.free(batchEmptyValueStart, valueSize, heapMemoryTag, memoryTracker);
         }
+    }
+
+    /**
+     * Registers a fixed numeric key with the initial slot already read by readNumericSlots. An occupied slot
+     * always retains its key and relative heap offset until rehash. An empty slot may have just been filled.
+     */
+    public MapValue createNumericValue(long numericKey, long hash, int initialCapacity, long initialSlot) {
+        assert keyOffset == 0 && (keySize == Integer.BYTES || keySize == Long.BYTES);
+        if (compactIntOffsets != 0) {
+            final long index = numericKey - compactIntBase;
+            if (index >= 0 && index < compactIntCapacity) {
+                final long entry = compactIntOffsets + (index << 2);
+                final int raw = Unsafe.getInt(entry);
+                if (!isEmptySlot(raw)) {
+                    final long address = heapAddr + decompressOffset(raw);
+                    return valueOf(address, address + Integer.BYTES, false, value);
+                }
+                final Key writer = key.init();
+                writer.putInt((int) numericKey);
+                Unsafe.putInt(entry, compressOffset(writer.startAddr - heapAddr));
+                kPos = Bytes.align8b(writer.appendAddr + valueSize);
+                size++;
+                return valueOf(writer.startAddr, writer.appendAddr, true, value);
+            }
+            restoreNumericHash();
+        }
+        final Key writer = key.init();
+        if (keySize == Integer.BYTES) {
+            writer.putInt((int) numericKey);
+        } else {
+            writer.putLong(numericKey);
+        }
+        final int hashLo = Numbers.decodeLowInt(hash);
+        final int index = hashLo & mask;
+        final long slot = keyCapacity == initialCapacity && !isEmptySlot(Numbers.decodeLowInt(initialSlot))
+                ? initialSlot : Unsafe.getLong(offsetsAddr + ((long) index << 3));
+        return probe0(writer, index, hashLo, keySize, value, slot);
     }
 
     public long getAppendOffset() {
@@ -392,6 +438,11 @@ public class OrderedMap implements Map, Reopenable {
     @Override
     public int getKeyCapacity() {
         return keyCapacity;
+    }
+
+    @Override
+    public long getKeyMemorySize() {
+        return heapLimit - heapAddr;
     }
 
     @Override
@@ -424,7 +475,25 @@ public class OrderedMap implements Map, Reopenable {
         if (srcMap.size() == 0) {
             return;
         }
-        mergeRef.merge((OrderedMap) srcMap, mergeFunc);
+        restoreNumericHash();
+        final OrderedMap source = (OrderedMap) srcMap;
+        if (source.compactIntOffsets == 0) {
+            mergeRef.merge(source, mergeFunc);
+        } else {
+            try (MapRecordCursor cursor = source.newCursor()) {
+                final MapRecord record = cursor.getRecord();
+                while (cursor.hasNext()) {
+                    final MapKey destKey = key.init();
+                    record.copyToKey(destKey);
+                    final MapValue dest = destKey.createValue();
+                    if (dest.isNew()) {
+                        record.copyValue(dest);
+                    } else {
+                        mergeFunc.merge(dest, record.getValue());
+                    }
+                }
+            }
+        }
     }
 
     @Override
@@ -469,6 +538,7 @@ public class OrderedMap implements Map, Reopenable {
             long batchEnd,
             long batchAddr
     ) {
+        restoreNumericHash();
         if (keySize != -1) {
             return probeBatchFixedSize(record, mapSink, batchStart, batchEnd, batchAddr);
         }
@@ -484,6 +554,7 @@ public class OrderedMap implements Map, Reopenable {
             long batchEnd,
             long batchAddr
     ) {
+        restoreNumericHash();
         if (keySize != -1) {
             return probeBatchFilteredFixedSize(record, mapSink, rowIdsAddr, batchStart, batchEnd, batchAddr);
         }
@@ -498,6 +569,63 @@ public class OrderedMap implements Map, Reopenable {
     public long rawSlotAt(int index) {
         assert index >= 0 && index < keyCapacity;
         return Unsafe.getLong(offsetsAddr + ((long) index << 3));
+    }
+
+    /** The ordered heap preserves insertion order. An observed bounded integer range can index that heap directly. */
+    public void tryCompactNumericKeys() {
+        if (triedCompactInts || keyOffset != 0 || keySize != Integer.BYTES || size < 65_536) {
+            return;
+        }
+        triedCompactInts = true;
+        long lo = Integer.MAX_VALUE;
+        long hi = Integer.MIN_VALUE;
+        final long stride = Bytes.align8b(keySize + valueSize);
+        for (long address = heapAddr; address < kPos; address += stride) {
+            final int key = Unsafe.getInt(address);
+            lo = Math.min(lo, key);
+            hi = Math.max(hi, key);
+        }
+        final long span = hi - lo + 1;
+        if (span > (long) size * 16 || span > (1L << 28)) {
+            return;
+        }
+        final int capacity = Numbers.ceilPow2((int) span);
+        // Leave room on both sides for a range whose endpoints have not yet appeared.
+        final long base = lo - (capacity - span) / 2;
+        final long bytes = (long) capacity * Integer.BYTES;
+        final long offsets;
+        try {
+            offsets = Unsafe.malloc(bytes, listMemoryTag, memoryTracker);
+        } catch (CairoException e) {
+            if (!e.isOutOfMemory()) {
+                throw e;
+            }
+            return;
+        }
+        Vect.memset(offsets, bytes, 0);
+        for (long address = heapAddr; address < kPos; address += stride) {
+            Unsafe.putInt(offsets + ((Unsafe.getInt(address) - base) << 2), compressOffset(address - heapAddr));
+        }
+        indexedPrefix = size;
+        compactIntCapacity = capacity;
+        compactIntBase = base;
+        compactIntOffsets = offsets;
+    }
+
+    /** Reads the primary hash slots before registering a batch of fixed numeric keys. */
+    public void readNumericSlots(long column, int rowCount, long output) {
+        if (compactIntOffsets != 0) {
+            // If a later key in this batch leaves the range, no stale hash entry may be reused.
+            Vect.memset(output, (long) rowCount << 3, 0);
+            return;
+        }
+        assert keyOffset == 0 && (keySize == Integer.BYTES || keySize == Long.BYTES);
+        for (int row = 0; row < rowCount; row++) {
+            final long key = keySize == Integer.BYTES ? Unsafe.getInt(column + ((long) row << 2))
+                    : Unsafe.getLong(column + ((long) row << 3));
+            final int index = Hash.hashLong32(key) & mask;
+            Unsafe.putLong(output + ((long) row << 3), Unsafe.getLong(offsetsAddr + ((long) index << 3)));
+        }
     }
 
     @Override
@@ -567,6 +695,7 @@ public class OrderedMap implements Map, Reopenable {
 
     @Override
     public void setKeyCapacity(int newKeyCapacity) {
+        restoreNumericHash();
         long requiredCapacity = (long) (newKeyCapacity / loadFactor);
         if (requiredCapacity > MAX_SAFE_INT_POW_2) {
             throw CairoException.nonCritical().put("map capacity overflow");
@@ -577,6 +706,7 @@ public class OrderedMap implements Map, Reopenable {
     @Override
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
         if (tracker != memoryTracker) {
+            restoreNumericHash();
             long heldBytes = heapAddr != 0 ? ((long) keyCapacity << 3) + (heapLimit - heapAddr) : 0;
             if (batchEmptyValueStart != 0) {
                 heldBytes += valueSize;
@@ -602,6 +732,7 @@ public class OrderedMap implements Map, Reopenable {
 
     @Override
     public MapKey withKey() {
+        restoreNumericHash();
         return key.init();
     }
 
@@ -612,6 +743,7 @@ public class OrderedMap implements Map, Reopenable {
      * its own memory, with a hash it may already hold.
      */
     public MapKey withRawKey(long address, long size) {
+        restoreNumericHash();
         final Key rawKey = key.init();
         rawKey.copyFromRawKey(address, size);
         return rawKey;
@@ -819,10 +951,7 @@ public class OrderedMap implements Map, Reopenable {
         }
     }
 
-    private FlyweightPackedMapValue probe0(Key keyWriter, int index, int hashCodeLo, long keySize, FlyweightPackedMapValue value) {
-        long offsetAddr = offsetsAddr + ((long) index << 3);
-        // Read offset and hash as a single 64-bit value to reduce memory accesses.
-        long slotValue = Unsafe.getLong(offsetAddr);
+    private FlyweightPackedMapValue probe0(Key keyWriter, int index, int hashCodeLo, long keySize, FlyweightPackedMapValue value, long slotValue) {
         int rawOffset = Numbers.decodeLowInt(slotValue);
         while (!isEmptySlot(rawOffset)) {
             int storedHash = Numbers.decodeHighInt(slotValue);
@@ -834,8 +963,7 @@ public class OrderedMap implements Map, Reopenable {
                 }
             }
             index = (index + 1) & mask;
-            offsetAddr = offsetsAddr + ((long) index << 3);
-            slotValue = Unsafe.getLong(offsetAddr);
+            slotValue = Unsafe.getLong(offsetsAddr + ((long) index << 3));
             rawOffset = Numbers.decodeLowInt(slotValue);
         }
         return asNew(keyWriter, index, hashCodeLo, value);
@@ -977,6 +1105,34 @@ public class OrderedMap implements Map, Reopenable {
             rawOffset = Numbers.decodeLowInt(slotValue);
         }
         return null;
+    }
+
+    private void releaseCompactInts() {
+        if (compactIntOffsets != 0) {
+            compactIntOffsets = Unsafe.free(compactIntOffsets, (long) compactIntCapacity * Integer.BYTES, listMemoryTag, memoryTracker);
+        }
+    }
+
+    private void restoreNumericHash() {
+        if (compactIntOffsets == 0) {
+            return;
+        }
+        final long required = (long) Math.ceil((size + 1L) / loadFactor);
+        if (required > MAX_SAFE_INT_POW_2) {
+            throw CairoException.nonCritical().put("map capacity overflow");
+        }
+        rehash(Numbers.ceilPow2((int) required));
+        final long stride = Bytes.align8b(keySize + valueSize);
+        for (long address = heapAddr + indexedPrefix * stride; address < kPos; address += stride) {
+            final int hash = Hash.hashLong32(Unsafe.getInt(address));
+            int index = hash & mask;
+            while (!isEmptySlot(Unsafe.getInt(offsetsAddr + ((long) index << 3)))) {
+                index = (index + 1) & mask;
+            }
+            Unsafe.putLong(offsetsAddr + ((long) index << 3), Numbers.encodeLowHighInts(compressOffset(address - heapAddr), hash));
+        }
+        free = (int) (keyCapacity * loadFactor) - size;
+        releaseCompactInts();
     }
 
     private void rehash() {
@@ -1122,6 +1278,13 @@ public class OrderedMap implements Map, Reopenable {
         @Nullable
         private MemoryTracker memoryTracker;
         private long offsetsAddr;
+        private long compactInts;
+        private long compactBase;
+        private int compactCapacity;
+        private long nextNumericEntry;
+        private long numericEnd;
+        private long numericStride;
+        private boolean numericRun;
         private long stagedKeySize;
         private long stagingAddr;
         private long stagingCapacity;
@@ -1135,6 +1298,9 @@ public class OrderedMap implements Map, Reopenable {
             if (stagingAddr != 0) {
                 stagingAddr = Unsafe.free(stagingAddr, stagingCapacity, MemoryTag.NATIVE_FAST_MAP, memoryTracker);
             }
+            numericRun = false;
+            nextNumericEntry = 0;
+            compactInts = 0;
             stagingCapacity = 0;
             stagingLimit = 0;
             appendAddr = 0;
@@ -1165,7 +1331,53 @@ public class OrderedMap implements Map, Reopenable {
          */
         @Override
         public MapValue findValue() {
-            return lookup(heapAddr, offsetsAddr, mask);
+            return lookup(heapAddr, offsetsAddr, mask, compactInts, compactBase, compactCapacity);
+        }
+
+        /**
+         * Reads the first value address for a single fixed INT or LONG key in the bound map, or zero for a miss.
+         * The caller sign-extends an INT as hashMem64 does when it reads its four bytes.
+         */
+        public long findNumericValueAddress(long key) {
+            assert keyOffset == 0 && (keySize == Integer.BYTES || keySize == Long.BYTES);
+            final long next = nextNumericEntry;
+            if (numericRun && (keySize == Integer.BYTES ? Unsafe.getInt(next) : Unsafe.getLong(next)) == key) {
+                nextNumericEntry = next + numericStride == numericEnd ? heapAddr : next + numericStride;
+                return next + keySize;
+            }
+            if (compactInts != 0) {
+                final long index = key - compactBase;
+                final int raw = index < 0 || index >= compactCapacity ? 0 : Unsafe.getInt(compactInts + (index << 2));
+                if (isEmptySlot(raw)) {
+                    numericRun = false;
+                    nextNumericEntry = 0;
+                    return 0;
+                }
+                final long address = heapAddr + decompressOffset(raw);
+                numericRun = address == next;
+                nextNumericEntry = address + numericStride == numericEnd ? heapAddr : address + numericStride;
+                return address + keySize;
+            }
+            final int hash = Hash.hashLong32(key);
+            int index = hash & mask;
+            while (true) {
+                final long slot = Unsafe.getLong(offsetsAddr + ((long) index << 3));
+                final int rawOffset = Numbers.decodeLowInt(slot);
+                if (isEmptySlot(rawOffset)) {
+                    numericRun = false;
+                    nextNumericEntry = 0;
+                    return 0;
+                }
+                if (Numbers.decodeHighInt(slot) == hash) {
+                    final long address = heapAddr + decompressOffset(rawOffset);
+                    if ((keySize == Integer.BYTES ? Unsafe.getInt(address) : Unsafe.getLong(address)) == key) {
+                        numericRun = address == next;
+                        nextNumericEntry = address + numericStride == numericEnd ? heapAddr : address + numericStride;
+                        return address + keySize;
+                    }
+                }
+                index = (index + 1) & mask;
+            }
         }
 
         @Override
@@ -1173,7 +1385,7 @@ public class OrderedMap implements Map, Reopenable {
             final OrderedMap orderedMap = (OrderedMap) map;
             assert orderedMap.isOpen() && keySize == orderedMap.keySize && valueSize == orderedMap.valueSize
                     && hasSameValueOffsets(orderedMap.valueOffsets) : "map probe view is not bound to this map's layout";
-            return lookup(orderedMap.heapAddr, orderedMap.offsetsAddr, orderedMap.mask);
+            return lookup(orderedMap.heapAddr, orderedMap.offsetsAddr, orderedMap.mask, orderedMap.compactIntOffsets, orderedMap.compactIntBase, orderedMap.compactIntCapacity);
         }
 
         /**
@@ -1210,7 +1422,12 @@ public class OrderedMap implements Map, Reopenable {
                 throw CairoException.nonCritical().put("map probe view needs an open map");
             }
             ofLayout(map);
+            compactInts = map.compactIntOffsets;
+            compactBase = map.compactIntBase;
+            compactCapacity = map.compactIntCapacity;
             heapAddr = map.heapAddr;
+            numericEnd = map.kPos;
+            numericStride = Bytes.align8b(keySize + valueSize);
             offsetsAddr = map.offsetsAddr;
             mask = map.mask;
             return this;
@@ -1222,6 +1439,9 @@ public class OrderedMap implements Map, Reopenable {
          * needs {@link #of(OrderedMap)} first. The layout rules of {@link #of(OrderedMap)} apply.
          */
         public ProbeView ofLayout(OrderedMap map) {
+            compactInts = 0;
+            numericRun = false;
+            nextNumericEntry = 0;
             if (keyOffset == -1) {
                 keySize = map.keySize;
                 keyOffset = map.keyOffset;
@@ -1557,9 +1777,18 @@ public class OrderedMap implements Map, Reopenable {
         }
 
         // The lookup of findValue(), over the lookup state of the bound map or of another map of its layout.
-        private MapValue lookup(long heap, long offsets, int slotMask) {
+        private MapValue lookup(long heap, long offsets, int slotMask, long compact, long base, int capacity) {
             if (!isCommitted) {
                 commit();
+            }
+            if (compact != 0) {
+                final long index = Unsafe.getInt(stagingAddr) - base;
+                final int raw = index >= 0 && index < capacity ? Unsafe.getInt(compact + (index << 2)) : 0;
+                if (isEmptySlot(raw)) {
+                    return null;
+                }
+                final long address = heap + decompressOffset(raw);
+                return value.of(address, address + Integer.BYTES, false);
             }
             int index = hashCodeLo & slotMask;
             long offsetAddr = offsets + ((long) index << 3);
@@ -1868,7 +2097,7 @@ public class OrderedMap implements Map, Reopenable {
         private MapValue createValue(long keySize, long hashCode) {
             int hashCodeLo = Numbers.decodeLowInt(hashCode);
             int index = hashCodeLo & mask;
-            return probe0(this, index, hashCodeLo, keySize, value);
+            return probe0(this, index, hashCodeLo, keySize, value, Unsafe.getLong(offsetsAddr + ((long) index << 3)));
         }
 
         private MapValue findValue(FlyweightPackedMapValue value) {

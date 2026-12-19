@@ -39,6 +39,10 @@ import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -65,7 +69,7 @@ public class PgExtensionFunctionFactory implements FunctionFactory {
         return new CursorFunction(new PgExtensionCursorFactory(configuration));
     }
 
-    private static class PgExtensionCursorFactory extends AbstractRecordCursorFactory {
+    private static class PgExtensionCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         private final PgExtensionRecordCursor cursor;
 
         public PgExtensionCursorFactory(CairoConfiguration configuration) {
@@ -74,9 +78,19 @@ public class PgExtensionFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("pg_extension");
+        }
+
+        @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) {
             cursor.of(executionContext.getCircuitBreaker());
             return cursor;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

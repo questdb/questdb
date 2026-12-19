@@ -22,6 +22,9 @@ pub const ARRAY_AUX_SIZE: usize = 2 * size_of::<u64>();
 /// into the same field after fixup completes.
 const SPILL_MARKER: u32 = 0x8000_0000;
 
+/// Bit 2 of a VarcharSlice header, set for a NULL value.
+const SLICE_NULL_FLAG: u32 = 4;
+
 #[inline]
 fn write_offset_sequence(
     aux_vec: &mut AcVec<u8>,
@@ -536,6 +539,78 @@ impl<'a, T: DataPageSlicer> VarcharSliceSpillSink<'a, T> {
     pub fn new(slicer: &'a mut T, buffers: &'a mut ColumnChunkBuffers, ascii: bool) -> Self {
         Self { slicer, buffers, ascii }
     }
+}
+
+/// Copies the values the VarcharSlice entries of `bufs` point to outside its `data_vec`, in the
+/// pages and dictionaries of the chunk or in the file, into `data_vec`, and lets go of the page
+/// buffers, so the chunk holds the values of its rows alone; returns the bytes copied. The pages a
+/// window shares with its progress are not the chunk's: the caller lets go of them, see
+/// `WindowPages::release`. NULL and empty entries point at nothing and stay as they are. The
+/// entries already in `data_vec` turn back into spill offsets first, since `data_vec` may move as
+/// it grows.
+pub fn copy_varchar_slices(bufs: &mut ColumnChunkBuffers) -> ParquetResult<usize> {
+    let entry_count = bufs.aux_vec.len() / VARCHAR_AUX_SIZE;
+    let data_base = bufs.data_vec.as_ptr() as usize;
+    let data_end = data_base + bufs.data_vec.len();
+    let mut copied = 0usize;
+    for i in 0..entry_count {
+        let (len, addr) = slice_entry(&bufs.aux_vec, i);
+        if len == 0 {
+            continue;
+        }
+        if addr >= data_base && addr + len <= data_end {
+            write_spill_entry(&mut bufs.aux_vec, i, addr - data_base);
+        } else {
+            copied += len;
+        }
+    }
+    bufs.data_vec.reserve(copied)?;
+    for i in 0..entry_count {
+        let (len, addr) = slice_entry(&bufs.aux_vec, i);
+        if len == 0 || is_spill_entry(&bufs.aux_vec, i) {
+            continue;
+        }
+        let offset = bufs.data_vec.len();
+        // SAFETY: the decode wrote the entry to point at `len` bytes of a page buffer of the
+        // chunk, which the chunk keeps until this copy ends, or of the file it decoded from.
+        let value = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+        bufs.data_vec.extend_from_slice(value)?;
+        write_spill_entry(&mut bufs.aux_vec, i, offset);
+    }
+    fixup_varchar_slice_spill_pointers(bufs);
+    bufs.page_buffers.clear();
+    bufs.refresh_ptrs()?;
+    Ok(copied)
+}
+
+/// The length and the address of the value of VarcharSlice entry `index` of `aux`, a length of 0
+/// for a NULL or an empty value.
+fn slice_entry(aux: &[u8], index: usize) -> (usize, usize) {
+    let entry = index * VARCHAR_AUX_SIZE;
+    let header = u32::from_le_bytes([aux[entry], aux[entry + 1], aux[entry + 2], aux[entry + 3]]);
+    if header & SLICE_NULL_FLAG != 0 {
+        return (0, 0);
+    }
+    let mut addr = [0u8; 8];
+    addr.copy_from_slice(&aux[entry + 8..entry + 16]);
+    ((header >> 4) as usize, u64::from_le_bytes(addr) as usize)
+}
+
+fn is_spill_entry(aux: &[u8], index: usize) -> bool {
+    let entry = index * VARCHAR_AUX_SIZE;
+    u32::from_le_bytes([
+        aux[entry + 4],
+        aux[entry + 5],
+        aux[entry + 6],
+        aux[entry + 7],
+    ]) & SPILL_MARKER
+        != 0
+}
+
+fn write_spill_entry(aux: &mut [u8], index: usize, offset: usize) {
+    let entry = index * VARCHAR_AUX_SIZE;
+    aux[entry + 4..entry + 8].copy_from_slice(&SPILL_MARKER.to_le_bytes());
+    aux[entry + 8..entry + 16].copy_from_slice(&(offset as u64).to_le_bytes());
 }
 
 /// Fixup pass: convert offsets stored in spill aux entries to absolute pointers.

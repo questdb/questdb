@@ -218,6 +218,16 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
             long timestampLo,
             long timestampHi
     ) throws SqlException {
+        final PageFrameCursor frameCursor = getPageFramesInTimestampRange(executionContext, timestampLo, timestampHi);
+        try {
+            return initRecordCursor(frameCursor, executionContext);
+        } catch (Throwable th) {
+            frameCursor.close();
+            throw th;
+        }
+    }
+
+    public PageFrameCursor getPageFramesInTimestampRange(SqlExecutionContext executionContext, long timestampLo, long timestampHi) throws SqlException {
         if (!(partitionFrameCursorFactory instanceof FullPartitionFrameCursorFactory fullFrameFactory)) {
             throw CairoException.nonCritical().put("timestamp range cursor requires a full partition scan");
         }
@@ -227,13 +237,7 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
                 timestampLo,
                 timestampHi
         );
-        final PageFrameCursor frameCursor = initFwdPageFrameCursor(partitionFrameCursor, executionContext);
-        try {
-            return initRecordCursor(frameCursor, executionContext);
-        } catch (Throwable th) {
-            frameCursor.close();
-            throw th;
-        }
+        return initFwdPageFrameCursor(partitionFrameCursor, executionContext);
     }
 
     /**
@@ -262,12 +266,6 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
             long timestampLo,
             long timestampHi
     ) throws SqlException {
-        if (!(partitionFrameCursorFactory instanceof FullPartitionFrameCursorFactory fullFrameFactory)) {
-            throw CairoException.nonCritical().put("timestamp range cursor requires a full partition scan");
-        }
-        if (!isBackwardTimestampRangeSupported()) {
-            throw CairoException.nonCritical().put("backward timestamp range cursor requires an entity row cursor");
-        }
         if (bwdRecordCursor == null) {
             bwdRecordCursor = new PageFrameRecordCursorImpl(
                     configuration,
@@ -277,13 +275,7 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
                     filter
             );
         }
-        final PartitionFrameCursor partitionFrameCursor = fullFrameFactory.getCursorBackward(
-                executionContext,
-                columnIndexes,
-                timestampLo,
-                timestampHi
-        );
-        final PageFrameCursor frameCursor = initBwdPageFrameCursor(partitionFrameCursor, executionContext);
+        final PageFrameCursor frameCursor = getPageFramesInTimestampRangeBackward(executionContext, timestampLo, timestampHi);
         try {
             bwdRecordCursor.of(frameCursor, executionContext);
             return bwdRecordCursor;
@@ -291,6 +283,16 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
             frameCursor.close();
             throw th;
         }
+    }
+
+    public PageFrameCursor getPageFramesInTimestampRangeBackward(SqlExecutionContext executionContext, long timestampLo, long timestampHi) throws SqlException {
+        if (!(partitionFrameCursorFactory instanceof FullPartitionFrameCursorFactory fullFrameFactory)) {
+            throw CairoException.nonCritical().put("timestamp range cursor requires a full partition scan");
+        }
+        if (!isBackwardTimestampRangeSupported()) {
+            throw CairoException.nonCritical().put("backward timestamp range cursor requires an entity row cursor");
+        }
+        return initBwdPageFrameCursor(fullFrameFactory.getCursorBackward(executionContext, columnIndexes, timestampLo, timestampHi), executionContext);
     }
 
     /**
@@ -324,7 +326,7 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
             int columnIndex,
             int symbolKey
     ) throws SqlException {
-        if (!(partitionFrameCursorFactory instanceof FullPartitionFrameCursorFactory fullFrameFactory)) {
+        if (!(partitionFrameCursorFactory instanceof FullPartitionFrameCursorFactory)) {
             throw CairoException.nonCritical().put("timestamp range cursor requires a full partition scan");
         }
         if (!isIndexedBackwardTimestampRangeSupported(columnIndex)) {
@@ -357,13 +359,7 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
                     filter
             );
         }
-        final PartitionFrameCursor partitionFrameCursor = fullFrameFactory.getCursorBackward(
-                executionContext,
-                columnIndexes,
-                timestampLo,
-                timestampHi
-        );
-        final PageFrameCursor frameCursor = initBwdPageFrameCursor(partitionFrameCursor, executionContext);
+        final PageFrameCursor frameCursor = getPageFramesInTimestampRangeBackward(executionContext, timestampLo, timestampHi);
         try {
             bwdIndexedRecordCursor.of(frameCursor, executionContext);
             return bwdIndexedRecordCursor;
@@ -731,15 +727,20 @@ public class PageFrameRecordCursorFactory extends AbstractPageFrameRecordCursorF
             PartitionFrameCursor partitionFrameCursor,
             SqlExecutionContext executionContext
     ) throws SqlException {
-        if (fwdPageFrameCursor == null) {
-            fwdPageFrameCursor = new FwdTableReaderPageFrameCursor(
-                    columnIndexes,
-                    columnSizeShifts,
-                    partitionFrameCursorFactory.getPushdownFilterConditions(),
-                    executionContext.getSharedQueryWorkerCount()
-            );
+        try {
+            if (fwdPageFrameCursor == null) {
+                fwdPageFrameCursor = new FwdTableReaderPageFrameCursor(
+                        columnIndexes,
+                        columnSizeShifts,
+                        partitionFrameCursorFactory.getPushdownFilterConditions(),
+                        executionContext.getSharedQueryWorkerCount()
+                );
+            }
+            return fwdPageFrameCursor.of(executionContext, partitionFrameCursor);
+        } catch (Throwable th) {
+            Misc.free(fwdPageFrameCursor == null ? partitionFrameCursor : fwdPageFrameCursor, th);
+            throw th;
         }
-        return fwdPageFrameCursor.of(executionContext, partitionFrameCursor);
     }
 
     @Override

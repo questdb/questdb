@@ -48,6 +48,10 @@ public class CastStrToRegClassFunctionFactory implements FunctionFactory {
     private static final CharSequenceObjHashMap<Function> funcMap = new CharSequenceObjHashMap<>();
     private static final CharSequenceIntHashMap valueMap = new CharSequenceIntHashMap(4, 0.6, Numbers.INT_NULL);
 
+    public static int classOid(CharSequence name) {
+        return name == null ? Numbers.INT_NULL : valueMap.get(name);
+    }
+
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -117,11 +121,7 @@ public class CastStrToRegClassFunctionFactory implements FunctionFactory {
 
         @Override
         public int getInt(Record rec) {
-            CharSequence val = arg.getStrA(rec);
-            if (val != null) {
-                return valueMap.get(val);
-            }
-            return Numbers.INT_NULL;
+            return classOid(arg.getStrA(rec));
         }
 
         @Override

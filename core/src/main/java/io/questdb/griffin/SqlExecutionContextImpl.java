@@ -113,11 +113,14 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private long intervalPlanGenerationCounter;
     private boolean isMatViewCompile;
     private boolean isMetadataProbe;
+    private boolean isPageFrameRead;
+    private boolean isPartitionFormatChangeTolerated;
     private boolean isViewCompile;
     private boolean isViewMetadataSubquery;
     private boolean isViewSqlCompile;
     private int jitMode;
     private LiveViewCompileMode liveViewCompileMode = LiveViewCompileMode.NONE;
+    private int liveViewCompilePosition;
     private MemoryTracker memoryTracker;
     private long nowMicros;
     private long nowNanos;
@@ -133,6 +136,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     private boolean parallelTopKEnabled;
     private boolean parallelHorizonJoinEnabled;
     private boolean parallelWindowJoinEnabled;
+    private QueryEngine queryEngine;
     private long queryRegistryOwnerId = -1;
     private QueryFutureUpdateListener queryFutureUpdateListener = QueryFutureUpdateListener.EMPTY;
     private CharSequence queryVariables;
@@ -159,6 +163,7 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
         executionState = cairoEngine.createExecutionState();
         securityContext = DenyAllSecurityContext.INSTANCE;
         jitMode = cairoConfiguration.getSqlJitMode();
+        queryEngine = cairoConfiguration.getSqlQueryEngine();
         parallelFilterEnabled = cairoConfiguration.isSqlParallelFilterEnabled() && sharedQueryWorkerCount > 0;
         parallelGroupByEnabled = cairoConfiguration.isSqlParallelGroupByEnabled() && sharedQueryWorkerCount > 0;
         parallelHashJoinGroupByEnabled = cairoConfiguration.isSqlParallelHashJoinGroupByEnabled();
@@ -375,6 +380,16 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public int getLiveViewCompilePosition() {
+        return liveViewCompilePosition;
+    }
+
+    @Override
+    public QueryEngine getQueryEngine() {
+        return queryEngine;
+    }
+
+    @Override
     public @Nullable MemoryTracker getMemoryTracker() {
         return memoryTracker;
     }
@@ -552,6 +567,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     }
 
     @Override
+    public boolean isPageFrameRead() {
+        return isPageFrameRead;
+    }
+
+    @Override
     public boolean isParallelFilterEnabled() {
         return parallelFilterEnabled;
     }
@@ -574,6 +594,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public boolean isParquetRowGroupPruningEnabled() {
         return parquetRowGroupPruningEnabled;
+    }
+
+    @Override
+    public boolean isPartitionFormatChangeTolerated() {
+        return isPartitionFormatChangeTolerated;
     }
 
     @Override
@@ -803,12 +828,25 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
             throw new IllegalArgumentException("live view compile mode " + mode + " contradicts the context [isLiveViewRefresh=" + isLiveViewRefresh() + ']');
         }
         this.liveViewCompileMode = mode;
+        if (mode == LiveViewCompileMode.NONE) {
+            this.liveViewCompilePosition = 0;
+        }
         this.windowContext.setLiveView(mode != LiveViewCompileMode.NONE);
+    }
+
+    @Override
+    public void setLiveViewCompilePosition(int position) {
+        this.liveViewCompilePosition = Math.max(0, position);
     }
 
     @Override
     public void setExecutionResources(@Nullable SqlExecutionResources resources) {
         this.executionResources = resources;
+    }
+
+    @Override
+    public void setQueryEngine(QueryEngine queryEngine) {
+        this.queryEngine = queryEngine;
     }
 
     @Override
@@ -824,6 +862,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     @Override
     public void setMetadataProbe(boolean value) {
         this.isMetadataProbe = value;
+    }
+
+    @Override
+    public void setPageFrameRead(boolean value) {
+        this.isPageFrameRead = value;
     }
 
     @Override
@@ -895,6 +938,11 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
     public void setQueryVariables(@Nullable CharSequence queryVariables, @Nullable CharSequence sqlText) {
         this.queryVariables = queryVariables;
         this.queryVariablesSqlText = sqlText;
+    }
+
+    @Override
+    public void setPartitionFormatChangeTolerated(boolean value) {
+        this.isPartitionFormatChangeTolerated = value;
     }
 
     @Override
@@ -989,7 +1037,8 @@ public class SqlExecutionContextImpl implements SqlExecutionContext {
 
     @Override
     public void toSink(@NotNull CharSink<?> sink) {
-        sink.putAscii("principal=").put(securityContext.getPrincipal()).putAscii(", cache=").put(isCacheHit());
+        sink.putAscii("principal=").put(securityContext.getPrincipal())
+                .putAscii(", cache=").put(isCacheHit());
     }
 
     @Override

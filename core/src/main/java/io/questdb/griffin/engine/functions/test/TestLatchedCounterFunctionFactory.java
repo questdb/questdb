@@ -28,16 +28,21 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchExpressionCompiler;
+import io.questdb.griffin.batch.BatchKernelFactory;
+import io.questdb.griffin.batch.FixedWidthKernel;
 import io.questdb.griffin.engine.functions.BooleanFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
+import io.questdb.std.ReadOnlyObjList;
 
 import java.util.concurrent.atomic.AtomicInteger;
 
-public class TestLatchedCounterFunctionFactory implements FunctionFactory {
+public class TestLatchedCounterFunctionFactory implements BatchKernelFactory<FixedWidthKernel> {
 
     public static final String SIGNATURE = "test_latched_counter()";
     private static final AtomicInteger COUNTER = new AtomicInteger();
@@ -50,6 +55,12 @@ public class TestLatchedCounterFunctionFactory implements FunctionFactory {
     public static void reset(Callback callback) {
         CALLBACK = callback;
         COUNTER.set(0);
+    }
+
+    @Override
+    public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments,
+                                         boolean negated) {
+        return compiler.function((function, record) -> ((TestLatchFunction) function).observe(record) ? 1 : 0);
     }
 
     @Override
@@ -76,8 +87,14 @@ public class TestLatchedCounterFunctionFactory implements FunctionFactory {
         default void onClose() {
         }
 
+        default void onCursorClosed() {
+        }
+
         default boolean onGet(Record rec, int count) {
             return true;
+        }
+
+        default void onScalarGet() {
         }
     }
 
@@ -96,7 +113,21 @@ public class TestLatchedCounterFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public void cursorClosed() {
+            if (callback != null) {
+                callback.onCursorClosed();
+            }
+        }
+
+        @Override
         public boolean getBool(Record rec) {
+            if (callback != null) {
+                callback.onScalarGet();
+            }
+            return observe(rec);
+        }
+
+        boolean observe(Record rec) {
             int count = COUNTER.incrementAndGet();
             if (callback == null) {
                 return true;

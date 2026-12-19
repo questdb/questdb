@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.str;
 
+
 public class RTrimVarcharFunctionFactory extends TrimVarcharFunctionFactory {
     @Override
     public String getSignature() {

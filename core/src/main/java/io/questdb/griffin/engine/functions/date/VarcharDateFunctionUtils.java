@@ -35,7 +35,7 @@ import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 
-final class VarcharDateFunctionUtils {
+public final class VarcharDateFunctionUtils {
     private VarcharDateFunctionUtils() {
     }
 
@@ -44,7 +44,7 @@ final class VarcharDateFunctionUtils {
      * This is deliberately conservative: locale text fields and time zones are
      * treated as Unicode-capable even when their current locale data is ASCII.
      */
-    static boolean isAsciiOnlyPattern(CharSequence pattern) {
+    public static boolean isAsciiOnlyPattern(CharSequence pattern) {
         int consecutiveMonthChars = 0;
         for (int i = 0, n = pattern.length(); i < n; i++) {
             final char c = pattern.charAt(i);
@@ -77,7 +77,7 @@ final class VarcharDateFunctionUtils {
         return arg.getClass() == VarcharColumn.class || arg.isThreadSafe();
     }
 
-    static long parse(Utf8Sequence value, DateFormat format, DateLocale locale) {
+    public static long parse(Utf8Sequence value, DateFormat format, DateLocale locale) {
         try {
             if (value != null) {
                 if (Utf8s.isAscii(value)) {

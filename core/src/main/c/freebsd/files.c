@@ -563,6 +563,33 @@ JNIEXPORT jlong JNICALL Java_io_questdb_std_Files_getFileSystemStatus
 
 #endif
 
+#ifdef __APPLE__
+
+JNIEXPORT jint JNICALL Java_io_questdb_std_Files_openRODirect
+        (JNIEnv *e, jclass cl, jlong lpszName) {
+    int fd = open((const char *) lpszName, O_RDONLY);
+    if (fd != -1) {
+        // On a file system that does not support F_NOCACHE, the descriptor stays a regular buffered one.
+        (void) fcntl(fd, F_NOCACHE, 1);
+    }
+    return fd;
+}
+
+#else
+
+JNIEXPORT jint JNICALL Java_io_questdb_std_Files_openRODirect
+        (JNIEnv *e, jclass cl, jlong lpszName) {
+    const char *name = (const char *) lpszName;
+    int fd = open(name, O_RDONLY | O_DIRECT);
+    if (fd == -1 && errno == EINVAL) {
+        // The file system does not support O_DIRECT.
+        fd = open(name, O_RDONLY);
+    }
+    return fd;
+}
+
+#endif
+
 JNIEXPORT jlong JNICALL Java_io_questdb_std_Files_getFileLimit
         (JNIEnv *e, jclass cl) {
     return 0; // no-op

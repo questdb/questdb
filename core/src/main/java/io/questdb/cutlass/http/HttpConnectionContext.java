@@ -42,6 +42,8 @@ import io.questdb.cutlass.http.ex.TooFewBytesReceivedException;
 import io.questdb.cutlass.http.processors.RejectProcessor;
 import io.questdb.cutlass.qwp.server.QwpBrowserAuthorization;
 import io.questdb.cutlass.qwp.server.QwpIngressHttpProcessor;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -150,6 +152,8 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     // true when the current request asks to close the connection after its response
     private boolean isConnectionCloseRequested;
     private boolean isProtocolSwitched = false;  // WebSocket protocol switch flag
+    // whether the last write registration also asked the dispatcher for input
+    private boolean isReadingDuringWrite;
     // false until the first dispatcher turn starts, so code that receives on a context that no turn
     // has started receives once
     private boolean isRecvTurnStarted;
@@ -169,6 +173,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     // connections, see HttpServerConfiguration.getRecvTimeSliceMillis()
     private long recvTimeSliceMillis;
     private long recvTurnStartNanos;
+    private QueryEngine requestQueryEngine;
     // the session sent with the request, null if there was none, or it expired or has been revoked
     private HttpSessionStore.SessionInfo requestSession;
     // the id of the session sent with the request, null if the request had no session cookie
@@ -299,6 +304,9 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
     // called when returning the context back to a pool (=connection closed)
     @Override
     public void clear() {
+        if (fiberTask != null) {
+            fiberTask.clearTaskWait();
+        }
         LOG.debug().$("clear [fd=").$(getFd()).I$();
         decrementActiveConnections(getFd());
         super.clear();
@@ -316,21 +324,33 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         this.forceDisconnectOnComplete = false;
         this.isClosingAfterSend = false;
         this.isConnectionCloseRequested = false;
-        this.localValueMap.disconnect();
+        Throwable failure = null;
+        try {
+            this.localValueMap.disconnect();
+        } catch (Throwable th) {
+            failure = th;
+        }
         // SECURITY: these unconditional resets are the safety net for the conditional skips in
         // reset(), which preserve securityContext and the circuit breaker while isProtocolSwitched
         // is true. securityContext MUST be reset here to prevent security context leaks between
         // pooled connections. Do not make these conditional.
         this.isProtocolSwitched = false;
+        this.isReadingDuringWrite = false;
         this.securityContext = DenyAllSecurityContext.INSTANCE;
         this.resumeHandlerId = NO_RESUME_PROCESSOR;
-        if (httpCircuitBreaker != null) {
-            httpCircuitBreaker.clear();
+        failure = Misc.clearBestEffort(failure, httpCircuitBreaker);
+        if (failure != null) {
+            // A failed clear does not return this connection to the pool.
+            Misc.free(this, failure);
+            CairoException.rethrowCleanupFailure(failure);
         }
     }
 
     @Override
     public void close() {
+        if (fiberTask != null) {
+            fiberTask.clearTaskWait();
+        }
         final long fd = getFd();
         LOG.debug().$("close [fd=").$(fd).I$();
         decrementActiveConnections(fd);
@@ -342,19 +362,22 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         this.nCompletedRequests = 0;
         this.totalBytesSent = 0;
         this.csPool.clear();
-        this.multipartContentParser.close();
-        this.multipartContentHeaderParser.close();
-        this.headerParser.close();
-        this.localValueMap.close();
-        this.httpCircuitBreaker = Misc.free(httpCircuitBreaker);
-        this.httpSqlExecutionContext = Misc.free(httpSqlExecutionContext);
+        Throwable failure = Misc.freeBestEffort(null, multipartContentParser);
+        failure = Misc.freeBestEffort(failure, multipartContentHeaderParser);
+        failure = Misc.freeBestEffort(failure, headerParser);
+        failure = Misc.freeBestEffort(failure, localValueMap);
+        failure = Misc.freeBestEffort(failure, httpCircuitBreaker);
+        this.httpCircuitBreaker = null;
+        failure = Misc.freeBestEffort(failure, httpSqlExecutionContext);
+        this.httpSqlExecutionContext = null;
         this.recvBuffer = Unsafe.free(recvBuffer, recvBufferSize, MemoryTag.NATIVE_HTTP_CONN);
-        this.responseSink.close();
+        failure = Misc.freeBestEffort(failure, responseSink);
         this.receivedBytes = 0;
         this.securityContext = DenyAllSecurityContext.INSTANCE;
         this.sessionIdSink.clear();
-        this.authenticator.close();
+        failure = Misc.freeBestEffort(failure, authenticator);
         LOG.debug().$("closed [fd=").$(fd).I$();
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     public void drainRecvBuffer() {
@@ -415,6 +438,32 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return fiberTask;
     }
 
+    public boolean deferQuery(CairoEngine engine) {
+        return fiberTask != null && fiberTask.deferQueryWrite(engine, false);
+    }
+
+    public boolean deferQueryOrRead(CairoEngine engine) {
+        return fiberTask != null && fiberTask.deferQueryWrite(engine, true);
+    }
+
+    /**
+     * Whether the dispatcher watches this connection for input while it waits to write, so that a resumed send may
+     * find input to read. A send resumed after a plain write registration leaves the input to the next read.
+     */
+    public boolean isReadingDuringWrite() {
+        return isReadingDuringWrite;
+    }
+
+    public boolean isQueryAdmissionPending() {
+        return fiberTask != null && fiberTask.isQueryAdmissionPending();
+    }
+
+    public void cancelDeferredQuery() {
+        if (fiberTask != null) {
+            fiberTask.cancelDeferredQuery();
+        }
+    }
+
     public long getLastRequestBytesSent() {
         return responseSink.getTotalBytesSent();
     }
@@ -457,6 +506,12 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return parsedCookies;
     }
 
+    int getWriteInterest(HttpRequestProcessorSelector selector) {
+        isReadingDuringWrite = isProtocolSwitched && resumeHandlerId != NO_RESUME_PROCESSOR
+                && resolveResumeProcessor(selector).readsControlDuringWrite(this);
+        return isReadingDuringWrite ? IOOperation.WRITE_WITH_READ : IOOperation.WRITE;
+    }
+
     public HttpRawSocket getRawResponseSocket() {
         return responseSink.getRawSocket();
     }
@@ -482,6 +537,19 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
 
     public HttpRequestHeader getRequestHeader() {
         return headerParser;
+    }
+
+    public QueryEngine getRequestQueryEngine(CairoEngine engine) throws SqlException {
+        if (requestQueryEngine == null) {
+            DirectUtf8Sequence name = getRequestHeader().getUrlParam(HttpConstants.URL_PARAM_QUERY_ENGINE);
+            requestQueryEngine = name == null || name.size() == 0
+                    ? engine.getConfiguration().getSqlQueryEngine()
+                    : QueryEngine.of(name.asAsciiCharSequence());
+            if (requestQueryEngine == null) {
+                throw SqlException.$(0, "invalid query_engine, expected legacy or batch");
+            }
+        }
+        return requestQueryEngine;
     }
 
     public HttpResponseHeader getResponseHeader() {
@@ -546,7 +614,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         beginRecvTurn();
         boolean keepGoing = switch (operation) {
             case IOOperation.READ -> handleClientRecv(selector, rescheduleContext);
-            case IOOperation.WRITE -> handleClientSend(selector);
+            case IOOperation.WRITE, IOOperation.WRITE_WITH_READ -> handleClientSend(selector, rescheduleContext);
             case IOOperation.HEARTBEAT -> throw registerDispatcherHeartBeat();
             default -> throw registerDispatcherDisconnect(DISCONNECT_REASON_UNKNOWN_OPERATION);
         };
@@ -599,6 +667,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             this.resumeHandlerId = NO_RESUME_PROCESSOR;
         }
         this.headerParser.clear();
+        this.requestQueryEngine = null;
         this.multipartContentParser.clear();
         this.multipartContentHeaderParser.clear();
         this.csPool.clear();
@@ -715,7 +784,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                 if (!isClosingAfterSend) {
                     LOG.info().$("peer is slow on running the rerun [fd=").$(getFd())
                             .$(", thread=").$(Thread.currentThread().threadId()).I$();
-                    processor.parkRequest(this, false);
+                    processor.parkRequest(this, fiberTask != null && fiberTask.hasTaskWait());
                     resumeHandlerId = (processor instanceof RejectProcessor)
                             ? HttpRequestProcessorSelector.REJECT_PROCESSOR_ID : currentHandlerId;
                 }
@@ -1315,7 +1384,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
             throw registerDispatcherDisconnect(DISCONNECT_REASON_PEER_DISCONNECT_AT_SEND);
         } catch (PeerIsSlowToReadException peerIsSlowToReadException) {
             LOG.info().$("peer is slow to receive failed to retry response [fd=").$(getFd()).I$();
-            processor.parkRequest(this, false);
+            processor.parkRequest(this, fiberTask != null && fiberTask.hasTaskWait());
             resumeHandlerId = (processor instanceof RejectProcessor)
                     ? HttpRequestProcessorSelector.REJECT_PROCESSOR_ID : currentHandlerId;
             canReset = false;
@@ -1525,7 +1594,7 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                 LOG.debug().$("peer is slow reader [two]").$();
                 // it is important to assign resume handler ID before we fire
                 // event off to dispatcher
-                processor.parkRequest(this, false);
+                processor.parkRequest(this, fiberTask != null && fiberTask.hasTaskWait());
                 resumeHandlerId = (processor instanceof RejectProcessor)
                         ? HttpRequestProcessorSelector.REJECT_PROCESSOR_ID : currentHandlerId;
                 throw registerDispatcherWrite();
@@ -1542,7 +1611,10 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
         return busyRecv;
     }
 
-    private boolean handleClientSend(HttpRequestProcessorSelector selector) throws PeerIsSlowToReadException, ServerDisconnectException {
+    private boolean handleClientSend(
+            HttpRequestProcessorSelector selector,
+            RescheduleContext rescheduleContext
+    ) throws PeerIsSlowToReadException, ServerDisconnectException {
         if (isClosingAfterSend) {
             // the socket is writable, send the TLS records the session still holds
             if (socket.tlsIO(Socket.WRITE_FLAG) < 0) {
@@ -1556,8 +1628,10 @@ public class HttpConnectionContext extends IOContext<HttpConnectionContext> impl
                 proc.resumeSend(this);
                 reset();
                 return true;
+            } catch (RetryOperationException e) {
+                scheduleRetry(proc, rescheduleContext);
             } catch (PeerIsSlowToReadException ignore) {
-                proc.parkRequest(this, false);
+                proc.parkRequest(this, fiberTask != null && fiberTask.hasTaskWait());
                 LOG.debug().$("peer is slow reader").$();
                 throw registerDispatcherWrite();
                 // resumeHandlerId stays set (re-park with same ID)

@@ -151,6 +151,19 @@ public class FunctionFactoryCache {
         return factories.size();
     }
 
+    public boolean hasOnlyIntrinsicOverloads(CharSequence name) {
+        final ObjList<FunctionFactoryDescriptor> overloads = getOverloadList(name);
+        if (overloads == null) {
+            return false;
+        }
+        for (int i = 0, n = overloads.size(); i < n; i++) {
+            if (!overloads.getQuick(i).isIntrinsic()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public ObjList<FunctionFactoryDescriptor> getOverloadList(CharSequence token) {
         return factories.get(token);
     }

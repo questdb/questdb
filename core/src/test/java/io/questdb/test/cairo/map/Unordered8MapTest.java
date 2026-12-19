@@ -33,6 +33,7 @@ import io.questdb.cairo.map.MapRecord;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.map.Unordered8Map;
+import io.questdb.cairo.map.Unordered8MapCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.griffin.engine.functions.columns.LongColumn;
@@ -300,6 +301,46 @@ public class Unordered8MapTest extends AbstractCairoTest {
 
                 map.clear();
                 Assert.assertEquals(0, map.size());
+            }
+        });
+    }
+
+    @Test
+    public void testCopyLongLongInChunks() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final int count = 131;
+            final long bytes = 2L * count * Long.BYTES;
+            final long keys = Unsafe.malloc(bytes, MemoryTag.NATIVE_DEFAULT);
+            final long values = keys + count * Long.BYTES;
+            try (Unordered8Map map = new Unordered8Map(ColumnType.LONG, new SingleColumnType(ColumnType.LONG), 16, 0.5, 24)) {
+                for (int start = 0; start <= 1; start++) {
+                    map.clear();
+                    for (int i = start; i < count + start; i++) {
+                        final MapKey key = map.withKey();
+                        key.putLong(splitKey(i));
+                        key.createValue().putLong(0, ~splitKey(i));
+                    }
+                    try (Unordered8MapCursor cursor = (Unordered8MapCursor) map.getCursor()) {
+                        final MapRecord record = cursor.getRecord();
+                        for (int row = 0; row < count; ) {
+                            final int n = Math.min(13, count - row);
+                            cursor.copyLongLong(keys + row * Long.BYTES, values + row * Long.BYTES, n);
+                            row += n;
+                            Assert.assertEquals(record.getLong(1), Unsafe.getLong(keys + (row - 1) * Long.BYTES));
+                            Assert.assertEquals(record.getLong(0), Unsafe.getLong(values + (row - 1) * Long.BYTES));
+                        }
+                        Assert.assertFalse(cursor.hasNext());
+                        cursor.toTop();
+                        for (int row = 0; row < count; row++) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(record.getLong(1), Unsafe.getLong(keys + row * Long.BYTES));
+                            Assert.assertEquals(record.getLong(0), Unsafe.getLong(values + row * Long.BYTES));
+                        }
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                }
+            } finally {
+                Unsafe.free(keys, bytes, MemoryTag.NATIVE_DEFAULT);
             }
         });
     }

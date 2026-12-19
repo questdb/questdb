@@ -66,6 +66,23 @@ public class ToCharBinFunctionFactory implements FunctionFactory {
         return new ToCharBinFunc(args.getQuick(0));
     }
 
+    public static int lengthOf(BinarySequence sequence) {
+        if (sequence == null) {
+            return -1;
+        }
+
+        int len = (int) sequence.length();
+        // number of lines
+        int incompleteLine = len % 16;
+        int count = len / 16 * 57;
+        if (incompleteLine > 0) {
+            count += incompleteLine * 2 + incompleteLine + 8;
+        } else {
+            count--; // subtract extra line end we took into account
+        }
+        return count;
+    }
+
     private static class ToCharBinFunc extends StrFunction implements UnaryFunction {
         private final Function arg;
         private final StringSink sinkA = new StringSink();
@@ -97,21 +114,7 @@ public class ToCharBinFunctionFactory implements FunctionFactory {
 
         @Override
         public int getStrLen(Record rec) {
-            BinarySequence sequence = arg.getBin(rec);
-            if (sequence == null) {
-                return -1;
-            }
-
-            int len = (int) sequence.length();
-            // number of lines
-            int incompleteLine = len % 16;
-            int count = len / 16 * 57;
-            if (incompleteLine > 0) {
-                count += incompleteLine * 2 + incompleteLine + 8;
-            } else {
-                count--; // subtract extra line end we took into account
-            }
-            return count;
+            return lengthOf(arg.getBin(rec));
         }
 
         @Override

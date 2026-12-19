@@ -149,7 +149,7 @@ actually contains. The chain head (the original writer index at the bottom of th
 lookup is a direct map probe rather than a per-query walk:
 
 ```java
-// PageFrameMemoryPool.resolveParquetColumn
+// ParquetColumnResolver.resolveParquetColumn
 int parquetIdx = columnIdToParquetIdx.get(columnMapping.getWriterIndex(i));
 if (parquetIdx < 0) {
     int origWriterIndex = columnMapping.getOriginalWriterIndex(i);
@@ -173,7 +173,7 @@ These paths may produce different results (e.g., INT→STRING→DATE vs INT→DA
 semantics). Converting parquet to native first ensures B→C on both paths.
 
 Symbol-as-source (SYMBOL → non-SYMBOL) is **not** a pre-pass trigger. The lazy decoder
-handles it via `VARCHAR_SLICE`: `PageFrameMemoryPool.resolveParquetColumn` decodes the
+handles it via `VARCHAR_SLICE`: `ParquetColumnResolver.resolveParquetColumn` decodes the
 parquet BYTE_ARRAY as VARCHAR_SLICE and flags the column for var→fixed/var→string
 conversion in `PageFrameMemoryRecord`. No symbol-map lookup is needed because the parquet
 column already stores the strings directly.
@@ -196,11 +196,13 @@ if (hasPriorConversion || isTargetSymbol) {
 ## How Lazy Conversions Materialize During Queries
 
 When a query reads a parquet partition whose column was type-changed after the partition
-was converted to parquet, the conversion happens on-the-fly through `PageFrameMemoryPool`.
+was converted to parquet, the conversion happens on-the-fly through `ParquetColumnResolver`,
+which `PageFrameMemoryPool` and the batch engine's `ParquetMorselDecoder` share.
 
 ### Setup: Opening a Parquet Frame
 
-`PageFrameMemoryPool.navigateTo()` calls `openParquet(frameIndex)` which:
+`PageFrameMemoryPool.navigateTo()` and `ParquetMorselDecoder.decode()` call
+`ParquetColumnResolver.openParquet()`, which:
 
 1. Reads parquet file metadata via `PartitionDecoder.metadata()` (Rust call).
 2. Builds a column ID map (`field_id` → parquet column index).
@@ -269,6 +271,22 @@ if (hasTypeCasts) {
 
 **Zero-GC**: Conversions use pre-allocated reusable `StringSink`/`Utf8StringSink` pools.
 No allocations on the data path.
+
+### Batch Engine: Whole-Column Conversion
+
+Batch operators read column memory, not record getters, so `MorselSource` cannot use the
+per-row conversion above. `griffin/batch/ConvertedColumns` reads the same
+`getSourceColumnType()` signal and converts a fixed->var or var->fixed column of a decoded
+frame once, all its rows, with the write path's `ParquetColumnTypeConverter`
+(`convertFixedColumnTo{Varchar,String}`, `convertVarColumnToFixed`), into buffers the driver
+owns and charges to the query's memory tracker. A fixed->VARCHAR column publishes as native
+VARCHAR (`LAYOUT_VARCHAR`), not `VARCHAR_SLICE`. A batch scan decodes a Parquet frame in windows
+of rows (`ParquetMorselDecoder.decode(frame, columns, rowLo, rowHi, progress)`), ascending for a
+forward scan and descending for a backward one, and an index read decodes the rows it selects in
+windows of packed rows (`ParquetMorselDecoder.decodePacked(..., progress)`); the converter counts column-top
+runs from buffer row 0, the first row of the decoded window, as the decode records them. Each
+window converts into the storage its batches own: storage that batches still read is left to them,
+and the next window converts into other storage.
 
 ### O3 Merge with Type-Converted Parquet
 
@@ -646,8 +664,11 @@ must stay in sync.
 | `ColumnVersionWriter.java` | Manages `_cv` file: column tops per (partition, column) |
 | `O3PartitionJob.java` | Walks replacingIndex chain to map parquet columns to current metadata |
 | `TableWriter.java` | `convertPartitionParquetToNative()`, `getParquetColumnType()` |
-| `PageFrameMemoryPool.java` | Query path: opens parquet frames, resolves column mapping, sets up conversion strategy |
+| `ParquetColumnResolver.java` | Query path: opens parquet frames, resolves column mapping, sets up conversion strategy |
+| `PageFrameMemoryPool.java` | Query path: decodes and caches the parquet frames that cursors navigate to |
+| `batch/ParquetMorselDecoder.java` | Batch query path: decodes the parquet frame of a morsel into buffers of its own |
 | `PageFrameMemoryRecord.java` | Query path: per-row lazy conversion at accessor level (zero-GC) |
+| `batch/ConvertedColumns.java` | Batch query path: whole-column conversion of a decoded frame into driver-owned buffers |
 | `row_groups.rs` | Rust: type dispatch, `post_convert()`, boolean expansion, date/timestamp scaling |
 | `decode.rs` | Rust: physical parquet type → decoded values |
 | `CompiledFilterIRSerializer.java` | `markNarrowConstCmpWidenPair`, `maybeWidenCmpConstOperand`, `narrowKeptConstants`, `isFloatLeaf` — the JIT's surviving constant-width compensations |

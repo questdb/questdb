@@ -104,8 +104,8 @@ public class IODispatcherWindows<C extends IOContext<C>> extends AbstractIODispa
                     pendingHeartbeats.deleteRow(heartbeatRow);
                 }
             } else {
-                if (operation == IOOperation.READ && context.getSocket().isMorePlaintextBuffered()) {
-                    publishOperation(IOOperation.READ, context);
+                if ((operation & IOOperation.READ) != 0 && context.getSocket().isMorePlaintextBuffered()) {
+                    publishOperation(operation, context);
                     continue;
                 }
 
@@ -122,6 +122,7 @@ public class IODispatcherWindows<C extends IOContext<C>> extends AbstractIODispa
                 pending.set(r, OPM_OPERATION, operation);
                 pending.set(r, context);
             }
+            armReadWakeup(context, operation, opId);
             useful = true;
         }
         return useful;
@@ -177,7 +178,7 @@ public class IODispatcherWindows<C extends IOContext<C>> extends AbstractIODispa
         }
 
         fds.clear();
-        int watermark = pending.size();
+        final long lastPolledId = pending.size() == 0 ? -1 : pending.get(pending.size() - 1, OPM_ID);
         // collect reads into hash map
         if (count > 0) {
             queryFdSets(timestamp);
@@ -186,6 +187,7 @@ public class IODispatcherWindows<C extends IOContext<C>> extends AbstractIODispa
 
         // process returned fds
         useful |= processRegistrations(timestamp);
+        useful |= processReadWakeups();
 
         // re-arm select() fds
         int readFdCount = 0;
@@ -209,15 +211,12 @@ public class IODispatcherWindows<C extends IOContext<C>> extends AbstractIODispa
                     doDisconnect(context, DISCONNECT_SRC_IDLE);
                     pending.deleteRow(i);
                     n--;
-                    if (i < watermark) {
-                        watermark--;
-                    }
                     useful = true;
                     continue;
                 }
 
                 // check if we have heartbeats to be sent
-                if (i < watermark && pending.get(i, OPM_HEARTBEAT_TIMESTAMP) < heartbeatTimestamp) {
+                if (pending.get(i, OPM_ID) <= lastPolledId && pending.get(i, OPM_HEARTBEAT_TIMESTAMP) < heartbeatTimestamp) {
                     final long opId = pending.get(i, OPM_ID);
                     context.setHeartbeatId(opId);
                     publishOperation(IOOperation.HEARTBEAT, context);
@@ -231,17 +230,16 @@ public class IODispatcherWindows<C extends IOContext<C>> extends AbstractIODispa
 
                     pending.deleteRow(i);
                     n--;
-                    watermark--;
                     useful = true;
                 } else {
                     int operation = (int) pending.get(i, OPM_OPERATION);
                     i++;
 
-                    if (operation == IOOperation.READ || context.getSocket().wantsTlsRead()) {
+                    if ((operation & IOOperation.READ) != 0 || context.getSocket().wantsTlsRead()) {
                         readFdSet.add(fd);
                         readFdCount++;
                     }
-                    if (operation == IOOperation.WRITE || context.getSocket().wantsTlsWrite()) {
+                    if ((operation & IOOperation.WRITE) != 0 || context.getSocket().wantsTlsWrite()) {
                         writeFdSet.add(fd);
                         writeFdCount++;
                     }
@@ -256,35 +254,32 @@ public class IODispatcherWindows<C extends IOContext<C>> extends AbstractIODispa
                 final boolean readyForWrite = (newOp & SelectAccessor.FD_WRITE) > 0;
                 final boolean readyForRead = (newOp & SelectAccessor.FD_READ) > 0;
 
-                if ((requestedOp == IOOperation.WRITE && readyForWrite) || (requestedOp == IOOperation.READ && readyForRead)) {
+                if (((requestedOp & IOOperation.WRITE) != 0 && readyForWrite) || ((requestedOp & IOOperation.READ) != 0 && readyForRead)) {
                     // If the socket is also ready for another operation type, do it.
                     if (context.getSocket().tlsIO(tlsIOFlags(requestedOp, readyForRead, readyForWrite)) < 0) {
                         doDisconnect(context, DISCONNECT_SRC_TLS_ERROR);
                         pending.deleteRow(i);
                         n--;
-                        watermark--;
                         continue;
                     }
                     // publish event and remove from pending
                     publishOperation(requestedOp, context);
                     pending.deleteRow(i);
                     n--;
-                    watermark--;
                 } else {
                     // It's something different from the requested operation.
                     if (context.getSocket().tlsIO(tlsIOFlags(readyForRead, readyForWrite)) < 0) {
                         doDisconnect(context, DISCONNECT_SRC_TLS_ERROR);
                         pending.deleteRow(i);
                         n--;
-                        watermark--;
                         continue;
                     }
                     // Now we need to re-arm poll.
-                    if (requestedOp == IOOperation.READ || context.getSocket().wantsTlsRead()) {
+                    if ((requestedOp & IOOperation.READ) != 0 || context.getSocket().wantsTlsRead()) {
                         readFdSet.add(fd);
                         readFdCount++;
                     }
-                    if (requestedOp == IOOperation.WRITE || context.getSocket().wantsTlsWrite()) {
+                    if ((requestedOp & IOOperation.WRITE) != 0 || context.getSocket().wantsTlsWrite()) {
                         writeFdSet.add(fd);
                         writeFdCount++;
                     }

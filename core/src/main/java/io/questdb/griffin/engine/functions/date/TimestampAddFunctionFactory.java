@@ -185,7 +185,7 @@ public class TimestampAddFunctionFactory implements FunctionFactory, MonotonicTi
                 constantStride(arguments.constant(call.argumentAt(1)), call.argumentAt(1).getPosition()));
     }
 
-    private static TimestampDriver.TimestampAddMethod addMethod(char period, int timestampType, int position) throws SqlException {
+    public static TimestampDriver.TimestampAddMethod addMethod(char period, int timestampType, int position) throws SqlException {
         final TimestampDriver.TimestampAddMethod periodAddFunc = ColumnType.getTimestampDriver(timestampType).getAddMethod(period);
         if (periodAddFunc == null) {
             throw SqlException.$(position, "invalid time period [unit=").put(period).put(']');

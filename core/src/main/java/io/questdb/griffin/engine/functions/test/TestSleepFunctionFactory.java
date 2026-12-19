@@ -30,7 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -41,7 +41,7 @@ import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 
-public class TestSleepFunctionFactory implements FunctionFactory {
+public class TestSleepFunctionFactory implements RecordFreeFunctionFactory {
 
     @Override
     public int getResultType(IntList argTypes) {
@@ -72,7 +72,7 @@ public class TestSleepFunctionFactory implements FunctionFactory {
         return new Func(configuration, sleepMillis);
     }
 
-    private static class Func extends BooleanFunction {
+    private static class Func extends BooleanFunction implements RecordFreeFunctionFactory.Bool {
         private final MillisecondClock clock;
         private final long sleepMillis;
         private SqlExecutionCircuitBreaker circuitBreaker;
@@ -84,6 +84,11 @@ public class TestSleepFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
+            return getBool();
+        }
+
+        @Override
+        public boolean getBool() {
             circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
             long sleepStart = clock.getTicks();
             while ((clock.getTicks() - sleepStart) < sleepMillis) {

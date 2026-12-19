@@ -78,6 +78,116 @@ public class FiberRuntimeTest {
     }
 
     @Test
+    public void testHandoffCapacityWaitCanBeCancelledAndRearmed() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final FiberRuntime runtime = new FiberRuntime(1);
+            try (RuntimeGuard ignored = new RuntimeGuard(runtime)) {
+                final AtomicInteger wakes = new AtomicInteger();
+                final Fiber held = runtime.tryReserveHandoff();
+                Assert.assertNotNull(held);
+                try (var cancelled = runtime.awaitOrdinaryCapacity(); var active = runtime.awaitOrdinaryCapacity()) {
+                    try {
+                        cancelled.arm(() -> wakes.addAndGet(10));
+                        cancelled.close();
+                        active.arm(wakes::incrementAndGet);
+                        Assert.assertNull(runtime.tryReserveHandoff());
+                        Assert.assertEquals(0, wakes.get());
+                    } finally {
+                        runtime.releaseReservedFiber(held, held.getReservationEpoch());
+                    }
+                    Assert.assertEquals(1, wakes.get());
+                    Assert.assertEquals(FiberWaitCoordinator.REASON_CAPACITY, active.getReason());
+                }
+                try (var ready = runtime.awaitOrdinaryCapacity()) {
+                    ready.arm(wakes::incrementAndGet);
+                    Assert.assertEquals(2, wakes.get());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testHandoffReleasesSourceSlotBeforeDestinationAdmission() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            for (boolean stopDestination : new boolean[]{false, true}) {
+                final FiberRuntime source = new FiberRuntime(1);
+                final FiberRuntime destination = new FiberRuntime(1);
+                try (RuntimeGuard ignoredSource = new RuntimeGuard(source);
+                     RuntimeGuard ignoredDestination = new RuntimeGuard(destination)) {
+                    final AtomicInteger steps = new AtomicInteger();
+                    final AtomicInteger abandoned = new AtomicInteger();
+                    final AtomicReference<Fiber> firstFiber = new AtomicReference<>();
+                    final AtomicReference<Throwable> failure = new AtomicReference<>();
+                    final FiberWalWaitQueue wal = new FiberWalWaitQueue();
+                    final FiberTask task = new FiberTask() {
+                        @Override
+                        protected void onAbandoned() {
+                            abandoned.incrementAndGet();
+                        }
+
+                        @Override
+                        protected void onError(Throwable th) {
+                            failure.set(th);
+                        }
+
+                        @Override
+                        protected boolean runStep() {
+                            if (steps.incrementAndGet() == 1) {
+                                Assert.assertSame(source, Fiber.currentRuntime());
+                                firstFiber.set(Fiber.current());
+                                return false;
+                            }
+                            Assert.assertSame(destination, Fiber.currentRuntime());
+                            final Fiber fiber = Objects.requireNonNull(Fiber.current());
+                            Assert.assertNotSame(firstFiber.get(), fiber);
+                            final FiberWaitCoordinator coordinator = fiber.getWaitCoordinator();
+                            final long token = fiber.beginWaitBuild(1);
+                            try {
+                                Assert.assertEquals(SourceRegistrationResult.ACCEPTED, coordinator.acquireWal(token, 1).register(wal));
+                                Assert.assertEquals(FiberWaitCoordinator.REASON_WAL, fiber.suspendWait(token));
+                                Assert.assertSame(destination, Fiber.currentRuntime());
+                            } finally {
+                                coordinator.teardownWait(token);
+                            }
+                            return true;
+                        }
+
+                        @Override
+                        protected FiberRuntime takeHandoffTarget() {
+                            return destination;
+                        }
+                    };
+                    final Fiber held = destination.tryReserveFiber();
+                    Assert.assertNotNull(held);
+                    try {
+                        Assert.assertEquals(LaunchResult.LAUNCHED, source.launch(task));
+                        Assert.assertEquals(1, source.drain(1));
+                        Assert.assertEquals(0, source.getOutstandingTaskCount());
+                        Assert.assertEquals(1, steps.get());
+                        Assert.assertEquals(0, destination.drain(1));
+                        if (stopDestination) {
+                            destination.beginQuiesce();
+                        }
+                    } finally {
+                        destination.releaseReservedFiber(held, held.getReservationEpoch());
+                    }
+                    destination.drain(1);
+                    if (!stopDestination) {
+                        Assert.assertEquals(1, destination.getParkedFiberCount());
+                        wal.fire(1, false);
+                        Assert.assertEquals(1, destination.drain(1));
+                        Assert.assertEquals(0, wal.size());
+                    }
+                    Assert.assertEquals(stopDestination ? 1 : 2, steps.get());
+                    Assert.assertEquals(stopDestination ? 1 : 0, abandoned.get());
+                    Assert.assertNull(failure.get());
+                    Assert.assertEquals(0, destination.getOutstandingTaskCount());
+                }
+            }
+        });
+    }
+
+    @Test
     public void testCancellationGenerationRemainsBoundAcrossResume() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final FiberCancellationSignal cancellationSignal = new FiberCancellationSignal();

@@ -48,6 +48,18 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
     private static final String NAME = "cancel_query";
     private static final String SIGNATURE = NAME + "(L)";
 
+    public static boolean cancel(QueryRegistry queryRegistry, SqlExecutionContext executionContext, long queryId, int position) {
+        if (queryId < 0) {
+            return false;
+        }
+        try {
+            return queryRegistry.cancel(queryId, executionContext);
+        } catch (CairoException e) {
+            e.position(position);
+            throw e;
+        }
+    }
+
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -120,22 +132,19 @@ public class CancelQueryFunctionFactory implements FunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            long queryId = queryIdFunc.getLong(rec);
-            if (queryId < 0) {
-                return false;
-            }
-            try {
-                return queryRegistry.cancel(queryId, executionContext);
-            } catch (CairoException e) {
-                e.position(position);
-                throw e;
-            }
+            final long queryId = queryIdFunc.getLong(rec);
+            return cancel(queryRegistry, executionContext, queryId, position);
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             UnaryFunction.super.init(symbolTableSource, executionContext);
             this.executionContext = executionContext;
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return true;
         }
 
         @Override

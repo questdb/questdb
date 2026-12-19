@@ -56,7 +56,6 @@ import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
-import io.questdb.std.Rows;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -271,7 +270,7 @@ public class AsyncMultiHorizonJoinNotKeyedRecordCursorFactory extends AbstractRe
 
             // Get horizon timestamp iterator and initialize for filtered rows
             final AsyncHorizonTimestampIterator horizonIterator = atom.getHorizonIterator(slotId);
-            long baseRowId = Rows.toRowID(frameIndex, 0);
+            long baseRowId = frameSequence.getFrameRowOffset(frameIndex);
             horizonIterator.ofFiltered(frameMemory.getPageAddress(masterTimestampColumnIndex), rows);
 
             processHorizonTimestamps(
@@ -353,7 +352,7 @@ public class AsyncMultiHorizonJoinNotKeyedRecordCursorFactory extends AbstractRe
             final long offset = atom.getOffset(offsetIdx);
 
             masterRecord.setFilteredRowIndex(masterRowIdx, horizonIterator.getMasterRowCompactIndex());
-            final long masterRowId = baseRowId + masterRowIdx;
+            final long outputRowId = HorizonTimestampIterator.outputRowId(baseRowId + masterRowIdx, atom.getOffsetCount(), offsetIdx);
 
             for (int s = 0; s < slaveCount; s++) {
                 final HorizonJoinTimeFrameHelper helper = atom.getSlaveTimeFrameHelper(slotId, s);
@@ -387,10 +386,10 @@ public class AsyncMultiHorizonJoinNotKeyedRecordCursorFactory extends AbstractRe
 
             horizonJoinRecord.of(masterRecord, offset, horizonTs, matchedSlaveRecords);
             if (value.isNew()) {
-                functionUpdater.updateNew(value, horizonJoinRecord, masterRowId);
+                functionUpdater.updateNew(value, horizonJoinRecord, outputRowId);
                 value.setNew(false);
             } else {
-                functionUpdater.updateExisting(value, horizonJoinRecord, masterRowId);
+                functionUpdater.updateExisting(value, horizonJoinRecord, outputRowId);
             }
         }
     }
@@ -435,7 +434,7 @@ public class AsyncMultiHorizonJoinNotKeyedRecordCursorFactory extends AbstractRe
             final int slaveCount = atom.getSlaveCount();
 
             final AsyncHorizonTimestampIterator horizonIterator = atom.getHorizonIterator(slotId);
-            long baseRowId = Rows.toRowID(frameIndex, 0);
+            long baseRowId = frameSequence.getFrameRowOffset(frameIndex);
             horizonIterator.of(frameMemory.getPageAddress(masterTimestampColumnIndex), 0, frameRowCount);
 
             processHorizonTimestamps(

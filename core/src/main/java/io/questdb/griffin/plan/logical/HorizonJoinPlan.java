@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.Chars;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectFactory;
@@ -47,6 +48,14 @@ public final class HorizonJoinPlan extends LogicalPlan {
     private CharSequence horizonAlias;
     private CharSequence masterAlias;
     private LogicalPlan master;
+
+    @Override
+    void ownNames() {
+        super.ownNames();
+        OutputSchema.ownNames(offsets);
+        horizonAlias = Chars.toString(horizonAlias);
+        masterAlias = Chars.toString(masterAlias);
+    }
 
     @Override
     public void clear() {

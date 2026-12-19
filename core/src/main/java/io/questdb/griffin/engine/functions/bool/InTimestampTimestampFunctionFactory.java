@@ -314,7 +314,7 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
      * intervals: the point of its value, nothing for a value no key value equals, or the intervals of text, see
      * {@link TextElementReader}.
      */
-    private static void addElement(
+    public static void addElement(
             LongList out,
             Function func,
             Record rec,
@@ -357,8 +357,12 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
         return null;
     }
 
-    private static boolean containsDateVariable(CharSequence seq) {
+    public static boolean containsDateVariable(CharSequence seq) {
         return DateExpressionEvaluator.containsDateVariable(seq, 0, seq.length());
+    }
+
+    public static boolean isValueEqual(long value, int type, long ts, TimestampDriver driver) {
+        return driver.ceilFrom(value, type) == ts && driver.floorFrom(value, type) == ts;
     }
 
     private static int boundListKind(ObjList<BoundExpression> args, IntList argPositions) throws SqlException {
@@ -442,7 +446,17 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
      * builds spells, see {@link TextElementReader}, the list holds instead the union of the intervals, each value
      * spelling the interval of itself, and the method returns true.
      */
-    private static boolean parseElements(
+    public static boolean parseElements(
+            int keyType,
+            ObjList<Function> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            LongList res
+    ) throws SqlException {
+        return parseElements(keyType, args, argPositions, configuration, res, CONSTANT_TEXT_READER.get());
+    }
+
+    public static boolean parseElements(
             int keyType,
             ObjList<Function> args,
             IntList argPositions,
@@ -852,7 +866,7 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
      * {@link IntervalSearch#parseElement}, so the text and the same text written as a literal read alike. It keeps the
      * state the reading reuses, so a list reads its elements without allocating.
      */
-    private static final class TextElementReader {
+    public static final class TextElementReader {
         private final ComparedInstant instant = new ComparedInstant();
         private final StringSink sink = new StringSink();
         private final StringSink utf16Sink = new StringSink();
@@ -864,7 +878,7 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
          * @return true when the text spells intervals
          * @throws SqlException at {@code position} when the text spells neither
          */
-        boolean read(int keyType, CairoConfiguration configuration, @Nullable CharSequence text, int position, LongList out) throws SqlException {
+        public boolean read(int keyType, CairoConfiguration configuration, @Nullable CharSequence text, int position, LongList out) throws SqlException {
             if (IntervalSearch.parseElement(keyType, configuration, text, position, instant, out, sink)) {
                 IntervalSearch.addInstant(keyType, instant, out);
                 return false;
@@ -878,7 +892,7 @@ public class InTimestampTimestampFunctionFactory implements MembershipFunctionFa
          * intervals fails with {@code inconvertible value} at {@code position}, or, when {@code isLenient}, reads as
          * NULL text.
          */
-        void read(int keyType, CairoConfiguration configuration, Function func, Record rec, int position, boolean isLenient, LongList out) {
+        public void read(int keyType, CairoConfiguration configuration, Function func, Record rec, int position, boolean isLenient, LongList out) {
             final CharSequence text = textOf(func, rec);
             final int size = out.size();
             try {

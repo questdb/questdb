@@ -204,6 +204,24 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         return memoryTracker == null ? 0 : memoryTracker.nativeAddress();
     }
 
+    public long getRetainedCapacity(boolean includeDescriptors) {
+        return ptr == 0 ? 0 : retainedCapacity(ptr, includeDescriptors);
+    }
+
+    /**
+     * The bytes the rows of the last decode take: their values and offsets, and their share of the pages their VARCHAR
+     * values point into. Capacity that an earlier, larger decode left does not count.
+     */
+    public long getRowBytes() {
+        return ptr == 0 ? 0 : rowBytes(ptr);
+    }
+
+    private static native long retainedCapacity(long ptr, boolean includeDescriptors);
+
+    private static native long rowBytes(long ptr);
+
+    private static native void reset(long impl);
+
     public long ptr() {
         return ptr;
     }
@@ -218,6 +236,15 @@ public class RowGroupBuffers implements QuietCloseable, Reopenable {
         installExternalColumnViews(ptr, columnOffset, viewsAddress, viewCount);
     }
 
+    /**
+     * Forgets the decoded chunks and lets go of the pages their values point into, keeping the capacity of the values
+     * and offsets for the next decode, which the query goes on paying for.
+     */
+    public void reset() {
+        if (ptr != 0) {
+            reset(ptr);
+        }
+    }
     @Override
     public void reopen() {
         if (ptr == 0) {

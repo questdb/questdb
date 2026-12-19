@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cutlass.SelectCache;
 import io.questdb.cutlass.SelectCacheKey;
 import io.questdb.cutlass.http.HttpChunkedResponse;
 import io.questdb.cutlass.http.HttpConnectionContext;
@@ -46,6 +47,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.SqlExecutionOwner;
+import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.ops.CreateTableOperation;
 import io.questdb.griffin.model.ExportModel;
 import io.questdb.log.LogRecord;
@@ -82,6 +84,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     long count;
     boolean countRows = false;
     RecordCursor cursor;
+    ResultBatch resultBatch;
     char delimiter = ',';
     boolean descending;
     boolean firstParquetWriteCall = true;
@@ -91,6 +94,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     PageFrameCursor pageFrameCursor;
     ParquetExportMode parquetExportMode;
     long parquetFileOffset = 0;
+    QueryHandoff handoff;
     boolean pausedQuery = false;
     int queryState;
     Record record;
@@ -162,12 +166,6 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         } else {
             cleanupFailure = Misc.clearBestEffort(cleanupFailure, task);
         }
-        final RecordCursor cursor = this.cursor;
-        this.cursor = null;
-        cleanupFailure = Misc.freeBestEffort(cleanupFailure, cursor);
-        final PageFrameCursor pageFrameCursor = this.pageFrameCursor;
-        this.pageFrameCursor = null;
-        cleanupFailure = Misc.freeBestEffort(cleanupFailure, pageFrameCursor);
         if (isClosing) {
             cleanupFailure = Misc.freeBestEffort(cleanupFailure, materializer);
             cleanupFailure = Misc.freeBestEffort(cleanupFailure, materializerColumnData);
@@ -175,6 +173,13 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
             cleanupFailure = Misc.clearBestEffort(cleanupFailure, materializer);
             cleanupFailure = Misc.clearBestEffort(cleanupFailure, materializerColumnData);
         }
+        final RecordCursor cursor = this.cursor;
+        this.cursor = null;
+        this.resultBatch = null;
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, cursor);
+        final PageFrameCursor pageFrameCursor = this.pageFrameCursor;
+        this.pageFrameCursor = null;
+        cleanupFailure = Misc.freeBestEffort(cleanupFailure, pageFrameCursor);
         firstParquetWriteCall = true;
 
         // End the owner before the factory goes back to the select cache. Ending it releases the
@@ -191,17 +196,19 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         final RecordCursorFactory recordCursorFactory = this.recordCursorFactory;
         this.recordCursorFactory = null;
         if (recordCursorFactory != null) {
-            if (queryCacheable && !isClosing && isOwnerEnded) {
+            if (isClosing) {
+                cleanupFailure = Misc.freeBestEffort(cleanupFailure, recordCursorFactory);
+            } else {
                 try {
-                    httpConnectionContext.getSelectCache().put(
-                            httpConnectionContext.getSelectCacheReturnKey(selectCacheKey, sqlText, queryVariables.getText()),
-                            recordCursorFactory
+                    SelectCache.release(
+                            httpConnectionContext.getSelectCache(),
+                            getSelectCacheReturnKey(),
+                            recordCursorFactory,
+                            queryCacheable && isOwnerEnded
                     );
                 } catch (Throwable th) {
                     cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
                 }
-            } else {
-                cleanupFailure = Misc.freeBestEffort(cleanupFailure, recordCursorFactory);
             }
         }
         queryCacheable = false;
@@ -216,6 +223,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         noMeta = false;
         countRows = false;
         pausedQuery = false;
+        handoff = null;
         arrayState.clear();
         columnValueFullySent = true;
         metadata = null;
@@ -267,12 +275,25 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
     }
 
     /**
-     * Returns the select cache key of the query and its variables for the principal it runs for, which clearing the
-     * state returns a cached factory to, see {@link #ofCompiled(CompiledQuery)}. The query, the variables and the key
-     * stay intact until then.
+     * Returns the select cache key of the query and its variables for the principal, engine and format it runs for,
+     * which clearing the state returns a cached factory to, see {@link #ofCompiled(CompiledQuery)}. The Parquet export
+     * compiles a plan that reads the page frames of its scan, which other exports and queries do not share. The query,
+     * the variables and the key stay intact until then.
      */
     public CharSequence getSelectCacheKey(SqlExecutionContext executionContext) {
-        return httpConnectionContext.getSelectCacheKey(selectCacheKey.of(executionContext), sqlText, queryVariables.getText());
+        return httpConnectionContext.getSelectCacheKey(selectCacheKey.of(executionContext, isPageFrameRead()), sqlText, queryVariables.getText());
+    }
+
+    /**
+     * Whether the plan of the query serves the page frames of its scan, which the Parquet export reads, see
+     * {@link SqlExecutionContext#isPageFrameRead()}.
+     */
+    public boolean isPageFrameRead() {
+        return exportModel.isParquetFormat();
+    }
+
+    CharSequence getSelectCacheReturnKey() {
+        return httpConnectionContext.getSelectCacheReturnKey(selectCacheKey, sqlText, queryVariables.getText());
     }
 
     public boolean isQueryCacheable() {
@@ -289,7 +310,14 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
 
     public void parkSqlExecutionOwner() {
         try {
-            suspendCursorTimer();
+            if (!pausedQuery) {
+                suspendCursorTimer();
+            }
+            if (resultBatch != null) {
+                cursor.setDeliveryBlocked(true);
+            } else if (serialParquetExporter != null) {
+                serialParquetExporter.setDeliveryBlocked(true);
+            }
         } finally {
             sqlExecutionOwner.unmount();
         }
@@ -313,6 +341,11 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         if (hasActiveSqlExecutionWork()) {
             resumeCursorTimer();
             sqlExecutionOwner.mount();
+            if (resultBatch != null) {
+                cursor.setDeliveryBlocked(false);
+            } else if (serialParquetExporter != null) {
+                serialParquetExporter.setDeliveryBlocked(false);
+            }
         }
     }
 
@@ -328,6 +361,10 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
 
     public void setParquetTempTableCreate(CreateTableOperation createOp) {
         this.createParquetOp = createOp;
+    }
+
+    boolean advanceCsvRow() {
+        return resultBatch == null ? cursor.hasNext() : resultBatch.advanceRow();
     }
 
     @TestOnly
@@ -347,7 +384,7 @@ public class ExportQueryProcessorState implements Mutable, Closeable {
         }
     }
 
-    private boolean hasActiveSqlExecutionWork() {
+    boolean hasActiveSqlExecutionWork() {
         if (!exportModel.isParquetFormat()) {
             return (cursor != null || pageFrameCursor != null)
                     && queryState != ExportQueryProcessor.QUERY_SEND_ERROR

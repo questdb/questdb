@@ -446,8 +446,7 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
             long effectiveLo = computeEffectiveBound(windowLoFunc, windowLo, masterRecord, loSign, loTimeUnit, timestampDriver);
             long effectiveHi = computeEffectiveBound(windowHiFunc, windowHi, masterRecord, hiSign, hiTimeUnit, timestampDriver);
 
-            groupByFunctionsUpdater.updateEmpty(value);
-            value.setNew(true);
+            startGroup();
 
             if (effectiveLo == Long.MIN_VALUE || effectiveHi == Long.MIN_VALUE) {
                 return true;
@@ -540,7 +539,14 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
             masterCursor.toTop();
             slaveTimeFrameHelper.toTop();
             GroupByUtils.toTop(groupByFunctions);
-            allocator.clear();
+            GroupByUtils.clear(groupByFunctions, allocator);
+        }
+
+        // The consumer read the previous master row's group for the last time, so the functions reuse its state.
+        protected void startGroup() {
+            GroupByUtils.reusePoolFrom(groupByFunctions, 0);
+            groupByFunctionsUpdater.updateEmpty(value);
+            value.setNew(true);
         }
 
         void of(RecordCursor masterCursor, TimeFrameCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
@@ -611,8 +617,7 @@ public class WindowJoinRecordCursorFactory extends AbstractRecordCursorFactory {
             long effectiveLo = computeEffectiveBound(windowLoFunc, windowLo, masterRecord, loSign, loTimeUnit, timestampDriver);
             long effectiveHi = computeEffectiveBound(windowHiFunc, windowHi, masterRecord, hiSign, hiTimeUnit, timestampDriver);
 
-            groupByFunctionsUpdater.updateEmpty(value);
-            value.setNew(true);
+            startGroup();
 
             if (effectiveLo == Long.MIN_VALUE || effectiveHi == Long.MIN_VALUE) {
                 return true;

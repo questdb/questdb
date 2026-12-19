@@ -1305,16 +1305,16 @@ public class CastTest extends AbstractCairoTest {
                 .expectSize()
                 .returns("a\n", """
                         a
-                        0x07
-                        0x00
-                        0x08
-                        0x00
-                        0x07
-                        0x01
-                        0x02
-                        0x01
-                        0x06
-                        0x03
+                        0x37
+                        0x30
+                        0x38
+                        0x30
+                        0x37
+                        0x31
+                        0x32
+                        0x31
+                        0x36
+                        0x33
                         """);
     }
 

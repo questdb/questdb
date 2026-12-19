@@ -168,6 +168,21 @@ public final class LiveViewWindowStatePlan {
         }
     }
 
+    /**
+     * Replaces every reference to {@code oldFn} in both the runtime accumulator plan and the residual list with
+     * {@code newFn}, preserving the compiled manifest and durable component layout.
+     */
+    public void replaceFunction(@NotNull WindowFunction oldFn, @NotNull WindowFunction newFn) {
+        if (runtimePlan != null) {
+            runtimePlan.replaceFunction(oldFn, newFn);
+        }
+        for (int i = 0, n = residualFunctions.size(); i < n; i++) {
+            if (residualFunctions.getQuick(i) == oldFn) {
+                residualFunctions.setQuick(i, newFn);
+            }
+        }
+    }
+
     public LiveViewAccumulatorDescriptor getComponent(int index) {
         return components.getQuick(index);
     }

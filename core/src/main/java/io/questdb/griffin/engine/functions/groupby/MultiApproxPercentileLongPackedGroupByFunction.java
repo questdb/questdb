@@ -204,8 +204,18 @@ public class MultiApproxPercentileLongPackedGroupByFunction extends ArrayFunctio
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
+    }
+
+    @Override
+    public void reusePoolFrom(int slot) {
+        histogramIndex = slot;
     }
 
     @Override
@@ -223,6 +233,11 @@ public class MultiApproxPercentileLongPackedGroupByFunction extends ArrayFunctio
         return false;
     }
 
+    @Override
+    public void toTop() {
+        BinaryFunction.super.toTop();
+        reusePoolFrom(0);
+    }
     @Override
     public void toTopShared() {
         percentileFunc.toTop();

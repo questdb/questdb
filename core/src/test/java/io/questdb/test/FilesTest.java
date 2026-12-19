@@ -60,6 +60,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.Arrays;
@@ -74,6 +75,10 @@ import static io.questdb.test.tools.TestUtils.assertContains;
 import static io.questdb.test.tools.TestUtils.assertMemoryLeak;
 
 public class FilesTest {
+    // the errno values of Linux, macOS and FreeBSD
+    private static final int EINTR = 4;
+    private static final int EINVAL = 22;
+    private static final int EIO = 5;
     private static final String EOL = System.lineSeparator();
     private static final Log LOG = LogFactory.getLog(FilesTest.class);
     @Rule
@@ -1671,6 +1676,156 @@ public class FilesTest {
     }
 
     @Test
+    public void testOpenRODirectEmptyFile() throws Exception {
+        assertMemoryLeak(() -> {
+            final int align = Files.DIRECT_IO_ALIGNMENT;
+            final File file = temporaryFolder.newFile();
+            final long raw = Unsafe.malloc(2 * align, MemoryTag.NATIVE_DEFAULT);
+            try (Path path = new Path().of(file.getAbsolutePath())) {
+                final long buf = (raw + align - 1) & -align;
+                final long fd = Files.openRODirect(path.$());
+                Assert.assertTrue(fd > -1);
+                try {
+                    Assert.assertEquals(0, Files.read(fd, buf, align, 0));
+                } finally {
+                    Assert.assertEquals(0, Files.close(fd));
+                }
+            } finally {
+                Unsafe.free(raw, 2 * align, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testOpenRODirectMatchesOpenRO() throws Exception {
+        assertMemoryLeak(() -> {
+            final int align = Files.DIRECT_IO_ALIGNMENT;
+            final int fileLen = 5 * align + 123;
+            final long bufLen = 6L * align;
+            final File file = temporaryFolder.newFile("direct_é中😀.d");
+            writeDirectIOTestFile(file, fileLen);
+            final long raw = Unsafe.malloc(bufLen + align, MemoryTag.NATIVE_DEFAULT);
+            final long buffered = Unsafe.malloc(bufLen, MemoryTag.NATIVE_DEFAULT);
+            try (Path path = new Path().of(file.getAbsolutePath())) {
+                final long direct = (raw + align - 1) & -align;
+                final long roFd = Files.openRO(path.$());
+                Assert.assertTrue(roFd > -1);
+                try {
+                    final long openFiles = Files.getOpenFileCount();
+                    final long directFd = FilesFacadeImpl.INSTANCE.openRODirect(path.$());
+                    Assert.assertTrue(directFd > -1);
+                    try {
+                        Assert.assertEquals("a direct open must not reuse a cached OS file", openFiles + 1, Files.getOpenFileCount());
+                        Assert.assertNotEquals(Files.toOsFd(roFd), Files.toOsFd(directFd));
+                        Assert.assertEquals(fileLen, Files.read(directFd, direct, bufLen, 0));
+                        Assert.assertEquals(fileLen, Files.read(roFd, buffered, bufLen, 0));
+                        assertDirectIOTestBytes(direct, 0, fileLen);
+                        Assert.assertTrue(Vect.memeq(direct, buffered, fileLen));
+                    } finally {
+                        Assert.assertEquals(0, Files.close(directFd));
+                    }
+                    Assert.assertEquals(openFiles, Files.getOpenFileCount());
+                } finally {
+                    Assert.assertEquals(0, Files.close(roFd));
+                }
+            } finally {
+                Unsafe.free(raw, bufLen + align, MemoryTag.NATIVE_DEFAULT);
+                Unsafe.free(buffered, bufLen, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testOpenRODirectMissingFile() throws Exception {
+        assertMemoryLeak(() -> {
+            try (Path path = new Path().of(new File(temporaryFolder.getRoot(), "missing").getAbsolutePath())) {
+                final long openFiles = Files.getOpenFileCount();
+                final long openCachedFiles = Files.getOpenCachedFileCount();
+                Assert.assertEquals(-1, Files.openRODirect(path.$()));
+                Assert.assertTrue(Files.isErrnoFileDoesNotExist(Os.errno()));
+                Assert.assertEquals(openFiles, Files.getOpenFileCount());
+                Assert.assertEquals(openCachedFiles, Files.getOpenCachedFileCount());
+                Assert.assertFalse("a failed open must not create the file", Files.exists(path.$()));
+            }
+        });
+    }
+
+    @Test
+    public void testOpenRODirectReadsAlignedRanges() throws Exception {
+        assertMemoryLeak(() -> {
+            final int align = Files.DIRECT_IO_ALIGNMENT;
+            final int tailLen = 1_000;
+            final int fileLen = 3 * align + tailLen;
+            final long bufLen = 2L * align;
+            final File file = temporaryFolder.newFile();
+            writeDirectIOTestFile(file, fileLen);
+            final long raw = Unsafe.malloc(bufLen + align, MemoryTag.NATIVE_DEFAULT);
+            try (Path path = new Path().of(file.getAbsolutePath())) {
+                final long buf = (raw + align - 1) & -align;
+                final java.nio.file.Path dir = temporaryFolder.getRoot().toPath();
+                final int descriptorsBefore = countOpenDescriptorsUnder(dir);
+                final long openFiles = Files.getOpenFileCount();
+                final long fd = Files.openRODirect(path.$());
+                Assert.assertTrue(fd > -1);
+                try {
+                    Assert.assertEquals(openFiles + 1, Files.getOpenFileCount());
+
+                    Assert.assertEquals(align, Files.read(fd, buf, align, 0));
+                    assertDirectIOTestBytes(buf, 0, align);
+
+                    Assert.assertEquals(align, Files.read(fd, buf, align, align));
+                    assertDirectIOTestBytes(buf, align, align);
+
+                    // the last full page and the unaligned tail: the read stops at the end of the file
+                    Assert.assertEquals(align + tailLen, Files.read(fd, buf, bufLen, 2L * align));
+                    assertDirectIOTestBytes(buf, 2L * align, align + tailLen);
+
+                    Assert.assertEquals(tailLen, Files.read(fd, buf, align, 3L * align));
+                    assertDirectIOTestBytes(buf, 3L * align, tailLen);
+
+                    Assert.assertEquals(0, Files.read(fd, buf, align, 4L * align));
+                } finally {
+                    Assert.assertEquals(0, Files.close(fd));
+                }
+                Assert.assertEquals(openFiles, Files.getOpenFileCount());
+                Assert.assertEquals(descriptorsBefore, countOpenDescriptorsUnder(dir));
+            } finally {
+                Unsafe.free(raw, bufLen + align, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testOpenRODirectSetsODirectOnLinux() throws Exception {
+        Assume.assumeTrue(Os.isLinux());
+        assertMemoryLeak(() -> {
+            try (Path path = new Path().of(temporaryFolder.getRoot().getAbsolutePath())) {
+                final int fsStatus = Files.getFileSystemStatus(path.$());
+                // ext4 and XFS support direct IO; elsewhere openRODirect() may fall back to a buffered open
+                Assume.assumeTrue(fsStatus == -0xEF53 || fsStatus == -0x58465342);
+                final File file = temporaryFolder.newFile();
+                writeDirectIOTestFile(file, Files.DIRECT_IO_ALIGNMENT);
+                path.of(file.getAbsolutePath());
+                final int oDirect = Os.arch == Os.ARCH_AARCH64 ? 0x10000 : 0x4000;
+                final long bufferedFd = Files.openRONoCache(path.$());
+                Assert.assertTrue(bufferedFd > -1);
+                try {
+                    final long directFd = Files.openRODirect(path.$());
+                    Assert.assertTrue(directFd > -1);
+                    try {
+                        Assert.assertEquals(0, fdInfoFlags(bufferedFd) & oDirect);
+                        Assert.assertEquals(oDirect, fdInfoFlags(directFd) & oDirect);
+                    } finally {
+                        Assert.assertEquals(0, Files.close(directFd));
+                    }
+                } finally {
+                    Assert.assertEquals(0, Files.close(bufferedFd));
+                }
+            }
+        });
+    }
+
+    @Test
     public void testOpenRWExistingNeverCreates() throws Exception {
         assertMemoryLeak(() -> {
             try (Path path = new Path().of(new File(temporaryFolder.getRoot(), "missing").getAbsolutePath())) {
@@ -1706,6 +1861,79 @@ public class FilesTest {
                 Assert.assertTrue(fd < 0);
             } finally {
                 Files.close(fd);
+            }
+        });
+    }
+
+    @Test
+    public void testReadAcrossEndOfFileReturnsBytesUpToIt() throws Exception {
+        assertMemoryLeak(() -> {
+            final int align = Files.DIRECT_IO_ALIGNMENT;
+            final int tailLen = 1_000;
+            final int fileLen = 2 * align + tailLen;
+            final long bufLen = 4L * align;
+            final File file = temporaryFolder.newFile();
+            writeDirectIOTestFile(file, fileLen);
+            final long raw = Unsafe.malloc(bufLen + align, MemoryTag.NATIVE_DEFAULT);
+            try (Path path = new Path().of(file.getAbsolutePath())) {
+                final long buf = (raw + align - 1) & -align;
+                for (boolean isDirect : new boolean[]{false, true}) {
+                    final long fd = isDirect ? Files.openRODirect(path.$()) : Files.openRONoCache(path.$());
+                    Assert.assertTrue(fd > -1);
+                    try {
+                        // each read asks for more bytes than the file holds past its offset, and returns the bytes
+                        // up to the unaligned end of the file
+                        Assert.assertEquals(fileLen, Files.read(fd, buf, bufLen, 0));
+                        assertDirectIOTestBytes(buf, 0, fileLen);
+                        Assert.assertEquals(align + tailLen, Files.read(fd, buf, bufLen, align));
+                        assertDirectIOTestBytes(buf, align, align + tailLen);
+                        Assert.assertEquals(tailLen, Files.read(fd, buf, 2L * align, 2L * align));
+                        assertDirectIOTestBytes(buf, 2L * align, tailLen);
+                        Assert.assertEquals(0, Files.read(fd, buf, bufLen, 3L * align));
+                        if (!isDirect) {
+                            Assert.assertEquals(7, Files.read(fd, buf + 3, 5_003, fileLen - 7));
+                            assertDirectIOTestBytes(buf + 3, fileLen - 7, 7);
+                            Assert.assertEquals(0, Files.read(fd, buf, 5_003, fileLen));
+                        }
+                    } finally {
+                        Assert.assertEquals(0, Files.close(fd));
+                    }
+                }
+            } finally {
+                Unsafe.free(raw, bufLen + align, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testReadDirectEndsOnEinvalAtUnalignedEndOfFile() throws Exception {
+        // a kernel without iomap direct IO (ext4 before Linux 5.5) fails the pread at the unaligned end of a file opened
+        // with O_DIRECT with EINVAL rather than return 0: the script fails the pread past the short read the same way
+        Assume.assumeFalse(Os.isWindows());
+        assertMemoryLeak(() -> {
+            final int align = Files.DIRECT_IO_ALIGNMENT;
+            final int tailLen = 1_000;
+            final int fileLen = 2 * align + tailLen;
+            final long bufLen = 4L * align;
+            final File file = temporaryFolder.newFile();
+            writeDirectIOTestFile(file, fileLen);
+            final long raw = Unsafe.malloc(bufLen + align, MemoryTag.NATIVE_DEFAULT);
+            try (Path path = new Path().of(file.getAbsolutePath())) {
+                final long buf = (raw + align - 1) & -align;
+                final long fd = Files.openRODirect(path.$());
+                Assert.assertTrue(fd > -1);
+                try {
+                    assertScriptedRead(fileLen, 0, fd, buf, bufLen, 0, Long.MAX_VALUE, -EINVAL);
+                    assertDirectIOTestBytes(buf, 0, fileLen);
+                    assertScriptedRead(tailLen, 0, fd, buf, 2L * align, 2L * align, Long.MAX_VALUE, -EINVAL);
+                    assertDirectIOTestBytes(buf, 2L * align, tailLen);
+                    // with no short read before it, EINVAL fails the read, as for an unaligned range of the caller
+                    assertScriptedRead(-1, EINVAL, fd, buf, bufLen, 0, -EINVAL);
+                } finally {
+                    Assert.assertEquals(0, Files.close(fd));
+                }
+            } finally {
+                Unsafe.free(raw, bufLen + align, MemoryTag.NATIVE_DEFAULT);
             }
         });
     }
@@ -1795,6 +2023,85 @@ public class FilesTest {
                     // Delete files
                     TestUtils.remove(path.$());
                 }
+            }
+        });
+    }
+
+    @Test
+    public void testReadRetriesShortReads() throws Exception {
+        // NFS, FUSE and CIFS return short reads in the middle of a file, which a file of a local disk never does
+        Assume.assumeFalse(Os.isWindows());
+        assertMemoryLeak(() -> {
+            final int fileLen = 10_000;
+            final File file = temporaryFolder.newFile();
+            writeDirectIOTestFile(file, fileLen);
+            final long buf = Unsafe.malloc(fileLen, MemoryTag.NATIVE_DEFAULT);
+            try (Path path = new Path().of(file.getAbsolutePath())) {
+                final long fd = Files.openRONoCache(path.$());
+                Assert.assertTrue(fd > -1);
+                try {
+                    // {offset, expected result, expected errno, the outcomes of the first preads...}
+                    final long[][] cases = {
+                            {0, fileLen, 0},
+                            {0, fileLen, 0, 1_000},
+                            {0, fileLen, 0, 1, 4_095, 2_000},
+                            {9_000, 1_000, 0, 500},
+                            {0, fileLen, 0, -EINTR, 1_000, -EINTR},
+                            // a pread that returns 0 is at the end of the file
+                            {0, 1_000, 0, 1_000, 0},
+                            // EINVAL after a short read is the unaligned end of a file opened with O_DIRECT
+                            {0, 1_000, 0, 1_000, -EINVAL},
+                            {0, -1, EINVAL, -EINVAL},
+                            {0, -1, EIO, 1_000, -EIO},
+                            {0, -1, EIO, -EIO}
+                    };
+                    for (long[] c : cases) {
+                        final long offset = c[0];
+                        final long expected = c[1];
+                        Unsafe.setMemory(buf, fileLen, (byte) 0);
+                        assertScriptedRead(expected, (int) c[2], fd, buf, fileLen, offset, Arrays.copyOfRange(c, 3, c.length));
+                        if (expected > 0) {
+                            assertDirectIOTestBytes(buf, offset, expected);
+                        }
+                    }
+                } finally {
+                    Assert.assertEquals(0, Files.close(fd));
+                }
+            } finally {
+                Unsafe.free(buf, fileLen, MemoryTag.NATIVE_DEFAULT);
+            }
+        });
+    }
+
+    @Test
+    public void testReadRetriesShortReadsOfProcFile() throws Exception {
+        // a pread of a seq_file of procfs returns at most a page of the file, short of a larger range in its middle
+        Assume.assumeTrue(Os.isLinux());
+        final File kallsyms = new File("/proc/kallsyms");
+        Assume.assumeTrue(kallsyms.canRead());
+        final int len = 64 * 1024;
+        final byte[] expected;
+        try (FileInputStream in = new FileInputStream(kallsyms)) {
+            expected = in.readNBytes(len);
+        }
+        Assume.assumeTrue(expected.length == len);
+        assertMemoryLeak(() -> {
+            final long buf = Unsafe.malloc(len, MemoryTag.NATIVE_DEFAULT);
+            try (Path path = new Path().of(kallsyms.getAbsolutePath())) {
+                final long fd = Files.openRONoCache(path.$());
+                Assert.assertTrue(fd > -1);
+                try {
+                    Assert.assertEquals(len, Files.read(fd, buf, len, 0));
+                    for (int i = 0; i < len; i++) {
+                        if (Unsafe.getByte(buf + i) != expected[i]) {
+                            Assert.fail("unexpected byte at file offset " + i);
+                        }
+                    }
+                } finally {
+                    Assert.assertEquals(0, Files.close(fd));
+                }
+            } finally {
+                Unsafe.free(buf, len, MemoryTag.NATIVE_DEFAULT);
             }
         });
     }
@@ -2343,6 +2650,16 @@ public class FilesTest {
         });
     }
 
+    // Checks the bytes that writeDirectIOTestFile() wrote at [fileOffset, fileOffset + len).
+    private static void assertDirectIOTestBytes(long buf, long fileOffset, long len) {
+        for (long i = 0; i < len; i++) {
+            final long offset = fileOffset + i;
+            if (Unsafe.getByte(buf + i) != (byte) (offset * 31)) {
+                Assert.fail("unexpected byte at file offset " + offset);
+            }
+        }
+    }
+
     private static void assertEqualsFileContent(Path path, String fileContent) {
         final int buffSize = 2048;
         final long buffPtr = Unsafe.malloc(buffSize, MemoryTag.NATIVE_DEFAULT);
@@ -2368,6 +2685,27 @@ public class FilesTest {
         } finally {
             Files.close(fd);
             Unsafe.free(buffPtr, buffSize, MemoryTag.NATIVE_DEFAULT);
+        }
+    }
+
+    // Reads through Files.readScripted() with the outcomes of its first preads, and checks the result and, on a failure,
+    // the errno.
+    private static void assertScriptedRead(long expected, int expectedErrno, long fd, long buf, long len, long offset, long... outcomes) {
+        final long size = (long) outcomes.length * Long.BYTES;
+        final long script = Unsafe.malloc(Math.max(size, Long.BYTES), MemoryTag.NATIVE_DEFAULT);
+        try {
+            for (int i = 0; i < outcomes.length; i++) {
+                Unsafe.putLong(script + (long) i * Long.BYTES, outcomes[i]);
+            }
+            final long result = Files.readScripted(fd, buf, len, offset, script, outcomes.length);
+            final int errno = Os.errno();
+            final String message = "outcomes " + Arrays.toString(outcomes) + " at offset " + offset;
+            Assert.assertEquals(message, expected, result);
+            if (expected < 0) {
+                Assert.assertEquals(message, expectedErrno, errno);
+            }
+        } finally {
+            Unsafe.free(script, Math.max(size, Long.BYTES), MemoryTag.NATIVE_DEFAULT);
         }
     }
 
@@ -2434,6 +2772,17 @@ public class FilesTest {
             Files.close(fd);
             Unsafe.free(buffPtr, buffSize, MemoryTag.NATIVE_DEFAULT);
         }
+    }
+
+    // The open flags of the descriptor, in the octal form that /proc/self/fdinfo (Linux) prints.
+    private static int fdInfoFlags(long fd) throws IOException {
+        final java.nio.file.Path fdInfo = java.nio.file.Paths.get("/proc/self/fdinfo/" + Files.toOsFd(fd));
+        for (String line : java.nio.file.Files.readAllLines(fdInfo)) {
+            if (line.startsWith("flags:")) {
+                return Integer.parseInt(line.substring("flags:".length()).trim(), 8);
+            }
+        }
+        throw new AssertionError("no flags in " + fdInfo);
     }
 
     private static String realPath(File file) throws IOException {
@@ -2505,6 +2854,16 @@ public class FilesTest {
     private static void touch(File file) throws IOException {
         FileOutputStream fos = new FileOutputStream(file);
         fos.close();
+    }
+
+    private static void writeDirectIOTestFile(File file, int len) throws IOException {
+        final byte[] bytes = new byte[len];
+        for (int i = 0; i < len; i++) {
+            bytes[i] = (byte) (i * 31);
+        }
+        try (FileOutputStream fos = new FileOutputStream(file)) {
+            fos.write(bytes);
+        }
     }
 
     // Creates a disk image of the file system format, mounts it, and checks the name and the status that

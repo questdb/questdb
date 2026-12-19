@@ -63,8 +63,9 @@ public class FirstDoubleGroupByFunction extends DoubleFunction implements GroupB
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
+        final double value = arg.getDouble(record);
         mapValue.putLong(valueIndex, rowId);
-        mapValue.putDouble(valueIndex + 1, arg.getDouble(record));
+        mapValue.putDouble(valueIndex + 1, value);
     }
 
     @Override
@@ -158,6 +159,11 @@ public class FirstDoubleGroupByFunction extends DoubleFunction implements GroupB
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

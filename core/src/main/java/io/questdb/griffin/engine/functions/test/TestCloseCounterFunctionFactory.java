@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.StrFunction;
@@ -48,7 +49,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * SAMPLE BY timezone/offset/from/to parameters, which accept runtime-constant expressions.
  * Outside dev mode it folds to its constant argument, so it is inert in production.
  */
-public class TestCloseCounterFunctionFactory implements FunctionFactory {
+public class TestCloseCounterFunctionFactory implements RecordFreeFunctionFactory {
     // close() invocations across all instances since the last reset
     private static final AtomicInteger CLOSE_CALLS = new AtomicInteger();
     private static final ObjList<String> CLOSED_VALUES = new ObjList<>();
@@ -157,7 +158,7 @@ public class TestCloseCounterFunctionFactory implements FunctionFactory {
         return new Func(value);
     }
 
-    private static class Func extends StrFunction {
+    private static class Func extends StrFunction implements RecordFreeFunctionFactory.Text {
         private final String value;
         private int closeCount;
 
@@ -178,11 +179,16 @@ public class TestCloseCounterFunctionFactory implements FunctionFactory {
 
         @Override
         public CharSequence getStrA(Record rec) {
-            return value;
+            return getText(false);
         }
 
         @Override
         public CharSequence getStrB(Record rec) {
+            return getText(true);
+        }
+
+        @Override
+        public CharSequence getText(boolean secondary) {
             return value;
         }
 

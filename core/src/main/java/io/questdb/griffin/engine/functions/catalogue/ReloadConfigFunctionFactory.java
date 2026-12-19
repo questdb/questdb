@@ -52,6 +52,11 @@ public class ReloadConfigFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
     }
@@ -77,6 +82,11 @@ public class ReloadConfigFunctionFactory implements FunctionFactory {
         @Override
         public boolean getBool(Record rec) {
             return engine.getConfigReloader().reload();
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return true;
         }
 
         @Override

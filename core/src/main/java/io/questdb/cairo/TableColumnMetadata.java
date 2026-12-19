@@ -172,14 +172,19 @@ public class TableColumnMetadata implements Plannable {
      * the column, so a Parquet export of a scan that renames a table column keeps the table's field id for it.
      */
     public static TableColumnMetadata copyOf(RecordMetadata metadata, int index, String name) {
+        return copyOf(metadata, index, name, metadata.isSymbolTableStatic(index), metadata.getMetadata(index));
+    }
+
+    /** Copies a projected column with the nested fields and symbol-table capability its reader supplies. */
+    public static TableColumnMetadata copyOf(RecordMetadata metadata, int index, String name, boolean symbolTableStatic, @Nullable RecordMetadata fields) {
         final TableColumnMetadata source = metadata.getColumnMetadata(index);
         final TableColumnMetadata copy = new TableColumnMetadata(
                 name,
                 metadata.getColumnType(index),
                 metadata.getColumnIndexType(index),
                 metadata.getIndexValueBlockCapacity(index),
-                metadata.isSymbolTableStatic(index),
-                metadata.getMetadata(index),
+                symbolTableStatic,
+                fields,
                 source.getWriterIndex(),
                 source.isDedupKeyFlag(),
                 source.getReplacingIndex(),

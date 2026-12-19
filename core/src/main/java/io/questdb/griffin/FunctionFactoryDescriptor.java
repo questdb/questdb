@@ -25,6 +25,8 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.engine.functions.ArgSwappingFunctionFactory;
+import io.questdb.griffin.engine.functions.NegatingFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.NotFunctionFactory;
 import io.questdb.griffin.engine.functions.bool.OrFunctionFactory;
@@ -34,30 +36,40 @@ import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.std.IntObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 public class FunctionFactoryDescriptor {
     private static final int ARRAY_MASK = 1 << 31;
     private static final int CONST_MASK = 1 << 30;
     private static final int TYPE_MASK = ~(ARRAY_MASK | CONST_MASK);
     private static final IntObjHashMap<String> typeNameMap = new IntObjHashMap<>();
+    private final AggregateLowering.Family aggregateLowering;
     private final long[] argTypes;
     private final ComparisonOperator comparisonOperator;
+    private final FunctionFactory.EmptyInputResult emptyInputResult;
     private final FunctionFactory factory;
+    private final FunctionFactory implementation;
     private final boolean isAnd;
+    private final boolean isArgumentReadForEveryRow;
     private final boolean isArrayElementWiseScalar;
     private final boolean isCase;
     private final boolean isCast;
     private final boolean isEquality;
+    private final boolean isIntrinsic;
     private final boolean isListed;
+    private final boolean isNegated;
     private final boolean isNot;
     private final boolean isOr;
     private final boolean isRowCount;
+    private final boolean isSwapped;
     private final boolean isSwitch;
     private final String name;
     private final int openParenIndex;
     private final FunctionFactory.OrderDependence orderDependence;
     private final FunctionFactoryDescriptor policyVariant;
+    private final ScalarLowering.Operation scalarLowering;
     private final int sigArgCount;
+    private final WindowLowering.Family windowLowering;
     private FunctionFactoryDescriptor commutedEquality;
 
     public FunctionFactoryDescriptor(FunctionFactory factory) throws SqlException {
@@ -77,6 +89,31 @@ public class FunctionFactoryDescriptor {
 
     private FunctionFactoryDescriptor(FunctionFactory factory, boolean isListed) throws SqlException {
         this.factory = factory;
+        boolean negate = false;
+        boolean swap = false;
+        FunctionFactory delegate = factory;
+        while (delegate.getClass() == NegatingFunctionFactory.class || delegate.getClass() == ArgSwappingFunctionFactory.class) {
+            if (delegate.getClass() == NegatingFunctionFactory.class) {
+                negate = !negate;
+                delegate = ((NegatingFunctionFactory) delegate).getDelegate();
+            } else {
+                swap = !swap;
+                delegate = ((ArgSwappingFunctionFactory) delegate).getDelegate();
+            }
+        }
+        this.implementation = delegate;
+        final Class<?> implClass = delegate.getClass();
+        final ScalarLowering.Operation builtinScalar = BuiltinFunctionLowerings.scalarLowering(implClass);
+        this.scalarLowering = builtinScalar != null ? builtinScalar : delegate.getScalarLowering();
+        final AggregateLowering.Family builtinAggregate = BuiltinFunctionLowerings.aggregateLowering(implClass);
+        this.aggregateLowering = builtinAggregate != null ? builtinAggregate : delegate.getAggregateLowering();
+        final WindowLowering.Family builtinWindow = BuiltinFunctionLowerings.windowLowering(implClass);
+        this.windowLowering = builtinWindow != null ? builtinWindow : delegate.getWindowLowering();
+        this.isIntrinsic = scalarLowering != null
+                || BuiltinFunctionLowerings.isAggregateIntrinsic(implClass)
+                || delegate.isAggregateIntrinsic();
+        this.isNegated = negate;
+        this.isSwapped = swap;
         final Class<?> factoryClass = factory.getClass();
         this.isAnd = factoryClass == AndFunctionFactory.class;
         this.isArrayElementWiseScalar = factory.isArrayElementWiseScalar();
@@ -90,6 +127,15 @@ public class FunctionFactoryDescriptor {
         this.openParenIndex = validateSignatureAndGetNameSeparator(sig);
         this.name = sig.substring(0, openParenIndex);
         this.orderDependence = factory.isGroupBy() ? factory.getOrderDependence() : FunctionFactory.OrderDependence.NONE;
+        if (factory.isGroupBy()) {
+            final FunctionFactory.EmptyInputResult builtinEmpty = BuiltinFunctionLowerings.emptyInputResult(factoryClass);
+            this.emptyInputResult = builtinEmpty != null ? builtinEmpty : factory.getEmptyInputResult();
+            this.isArgumentReadForEveryRow = BuiltinFunctionLowerings.isArgumentReadForEveryRow(factoryClass)
+                    || factory.isArgumentReadForEveryRow();
+        } else {
+            this.emptyInputResult = FunctionFactory.EmptyInputResult.UNKNOWN;
+            this.isArgumentReadForEveryRow = false;
+        }
         // validate data types
         int typeCount = 0;
         for (
@@ -137,7 +183,7 @@ public class FunctionFactoryDescriptor {
         this.sigArgCount = typeCount;
         this.comparisonOperator = sigArgCount == 2 ? ComparisonOperator.of(name) : null;
         this.isCast = "cast".equals(name);
-        this.isEquality = comparisonOperator == ComparisonOperator.EQUAL;
+        this.isEquality = scalarLowering != null && comparisonOperator == ComparisonOperator.EQUAL;
         this.isRowCount = sigArgCount == 0 && factory.isGroupBy() && factory.isNonNullRowCount();
         final FunctionFactory variant = factory.getPolicyVariant();
         this.policyVariant = variant == factory ? this : new FunctionFactoryDescriptor(variant, isListed);
@@ -296,6 +342,11 @@ public class FunctionFactoryDescriptor {
         return openParenIndex;
     }
 
+    /** The type tag the signature declares at the given position, without its array and constant flags. */
+    public short getArgType(int index) {
+        return toTypeTag(getArgTypeWithFlags(index));
+    }
+
     public int getArgTypeWithFlags(int index) {
         int arrayIndex = index / 2;
         long mask = argTypes[arrayIndex];
@@ -322,8 +373,20 @@ public class FunctionFactoryDescriptor {
         }
     }
 
+    /**
+     * What the aggregate returns over no rows, as the factory's own class declares it; UNKNOWN for a function that
+     * is not an aggregate.
+     */
+    public FunctionFactory.EmptyInputResult getEmptyInputResult() {
+        return emptyInputResult;
+    }
+
     public FunctionFactory getFactory() {
         return factory;
+    }
+
+    public FunctionFactory getImplementation() {
+        return implementation;
     }
 
     public String getName() {
@@ -338,12 +401,27 @@ public class FunctionFactoryDescriptor {
         return orderDependence;
     }
 
+    /** The built-in aggregate family declared by the concrete factory, or null when it declares none. */
+    public @Nullable AggregateLowering.Family getAggregateLowering() {
+        return aggregateLowering;
+    }
+
     /**
      * The overload a call an EXPIRE ROWS policy states binds instead of this one, see
      * {@link FunctionFactory#getPolicyVariant}; this overload itself when its factory has no policy variant.
      */
     public FunctionFactoryDescriptor getPolicyVariant() {
         return policyVariant;
+    }
+
+    /** The operation the concrete factory declares, or null when it has no batch lowering of its own. */
+    public @Nullable ScalarLowering.Operation getScalarLowering() {
+        return scalarLowering;
+    }
+
+    /** The window family the concrete factory declares, or null when the batch engine has no kernel for it yet. */
+    public @Nullable WindowLowering.Family getWindowLowering() {
+        return windowLowering;
     }
 
     public int getSigArgCount() {
@@ -354,6 +432,13 @@ public class FunctionFactoryDescriptor {
         return isAnd;
     }
 
+    /**
+     * Whether the aggregate reads its argument for every row it aggregates, as the factory's own class declares it;
+     * false for a function that is not an aggregate.
+     */
+    public boolean isArgumentReadForEveryRow() {
+        return isArgumentReadForEveryRow;
+    }
     public boolean isArrayElementWiseScalar() {
         return isArrayElementWiseScalar;
     }
@@ -374,12 +459,24 @@ public class FunctionFactoryDescriptor {
         return isEquality;
     }
 
+    public boolean isIntrinsic() {
+        return isIntrinsic;
+    }
+
     /**
      * Whether a function list file orders this factory, or the factory a negating or argument-swapping alias derives
      * from, so that {@link OverloadResolver} keeps the list order on a tie with it instead of comparing the arguments.
      */
     public boolean isListed() {
         return isListed;
+    }
+
+    public boolean isNegated() {
+        return isNegated;
+    }
+
+    public boolean isSwapped() {
+        return isSwapped;
     }
 
     public boolean isNot() {

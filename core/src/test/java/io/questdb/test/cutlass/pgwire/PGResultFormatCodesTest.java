@@ -30,6 +30,7 @@ import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cutlass.pgwire.PGMessageProcessingException;
+import io.questdb.cutlass.pgwire.PGOids;
 import io.questdb.cutlass.pgwire.PGPipelineEntry;
 import io.questdb.cutlass.pgwire.TypesAndSelect;
 import io.questdb.griffin.CompiledQuery;
@@ -46,7 +47,13 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -435,25 +442,75 @@ public class PGResultFormatCodesTest extends BasePGTest {
     }
 
     @Test
+    public void testComputedArrayResultsMatchOnBothEngines() throws Exception {
+        // the batch engine computes array binds of every element type, so it renders them as legacy does
+        assertWithPgServerExtendedBinaryOnly((connection, binary, mode, port) -> {
+            final String sql = "SELECT $1 AS arr";
+            final String[] engines = {"legacy", "batch"};
+            final String[] numericResults = new String[engines.length];
+            for (int e = 0; e < engines.length; e++) {
+                try (RawPGClient client = new RawPGClient(port, engines[e])) {
+                    // the text format lists the elements unquoted, as ArrayTypeDriver.arrayToPgWire renders them
+                    assertSingleValue("{hello,NULL,,❤️,𝄞z}", client.queryParam(sql, PG_OID_VARCHAR_ARRAY, "{hello,NULL,\"\",❤️,𝄞z}", FORMAT_TEXT));
+                    assertSingleValue("{β}", client.queryParam(sql, PGOids.PG_ARR_TEXT, "{β}", FORMAT_TEXT));
+                    assertSingleValue("{}", client.queryParam(sql, PG_OID_VARCHAR_ARRAY, "{}", FORMAT_TEXT));
+                    assertSingleValue("{hello,NULL,,❤️,𝄞z}", client.queryBinaryVarcharArrayParam(sql, new String[]{"hello", null, "", "❤️", "𝄞z"}, FORMAT_TEXT));
+                    assertSingleValue("{}", client.queryBinaryVarcharArrayParam(sql, new String[]{}, FORMAT_TEXT));
+                    for (short format : new short[]{FORMAT_TEXT, FORMAT_BINARY}) {
+                        assertSingleValue(null, client.queryNullParam(sql, PG_OID_VARCHAR_ARRAY, format));
+                    }
+                    TestUtils.assertContains(Assert.assertThrows(AssertionError.class,
+                            () -> client.queryParam(sql, PG_OID_VARCHAR_ARRAY, "{hello,world}", FORMAT_BINARY)).getMessage(),
+                            "binary result format is not supported for arrays with element type VARCHAR");
+                    assertClientCanQueryAfterError(client);
+                    TestUtils.assertContains(Assert.assertThrows(AssertionError.class,
+                            () -> client.queryBinaryVarcharArrayParam(sql, new String[]{"hello"}, FORMAT_BINARY)).getMessage(),
+                            "binary result format is not supported for arrays with element type VARCHAR");
+                    assertClientCanQueryAfterError(client);
+                    // an array bind of another element type holds a NULL, or a value its text parses into
+                    final StringBuilder results = new StringBuilder();
+                    for (int oid : new int[]{PGOids.PG_ARR_INT4, PGOids.PG_ARR_INT2, PGOids.PG_ARR_BOOL, PGOids.PG_ARR_FLOAT4,
+                            PGOids.PG_ARR_DATE, PGOids.PG_ARR_TIMESTAMP, PGOids.PG_ARR_UUID, PGOids.PG_ARR_BYTEA}) {
+                        for (short format : new short[]{FORMAT_TEXT, FORMAT_BINARY}) {
+                            results.append(oid).append(' ').append(format).append(": ");
+                            try {
+                                results.append(client.queryParam(sql, oid, "{1,2}", format).getQuick(0).getQuick(0));
+                            } catch (AssertionError error) {
+                                results.append(error.getMessage());
+                                assertClientCanQueryAfterError(client);
+                            }
+                            results.append(", ").append(client.queryNullParam(sql, oid, format).getQuick(0).getQuick(0)).append('\n');
+                        }
+                    }
+                    numericResults[e] = results.toString();
+                }
+            }
+            TestUtils.assertEquals(numericResults[0], numericResults[1]);
+        });
+    }
+
+    @Test
     public void testBinaryVarcharArrayIsRejectedWithActionableError() throws Exception {
         // outColBinArr() only encodes DOUBLE elements. A varchar array reaches
         // a projection through a bind variable, and asking for it in binary used to trip an
         // unconditional AssertionError inside countNotNull() - a critical log line and an opaque
         // "Unsupported array element type: 26" for what is a plain limitation.
         assertWithPgServerExtendedBinaryOnly((connection, binary, mode, port) -> {
-            try (RawPGClient client = newRawClient(port)) {
-                try {
-                    client.queryParam("SELECT $1 AS arr", PG_OID_VARCHAR_ARRAY, "{hello,world}", FORMAT_BINARY);
-                    Assert.fail("expected a rejection");
-                } catch (AssertionError e) {
-                    TestUtils.assertContains(e.getMessage(), "binary result format is not supported for arrays");
-                    TestUtils.assertContains(e.getMessage(), "VARCHAR");
+            for (String engine : new String[]{"legacy", "batch"}) {
+                try (RawPGClient client = newRawClient(port, engine)) {
+                    try {
+                        client.queryParam("SELECT $1 AS arr", PG_OID_VARCHAR_ARRAY, "{hello,world}", FORMAT_BINARY);
+                        Assert.fail("expected a rejection");
+                    } catch (AssertionError e) {
+                        TestUtils.assertContains(e.getMessage(), "binary result format is not supported for arrays");
+                        TestUtils.assertContains(e.getMessage(), "VARCHAR");
+                    }
+                    // the text format is the supported path and must keep working
+                    ObjList<ObjList<String>> rows =
+                            client.queryParam("SELECT $1 AS arr", PG_OID_VARCHAR_ARRAY, "{hello,world}", FORMAT_TEXT);
+                    Assert.assertEquals(1, rows.size());
+                    Assert.assertEquals("{hello,world}", rows.getQuick(0).getQuick(0));
                 }
-                // the text format is the supported path and must keep working
-                ObjList<ObjList<String>> rows =
-                        client.queryParam("SELECT $1 AS arr", PG_OID_VARCHAR_ARRAY, "{hello,world}", FORMAT_TEXT);
-                Assert.assertEquals(1, rows.size());
-                Assert.assertEquals("{hello,world}", rows.getQuick(0).getQuick(0));
             }
         });
     }
@@ -676,21 +733,23 @@ public class PGResultFormatCodesTest extends BasePGTest {
             big.append('}');
             final String literal = big.toString();
 
-            try (RawPGClient client = newRawClient(port)) {
-                try {
-                    client.queryParam("SELECT $1 AS arr", PG_OID_VARCHAR_ARRAY, literal, FORMAT_TEXT);
-                    Assert.fail("expected a send-buffer error");
-                } catch (AssertionError e) {
-                    final String message = e.getMessage();
-                    TestUtils.assertContains(message, "not enough space in send buffer");
-                    final Matcher m = Pattern.compile("requiredSize=(\\d+)").matcher(message);
-                    Assert.assertTrue("no requiredSize in: " + message, m.find());
-                    // the literal round-trips unchanged, so the field needs its length plus a prefix
-                    Assert.assertTrue(
-                            "requiredSize=" + m.group(1) + " must cover the " + literal.length()
-                                    + "-byte array literal",
-                            Long.parseLong(m.group(1)) >= Integer.BYTES + literal.length()
-                    );
+            for (String engine : new String[]{"legacy", "batch"}) {
+                try (RawPGClient client = newRawClient(port, engine)) {
+                    try {
+                        client.queryParam("SELECT $1 AS arr", PG_OID_VARCHAR_ARRAY, literal, FORMAT_TEXT);
+                        Assert.fail("expected a send-buffer error");
+                    } catch (AssertionError e) {
+                        final String message = e.getMessage();
+                        TestUtils.assertContains(message, "not enough space in send buffer");
+                        final Matcher m = Pattern.compile("requiredSize=(\\d+)").matcher(message);
+                        Assert.assertTrue("no requiredSize in: " + message, m.find());
+                        // the literal round-trips unchanged, so the field needs its length plus a prefix
+                        Assert.assertTrue(
+                                "requiredSize=" + m.group(1) + " must cover the " + literal.length()
+                                        + "-byte array literal",
+                                Long.parseLong(m.group(1)) >= Integer.BYTES + literal.length()
+                        );
+                    }
                 }
             }
         });
@@ -706,22 +765,24 @@ public class PGResultFormatCodesTest extends BasePGTest {
             final int renderedArrayLength = value.length() + 2; // {value}
             final long trueRowSize = DATA_ROW_HEADER_SIZE + Integer.BYTES + renderedArrayLength;
 
-            try (RawPGClient client = newRawClient(port)) {
-                try {
-                    client.queryBinaryVarcharArrayParam(
-                            "SELECT $1 AS arr", new String[]{value}, FORMAT_TEXT
-                    );
-                    Assert.fail("expected a send-buffer error");
-                } catch (AssertionError e) {
-                    final String message = e.getMessage();
-                    TestUtils.assertContains(message, "not enough space in send buffer");
-                    final Matcher m = Pattern.compile("requiredSize=(\\d+)").matcher(message);
-                    Assert.assertTrue("no requiredSize in: " + message, m.find());
-                    final long requiredSize = Long.parseLong(m.group(1));
-                    Assert.assertTrue(
-                            "requiredSize=" + requiredSize + " must cover the row's " + trueRowSize + " bytes",
-                            requiredSize >= trueRowSize
-                    );
+            for (String engine : new String[]{"legacy", "batch"}) {
+                try (RawPGClient client = newRawClient(port, engine)) {
+                    try {
+                        client.queryBinaryVarcharArrayParam(
+                                "SELECT $1 AS arr", new String[]{value}, FORMAT_TEXT
+                        );
+                        Assert.fail("expected a send-buffer error");
+                    } catch (AssertionError e) {
+                        final String message = e.getMessage();
+                        TestUtils.assertContains(message, "not enough space in send buffer");
+                        final Matcher m = Pattern.compile("requiredSize=(\\d+)").matcher(message);
+                        Assert.assertTrue("no requiredSize in: " + message, m.find());
+                        final long requiredSize = Long.parseLong(m.group(1));
+                        Assert.assertTrue(
+                                "requiredSize=" + requiredSize + " must cover the row's " + trueRowSize + " bytes",
+                                requiredSize >= trueRowSize
+                        );
+                    }
                 }
             }
         });
@@ -907,6 +968,18 @@ public class PGResultFormatCodesTest extends BasePGTest {
         }
     }
 
+    private static void assertSingleValue(String expected, ObjList<ObjList<String>> rows) {
+        Assert.assertEquals(1, rows.size());
+        Assert.assertEquals(1, rows.getQuick(0).size());
+        Assert.assertEquals(expected, rows.getQuick(0).getQuick(0));
+    }
+
+    private static void assertClientCanQueryAfterError(RawPGClient client) throws IOException {
+        final ObjList<ObjList<String>> rows = client.query("SELECT 1", formats(1, FORMAT_TEXT));
+        Assert.assertEquals(1, rows.size());
+        Assert.assertEquals(1, rows.getQuick(0).size());
+        Assert.assertEquals("1", rows.getQuick(0).getQuick(0));
+    }
     private static void assertLongArrayResultRejected(RawPGClient client, short resultFormat) throws IOException {
         try {
             client.query("SELECT * FROM test_long_array_result()", formats(1, resultFormat));
@@ -935,6 +1008,440 @@ public class PGResultFormatCodesTest extends BasePGTest {
     }
 
     private static RawPGClient newRawClient(int port) throws IOException {
-        return new RawPGClient(port, MAX_MESSAGE_LEN, SOCKET_TIMEOUT_MS);
+        return new RawPGClient(port);
+    }
+
+    private static RawPGClient newRawClient(int port, String engine) throws IOException {
+        return new RawPGClient(port, engine);
+    }
+
+    /**
+     * A raw pgwire frontend. It reads every backend message strictly: a DataRow whose declared
+     * length does not match the bytes its declared field count consumes fails the test instead of
+     * silently desynchronising, and a server that stops mid-message trips the socket timeout.
+     */
+    static final class RawPGClient implements AutoCloseable {
+        static final short FORMAT_BINARY = 1;
+        static final short FORMAT_TEXT = 0;
+        static final int PG_OID_INT8_ARRAY = 1016;
+        static final int PG_OID_VARCHAR = 1043;
+        static final int PG_OID_VARCHAR_ARRAY = 1015;
+        private static final int PROTOCOL_VERSION_3_0 = 196_608;
+        private final DataInputStream in;
+        private final OutputStream out;
+        private final Socket socket;
+
+        RawPGClient(int port) throws IOException {
+            this(port, null);
+        }
+
+        RawPGClient(int port, String engine) throws IOException {
+            socket = new Socket();
+            try {
+                socket.connect(new InetSocketAddress("127.0.0.1", port), SOCKET_TIMEOUT_MS);
+                // a hang shows up as this timeout rather than as a stuck test
+                socket.setSoTimeout(SOCKET_TIMEOUT_MS);
+                in = new DataInputStream(socket.getInputStream());
+                out = socket.getOutputStream();
+                startup(engine);
+            } catch (Throwable t) {
+                // try-with-resources never binds a resource whose constructor threw
+                socket.close();
+                throw t;
+            }
+        }
+
+        void assertHealthy() throws IOException {
+            assertClientCanQueryAfterError(this);
+        }
+
+        @Override
+        public void close() throws IOException {
+            socket.close();
+        }
+
+        void closeUnnamedStatement() throws IOException {
+            send('C', ByteBuffer.allocate(2).put((byte) 'S').put((byte) 0));
+            sync();
+            readToReadyForQuery();
+        }
+
+        void openPortal(String sql) throws IOException {
+            parse(sql);
+            bind(new short[0]);
+            sync();
+            readToReadyForQuery();
+        }
+
+        PortalPage fetch(int quota) throws IOException {
+            ByteBuffer body = ByteBuffer.allocate(5);
+            body.put((byte) 0).putInt(quota);
+            send('E', body);
+            sync();
+            final ObjList<ObjList<String>> rows = new ObjList<>();
+            String terminal = null;
+            byte[] type = new byte[1];
+            while (true) {
+                byte[] message = readMessage(type);
+                switch (type[0]) {
+                    case 'D' -> {
+                        Assert.assertNull("DataRow after portal terminal", terminal);
+                        rows.add(readDataRow(message));
+                    }
+                    case 's' -> {
+                        Assert.assertNull(terminal);
+                        Assert.assertEquals(0, message.length);
+                        terminal = "PortalSuspended";
+                    }
+                    case 'C' -> {
+                        Assert.assertNull(terminal);
+                        Assert.assertEquals(0, message[message.length - 1]);
+                        terminal = new String(message, 0, message.length - 1, StandardCharsets.UTF_8);
+                    }
+                    case 'Z' -> {
+                        Assert.assertNotNull(terminal);
+                        return new PortalPage(rows, terminal);
+                    }
+                    case 'E' -> Assert.fail(new String(message, StandardCharsets.UTF_8));
+                    default -> Assert.fail("unexpected portal message " + (char) type[0]);
+                }
+            }
+        }
+
+        record PortalPage(ObjList<ObjList<String>> rows, String terminal) {
+        }
+
+        void parseAndSync(String sql) throws IOException {
+            parse(sql);
+            sync();
+            readToReadyForQuery();
+        }
+
+        public ObjList<ObjList<String>> query(String sql, short[] resultFormats) throws IOException {
+            parse(sql);
+            bind(resultFormats);
+            execute();
+            sync();
+            return readToReadyForQuery();
+        }
+
+        /**
+         * Runs a single-parameter statement, sending the parameter in text format and asking for the
+         * result in {@code resultFormat}. The only route to a varchar-element array projection.
+         */
+        public ObjList<ObjList<String>> queryParam(
+                String sql, int paramTypeOid, String paramText, short resultFormat
+        ) throws IOException {
+            byte[] sqlBytes = cString(sql);
+            ByteBuffer parseBody = ByteBuffer.allocate(sqlBytes.length + 16);
+            parseBody.put((byte) 0);              // unnamed statement
+            parseBody.put(sqlBytes);
+            parseBody.putShort((short) 1);        // one parameter type OID
+            parseBody.putInt(paramTypeOid);
+            send('P', parseBody);
+
+            byte[] paramBytes = paramText.getBytes(StandardCharsets.UTF_8);
+            ByteBuffer bindBody = ByteBuffer.allocate(paramBytes.length + 32);
+            bindBody.put((byte) 0);               // unnamed portal
+            bindBody.put((byte) 0);               // unnamed statement
+            bindBody.putShort((short) 1);         // one parameter format code
+            bindBody.putShort(FORMAT_TEXT);
+            bindBody.putShort((short) 1);         // one parameter
+            bindBody.putInt(paramBytes.length);
+            bindBody.put(paramBytes);
+            bindBody.putShort((short) 1);         // one result format code
+            bindBody.putShort(resultFormat);
+            send('B', bindBody);
+
+            execute();
+            sync();
+            return readToReadyForQuery();
+        }
+
+        public ObjList<ObjList<String>> queryBinaryLongArrayParam(
+                String sql, long[] values, short resultFormat
+        ) throws IOException {
+            byte[] sqlBytes = cString(sql);
+            ByteBuffer parseBody = ByteBuffer.allocate(sqlBytes.length + 16);
+            parseBody.put((byte) 0);              // unnamed statement
+            parseBody.put(sqlBytes);
+            parseBody.putShort((short) 1);        // one parameter type OID
+            parseBody.putInt(PG_OID_INT8_ARRAY);
+            send('P', parseBody);
+
+            ByteBuffer array = ByteBuffer.allocate(5 * Integer.BYTES + values.length * 3 * Integer.BYTES);
+            array.putInt(1);                      // dimensions
+            array.putInt(0);                      // has nulls
+            array.putInt(20);                     // int8 element OID
+            array.putInt(values.length);
+            array.putInt(1);                      // lower bound
+            for (int i = 0; i < values.length; i++) {
+                array.putInt(Long.BYTES);
+                array.putLong(values[i]);
+            }
+            array.flip();
+
+            ByteBuffer bindBody = ByteBuffer.allocate(array.remaining() + 32);
+            bindBody.put((byte) 0);               // unnamed portal
+            bindBody.put((byte) 0);               // unnamed statement
+            bindBody.putShort((short) 1);         // one parameter format code
+            bindBody.putShort(FORMAT_BINARY);
+            bindBody.putShort((short) 1);         // one parameter
+            bindBody.putInt(array.remaining());
+            bindBody.put(array);
+            bindBody.putShort((short) 1);         // one result format code
+            bindBody.putShort(resultFormat);
+            send('B', bindBody);
+
+            execute();
+            sync();
+            return readToReadyForQuery();
+        }
+
+        public ObjList<ObjList<String>> queryNullParam(String sql, int paramTypeOid, short resultFormat) throws IOException {
+            byte[] sqlBytes = cString(sql);
+            ByteBuffer parseBody = ByteBuffer.allocate(sqlBytes.length + 16);
+            parseBody.put((byte) 0);              // unnamed statement
+            parseBody.put(sqlBytes);
+            parseBody.putShort((short) 1);        // one parameter type OID
+            parseBody.putInt(paramTypeOid);
+            send('P', parseBody);
+
+            ByteBuffer bindBody = ByteBuffer.allocate(32);
+            bindBody.put((byte) 0);               // unnamed portal
+            bindBody.put((byte) 0);               // unnamed statement
+            bindBody.putShort((short) 0);         // no parameter format codes
+            bindBody.putShort((short) 1);         // one parameter
+            bindBody.putInt(-1);                  // NULL
+            bindBody.putShort((short) 1);         // one result format code
+            bindBody.putShort(resultFormat);
+            send('B', bindBody);
+
+            execute();
+            sync();
+            return readToReadyForQuery();
+        }
+
+        public ObjList<ObjList<String>> queryBinaryVarcharArrayParam(
+                String sql, String[] values, short resultFormat
+        ) throws IOException {
+            byte[] sqlBytes = cString(sql);
+            ByteBuffer parseBody = ByteBuffer.allocate(sqlBytes.length + 16);
+            parseBody.put((byte) 0);              // unnamed statement
+            parseBody.put(sqlBytes);
+            parseBody.putShort((short) 1);        // one parameter type OID
+            parseBody.putInt(PG_OID_VARCHAR_ARRAY);
+            send('P', parseBody);
+
+            final byte[][] encoded = new byte[values.length][];
+            int arraySize = 5 * Integer.BYTES;
+            for (int i = 0; i < values.length; i++) {
+                if (values[i] != null) {
+                    encoded[i] = values[i].getBytes(StandardCharsets.UTF_8);
+                    arraySize += encoded[i].length;
+                }
+                arraySize += Integer.BYTES;
+            }
+
+            ByteBuffer array = ByteBuffer.allocate(arraySize);
+            array.putInt(1);                      // dimensions
+            array.putInt(0);                      // has nulls (the server validates each element)
+            array.putInt(PG_OID_VARCHAR);
+            array.putInt(values.length);
+            array.putInt(1);                      // lower bound
+            for (int i = 0; i < encoded.length; i++) {
+                if (encoded[i] == null) {
+                    array.putInt(-1);
+                } else {
+                    array.putInt(encoded[i].length);
+                    array.put(encoded[i]);
+                }
+            }
+            array.flip();
+
+            ByteBuffer bindBody = ByteBuffer.allocate(array.remaining() + 32);
+            bindBody.put((byte) 0);               // unnamed portal
+            bindBody.put((byte) 0);               // unnamed statement
+            bindBody.putShort((short) 1);         // one parameter format code
+            bindBody.putShort(FORMAT_BINARY);
+            bindBody.putShort((short) 1);         // one parameter
+            bindBody.putInt(array.remaining());
+            bindBody.put(array);
+            bindBody.putShort((short) 1);         // one result format code
+            bindBody.putShort(resultFormat);
+            send('B', bindBody);
+
+            execute();
+            sync();
+            return readToReadyForQuery();
+        }
+
+        private static byte[] cString(String s) {
+            byte[] utf8 = s.getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = new byte[utf8.length + 1];
+            System.arraycopy(utf8, 0, bytes, 0, utf8.length);
+            return bytes;
+        }
+
+        private void bind(short[] resultFormats) throws IOException {
+            ByteBuffer body = ByteBuffer.allocate(64 + 2 * resultFormats.length);
+            body.put((byte) 0);           // unnamed portal
+            body.put((byte) 0);           // unnamed statement
+            body.putShort((short) 0);     // no parameter format codes
+            body.putShort((short) 0);     // no parameters
+            body.putShort((short) resultFormats.length);
+            for (short f : resultFormats) {
+                body.putShort(f);
+            }
+            send('B', body);
+        }
+
+        private void execute() throws IOException {
+            ByteBuffer body = ByteBuffer.allocate(8);
+            body.put((byte) 0);           // unnamed portal
+            body.putInt(0);               // no row limit
+            send('E', body);
+        }
+
+        private void parse(String sql) throws IOException {
+            byte[] sqlBytes = cString(sql);
+            ByteBuffer body = ByteBuffer.allocate(sqlBytes.length + 8);
+            body.put((byte) 0);           // unnamed statement
+            body.put(sqlBytes);
+            body.putShort((short) 0);     // no parameter type OIDs
+            send('P', body);
+        }
+
+        private ObjList<String> readDataRow(byte[] body) {
+            ByteBuffer bb = ByteBuffer.wrap(body);
+            int columnCount = bb.getShort() & 0xffff;
+            ObjList<String> row = new ObjList<>(columnCount);
+            for (int i = 0; i < columnCount; i++) {
+                Assert.assertTrue(
+                        "DataRow ran out of bytes at column " + i + " of " + columnCount
+                                + ": the row declares more fields than it carries",
+                        bb.remaining() >= Integer.BYTES
+                );
+                int len = bb.getInt();
+                if (len == -1) {
+                    row.add(null);
+                    continue;
+                }
+                Assert.assertTrue(
+                        "DataRow column " + i + " declares " + len + " bytes but only "
+                                + bb.remaining() + " remain in the message",
+                        len >= 0 && len <= bb.remaining()
+                );
+                byte[] value = new byte[len];
+                bb.get(value);
+                row.add(new String(value, StandardCharsets.UTF_8));
+            }
+            Assert.assertEquals(
+                    "DataRow declared length does not match the bytes its fields consume",
+                    0, bb.remaining()
+            );
+            return row;
+        }
+
+        private byte[] readMessage(byte[] type) throws IOException {
+            type[0] = in.readByte();
+            int len = in.readInt();
+            // the defects under test desynchronise the stream, so this "length" can be read out of
+            // the middle of a payload. Bound it from above too, or a bogus value up to 2^31
+            // allocates its way to an OutOfMemoryError in the shared surefire fork.
+            Assert.assertTrue(
+                    "bogus message length " + len + " for type '" + (char) type[0] + "'",
+                    len >= 4 && len <= MAX_MESSAGE_LEN
+            );
+            byte[] body = new byte[len - 4];
+            in.readFully(body);
+            return body;
+        }
+
+        private ObjList<ObjList<String>> readToReadyForQuery() throws IOException {
+            ObjList<ObjList<String>> rows = new ObjList<>();
+            byte[] type = new byte[1];
+            String error = null;
+            while (true) {
+                byte[] body = readMessage(type);
+                switch (type[0]) {
+                    case 'D':
+                        rows.add(readDataRow(body));
+                        break;
+                    case 'E':
+                        // keep reading: the ReadyForQuery that closes the batch has to be consumed
+                        // before we bail, or the next query on this connection reads it instead of
+                        // its own response and silently reports no rows
+                        error = new String(body, StandardCharsets.UTF_8).replace('\0', '|');
+                        break;
+                    case 'Z':
+                        if (error != null) {
+                            Assert.fail("server returned an error: " + error);
+                        }
+                        return rows;
+                    default:
+                        // T, C, S, 1, 2, n and friends carry no row data
+                        break;
+                }
+            }
+        }
+
+        private void send(char type, ByteBuffer body) throws IOException {
+            int len = body.position();
+            ByteBuffer msg = ByteBuffer.allocate(len + 5);
+            msg.put((byte) type);
+            msg.putInt(len + 4);
+            msg.put(body.array(), 0, len);
+            out.write(msg.array(), 0, msg.position());
+            out.flush();
+        }
+
+        private void sync() throws IOException {
+            send('S', ByteBuffer.allocate(0));
+        }
+
+        private void startup(String engine) throws IOException {
+            byte[] user = cString("user");
+            byte[] userValue = cString("admin");
+            byte[] database = cString("database");
+            byte[] databaseValue = cString("qdb");
+            byte[] options = engine == null ? new byte[0] : cString("options");
+            byte[] value = engine == null ? new byte[0] : cString("-cquery_engine=" + engine);
+            int len = 4 + 4 + user.length + userValue.length + database.length + databaseValue.length + options.length + value.length + 1;
+            ByteBuffer msg = ByteBuffer.allocate(len);
+            msg.putInt(len);
+            msg.putInt(PROTOCOL_VERSION_3_0);
+            msg.put(user).put(userValue).put(database).put(databaseValue).put(options).put(value);
+            msg.put((byte) 0);
+            out.write(msg.array(), 0, msg.position());
+            out.flush();
+
+            byte[] type = new byte[1];
+            while (true) {
+                byte[] body;
+                try {
+                    body = readMessage(type);
+                } catch (EOFException e) {
+                    throw new IOException("server closed the socket during startup", e);
+                }
+                if (type[0] == 'R') {
+                    int code = ByteBuffer.wrap(body).getInt();
+                    if (code == 0) {
+                        continue;
+                    }
+                    Assert.assertEquals("expected cleartext password auth", 3, code);
+                    ByteBuffer pwd = ByteBuffer.allocate(32);
+                    pwd.put(cString("quest"));
+                    send('p', pwd);
+                    continue;
+                }
+                if (type[0] == 'Z') {
+                    return;
+                }
+                if (type[0] == 'E') {
+                    Assert.fail("startup failed: " + new String(body, StandardCharsets.UTF_8));
+                }
+            }
+        }
     }
 }

@@ -37,6 +37,10 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -84,7 +88,7 @@ public class ImportFilesFunctionFactory implements FunctionFactory {
         };
     }
 
-    public static class ImportFilesCursorFactory extends AbstractRecordCursorFactory {
+    public static class ImportFilesCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         public static final Log LOG = LogFactory.getLog(ImportFilesCursorFactory.class);
         private FilesRecordCursor cursor;
         private Path importPath = new Path(MemoryTag.NATIVE_PATH);
@@ -97,10 +101,20 @@ public class ImportFilesFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("import_files");
+        }
+
+        @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) {
             executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
             cursor.toTop(executionContext.getCircuitBreaker());
             return cursor;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

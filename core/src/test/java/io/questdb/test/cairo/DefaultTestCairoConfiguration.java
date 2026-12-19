@@ -26,12 +26,20 @@ package io.questdb.test.cairo;
 
 import io.questdb.Metrics;
 import io.questdb.cairo.CommitMode;
+import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.std.FilesFacade;
 import io.questdb.test.std.TestFilesFacadeImpl;
 import org.jetbrains.annotations.NotNull;
 
 public class DefaultTestCairoConfiguration extends DefaultCairoConfiguration {
+
+    @Override
+    public ColumnReadMode getBatchReadMode() {
+        final ColumnReadMode mode = ColumnReadMode.of(Overrides.TEST_BATCH_READ_MODE);
+        assert mode != null : "unknown questdb.test.batch.read.mode";
+        return mode;
+    }
 
     /**
      * The suite's commit mode, or a fuzz test class's own, not the shipped one. A test that never touches a

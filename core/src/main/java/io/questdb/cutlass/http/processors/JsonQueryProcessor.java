@@ -37,6 +37,8 @@ import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cutlass.QueryHostUnavailableException;
+import io.questdb.cutlass.SelectCache;
 import io.questdb.cutlass.http.ActiveConnectionTracker;
 import io.questdb.cutlass.http.HttpChunkedResponse;
 import io.questdb.cutlass.http.HttpConnectionContext;
@@ -49,6 +51,7 @@ import io.questdb.cutlass.http.LocalValue;
 import io.questdb.cutlass.http.ex.RetryOperationException;
 import io.questdb.cutlass.text.Utf8Exception;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.ReadOnlyStatementGate;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -169,33 +172,38 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
     public void execute0(JsonQueryProcessorState state) throws PeerDisconnectedException, PeerIsSlowToReadException {
         OperationFuture fut = state.getOperationFuture();
         final HttpConnectionContext context = state.getHttpConnectionContext();
-        NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
-        SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
-        sqlExecutionContext.setQueryFutureUpdateListener(configuration.getQueryFutureUpdateListener());
-        circuitBreaker.resetTimer();
-
-        if (fut == null) {
-            metrics.jsonQueryMetrics().markStart();
-            state.startExecutionTimer();
-            // do not set random for a new request to avoid copying random from previous request into next one
-            // the only time we need to copy random from the state is when we resume request execution
-            sqlExecutionContext.with(context.getSecurityContext(), null, null, context.getFd(), circuitBreaker.of(context.getFd()));
-            sqlExecutionContext.initNow();
-            if (state.getStatementTimeout() > 0L) {
-                circuitBreaker.setTimeout(state.getStatementTimeout());
-            } else {
-                circuitBreaker.resetMaxTimeToDefault();
-            }
-        }
-
         try {
+            if (context.deferQuery(engine)) {
+                state.handoff = QueryHandoff.EXECUTE;
+                throw PeerIsSlowToReadException.INSTANCE;
+            }
+            NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
+            SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
+            sqlExecutionContext.setQueryFutureUpdateListener(configuration.getQueryFutureUpdateListener());
+            circuitBreaker.resetTimer();
+
+            if (fut == null) {
+                metrics.jsonQueryMetrics().markStart();
+                state.startExecutionTimer();
+                // do not set random for a new request to avoid copying random from previous request into next one
+                // the only time we need to copy random from the state is when we resume request execution
+                sqlExecutionContext.with(context.getSecurityContext(), null, null, context.getFd(), circuitBreaker.of(context.getFd()));
+                sqlExecutionContext.initNow();
+                if (state.getStatementTimeout() > 0L) {
+                    circuitBreaker.setTimeout(state.getStatementTimeout());
+                } else {
+                    circuitBreaker.resetMaxTimeToDefault();
+                }
+            }
+
             state.mountSqlExecutionOwner();
             if (fut != null) {
                 retryQueryExecution(state, fut);
                 return;
             }
 
-            final RecordCursorFactory factory = context.getSelectCache().poll(state.getSelectCacheKey(sqlExecutionContext));
+            sqlExecutionContext.setQueryEngine(context.getRequestQueryEngine(engine));
+            final RecordCursorFactory factory = SelectCache.poll(context.getSelectCache(), state.getSelectCacheKey(sqlExecutionContext));
             if (factory != null) {
                 // queries with sensitive info are not cached, doLog = true
                 if (!state.isSqlExecutionOwnerStarted()) {
@@ -316,7 +324,7 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
     @Override
     public void parkRequest(HttpConnectionContext context, boolean pausedQuery) {
         final JsonQueryProcessorState state = LV.get(context);
-        if (state != null) {
+        if (state != null && state.handoff == null) {
             state.setPausedQuery(pausedQuery);
             // preserve random when we park the context
             SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
@@ -339,16 +347,26 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
     public void resumeSend(HttpConnectionContext context) throws PeerDisconnectedException, PeerIsSlowToReadException {
         final JsonQueryProcessorState state = LV.get(context);
         if (state != null) {
-            // we are resuming request execution, we need to copy random to execution context
-            NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
-            SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
-            sqlExecutionContext.with(context.getSecurityContext(), null, state.getRnd(), context.getFd(), circuitBreaker.of(context.getFd()));
-            if (!state.isPausedQuery()) {
-                context.resumeResponseSend();
-            } else {
-                state.setPausedQuery(false);
+            if (state.handoff == QueryHandoff.EXECUTE) {
+                state.handoff = null;
+                execute0(state);
+                return;
             }
             try {
+                if (state.hasActiveSqlExecutionWork() && context.deferQuery(engine)) {
+                    state.handoff = QueryHandoff.RESUME;
+                    throw PeerIsSlowToReadException.INSTANCE;
+                }
+                state.handoff = null;
+                // we are resuming request execution, we need to copy random to execution context
+                NetworkSqlExecutionCircuitBreaker circuitBreaker = context.getOrCreateCircuitBreaker(engine);
+                SqlExecutionContextImpl sqlExecutionContext = context.getOrCreateSqlExecutionContext(engine, sharedWorkerCount);
+                sqlExecutionContext.with(context.getSecurityContext(), null, state.getRnd(), context.getFd(), circuitBreaker.of(context.getFd()));
+                if (!state.isPausedQuery()) {
+                    context.resumeResponseSend();
+                } else {
+                    state.setPausedQuery(false);
+                }
                 state.resumeSqlExecutionOwner();
                 doResumeSend(state, context);
             } catch (CairoException e) {
@@ -380,6 +398,9 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
     }
 
     private static int getStatusCode(CairoException e) {
+        if (e instanceof QueryHostUnavailableException) {
+            return HTTP_UNAVAILABLE;
+        }
         if (e.isAuthorizationError()) {
             return HTTP_FORBIDDEN;
         }
@@ -577,6 +598,8 @@ public class JsonQueryProcessor implements HttpRequestProcessor, HttpRequestHand
             try {
                 state.resume(response);
                 break;
+            } catch (QueryPendingException e) {
+                throw PeerIsSlowToReadException.INSTANCE;
             } catch (SqlException | ImplicitCastException e) {
                 // close the factory on reset instead of caching it
                 state.setQueryCacheable(false);

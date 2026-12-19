@@ -31,6 +31,7 @@ import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimal64;
 import io.questdb.std.Decimals;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.Numbers;
@@ -41,8 +42,9 @@ import io.questdb.std.str.DirectUtf8String;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8StringSink;
 import io.questdb.std.str.Utf8s;
+import org.jetbrains.annotations.Nullable;
 
-final class ParquetColumnTypeConverter {
+public final class ParquetColumnTypeConverter {
     // Write-time hint mirrored by Rust's parquet encoder. It does not change
     // parquet schema repetition; SYMBOL columns remain Optional.
     static final int PARQUET_SYMBOL_NOT_NULL_HINT = Integer.MIN_VALUE;
@@ -52,8 +54,8 @@ final class ParquetColumnTypeConverter {
 
     // Bound `side` (0 = lo, 1 = hi) of column-top run `run` of the `runCount` runs at `topRowsAddress`;
     // Long.MAX_VALUE past the last run, so a row below it is a row outside every run.
-    private static long topRowsBound(long topRowsAddress, long runCount, long run, int side) {
-        return run < runCount ? Unsafe.getLong(topRowsAddress + (2 * run + side) * Long.BYTES) : Long.MAX_VALUE;
+    private static long topRowsBound(long topRowsAddress, long runCount, long run, int side, long frameRowLo) {
+        return run < runCount ? frameRowLo + Unsafe.getLong(topRowsAddress + (2 * run + side) * Long.BYTES) : Long.MAX_VALUE;
     }
 
     private static void writeFixedNull(int targetType, long targetAddress, int rowIndex) {
@@ -211,12 +213,28 @@ final class ParquetColumnTypeConverter {
      * {@code topRowCount} column-top runs at {@code topRowsAddress} (see
      * {@link RowGroupBuffers#getChunkTopRowsPtr}) convert to NULL.
      */
-    static void convertFixedColumnToString(
+    public static void convertFixedColumnToString(
             int sourceType,
             long sourceDataAddress,
             int rowCount,
             long topRowsAddress,
             long topRowCount,
+            long auxAddress,
+            long dataAddress,
+            long dataSize,
+            StringSink sink
+    ) {
+        convertFixedColumnToString(sourceType, sourceDataAddress, rowCount, null, topRowsAddress, topRowCount, 0, auxAddress, dataAddress, dataSize, sink);
+    }
+
+    public static void convertFixedColumnToString(
+            int sourceType,
+            long sourceDataAddress,
+            int rowCount,
+            @Nullable DirectIntList sortedRows,
+            long topRowsAddress,
+            long topRowCount,
+            long topRowsFrameRowLo,
             long auxAddress,
             long dataAddress,
             long dataSize,
@@ -232,18 +250,19 @@ final class ParquetColumnTypeConverter {
         final int argument2 = ColumnType.isDecimal(sourceType) ? ColumnType.getDecimalScale(sourceType) : 0;
         final long runCount = ColumnType.isNoNullSentinelFixedType(sourceType) ? topRowCount : 0;
         long run = 0;
-        long runLo = topRowsBound(topRowsAddress, runCount, run, 0);
-        long runHi = topRowsBound(topRowsAddress, runCount, run, 1);
+        long runLo = topRowsBound(topRowsAddress, runCount, run, 0, topRowsFrameRowLo);
+        long runHi = topRowsBound(topRowsAddress, runCount, run, 1, topRowsFrameRowLo);
 
         for (int i = 0; i < rowCount; i++) {
-            while (i >= runHi) {
+            final int row = sortedRows == null ? i : sortedRows.get(i);
+            while (row >= runHi) {
                 run++;
-                runLo = topRowsBound(topRowsAddress, runCount, run, 0);
-                runHi = topRowsBound(topRowsAddress, runCount, run, 1);
+                runLo = topRowsBound(topRowsAddress, runCount, run, 0, topRowsFrameRowLo);
+                runHi = topRowsBound(topRowsAddress, runCount, run, 1, topRowsFrameRowLo);
             }
             sink.clear();
-            final boolean hasValue = i < runLo
-                    && converter.convert(sourceDataAddress + i * elementSize, sink, argument1, argument2);
+            final boolean hasValue = row < runLo
+                    && converter.convert(sourceDataAddress + row * elementSize, sink, argument1, argument2);
             if (!hasValue) {
                 Unsafe.putInt(dataAddress + dataOffset, -1);
                 dataOffset += Integer.BYTES;
@@ -269,12 +288,28 @@ final class ParquetColumnTypeConverter {
      * {@code topRowCount} column-top runs at {@code topRowsAddress} (see
      * {@link RowGroupBuffers#getChunkTopRowsPtr}) convert to NULL.
      */
-    static void convertFixedColumnToVarchar(
+    public static void convertFixedColumnToVarchar(
             int sourceType,
             long sourceDataAddress,
             int rowCount,
             long topRowsAddress,
             long topRowCount,
+            long auxAddress,
+            long dataAddress,
+            long dataSize,
+            Utf8StringSink sink
+    ) {
+        convertFixedColumnToVarchar(sourceType, sourceDataAddress, rowCount, null, topRowsAddress, topRowCount, 0, auxAddress, dataAddress, dataSize, sink);
+    }
+
+    public static void convertFixedColumnToVarchar(
+            int sourceType,
+            long sourceDataAddress,
+            int rowCount,
+            @Nullable DirectIntList sortedRows,
+            long topRowsAddress,
+            long topRowCount,
+            long topRowsFrameRowLo,
             long auxAddress,
             long dataAddress,
             long dataSize,
@@ -288,18 +323,19 @@ final class ParquetColumnTypeConverter {
         final int argument2 = ColumnType.isDecimal(sourceType) ? ColumnType.getDecimalScale(sourceType) : 0;
         final long runCount = ColumnType.isNoNullSentinelFixedType(sourceType) ? topRowCount : 0;
         long run = 0;
-        long runLo = topRowsBound(topRowsAddress, runCount, run, 0);
-        long runHi = topRowsBound(topRowsAddress, runCount, run, 1);
+        long runLo = topRowsBound(topRowsAddress, runCount, run, 0, topRowsFrameRowLo);
+        long runHi = topRowsBound(topRowsAddress, runCount, run, 1, topRowsFrameRowLo);
 
         for (int i = 0; i < rowCount; i++) {
-            while (i >= runHi) {
+            final int row = sortedRows == null ? i : sortedRows.get(i);
+            while (row >= runHi) {
                 run++;
-                runLo = topRowsBound(topRowsAddress, runCount, run, 0);
-                runHi = topRowsBound(topRowsAddress, runCount, run, 1);
+                runLo = topRowsBound(topRowsAddress, runCount, run, 0, topRowsFrameRowLo);
+                runHi = topRowsBound(topRowsAddress, runCount, run, 1, topRowsFrameRowLo);
             }
             sink.clear();
-            final boolean hasValue = i < runLo
-                    && converter.convert(sourceDataAddress + i * elementSize, sink, argument1, argument2);
+            final boolean hasValue = row < runLo
+                    && converter.convert(sourceDataAddress + row * elementSize, sink, argument1, argument2);
             final long auxEntryAddress = auxAddress + (long) i * VarcharTypeDriver.VARCHAR_AUX_WIDTH_BYTES;
 
             if (!hasValue) {
@@ -346,7 +382,7 @@ final class ParquetColumnTypeConverter {
                 + " sourceType=" + ColumnType.nameOf(sourceType);
     }
 
-    static void convertVarColumnToFixed(
+    public static void convertVarColumnToFixed(
             int sourceType,
             int targetType,
             long dataAddress,
@@ -359,11 +395,29 @@ final class ParquetColumnTypeConverter {
             Decimal128 decimal128,
             Decimal256 decimal256
     ) {
+        convertVarColumnToFixed(sourceType, targetType, dataAddress, auxAddress, rowCount, null, targetAddress, utf8View, utf16Sink, decimal64, decimal128, decimal256);
+    }
+
+    public static void convertVarColumnToFixed(
+            int sourceType,
+            int targetType,
+            long dataAddress,
+            long auxAddress,
+            int rowCount,
+            @Nullable DirectIntList sortedRows,
+            long targetAddress,
+            DirectUtf8String utf8View,
+            StringSink utf16Sink,
+            Decimal64 decimal64,
+            Decimal128 decimal128,
+            Decimal256 decimal256
+    ) {
         final boolean isVarchar = ColumnType.isVarchar(sourceType);
         for (int i = 0; i < rowCount; i++) {
+            final int row = sortedRows == null ? i : sortedRows.get(i);
             final CharSequence value;
             if (isVarchar) {
-                final long auxEntryAddress = auxAddress + (long) i * VarcharTypeDriver.VARCHAR_AUX_WIDTH_BYTES;
+                final long auxEntryAddress = auxAddress + (long) row * VarcharTypeDriver.VARCHAR_AUX_WIDTH_BYTES;
                 final int header = Unsafe.getInt(auxEntryAddress);
                 if ((header & VarcharTypeDriver.VARCHAR_HEADER_FLAG_NULL) != 0) {
                     writeFixedNull(targetType, targetAddress, i);
@@ -373,7 +427,7 @@ final class ParquetColumnTypeConverter {
                 final long valueAddress = Unsafe.getLong(auxEntryAddress + 8);
                 value = Utf8s.utf8ToUtf16OrView(utf8View.of(valueAddress, valueAddress + size), utf16Sink);
             } else {
-                final long offset = Unsafe.getLong(auxAddress + (long) i * Long.BYTES);
+                final long offset = Unsafe.getLong(auxAddress + (long) row * Long.BYTES);
                 final int length = Unsafe.getInt(dataAddress + offset);
                 if (length < 0) {
                     writeFixedNull(targetType, targetAddress, i);
@@ -390,7 +444,7 @@ final class ParquetColumnTypeConverter {
         }
     }
 
-    static long estimateStringDataSize(int sourceType, int rowCount) {
+    public static long estimateStringDataSize(int sourceType, int rowCount) {
         final int maxCharsPerRow = ColumnType.isDecimal(sourceType)
                 ? ColumnType.getDecimalPrecision(sourceType) + 3
                 : switch (sourceType) {
@@ -410,7 +464,7 @@ final class ParquetColumnTypeConverter {
         return (long) (Integer.BYTES + maxCharsPerRow * Character.BYTES) * rowCount;
     }
 
-    static long estimateVarcharDataSize(int sourceType, int rowCount) {
+    public static long estimateVarcharDataSize(int sourceType, int rowCount) {
         final int maxBytesPerRow = ColumnType.isDecimal(sourceType)
                 ? ColumnType.getDecimalPrecision(sourceType) + 3
                 : switch (sourceType) {

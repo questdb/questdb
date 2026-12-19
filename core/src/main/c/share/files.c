@@ -87,26 +87,76 @@ JNIEXPORT jlong JNICALL Java_io_questdb_std_Files_append
     return res;
 }
 
-JNIEXPORT jlong JNICALL Java_io_questdb_std_Files_read
-        (JNIEnv *e, jclass cl, jint fd, jlong address, jlong len, jlong offset) {
+/* A pread for read_fully(): the bytes it read into buf, or -1 with errno set. */
+typedef ssize_t (*pread_fn)(void *ctx, int fd, void *buf, size_t count, off_t offset);
 
+static ssize_t pread_file(void *ctx, int fd, void *buf, size_t count, off_t offset) {
+    return pread(fd, buf, count, offset);
+}
+
+/* Reads len bytes at offset, issuing another pread for the bytes a short one leaves, as NFS, FUSE and CIFS return
+ * short reads in the middle of a file, until it has them all or a pread returns 0 at the end of the file.
+ *
+ * A short read that stops at the unaligned end of a file opened with O_DIRECT leaves the next pread at that offset,
+ * which kernels without iomap direct IO (ext4 before Linux 5.5, such as RHEL 8) reject with EINVAL rather than
+ * return 0. So EINVAL after a short read ends the read too: an O_DIRECT read of a block file system returns short
+ * only at the end of the file, and the file systems that return short reads mid-file do not require alignment. */
+static jlong read_fully(pread_fn read_fn, void *ctx, int fd, jlong address, jlong len, jlong offset) {
     off_t readOffset = offset;
     ssize_t read;
+    size_t count;
+    int isAfterShortRead = 0;
 
     do {
-        size_t count = len > MAX_RW_COUNT ? MAX_RW_COUNT : len;
-        RESTARTABLE(pread((int) fd, (void *) (address), count, readOffset), read);
+        count = len > MAX_RW_COUNT ? MAX_RW_COUNT : len;
+        RESTARTABLE(read_fn(ctx, fd, (void *) (address), count, readOffset), read);
         if (read < 0) {
+            if (isAfterShortRead && errno == EINVAL) {
+                break;
+            }
             return read;
         }
+        isAfterShortRead = (size_t) read < count;
         len -= read;
         readOffset += read;
         address += read;
-
-        // Exit if read the given length or EOL (read == 0)
+        // Exit if read == 0 or there is nothing to read
     } while (len > 0 && read > 0);
 
     return readOffset - offset;
+}
+
+JNIEXPORT jlong JNICALL Java_io_questdb_std_Files_read
+        (JNIEnv *e, jclass cl, jint fd, jlong address, jlong len, jlong offset) {
+    return read_fully(pread_file, NULL, (int) fd, address, len, offset);
+}
+
+typedef struct {
+    const jlong *outcomes;
+    jlong count;
+    jlong next;
+} PREAD_SCRIPT;
+
+/* The first preads take their outcome from the script, see Files.readScripted(). */
+static ssize_t pread_scripted(void *ctx, int fd, void *buf, size_t count, off_t offset) {
+    PREAD_SCRIPT *script = (PREAD_SCRIPT *) ctx;
+    if (script->next < script->count) {
+        const jlong outcome = script->outcomes[script->next++];
+        if (outcome < 0) {
+            errno = (int) -outcome;
+            return -1;
+        }
+        if ((size_t) outcome < count) {
+            count = (size_t) outcome;
+        }
+    }
+    return pread(fd, buf, count, offset);
+}
+
+JNIEXPORT jlong JNICALL Java_io_questdb_std_Files_readScripted
+        (JNIEnv *e, jclass cl, jint fd, jlong address, jlong len, jlong offset, jlong outcomes, jlong outcomeCount) {
+    PREAD_SCRIPT script = {(const jlong *) outcomes, outcomeCount, 0};
+    return read_fully(pread_scripted, &script, (int) fd, address, len, offset);
 }
 
 JNIEXPORT jbyte JNICALL Java_io_questdb_std_Files_readNonNegativeByte

@@ -46,6 +46,7 @@ import org.jetbrains.annotations.TestOnly;
 public final class PlanTables implements Mutable {
     private static final int MIN_RETAINED_TABLES = 8;
     private final RetainedCapacity retainedCapacity = new RetainedCapacity(MIN_RETAINED_TABLES);
+    private PlanTables borrowed;
     private final ObjList<PlanTable> tables = new ObjList<>();
     private int peakTableCount;
     private int tableCount;
@@ -79,6 +80,25 @@ public final class PlanTables implements Mutable {
         }
         tableCount++;
         return table;
+    }
+
+    public PlanTables detach() {
+        final PlanTables copy = new PlanTables();
+        for (int i = 0; i < tableCount; i++) {
+            copy.tables.add(tables.getQuick(i));
+        }
+        copy.tableCount = tableCount;
+        if (tableCount > 0) {
+            tables.remove(0, tableCount - 1);
+            tableCount = 0;
+        }
+        return copy;
+    }
+
+    public void collectTableTokens(ObjList<TableToken> out) {
+        for (int i = 0; i < tableCount; i++) {
+            out.add(tables.getQuick(i).getTableToken());
+        }
     }
 
     @Override
@@ -124,6 +144,9 @@ public final class PlanTables implements Mutable {
      * factories keep the bound token, so cursor open rejects a name that has moved to another table.
      */
     public PlanTable of(ScanPlan scan) {
+        if (borrowed != null) {
+            return borrowed.of(scan);
+        }
         final int index = indexOf(scan.getTableToken(), scan.getMetadataVersion());
         if (index < 0) {
             throw new IllegalStateException("scan reads a table the binder did not acquire");
@@ -188,6 +211,10 @@ public final class PlanTables implements Mutable {
             }
             throw SqlException.position(position).put(e).setTableBusy(e instanceof EntryUnavailableException);
         }
+    }
+
+    public void useBoundTables(PlanTables tables) {
+        borrowed = tables;
     }
 
     private int indexOf(TableToken token, long metadataVersion) {

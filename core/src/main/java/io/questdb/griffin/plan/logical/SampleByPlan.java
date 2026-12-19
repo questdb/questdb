@@ -121,6 +121,14 @@ public final class SampleByPlan extends GroupingPlan {
         return to == null ? 0 : to.getPosition();
     }
 
+    public boolean isFillNone() {
+        return fillModes.size() == 0 || fillModes.size() == 1 && fillModes.getQuick(0) == FillMode.NONE;
+    }
+
+    public boolean isLinearFill() {
+        return fillModes.size() == 1 && fillModes.getQuick(0) == FillMode.LINEAR;
+    }
+
     /**
      * True when a FILL the clause states fills the buckets this node emits.
      */
@@ -204,11 +212,17 @@ public final class SampleByPlan extends GroupingPlan {
 
     @Override
     public void visitReads(PlanExpressionVisitor visitor) {
+        visitReads(visitor, true);
+    }
+
+    public void visitReads(PlanExpressionVisitor visitor, boolean readsTo) {
         super.visitReads(visitor);
         PlanReads.expressions(fillValues, visitor);
         bucket = PlanReads.expression(bucket, visitor);
         from = PlanReads.expression(from, visitor);
-        to = PlanReads.expression(to, visitor);
+        if (readsTo) {
+            to = PlanReads.expression(to, visitor);
+        }
     }
 
     /**

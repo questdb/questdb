@@ -54,15 +54,16 @@ the runtime and from the kind of publication:
 
 | Publication | Queue | Wake policy |
 | --- | --- | --- |
-| Active owner requests or reschedules work | its local queue | no wake |
+| Active owner requests or reschedules work | its local queue | wake one ready peer when other work is queued ahead of it or the owner publishes from a mounted Fiber, otherwise none |
 | Owner-local offer is unavailable | global queue | wake one ready peer |
 | External or cross-runtime request | global queue | prefer the last mounter, then any ready Worker |
 | Detached post-processing resignal | global queue | wake any ready Worker |
-| Owner-generated shutdown cleanup | global queue | no wake |
+| Owner-generated shutdown cleanup or control task | global queue | wake one ready peer when the owner publishes from a mounted Fiber, otherwise none |
 
-Shutdown cleanup is forced global so it remains behind older injected work
-instead of receiving owner-local priority. If cleanup is published without an
-active owner, it receives a generic wake like any other external publication.
+Shutdown cleanup and control tasks are forced global so they remain behind
+older injected work instead of receiving owner-local priority. If cleanup is
+published without an active owner, it receives a generic wake like any other
+external publication.
 
 Every waking route follows one ordering rule:
 
@@ -71,10 +72,26 @@ Every waking route follows one ordering rule:
 The wake is a progress notification, not part of queue ownership. If wake-up
 or its metrics fail, the committed Fiber remains available for a later drain.
 
-A successful local publication deliberately does not wake a parked peer. Its
-publisher is already an active Worker and will return to `drainOwned()`. Local
-overflow is different: the bounded locality window is unavailable, so the
-global commit also wakes one peer to expose parallelism.
+An owner is free when it publishes from its worker loop: a Job, or the
+runtime's own processing after a Fiber unmounted. A free owner returns to
+`drainOwned()` and selects the work next, so its publication into an empty local
+queue deliberately does not wake a parked peer, and a single task keeps its
+locality. Its cleanup and control publications do not wake a peer either.
+
+Two owner publications wake one ready peer, which steals the work; without the
+wake it would wait for a parked peer's own timeout:
+
+- a Fiber queued behind another: the owner runs one Fiber at a time, so a
+  launch of `n` tasks into an empty queue wakes at most `n - 1` peers;
+- any publication from a mounted Fiber: that Fiber keeps the owner's carrier
+  for as long as it runs, and only the Fiber decides when it leaves. A query
+  consumer that launches its drivers and then helps one, a driver that wakes a
+  driver waiting to claim work, and a driver whose progress resumes a
+  connection's control task all publish this way.
+
+A publication finds no ready peer cheaply, through the ready count, while every
+Worker is busy. Local overflow wakes one peer as well: the bounded locality
+window is unavailable, so the global commit exposes the parallelism.
 
 ## Selection and fairness
 
@@ -271,8 +288,8 @@ Focused tests are split by protocol:
 - `WorkerWakeControllerTest` covers ready registration, unique wake claims,
   preferred selection, cursor wrap-around, and wake-all reconciliation;
 - `FiberAffinitySchedulingTest` covers publication routing, lost-wake races,
-  last-mounter preference, global fairness, overflow wake-up, owner exit,
-  orphan recovery, interrupts, and shutdown.
+  last-mounter preference, global fairness, backlog and overflow wake-up,
+  owner exit, orphan recovery, interrupts, and shutdown.
 
 ## Files
 

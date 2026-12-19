@@ -346,6 +346,7 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
                     planNodes.limits.next().of(limit.getChild(), limit.getLo(), limit.getHi(), limit.getPosition());
         };
         clone.getOutput().copyFrom(plan.getOutput());
+        clone.setRowOrder(plan.getRowOrder());
         return clone;
     }
 
@@ -392,8 +393,11 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         if (scan.isSequencedUpdate()) {
             clone.markSequencedUpdate();
         }
+        if (scan.isRowIdKept()) {
+            clone.markRowIdKept();
+        }
         clone.setRandomAccess(scan.isRandomAccess());
-        clone.setNativeTimestamp(scan.getNativeTimestampColumnId(), scan.getNativeTimestampType());
+        clone.setNativeTimestamp(scan.getNativeTimestampColumnId(), scan.getNativeTimestampType(), scan.getNativeTimestampSourceIndex());
         clone.setNativeTimestampUpperBound(scan.getNativeTimestampUpperBound());
         clone.setViewRead(scan.getViewRead());
         clone.getRequestedOrder().copyFrom(scan.getRequestedOrder());
@@ -402,7 +406,6 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
         if (scan.isRowIdRead()) {
             clone.markRowIdRead(scan.getRowIdFrameReader());
         }
-        clone.setRowOrder(scan.getRowOrder());
         clone.setScanDirection(scan.getScanDirection());
         return clone;
     }
@@ -591,7 +594,8 @@ final class LogicalPlanCopier implements PlanExpressionVisitor, Mutable {
             case ScanPlan scan -> {
                 remapColumnIds(scan.getIndexedColumnIds(), columnIds);
                 remapColumnIds(scan.getRequestedOrder().getColumnIds(), columnIds);
-                scan.setNativeTimestamp(remapColumnId(scan.getNativeTimestampColumnId(), columnIds), scan.getNativeTimestampType());
+                scan.setNativeTimestamp(remapColumnId(scan.getNativeTimestampColumnId(), columnIds), scan.getNativeTimestampType(),
+                        scan.getNativeTimestampSourceIndex());
             }
             case ProjectPlan project -> {
                 remapColumnIds(project.getRequestedOrder().getColumnIds(), columnIds);

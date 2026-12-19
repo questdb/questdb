@@ -24,6 +24,8 @@
 
 package io.questdb.test.mp;
 
+import io.questdb.cairo.DefaultCairoConfiguration;
+import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.mp.continuation.DelayedFireable;
@@ -31,19 +33,26 @@ import io.questdb.mp.continuation.FiberCancellationSignal;
 import io.questdb.mp.continuation.FiberCancellationWaitRegistration;
 import io.questdb.mp.continuation.FiberEventWaitQueue;
 import io.questdb.mp.continuation.FiberEventWaitRegistration;
+import io.questdb.mp.continuation.FiberRuntime;
+import io.questdb.mp.continuation.FiberRuntimeState;
 import io.questdb.mp.continuation.FiberSlotWaitQueue;
 import io.questdb.mp.continuation.FiberSlotWaitRegistration;
+import io.questdb.mp.continuation.FiberTask;
 import io.questdb.mp.continuation.FiberTimerWaitRegistration;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
 import io.questdb.mp.continuation.FiberWalWaitQueue;
 import io.questdb.mp.continuation.FiberWalWaitRegistration;
+import io.questdb.mp.continuation.LaunchResult;
 import io.questdb.mp.continuation.SourceRegistrationResult;
+import io.questdb.mp.continuation.TaskWait;
+import io.questdb.mp.continuation.TaskWalWait;
 import io.questdb.mp.continuation.TimerShards;
 import io.questdb.std.LongList;
 import io.questdb.std.ObjList;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import io.questdb.std.datetime.millitime.MillisecondClockImpl;
 import io.questdb.test.tools.TestUtils;
+
 import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Test;
@@ -57,6 +66,212 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public class FiberWaitRegistrationTest {
     private static final Log LOG = LogFactory.getLog(FiberWaitRegistrationTest.class);
+
+    @Test
+    public void testEarlyWalAndIdempotentClose() {
+        try (WalWaitFixture fixture = new WalWaitFixture()) {
+            final TaskWalWait wait = fixture.newWait(60_000);
+            final AtomicInteger fired = new AtomicInteger();
+            fixture.tracker.updateWriterTxns(1, 1);
+            wait.arm(() -> {
+                fired.incrementAndGet();
+                Assert.assertEquals(FiberWaitCoordinator.REASON_WAL, wait.getReason());
+                wait.close();
+            });
+            wait.close();
+            fixture.cancel.cancel();
+            fixture.supplemental.cancel();
+            Assert.assertEquals(1, fired.get());
+            Assert.assertEquals(0, fixture.timers.size());
+            fixture.cancel.reset();
+            fixture.supplemental.reset();
+        }
+    }
+
+    @Test
+    public void testParkedTaskReleasesOnlySlotAndWakesOnRuntimeQuiesce() {
+        try (WalWaitFixture fixture = new WalWaitFixture()) {
+            final FiberRuntime runtime = new FiberRuntime(1);
+            final AtomicInteger wakes = new AtomicInteger();
+            class Owner extends FiberTask implements TaskWait.Sink {
+                private TaskWait wait;
+
+                @Override
+                public void accept(TaskWait wait) {
+                    this.wait = wait;
+                }
+
+                @Override
+                protected void onParked() {
+                    wait.arm(wakes::incrementAndGet);
+                }
+
+                @Override
+                protected boolean runStep() {
+                    Assert.assertSame(this, TaskWait.currentTaskSink());
+                    final var previous = TaskWait.enter(this);
+                    try {
+                        TaskWait.current().accept(fixture.newWait(60_000));
+                    } finally {
+                        TaskWait.enter(previous);
+                    }
+                    return false;
+                }
+            }
+            final Owner owner = new Owner();
+            try {
+                Assert.assertNull(TaskWait.currentTaskSink());
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(owner));
+                Assert.assertEquals(1, runtime.drain(1));
+                Assert.assertTrue(owner.isIdle(owner.getIncarnation()));
+                final AtomicInteger independent = new AtomicInteger();
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(new FiberTask() {
+                    @Override
+                    protected boolean runStep() {
+                        Assert.assertNull(TaskWait.current());
+                        Assert.assertNull(TaskWait.currentTaskSink());
+                        independent.incrementAndGet();
+                        return true;
+                    }
+                }));
+                Assert.assertEquals(1, runtime.drain(1));
+                Assert.assertEquals(1, independent.get());
+                Assert.assertEquals(0, wakes.get());
+                runtime.beginQuiesce();
+                Assert.assertEquals(1, wakes.get());
+                Assert.assertEquals(FiberWaitCoordinator.REASON_SHUTDOWN, owner.wait.getReason());
+            } finally {
+                if (owner.wait != null) {
+                    owner.wait.close();
+                }
+                runtime.beginQuiesce();
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (runtime.state() != FiberRuntimeState.CLOSED && System.nanoTime() < deadline) {
+                    runtime.drain(64);
+                }
+                Assert.assertTrue(runtime.awaitClosed(deadline));
+                runtime.closeAfterDrained();
+            }
+            Assert.assertEquals(0, fixture.timers.size());
+        }
+    }
+
+    @Test
+    public void testRaceCloseAndRegistration() throws Exception {
+        try (WalWaitFixture fixture = new WalWaitFixture()) {
+            final CountDownLatch registering = new CountDownLatch(1);
+            final CountDownLatch resume = new CountDownLatch(1);
+            final FiberCancellationSignal blocked = new FiberCancellationSignal(() -> {
+                registering.countDown();
+                try {
+                    Assert.assertTrue(resume.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+            });
+            final TaskWalWait wait = new TaskWalWait(
+                    fixture.tracker, 1, fixture.timers, MillisecondClockImpl.INSTANCE, 60_000, blocked, blocked.getGeneration(), null, 0
+            );
+            final AtomicInteger wakes = new AtomicInteger();
+            final AtomicReference<Throwable> failure = new AtomicReference<>();
+            final Thread arm = new Thread(() -> {
+                try {
+                    wait.arm(wakes::incrementAndGet);
+                } catch (Throwable th) {
+                    failure.set(th);
+                }
+            });
+            arm.start();
+            try {
+                Assert.assertTrue(registering.await(5, TimeUnit.SECONDS));
+                final Thread close = new Thread(wait::close);
+                close.start();
+                resume.countDown();
+                close.join(5_000);
+                Assert.assertFalse(close.isAlive());
+            } finally {
+                resume.countDown();
+                arm.join(5_000);
+                wait.close();
+            }
+            Assert.assertFalse(arm.isAlive());
+            Assert.assertNull(failure.get());
+            fixture.tracker.notifyOnDrop();
+            blocked.cancel();
+            blocked.reset();
+            Assert.assertEquals(0, wakes.get());
+            Assert.assertEquals(0, fixture.timers.size());
+        }
+    }
+
+    @Test
+    public void testReusedWaitWakesOutsideItsMonitor() {
+        try (WalWaitFixture fixture = new WalWaitFixture()) {
+            final TaskWalWait wait = fixture.newWait(60_000);
+            final AtomicInteger wakes = new AtomicInteger();
+            final Runnable wake = () -> {
+                Assert.assertFalse(Thread.holdsLock(wait));
+                wakes.incrementAndGet();
+            };
+            // the writer reached the target before the wait: it fires while the wait arms
+            fixture.tracker.updateWriterTxns(1, 1);
+            wait.arm(wake);
+            Assert.assertEquals(1, wakes.get());
+            Assert.assertEquals(FiberWaitCoordinator.REASON_WAL, wait.getReason());
+            wait.close();
+            // the next wait of the same registration fires when the writer gets there
+            wait.ofTarget(fixture.tracker, 2);
+            wait.of(fixture.timers, MillisecondClockImpl.INSTANCE, 60_000, fixture.cancel, fixture.cancel.getGeneration(), null, 0);
+            wait.arm(wake);
+            Assert.assertEquals(1, wakes.get());
+            Assert.assertEquals(FiberWaitCoordinator.REASON_NONE, wait.getReason());
+            fixture.tracker.updateWriterTxns(2, 2);
+            Assert.assertEquals(2, wakes.get());
+            Assert.assertEquals(FiberWaitCoordinator.REASON_WAL, wait.getReason());
+            wait.close();
+            Assert.assertEquals(0, fixture.timers.size());
+        }
+    }
+
+    @Test
+    public void testSupplementalCancellationBeatsWalAndTimer() {
+        try (WalWaitFixture fixture = new WalWaitFixture()) {
+            final TaskWalWait wait = fixture.newWait(60_000);
+            final AtomicInteger wakes = new AtomicInteger();
+            wait.arm(wakes::incrementAndGet);
+            fixture.supplemental.reopen();
+            Assert.assertEquals(0, fixture.timers.size());
+            fixture.cancel.reset();
+            fixture.tracker.updateWriterTxns(1, 1);
+            fixture.timers.shutdown();
+            Assert.assertEquals(1, wakes.get());
+            Assert.assertEquals(FiberWaitCoordinator.REASON_CANCEL, wait.getReason());
+            wait.close();
+            fixture.cancel.reset();
+        }
+    }
+
+    @Test
+    public void testTimerExpiryAndShutdownBeforeAndAfterArm() throws Exception {
+        try (WalWaitFixture fixture = new WalWaitFixture()) {
+            final CountDownLatch expired = new CountDownLatch(1);
+            try (TaskWalWait wait = fixture.newWait(1)) {
+                wait.arm(expired::countDown);
+                Assert.assertTrue(expired.await(5, TimeUnit.SECONDS));
+                Assert.assertEquals(FiberWaitCoordinator.REASON_TIMER, wait.getReason());
+            }
+            final AtomicInteger wakes = new AtomicInteger();
+            try (TaskWalWait before = fixture.newWait(60_000); TaskWalWait after = fixture.newWait(60_000)) {
+                before.arm(wakes::incrementAndGet);
+                fixture.timers.shutdown();
+                after.arm(wakes::incrementAndGet);
+                Assert.assertEquals(FiberWaitCoordinator.REASON_SHUTDOWN, before.getReason());
+                Assert.assertEquals(FiberWaitCoordinator.REASON_SHUTDOWN, after.getReason());
+            }
+            Assert.assertEquals(2, wakes.get());
+            Assert.assertEquals(0, fixture.timers.size());
+        }
+    }
 
     @Test
     public void testCancellationEarlyFireAndReuse() {
@@ -1084,6 +1299,9 @@ public class FiberWaitRegistrationTest {
         Assert.assertSame(SourceRegistrationResult.ACCEPTED, registration.register(queue));
         Assert.assertTrue(coordinator.seal(token));
 
+        Assert.assertFalse(coordinator.fire(oldToken, FiberWaitCoordinator.REASON_WAL));
+        Assert.assertTrue(coordinator.isArmed(token));
+        Assert.assertEquals(1, target.fireCount);
         queue.fire(10, false);
 
         Assert.assertTrue(coordinator.isFired(token));
@@ -1240,6 +1458,28 @@ public class FiberWaitRegistrationTest {
             if (releaseException != null) {
                 throw releaseException;
             }
+        }
+    }
+
+    private static final class WalWaitFixture implements AutoCloseable {
+        final FiberCancellationSignal cancel = new FiberCancellationSignal();
+        final FiberCancellationSignal supplemental = new FiberCancellationSignal();
+        final TimerShards timers = new TimerShards(1, "task-wal-test", LOG);
+        final SeqTxnTracker tracker = new SeqTxnTracker(new DefaultCairoConfiguration(null));
+
+        WalWaitFixture() {
+            tracker.initTxns(0, 1, false);
+            timers.start();
+        }
+
+        @Override
+        public void close() {
+            timers.shutdown();
+        }
+
+        TaskWalWait newWait(long delayMillis) {
+            return new TaskWalWait(tracker, 1, timers, MillisecondClockImpl.INSTANCE, delayMillis,
+                    cancel, cancel.getGeneration(), supplemental, supplemental.getGeneration());
         }
     }
 }

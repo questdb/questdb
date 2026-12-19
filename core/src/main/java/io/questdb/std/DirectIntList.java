@@ -108,6 +108,18 @@ public class DirectIntList implements Mutable, Closeable, Reopenable {
         }
     }
 
+    /**
+     * Makes room for {@code required} more values after the last, growing to at least twice the capacity, as
+     * {@link DirectLongList#ensureCapacity} does.
+     */
+    public void ensureCapacity(long required) {
+        final long requiredBytes = required << 2;
+        if (pos + requiredBytes <= limit) {
+            return;
+        }
+        setCapacityBytes(Math.max(capacity << 1, capacity + requiredBytes));
+    }
+
     public int get(long p) {
         return Unsafe.getInt(address + (p << 2));
     }

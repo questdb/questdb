@@ -37,7 +37,7 @@ import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 
-public class CountLongConstGroupByFunction extends LongFunction implements GroupByFunction {
+public class CountLongConstGroupByFunction extends LongFunction implements GroupByFunction.OrderedBatch {
     private int valueIndex;
 
     @Override
@@ -109,6 +109,11 @@ public class CountLongConstGroupByFunction extends LongFunction implements Group
     }
 
     @Override
+    public boolean isRowCount() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return true;
     }
@@ -139,11 +144,6 @@ public class CountLongConstGroupByFunction extends LongFunction implements Group
     @Override
     public void setNull(MapValue mapValue) {
         mapValue.putLong(valueIndex, Numbers.LONG_NULL);
-    }
-
-    @Override
-    public boolean supportsBatchComputation() {
-        return true;
     }
 
     @Override

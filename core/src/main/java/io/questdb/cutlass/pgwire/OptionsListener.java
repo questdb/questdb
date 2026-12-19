@@ -24,6 +24,10 @@
 
 package io.questdb.cutlass.pgwire;
 
+import io.questdb.griffin.QueryEngine;
+
 public interface OptionsListener {
+    void setQueryEngine(QueryEngine queryEngine);
+
     void setSqlTimeout(long sqlTimeout);
 }

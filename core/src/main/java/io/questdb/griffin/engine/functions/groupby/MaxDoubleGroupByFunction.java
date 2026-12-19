@@ -36,12 +36,11 @@ import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.groupby.FlyweightPackedMapValue;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
-import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.NotNull;
 
-public class MaxDoubleGroupByFunction extends DoubleFunction implements GroupByFunction, UnaryFunction {
+public class MaxDoubleGroupByFunction extends DoubleFunction implements GroupByFunction.OrderedBatch, UnaryFunction {
     private final Function arg;
     private final int argColumnIndex;
     private int valueIndex;
@@ -54,18 +53,13 @@ public class MaxDoubleGroupByFunction extends DoubleFunction implements GroupByF
     @Override
     public void computeBatch(MapValue mapValue, long dataAddr, int rowCount, long startRowId) {
         if (rowCount > 0) {
-            final double batchMax = Vect.maxDouble(dataAddr, rowCount);
-            final double existing = mapValue.getDouble(valueIndex);
-            if (batchMax > existing || Numbers.isNull(existing)) {
-                mapValue.putDouble(valueIndex, batchMax);
-            }
+            mapValue.putDouble(valueIndex, GroupByUtils.maxDouble(mapValue.getDouble(valueIndex), Vect.maxDouble(dataAddr, rowCount)));
         }
     }
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        final double value = arg.getDouble(record);
-        mapValue.putDouble(valueIndex, Numbers.isFinite(value) ? value : Double.NaN);
+        mapValue.putDouble(valueIndex, GroupByUtils.maxDouble(Double.NaN, arg.getDouble(record)));
     }
 
     @Override
@@ -88,10 +82,7 @@ public class MaxDoubleGroupByFunction extends DoubleFunction implements GroupByF
                 final long rowIndex = Map.decodeBatchRowIndex(encoded);
                 final double value = Unsafe.getDouble(argAddr + (rowIndex << 3));
                 final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
-                final double current = Unsafe.getDouble(addr);
-                if ((value > current || Numbers.isNull(current)) && Numbers.isFinite(value)) {
-                    Unsafe.putDouble(addr, value);
-                }
+                Unsafe.putDouble(addr, GroupByUtils.maxDouble(Unsafe.getDouble(addr), value));
             }
         } else {
             for (long i = 0; i < rowCount; i++) {
@@ -99,21 +90,14 @@ public class MaxDoubleGroupByFunction extends DoubleFunction implements GroupByF
                 record.setRowIndex(Map.decodeBatchRowIndex(encoded));
                 final double value = arg.getDouble(record);
                 final long addr = baseValueAddr + Map.decodeBatchOffset(encoded) + valueColumnOffset;
-                final double current = Unsafe.getDouble(addr);
-                if ((value > current || Numbers.isNull(current)) && Numbers.isFinite(value)) {
-                    Unsafe.putDouble(addr, value);
-                }
+                Unsafe.putDouble(addr, GroupByUtils.maxDouble(Unsafe.getDouble(addr), value));
             }
         }
     }
 
     @Override
     public void computeNext(MapValue mapValue, Record record, long rowId) {
-        double max = mapValue.getDouble(valueIndex);
-        double next = arg.getDouble(record);
-        if ((next > max || Numbers.isNull(max)) && Numbers.isFinite(next)) {
-            mapValue.putDouble(valueIndex, next);
-        }
+        mapValue.putDouble(valueIndex, GroupByUtils.maxDouble(mapValue.getDouble(valueIndex), arg.getDouble(record)));
     }
 
     @Override
@@ -158,17 +142,18 @@ public class MaxDoubleGroupByFunction extends DoubleFunction implements GroupByF
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return UnaryFunction.super.isThreadSafe();
     }
 
     @Override
     public void merge(MapValue destValue, MapValue srcValue) {
-        double srcMax = srcValue.getDouble(valueIndex);
-        double destMax = destValue.getDouble(valueIndex);
-        if (srcMax > destMax || Numbers.isNull(destMax)) {
-            destValue.putDouble(valueIndex, srcMax);
-        }
+        destValue.putDouble(valueIndex, GroupByUtils.maxDouble(destValue.getDouble(valueIndex), srcValue.getDouble(valueIndex)));
     }
 
     @Override
@@ -179,11 +164,6 @@ public class MaxDoubleGroupByFunction extends DoubleFunction implements GroupByF
     @Override
     public void setNull(MapValue mapValue) {
         mapValue.putDouble(valueIndex, Double.NaN);
-    }
-
-    @Override
-    public boolean supportsBatchComputation() {
-        return true;
     }
 
     @Override

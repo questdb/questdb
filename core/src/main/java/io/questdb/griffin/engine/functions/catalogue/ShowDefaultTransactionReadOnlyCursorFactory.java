@@ -31,9 +31,15 @@ import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.SingleValueRecordCursor;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 
-public class ShowDefaultTransactionReadOnlyCursorFactory extends AbstractRecordCursorFactory {
+public class ShowDefaultTransactionReadOnlyCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     private final static GenericRecordMetadata METADATA = new GenericRecordMetadata();
     private final static StringValueRecord RECORD = new StringValueRecord("off");
     private final SingleValueRecordCursor cursor = new SingleValueRecordCursor(RECORD);
@@ -43,8 +49,18 @@ public class ShowDefaultTransactionReadOnlyCursorFactory extends AbstractRecordC
     }
 
     @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("show").detail("parameter", "default_transaction_read_only");
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) {
         return cursor.of(executionContext.getCircuitBreaker());
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override

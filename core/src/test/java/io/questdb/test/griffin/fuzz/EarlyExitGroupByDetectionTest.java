@@ -28,6 +28,7 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.groupby.GroupByNotKeyedRecordCursorFactory;
 import io.questdb.griffin.engine.table.HashJoinGroupByBuildChoiceRecordCursorFactory;
 import io.questdb.std.ObjList;
@@ -309,6 +310,8 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
     private static void assertBlockingAggregation(String sql, boolean expected) throws Exception {
         // engine.select wraps the plan in a QueryProgress factory, so the aggregation
         // is reached through getBaseFactory; the oracle walks that chain.
+        // the predicates walk the factories of the legacy engine, which the fuzzer asks them about
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
             assertEquals(
                     "blocking-aggregation detection for: " + sql,
@@ -321,6 +324,8 @@ public class EarlyExitGroupByDetectionTest extends AbstractCairoTest {
     private static void assertEarlyExit(String sql, boolean expected) throws Exception {
         // engine.select wraps the plan in a QueryProgress factory, so the early-exit
         // group by is reached through getBaseFactory; the oracle walks that chain.
+        // the predicates walk the factories of the legacy engine, which the fuzzer asks them about
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
         try (RecordCursorFactory factory = engine.select(sql, sqlExecutionContext)) {
             assertEquals(
                     "early-exit detection for: " + sql,

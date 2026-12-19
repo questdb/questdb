@@ -40,6 +40,55 @@ import org.jetbrains.annotations.Nullable;
 
 public interface FunctionFactory {
     /**
+     * What the group by function the factory builds returns over no input rows. A plan that has to produce that value
+     * without running the function, such as a correlated scalar sub-query for an outer row that no inner row matches,
+     * reads it here; for {@link EmptyInputResult#UNKNOWN} the plan runs the function over the empty group instead.
+     * Built-in factories declare this in {@link BuiltinFunctionLowerings} by exact class so subclasses do not inherit
+     * the parent's claim; custom factories may override this method, see
+     * {@link FunctionFactoryDescriptor#getEmptyInputResult()}.
+     *
+     * @return the result of the group by function over no rows
+     */
+    default EmptyInputResult getEmptyInputResult() {
+        return EmptyInputResult.UNKNOWN;
+    }
+
+    /**
+     * Returns the built-in aggregate lowering family for a custom factory, or {@code null} when none is declared.
+     * Built-in factories register their family in {@link BuiltinFunctionLowerings} rather than overriding this method
+     * so subclasses do not inherit a parent's kernel binding.
+     */
+    default @Nullable AggregateLowering.Family getAggregateLowering() {
+        return null;
+    }
+
+    /**
+     * Returns the scalar lowering operation for a custom factory, or {@code null} when none is declared.
+     * Built-in factories register their operation in {@link BuiltinFunctionLowerings} rather than overriding this
+     * method so subclasses do not inherit a parent's kernel binding.
+     */
+    default @Nullable ScalarLowering.Operation getScalarLowering() {
+        return null;
+    }
+
+    /**
+     * Returns the window lowering family for a custom factory, or {@code null} when none is declared.
+     * Built-in factories register their family in {@link BuiltinFunctionLowerings} rather than overriding this method
+     * so subclasses do not inherit a parent's kernel binding.
+     */
+    default @Nullable WindowLowering.Family getWindowLowering() {
+        return null;
+    }
+
+    /**
+     * Returns true when a custom aggregate factory vouches for built-in SQL aggregate semantics that the optimiser
+     * can rewrite. Built-in factories register this in {@link BuiltinFunctionLowerings}.
+     */
+    default boolean isAggregateIntrinsic() {
+        return false;
+    }
+
+    /**
      * Validates bound arguments and optionally simplifies a call whose constant arguments determine
      * the result (such as NULL propagation, boolean short-circuiting, or identity replacement).
      * Must not mutate {@code args} or {@code argPositions}. Returns {@code null} to keep the call
@@ -265,7 +314,6 @@ public interface FunctionFactory {
     default EndpointRow getEndpointRow() {
         return EndpointRow.NONE;
     }
-
     default int getExecutionRequirements() {
         return SqlExecutionRequirements.NONE;
     }
@@ -396,6 +444,19 @@ public interface FunctionFactory {
     }
 
     /**
+     * Whether the group by function the factory builds reads its argument, through its getter, for every row it
+     * aggregates, whatever the state of the group, so a plan may compute the argument for all rows of a batch before
+     * the function reads it. Built-in factories declare this in {@link BuiltinFunctionLowerings} by exact class so
+     * subclasses do not inherit the parent's claim; custom factories may override this method, see
+     * {@link FunctionFactoryDescriptor#isArgumentReadForEveryRow()}.
+     *
+     * @return true when the group by function reads its argument for every row
+     */
+    default boolean isArgumentReadForEveryRow() {
+        return false;
+    }
+
+    /**
      * Whether the function the factory builds ignores its arguments, as an empty catalogue cursor function such as
      * {@code information_schema._pg_expandarray(V)} does, and a scalar function whose value no argument decides, such
      * as {@code format_type(II)}. The binder takes no flag for the call from its arguments. Inside a SELECT-list cursor call, a call
@@ -450,6 +511,16 @@ public interface FunctionFactory {
      * @return true when a value of an argument may fail the call
      */
     default boolean isFallible(@Transient ObjList<BoundExpression> args) {
+        return false;
+    }
+
+    /**
+     * Returns true if the function reads its cursor arguments as the page frames of their scans rather than as rows,
+     * so that the batch engine scans them through mapped pages, which explicit reads of the column files lack.
+     *
+     * @return true if the function reads the page frames of its sub-queries
+     */
+    default boolean isCursorArgumentReadAsPageFrames() {
         return false;
     }
 
@@ -755,6 +826,24 @@ public interface FunctionFactory {
 
     default boolean variadicTypeSupportUndefinedBindVariables(int argCount) {
         return true;
+    }
+
+    /**
+     * What a group by function returns over no input rows.
+     */
+    enum EmptyInputResult {
+        /**
+         * NULL, or the value that stands for NULL in a type without one, such as false for BOOLEAN.
+         */
+        NULL,
+        /**
+         * Zero, as count() returns.
+         */
+        ZERO,
+        /**
+         * Only the function knows.
+         */
+        UNKNOWN
     }
 
     /**

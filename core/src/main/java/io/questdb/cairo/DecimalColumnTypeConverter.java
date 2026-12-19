@@ -65,7 +65,7 @@ public class DecimalColumnTypeConverter {
         }
     }
 
-    static Loader getLoader(int type) {
+    public static Loader getLoader(int type) {
         return switch (ColumnType.tagOf(type)) {
             case ColumnType.BYTE -> loaderFromByte;
             case ColumnType.SHORT -> loaderFromShort;

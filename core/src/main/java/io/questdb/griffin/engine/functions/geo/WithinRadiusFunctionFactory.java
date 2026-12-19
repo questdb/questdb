@@ -134,7 +134,7 @@ public class WithinRadiusFunctionFactory implements FunctionFactory {
      * Branchless check if point (x, y) is within radius of (centerX, centerY).
      * Returns true if inside (inclusive), false if outside, NaN, or negative radius.
      */
-    private static boolean isWithinRadius(double x, double y, double centerX, double centerY, double radiusSq) {
+    public static boolean isWithinRadius(double x, double y, double centerX, double centerY, double radiusSq) {
         final double dx = x - centerX;
         final double dy = y - centerY;
         final double diff = radiusSq - (dx * dx + dy * dy);

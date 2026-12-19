@@ -149,7 +149,13 @@ JNIEXPORT jlong JNICALL Java_io_questdb_std_Files_copyData
     return Java_io_questdb_std_Files_copyDataToOffset(e, cls, srcFd, destFd, fromOffset, 0, length);
 }
 
-HANDLE openUtf8(jlong lpszName, DWORD dwDesiredAccess, DWORD dwShareMode, DWORD dwCreationDisposition) {
+static HANDLE openUtf8WithFlags(
+        jlong lpszName,
+        DWORD dwDesiredAccess,
+        DWORD dwShareMode,
+        DWORD dwCreationDisposition,
+        DWORD dwFlagsAndAttributes
+) {
     int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH) lpszName, -1, NULL, 0);
     if (len > 0) {
         wchar_t buf[len];
@@ -161,7 +167,7 @@ HANDLE openUtf8(jlong lpszName, DWORD dwDesiredAccess, DWORD dwShareMode, DWORD 
                 dwShareMode,
                 NULL,
                 dwCreationDisposition,
-                FILE_ATTRIBUTE_NORMAL,
+                dwFlagsAndAttributes,
                 NULL
         );
 
@@ -172,6 +178,10 @@ HANDLE openUtf8(jlong lpszName, DWORD dwDesiredAccess, DWORD dwShareMode, DWORD 
         return handle;
     }
     return INVALID_HANDLE_VALUE;
+}
+
+HANDLE openUtf8(jlong lpszName, DWORD dwDesiredAccess, DWORD dwShareMode, DWORD dwCreationDisposition) {
+    return openUtf8WithFlags(lpszName, dwDesiredAccess, dwShareMode, dwCreationDisposition, FILE_ATTRIBUTE_NORMAL);
 }
 
 JNIEXPORT jlong JNICALL Java_io_questdb_std_Files_write
@@ -652,6 +662,28 @@ JNIEXPORT jint JNICALL Java_io_questdb_std_Files_openRO(JNIEnv *e, jclass cl, jl
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             OPEN_EXISTING
     ));
+}
+
+JNIEXPORT jint JNICALL Java_io_questdb_std_Files_openRODirect(JNIEnv *e, jclass cl, jlong lpszName) {
+    HANDLE handle = openUtf8WithFlags(
+            lpszName,
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            OPEN_EXISTING,
+            FILE_FLAG_NO_BUFFERING
+    );
+    // GetLastError() still holds the CreateFileW error: SaveLastError() calls only TlsSetValue, which leaves it
+    // untouched on success.
+    if (handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER) {
+        // The file system does not support unbuffered IO.
+        handle = openUtf8(
+                lpszName,
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                OPEN_EXISTING
+        );
+    }
+    return HANDLE_TO_FD(handle);
 }
 
 JNIEXPORT jint JNICALL Java_io_questdb_std_Files_close0

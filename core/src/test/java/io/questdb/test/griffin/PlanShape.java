@@ -26,11 +26,14 @@ package io.questdb.test.griffin;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
 import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.std.str.StringSink;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 
 import java.util.function.Predicate;
@@ -41,6 +44,21 @@ import java.util.function.Predicate;
  */
 final class PlanShape {
     private PlanShape() {
+    }
+
+    static void assertSameRows(CairoEngine engine, SqlExecutionContext context, String sql) throws Exception {
+        final QueryEngine previous = context.getQueryEngine();
+        final StringSink expected = new StringSink();
+        final StringSink actual = new StringSink();
+        try {
+            context.setQueryEngine(QueryEngine.LEGACY);
+            TestUtils.printSql(engine, context, sql, expected);
+            context.setQueryEngine(QueryEngine.BATCH);
+            TestUtils.printSql(engine, context, sql, actual);
+            TestUtils.assertEquals(sql, expected, actual);
+        } finally {
+            context.setQueryEngine(previous);
+        }
     }
 
     static <T extends LogicalPlan> void assertPlanned(CairoEngine engine, SqlExecutionContext context, String sql, Class<T> type, PlanAssertion<T> assertion) throws Exception {

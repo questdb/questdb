@@ -1,0 +1,47 @@
+# name: test/sql/aggregate/test_set_aggregates.test
+# description: distinct counts, approximate distinct counts, mode, distinct string aggregation and min/max over text,
+# with NULLs and empty strings, keyless, keyed and over no rows.
+# Expected results follow PostgreSQL 15 and DuckDB where they implement the aggregate. QuestDB spells count(DISTINCT x)
+# as count_distinct(x), and string_agg(DISTINCT x, d) as string_distinct_agg(x, d), which joins the values in the order
+# of their first rows rather than sorted (the data below sees them first in sorted order). mode() is DuckDB's; ties
+# break by QuestDB's hash order, so the data below has no ties. approx_count_distinct() is DuckDB's; both estimate
+# small sets exactly. An INT holds NULL as its smallest value.
+# group: [aggregate]
+
+statement ok
+CREATE TABLE sa (k VARCHAR, i INT, v VARCHAR, s STRING, y SYMBOL)
+
+statement ok
+INSERT INTO sa VALUES ('a', 1, 'x', 'x', 'p'), ('a', 1, 'y', 'y', 'q'), ('a', 2, 'y', 'y', 'q'), ('a', NULL, NULL, NULL, NULL), ('b', 3, '', '', 'p'), ('b', 3, 'zz', 'zz', 'p'), ('b', 4, 'zz', 'zz', 'p'), ('c', NULL, NULL, NULL, NULL)
+
+statement ok
+CREATE TABLE sa_empty (k VARCHAR, i INT, v VARCHAR, s STRING, y SYMBOL)
+
+# NULLs are skipped, an empty string is a value
+query IIIII
+SELECT count_distinct(i), count_distinct(v), count_distinct(s), count_distinct(y), approx_count_distinct(i) FROM sa
+----
+4	4	4	2	4
+
+query TTTT
+SELECT min(v), max(v), min(s), max(s) FROM sa
+----
+(empty)	zz	(empty)	zz
+
+query TIIIIITTTTTTT
+SELECT k, count_distinct(i), count_distinct(v), count_distinct(s), count_distinct(y), approx_count_distinct(i), min(v), max(v), min(s), max(s), mode(v), mode(y), string_distinct_agg(v, ',') FROM sa GROUP BY k ORDER BY k
+----
+a	2	2	2	2	2	x	y	x	y	y	q	x,y
+b	2	2	2	1	2	(empty)	zz	(empty)	zz	zz	p	,zz
+c	0	0	0	0	0	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+
+# over no rows the counts are zero and the others NULL
+query IITTT
+SELECT count_distinct(v), approx_count_distinct(i), min(v), mode(s), string_distinct_agg(s, ',') FROM sa_empty
+----
+0	0	NULL	NULL	NULL
+
+query TI
+SELECT k, count_distinct(i) FROM sa_empty GROUP BY k
+----
+

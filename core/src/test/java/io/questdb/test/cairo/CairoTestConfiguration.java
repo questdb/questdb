@@ -59,6 +59,7 @@ public class CairoTestConfiguration extends CairoConfigurationWrapper {
     private final String snapshotRoot;
     private final TelemetryConfiguration telemetryConfiguration;
     private final VolumeDefinitions volumeDefinitions = new VolumeDefinitions();
+    private volatile MillisClock millisClock;
 
     public CairoTestConfiguration(CharSequence dbRoot, TelemetryConfiguration telemetryConfiguration, Overrides overrides) {
         super(Metrics.ENABLED);
@@ -77,6 +78,16 @@ public class CairoTestConfiguration extends CairoConfigurationWrapper {
     @Override
     public boolean freeLeakedReaders() {
         return overrides.freeLeakedReaders();
+    }
+
+    @Override
+    public double getBatchReadLateFractionLimit() {
+        return overrides.getBatchReadLateFractionLimit() > 0 ? overrides.getBatchReadLateFractionLimit() : super.getBatchReadLateFractionLimit();
+    }
+
+    @Override
+    public long getBatchReadWindowByteLimit() {
+        return overrides.getBatchReadWindowByteLimit() > 0 ? overrides.getBatchReadWindowByteLimit() : super.getBatchReadWindowByteLimit();
     }
 
     @Override
@@ -141,8 +152,13 @@ public class CairoTestConfiguration extends CairoConfigurationWrapper {
 
     @Override
     public @NotNull MillisecondClock getMillisecondClock() {
-        MicrosecondClock microsecondClock = overrides.getTestMicrosClock();
-        return () -> microsecondClock.getTicks() / 1000L;
+        // a task wait binds the clock as it registers, so a clock per call would allocate on every wait of a query
+        final MicrosecondClock microsecondClock = overrides.getTestMicrosClock();
+        MillisClock clock = millisClock;
+        if (clock == null || clock.microsecondClock != microsecondClock) {
+            millisClock = clock = new MillisClock(microsecondClock);
+        }
+        return clock;
     }
 
     @Override
@@ -232,5 +248,12 @@ public class CairoTestConfiguration extends CairoConfigurationWrapper {
     @Override
     protected CairoConfiguration getDelegate() {
         return overrides.getConfiguration(dbRoot);
+    }
+
+    private record MillisClock(MicrosecondClock microsecondClock) implements MillisecondClock {
+        @Override
+        public long getTicks() {
+            return microsecondClock.getTicks() / 1000L;
+        }
     }
 }

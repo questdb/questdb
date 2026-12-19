@@ -29,7 +29,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.FloatFunction;
@@ -37,7 +36,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
-public class RndFloatFunctionFactory implements FunctionFactory {
+public class RndFloatFunctionFactory implements RndFunctionFactory {
 
     private static final String SIGNATURE = "rnd_float()";
 
@@ -62,32 +61,27 @@ public class RndFloatFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+    public Primitive newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return new RndFunction();
     }
 
-    private static class RndFunction extends FloatFunction implements Function {
+    private static class RndFunction extends FloatFunction implements Primitive {
 
         private Rnd rnd;
 
         @Override
         public float getFloat(Record rec) {
-            return rnd.nextFloat();
+            return Float.intBitsToFloat((int) nextBits(rnd));
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
+            return Float.floatToRawIntBits(rnd.nextFloat());
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

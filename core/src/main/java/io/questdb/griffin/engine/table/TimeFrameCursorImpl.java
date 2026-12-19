@@ -57,7 +57,6 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Rows;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
-import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor.populatePartitionTimestamps;
 
@@ -127,6 +126,8 @@ public final class TimeFrameCursorImpl implements TimeFrameCursor {
 
     @Override
     public void close() {
+        recordA.of(null);
+        recordB.of(null);
         Misc.free(frameMemoryPool);
         Misc.free(frameAddressCache);
         Misc.free(framePartitionIndexes);
@@ -135,7 +136,10 @@ public final class TimeFrameCursorImpl implements TimeFrameCursor {
         frameCursor = Misc.free(frameCursor);
     }
 
-    @TestOnly
+    public PageFrameAddressCache getFrameAddressCache() {
+        return frameAddressCache;
+    }
+
     public PageFrameMemoryPool getFrameMemoryPool() {
         return frameMemoryPool;
     }
@@ -236,25 +240,34 @@ public final class TimeFrameCursorImpl implements TimeFrameCursor {
             MemoryTracker memoryTracker
     ) {
         this.frameCursor = frameCursor;
-        this.pageFrameMinRows = pageFrameMinRows;
-        this.pageFrameMaxRows = pageFrameMaxRows;
-        this.workerCount = workerCount;
-        final ColumnMapping mapping = frameCursor.getColumnMapping();
-        frameAddressCache.of(metadata, frameCursor);
-        columnIndexes.clear();
-        for (int i = 0, n = mapping.getColumnCount(); i < n; i++) {
-            columnIndexes.add(mapping.getColumnIndex(i));
+        try {
+            this.pageFrameMinRows = pageFrameMinRows;
+            this.pageFrameMaxRows = pageFrameMaxRows;
+            this.workerCount = workerCount;
+            final ColumnMapping mapping = frameCursor.getColumnMapping();
+            framePartitionIndexes.setMemoryTracker(memoryTracker);
+            frameRowCounts.setMemoryTracker(memoryTracker);
+            frameTimestampCache.setMemoryTracker(memoryTracker);
+            frameAddressCache.setMemoryTracker(memoryTracker);
+            frameAddressCache.of(metadata, frameCursor);
+            columnIndexes.clear();
+            for (int i = 0, n = mapping.getColumnCount(); i < n; i++) {
+                columnIndexes.add(mapping.getColumnIndex(i));
+            }
+            frameMemoryPool.setMemoryTracker(memoryTracker);
+            frameMemoryPool.of(frameAddressCache);
+            tableReader = frameCursor.getTableReader();
+            recordA.of(frameCursor);
+            recordB.of(frameCursor);
+            populatePartitionTimestamps(frameCursor, partitionTimestamps, partitionCeilings);
+            baseRowFrameIndex = -1;
+            isFrameCacheBuilt = false;
+            toTop();
+            return this;
+        } catch (Throwable th) {
+            Misc.free(this, th);
+            throw th;
         }
-        frameMemoryPool.setMemoryTracker(memoryTracker);
-        frameMemoryPool.of(frameAddressCache);
-        tableReader = frameCursor.getTableReader();
-        recordA.of(frameCursor);
-        recordB.of(frameCursor);
-        populatePartitionTimestamps(frameCursor, partitionTimestamps, partitionCeilings);
-        baseRowFrameIndex = -1;
-        isFrameCacheBuilt = false;
-        toTop();
-        return this;
     }
 
     @Override

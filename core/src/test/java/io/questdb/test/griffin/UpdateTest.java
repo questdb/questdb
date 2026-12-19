@@ -47,6 +47,7 @@ import io.questdb.cairo.sql.async.PageFrameSequence;
 import io.questdb.cairo.vm.api.MemoryA;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
@@ -1446,11 +1447,18 @@ public class UpdateTest extends AbstractCairoTest {
                     }.with(AllowAllSecurityContext.INSTANCE)
             ) {
                 TestUtils.printSql(engine, context, "EXPLAIN UPDATE up SET x = 0 WHERE x % 2 = 0", sink);
-                TestUtils.assertContains(sink, "Async Filter");
-                Assert.assertEquals(1, registered.size());
+                final boolean batch = context.getQueryEngine() == QueryEngine.BATCH;
+                TestUtils.assertContains(sink, batch ? "Ordered Gather" : "Async Filter");
+                Assert.assertEquals(batch ? 0 : 1, registered.size());
                 registered.clear();
 
-                execute("UPDATE up SET x = 0 WHERE x % 2 = 0", context);
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    final CompiledQuery query = compiler.compile("UPDATE up SET x = 0 WHERE x % 2 = 0", context);
+                    try (UpdateOperation update = query.getUpdateOperation(); OperationFuture future = query.execute(null)) {
+                        future.await();
+                        Assert.assertEquals(50, future.getAffectedRowsCount());
+                    }
+                }
                 Assert.assertEquals(0, registered.size());
             }
             assertQuery("SELECT count() FROM up WHERE x = 0")
@@ -4763,7 +4771,7 @@ public class UpdateTest extends AbstractCairoTest {
                     RecordCursorFactory factory = select("up where symCol = 'VTJ'");
                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)
             ) {
-                Assert.assertEquals(indexed, cursor.isUsingIndex());
+                Assert.assertEquals(indexed && sqlExecutionContext.getQueryEngine() == QueryEngine.LEGACY, cursor.isUsingIndex());
                 println(factory, cursor);
             }
             TestUtils.assertEquals(
@@ -4892,7 +4900,7 @@ public class UpdateTest extends AbstractCairoTest {
                     RecordCursorFactory factory = select("up where symCol = 'ABC'");
                     RecordCursor cursor = factory.getCursor(sqlExecutionContext)
             ) {
-                Assert.assertEquals(indexed, cursor.isUsingIndex());
+                Assert.assertEquals(indexed && sqlExecutionContext.getQueryEngine() == QueryEngine.LEGACY, cursor.isUsingIndex());
                 println(factory, cursor);
             }
             TestUtils.assertEquals(

@@ -110,16 +110,33 @@ public class ConcatFunctionFactory implements FunctionFactory {
         return new ConcatFunction(new ObjList<>(args), positions);
     }
 
+    public static TypeAdapter adapter(Function function, int position) throws SqlException {
+        final int type = function.getType();
+        final TypeAdapter adapter = adapterReferences.getQuiet(ColumnType.tagOf(type));
+        if (adapter == null) {
+            throw unsupportedType(type, position);
+        }
+        return adapter;
+    }
+
+    /**
+     * Whether concat() formats an argument of {@code type}; {@link #adapter} rejects the others.
+     */
+    public static boolean isSupported(int type) {
+        return adapterReferences.getQuiet(ColumnType.tagOf(type)) != null;
+    }
+
+    /**
+     * The error the call raises as it initializes, for its argument at {@code position} of a type it does not format.
+     */
+    public static SqlException unsupportedType(int type, int position) {
+        return SqlException.$(position, "unsupported type: ").put(ColumnType.nameOf(type));
+    }
+
     private static void populateAdapters(ObjList<TypeAdapter> adapters, ObjList<Function> functions, IntList argPositions) throws SqlException {
-        final int functionCount = functions.size();
-        for (int i = 0; i < functionCount; i++) {
-            final int type = functions.getQuick(i).getType();
-            int tag = ColumnType.tagOf(type);
-            final TypeAdapter adapter = adapterReferences.getQuick(tag);
-            if (adapter == null) {
-                throw SqlException.position(argPositions.getQuick(i)).put("unsupported type: ").put(nameOf(type));
-            }
-            adapters.add(adapter);
+        adapters.clear();
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            adapters.add(adapter(functions.getQuick(i), argPositions.getQuick(i)));
         }
     }
 
@@ -259,7 +276,7 @@ public class ConcatFunctionFactory implements FunctionFactory {
     }
 
     @FunctionalInterface
-    private interface TypeAdapter {
+    public interface TypeAdapter {
         void sink(Decimal256 decimal256, Decimal128 decimal128, Utf16Sink sink, Function function, Record record);
     }
 

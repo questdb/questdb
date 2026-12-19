@@ -31,7 +31,7 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.std.ObjList;
 import io.questdb.test.tools.TestUtils;
 import org.junit.After;
@@ -201,8 +201,8 @@ public class LiveViewCheckpointRowsWholeStateTest extends AbstractLiveViewTest {
             while (root instanceof QueryProgress) {
                 root = root.getBaseFactory();
             }
-            Assert.assertTrue(sql, root instanceof WindowRecordCursorFactory);
-            final ObjList<WindowFunction> functions = ((WindowRecordCursorFactory) root).getWindowFunctions();
+            Assert.assertTrue(sql, root instanceof IncrementalWindowFactory);
+            final ObjList<WindowFunction> functions = ((IncrementalWindowFactory) root).getWindowFunctions();
             Assert.assertEquals(sql + ": expected exactly one window function", 1, functions.size());
             final WindowFunction function = functions.getQuick(0);
             return new boolean[]{function.supportsCheckpointState(), function.supportsCheckpointRingState()};

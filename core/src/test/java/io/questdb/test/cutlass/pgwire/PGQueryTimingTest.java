@@ -24,12 +24,16 @@
 
 package io.questdb.test.cutlass.pgwire;
 
+import io.questdb.Metrics;
 import io.questdb.PropertyKey;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.metrics.QueryTrace;
 import io.questdb.mp.ConcurrentQueue;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.mp.WorkerPoolUtils;
 import io.questdb.std.Os;
 import io.questdb.std.datetime.MicrosecondClock;
+import io.questdb.test.mp.TestWorkerPool;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
@@ -37,7 +41,11 @@ import org.junit.Test;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.LockSupport;
 
 public class PGQueryTimingTest extends BasePGTest {
     private static final long CLOCK_TICK_NANOS = 1_000L;
@@ -48,6 +56,98 @@ public class PGQueryTimingTest extends BasePGTest {
     @Before
     public void setupTracing() {
         node1.getConfigurationOverrides().setProperty(PropertyKey.QUERY_TRACING_ENABLED, true);
+    }
+
+    @Test
+    public void testBudgetFixPortalTimesOutPerExecuteOnBothEngines() throws Exception {
+        // a portal fetched in pieces runs under query.timeout per Execute, whose start resets the connection's timer:
+        // pauses of the client between fetches that together pass the timeout leave it running to its end, on legacy
+        // and on the batch engine alike; the batch execution, which checks its query's cancellation on a breaker of its
+        // own, follows the connection's timer, where its breaker timed out from the cursor's open
+        maxQueryTime = 500;
+        try {
+            for (String queryEngine : new String[]{"legacy", "batch"}) {
+                assertWithPgServerExtendedBinaryOnly((connection, _, _, _) -> {
+                    execute("CREATE TABLE IF NOT EXISTS trades AS (SELECT x, timestamp_sequence(0, 1000000) ts FROM long_sequence(10_000))"
+                            + " TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+                    final TestWorkerPool workers = new TestWorkerPool("portal-timeout", 3, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+                    try {
+                        WorkerPoolUtils.setupQueryJobs(workers, engine, true);
+                        workers.start(LOG);
+                        connection.setAutoCommit(false);
+                        TestLatchedCounterFunctionFactory.reset(null);
+                        try (PreparedStatement stmt = connection.prepareStatement("SELECT x FROM trades WHERE test_latched_counter()")) {
+                            stmt.setFetchSize(1_000);
+                            long rows = 0;
+                            try (ResultSet rs = stmt.executeQuery()) {
+                                while (rs.next()) {
+                                    Assert.assertEquals(queryEngine, ++rows, rs.getLong(1));
+                                    if (rows % 2_000 == 0) {
+                                        // the client pauses between fetches for 2/5 of the timeout, past the timeout in all
+                                        Os.sleep(maxQueryTime * 2 / 5);
+                                    }
+                                }
+                            }
+                            Assert.assertEquals(queryEngine, 10_000, rows);
+                        }
+                        connection.rollback();
+                    } finally {
+                        workers.halt();
+                    }
+                }, () -> setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, queryEngine));
+            }
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
+    }
+
+    @Test
+    public void testBatchPortalPausesParallelScanUntilNextExecute() throws Exception {
+        maxQueryTime = 2_000;
+        final AtomicBoolean paused = new AtomicBoolean();
+        final CountDownLatch advancedWhilePaused = new CountDownLatch(1);
+        TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+            @Override
+            public boolean onGet(io.questdb.cairo.sql.Record rec, int count) {
+                if (paused.get()) {
+                    advancedWhilePaused.countDown();
+                }
+                if ((count & 63) == 0) {
+                    LockSupport.parkNanos(1_000_000);
+                }
+                return true;
+            }
+        });
+        try {
+            assertWithPgServerExtendedBinaryOnly((connection, _, _, _) -> {
+                execute("CREATE TABLE trades AS (SELECT x, timestamp_sequence(0, 1000000) ts FROM long_sequence(300000)) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+                final TestWorkerPool workers = new TestWorkerPool("portal-query", 3, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+                try {
+                    WorkerPoolUtils.setupQueryJobs(workers, engine, true);
+                    workers.start(LOG);
+                    connection.setAutoCommit(false);
+                    try (PreparedStatement stmt = connection.prepareStatement("SELECT x FROM trades WHERE test_latched_counter()")) {
+                        stmt.setFetchSize(1);
+                        try (ResultSet rows = stmt.executeQuery()) {
+                            Assert.assertTrue(rows.next());
+                            Assert.assertEquals(1, rows.getLong(1));
+                            paused.set(true);
+                            Assert.assertFalse(advancedWhilePaused.await(maxQueryTime + 100, TimeUnit.MILLISECONDS));
+                            paused.set(false);
+                            rows.setFetchSize(4096);
+                            for (int i = 2; i <= 20_001; i++) {
+                                Assert.assertTrue(rows.next());
+                                Assert.assertEquals(i, rows.getLong(1));
+                            }
+                        }
+                    }
+                } finally {
+                    workers.halt();
+                }
+            }, () -> setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch"));
+        } finally {
+            TestLatchedCounterFunctionFactory.reset(null);
+        }
     }
 
     @Test

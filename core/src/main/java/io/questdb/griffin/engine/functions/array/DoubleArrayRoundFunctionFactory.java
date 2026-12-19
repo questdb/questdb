@@ -48,6 +48,40 @@ import static io.questdb.std.Numbers.pow10max;
 
 public class DoubleArrayRoundFunctionFactory implements FunctionFactory {
 
+    public static ArrayView degenerate(ArrayView arr, DirectArray array) {
+        final var memory = array.copyShapeAndStartMemoryA(arr);
+        for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
+            memory.putDouble(Double.NaN);
+        }
+        return array;
+    }
+
+    public static ArrayView positive(ArrayView arr, DirectArray array, int scale) {
+        final var memory = array.copyShapeAndStartMemoryA(arr);
+        if (arr.isVanilla()) {
+            FlatArrayView flatView = arr.flatView();
+            for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
+                memory.putDouble(PositiveScaleFunc.roundNc(flatView.getDoubleAtAbsIndex(i), scale));
+            }
+        } else {
+            PositiveScaleFunc.calculateRecursive(arr, 0, 0, scale, memory);
+        }
+        return array;
+    }
+
+    public static ArrayView variable(ArrayView arr, DirectArray array, int scale) {
+        final var memory = array.copyShapeAndStartMemoryA(arr);
+        if (arr.isVanilla()) {
+            FlatArrayView flatView = arr.flatView();
+            for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
+                memory.putDouble(VarScaleFunc.roundNc(flatView.getDoubleAtAbsIndex(i), scale));
+            }
+        } else {
+            VarScaleFunc.calculateRecursive(arr, 0, 0, scale, memory);
+        }
+        return array;
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return argTypes.getQuick(0);
@@ -112,11 +146,7 @@ public class DoubleArrayRoundFunctionFactory implements FunctionFactory {
                 return array;
             }
 
-            final var memory = array.copyShapeAndStartMemoryA(arr);
-            for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
-                memory.putDouble(Double.NaN);
-            }
-            return array;
+            return degenerate(arr, array);
         }
 
         @Override
@@ -174,16 +204,7 @@ public class DoubleArrayRoundFunctionFactory implements FunctionFactory {
                 return array;
             }
 
-            final var memory = array.copyShapeAndStartMemoryA(arr);
-            if (arr.isVanilla()) {
-                FlatArrayView flatView = arr.flatView();
-                for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
-                    memory.putDouble(roundNc(flatView.getDoubleAtAbsIndex(i), scale));
-                }
-            } else {
-                calculateRecursive(arr, 0, 0, scale, memory);
-            }
-            return array;
+            return positive(arr, array, scale);
         }
 
         @Override
@@ -261,16 +282,7 @@ public class DoubleArrayRoundFunctionFactory implements FunctionFactory {
             }
 
             final var scalarValue = scalarArg.getInt(rec);
-            final var memory = array.copyShapeAndStartMemoryA(arr);
-            if (arr.isVanilla()) {
-                FlatArrayView flatView = arr.flatView();
-                for (int i = arr.getLo(), n = arr.getHi(); i < n; i++) {
-                    memory.putDouble(roundNc(flatView.getDoubleAtAbsIndex(i), scalarValue));
-                }
-            } else {
-                calculateRecursive(arr, 0, 0, scalarValue, memory);
-            }
-            return array;
+            return variable(arr, array, scalarValue);
         }
 
         @Override

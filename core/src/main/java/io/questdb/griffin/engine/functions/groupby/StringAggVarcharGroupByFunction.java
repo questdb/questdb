@@ -33,21 +33,21 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.VarcharFunction;
-import io.questdb.std.Misc;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
+import io.questdb.griffin.engine.groupby.GroupByUtf8Sink;
 import io.questdb.std.ObjList;
-import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.Nullable;
 
 class StringAggVarcharGroupByFunction extends VarcharFunction implements UnaryFunction, GroupByFunction {
-    // Cleared function retains up to INITIAL_SINK_CAPACITY * LIST_CLEAR_THRESHOLD bytes.
-    private static final int INITIAL_SINK_CAPACITY = 512;
+    // A cleared function keeps up to this many sinks for the next execution.
     private static final int LIST_CLEAR_THRESHOLD = 64;
     private final Function arg;
     private final char delimiter;
+    private GroupByAllocator allocator;
     private boolean isShared;
     private int sinkIndex = 0;
-    private ObjList<DirectUtf8Sink> sinks = new ObjList<>();
+    private ObjList<GroupByUtf8Sink> sinks = new ObjList<>();
     private int valueIndex;
 
     public StringAggVarcharGroupByFunction(Function arg, char delimiter) {
@@ -57,37 +57,22 @@ class StringAggVarcharGroupByFunction extends VarcharFunction implements UnaryFu
 
     @Override
     public void clear() {
-        if (isShared) {
-            return;
-        }
-        // Free extra sinks.
-        if (sinks.size() > LIST_CLEAR_THRESHOLD) {
-            for (int i = sinks.size() - 1; i > LIST_CLEAR_THRESHOLD - 1; i--) {
-                Misc.free(sinks.getQuick(i));
-                sinks.remove(i);
+        if (!isShared) {
+            sinks.setPos(Math.min(sinks.size(), LIST_CLEAR_THRESHOLD));
+            for (int i = 0, n = sinks.size(); i < n; i++) {
+                sinks.getQuick(i).of(0);
             }
+            sinkIndex = 0;
         }
-        // Reset capacity on the remaining ones.
-        for (int i = 0, n = sinks.size(); i < n; i++) {
-            DirectUtf8Sink sink = sinks.getQuick(i);
-            if (sink != null) {
-                sink.clear();
-            }
-        }
-        sinkIndex = 0;
-    }
-
-    @Override
-    public void close() {
-        Misc.freeObjListAndClear(sinks);
-        UnaryFunction.super.close();
     }
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        final DirectUtf8Sink sink;
+        final GroupByUtf8Sink sink;
         if (sinks.size() <= sinkIndex) {
-            sinks.extendAndSet(sinkIndex, sink = new DirectUtf8Sink(INITIAL_SINK_CAPACITY));
+            sink = new GroupByUtf8Sink();
+            sink.setAllocator(allocator);
+            sinks.extendAndSet(sinkIndex, sink);
         } else {
             sink = sinks.getQuick(sinkIndex);
             sink.clear();
@@ -105,7 +90,7 @@ class StringAggVarcharGroupByFunction extends VarcharFunction implements UnaryFu
 
     @Override
     public void computeNext(MapValue mapValue, Record record, long rowId) {
-        final DirectUtf8Sink sink = sinks.getQuick(mapValue.getInt(valueIndex));
+        final GroupByUtf8Sink sink = sinks.getQuick(mapValue.getInt(valueIndex));
         final Utf8Sequence str = arg.getVarcharA(record);
         if (str != null) {
             final boolean nullValue = mapValue.getBool(valueIndex + 1);
@@ -165,6 +150,11 @@ class StringAggVarcharGroupByFunction extends VarcharFunction implements UnaryFu
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isScalar() {
         return false;
     }
@@ -179,6 +169,19 @@ class StringAggVarcharGroupByFunction extends VarcharFunction implements UnaryFu
         sinks.getQuick(index).clear();
         mapValue.putBool(valueIndex + 1, true);
         computeNext(mapValue, record, rowId);
+    }
+
+    @Override
+    public void reusePoolFrom(int slot) {
+        sinkIndex = slot;
+    }
+
+    @Override
+    public void setAllocator(GroupByAllocator allocator) {
+        this.allocator = allocator;
+        for (int i = 0, n = sinks.size(); i < n; i++) {
+            sinks.getQuick(i).setAllocator(allocator);
+        }
     }
 
     @Override
@@ -200,12 +203,6 @@ class StringAggVarcharGroupByFunction extends VarcharFunction implements UnaryFu
     @Override
     public void toTop() {
         UnaryFunction.super.toTop();
-        sinkIndex = 0;
-    }
-
-    @Override
-    public void toTopAtPoolSlot(int slot) {
-        toTop();
-        sinkIndex = slot;
+        reusePoolFrom(0);
     }
 }

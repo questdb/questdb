@@ -36,15 +36,19 @@ import io.questdb.cairo.map.Unordered4Map;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.griffin.engine.functions.columns.LongColumn;
+import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.std.Chars;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongLongAscList;
 import io.questdb.std.DirectLongLongSortedList;
+import io.questdb.std.Hash;
 import io.questdb.std.Long256Impl;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Rnd;
+import io.questdb.std.Unsafe;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
@@ -53,11 +57,196 @@ import org.junit.Test;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 public class Unordered4MapTest extends AbstractCairoTest {
     Decimal128 decimal128 = new Decimal128();
     Decimal256 decimal256 = new Decimal256();
+
+    @Test
+    public void testCountKeyPairsKeepPhysicalOrderAcrossWrapAndAnOddLastRow() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            for (boolean selected : new boolean[]{false, true}) {
+                try (Unordered4Map actual = newCountMap(24); Unordered4Map reference = newCountMap(24);
+                     DirectIntList keys = new DirectIntList(130, MemoryTag.NATIVE_DEFAULT);
+                     DirectIntList indexes = new DirectIntList(65, MemoryTag.NATIVE_DEFAULT)) {
+                    final int mask = actual.getKeyCapacity() - 1;
+                    // Find two ordinary keys with the same starting slot at the end of the table.
+                    int first = 1;
+                    while ((Hash.hashInt64(first) & mask) != mask) {
+                        first++;
+                    }
+                    int second = first + 1;
+                    while ((Hash.hashInt64(second) & mask) != mask) {
+                        second++;
+                    }
+                    final int[] pattern = {first, second, -7, -7, 0, first, second, 0, 0, 0, second, first};
+                    for (int row = 0; row < 65; row++) {
+                        if (selected) {
+                            keys.add(-1000 - row);
+                        }
+                        indexes.add((int) keys.size());
+                        final int key = row == 64 ? Integer.MIN_VALUE : pattern[row % pattern.length];
+                        keys.add(key);
+                        final MapKey expected = reference.withKey();
+                        expected.putInt(key);
+                        expected.createValue();
+                    }
+                    for (int pass = 0; pass < 2; pass++) {
+                        Assert.assertTrue(actual.tryRegisterIntCountKeys(keys.getAddress(), selected ? indexes.getAddress() : 0, 65));
+                        assertSameCountGroups(reference, actual);
+                        if (pass == 0) {
+                            for (int key : new int[]{first, second, 0, -7, Integer.MIN_VALUE}) {
+                                long count = (1L << 50) + key;
+                                Unsafe.putLong(reference.findValueAddress(key), count);
+                                Unsafe.putLong(actual.findValueAddress(key), count);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDirectRegistrationKeepsCountsAndPhysicalOrderAcrossGrowth() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Unordered4Map candidate = newCountMap(24); Unordered4Map reference = newCountMap(24);
+                 DirectIntList keys = new DirectIntList(256, MemoryTag.NATIVE_DEFAULT);
+                 DirectIntList indexes = new DirectIntList(256, MemoryTag.NATIVE_DEFAULT)) {
+                for (int batch = 0; batch < 32; batch++) {
+                    keys.clear();
+                    indexes.clear();
+                    boolean selected = (batch & 1) == 0;
+                    for (int row = 0; row < 256; row++) {
+                        int index = batch * 256 + row;
+                        keys.add(index % 101 == 0 ? 0 : index % 97 == 0 ? Integer.MIN_VALUE : index * 7919 % 4093 - 2046);
+                        if (row % 3 != 1) {
+                            indexes.add(row);
+                        }
+                    }
+                    int rows = selected ? (int) indexes.size() : 256;
+                    for (int i = 0; i < rows; i++) {
+                        MapKey key = reference.withKey();
+                        key.putInt(keys.get(selected ? indexes.get(i) : i));
+                        key.createValue();
+                    }
+                    Assert.assertTrue(candidate.tryRegisterIntCountKeys(keys.getAddress(), selected ? indexes.getAddress() : 0, rows));
+                    Assert.assertEquals(reference.getKeyCapacity(), candidate.getKeyCapacity());
+                    Assert.assertEquals(reference.size(), candidate.size());
+                    assertSameCountGroups(reference, candidate);
+                    if (batch == 0) {
+                        for (int k : new int[]{0, keys.get(2)}) {
+                            long payload = Long.MAX_VALUE - k;
+                            Unsafe.putLong(candidate.findValueAddress(k), payload);
+                            Unsafe.putLong(reference.findValueAddress(k), payload);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testParallelCountResizePreservesPhysicalOrderAfterInterruptedCopy() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Unordered4Map actual = newCountMap(24); Unordered4Map reference = newCountMap(24);
+                 DirectIntList data = new DirectIntList(1, MemoryTag.NATIVE_DEFAULT)) {
+                final AtomicInteger completed = new AtomicInteger();
+                final IllegalStateException cancellation = new IllegalStateException("cancel this resize");
+                actual.setCountResizeTasks((n, copy) -> {
+                    for (int part = n - 1; part >= 0; part--) {
+                        copy.accept(SqlExecutionCircuitBreaker.NOOP_CIRCUIT_BREAKER, part);
+                        if (part == n / 2 && completed.getAndIncrement() == 0) {
+                            throw cancellation;
+                        }
+                    }
+                });
+                for (int row = 0; row < 185_000; row++) {
+                    int key = row % 137 == 0 ? 0 : row % 241 == 0 ? Integer.MIN_VALUE : row * 7919;
+                    data.clear();
+                    data.add(key);
+                    try {
+                        Assert.assertTrue(actual.tryRegisterIntCountKeys(data.getAddress(), 0, 1));
+                    } catch (IllegalStateException ex) {
+                        Assert.assertSame(cancellation, ex);
+                        assertSameCountGroups(reference, actual);
+                        Assert.assertTrue(actual.tryRegisterIntCountKeys(data.getAddress(), 0, 1));
+                    }
+                    MapKey r = reference.withKey();
+                    r.putInt(key);
+                    r.createValue();
+                    if (row % 1531 == 0) {
+                        final long payload = (1L << 47) + row;
+                        Unsafe.putLong(actual.findValueAddress(key), payload);
+                        Unsafe.putLong(reference.findValueAddress(key), payload);
+                    }
+                }
+                Assert.assertTrue(completed.get() >= 3);
+                assertSameCountGroups(reference, actual);
+            }
+        });
+    }
+
+    @Test
+    public void testDirectRegistrationLeavesPriorKeysReadableAtResizeLimit() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Unordered4Map map = newCountMap(0);
+                 DirectIntList key = new DirectIntList(1, MemoryTag.NATIVE_DEFAULT)) {
+                int i = 1;
+                do {
+                    key.clear();
+                    key.add(i);
+                    try {
+                        Assert.assertTrue(map.tryRegisterIntCountKeys(key.getAddress(), 0, 1));
+                    } catch (CairoException e) {
+                        Assert.assertTrue(e.getFlyweightMessage().toString().contains("resizes exceeded"));
+                        break;
+                    }
+                    i++;
+                } while (i < 1024);
+                Assert.assertTrue(i < 1024);
+                Assert.assertEquals(i - 1, map.size());
+                Assert.assertEquals(0, map.findValueAddress(i));
+                for (int previous = 1; previous < i; previous++) {
+                    Assert.assertNotEquals(0, map.findValueAddress(previous));
+                }
+                map.clear();
+                Assert.assertTrue(map.tryRegisterIntCountKeys(key.getAddress(), 0, 1));
+                Assert.assertEquals(1, map.size());
+            }
+        });
+    }
+
+    @Test
+    public void testDirectCountRegistrationLeavesOtherLayoutsUntouched() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (Unordered4Map map = new Unordered4Map(ColumnType.INT, new SingleColumnType(ColumnType.INT), 64, 0.7, 4);
+                 DirectIntList keys = new DirectIntList(2, MemoryTag.NATIVE_DEFAULT)) {
+                keys.add(0);
+                keys.add(19);
+                Assert.assertFalse(map.tryRegisterIntCountKeys(keys.getAddress(), 0, 2));
+                Assert.assertEquals(0, map.size());
+            }
+        });
+    }
+
+    private static void assertSameCountGroups(Unordered4Map reference, Unordered4Map actual) {
+        Assert.assertEquals(reference.size(), actual.size());
+        MapRecordCursor expected = reference.getCursor();
+        MapRecordCursor found = actual.getCursor();
+        while (expected.hasNext()) {
+            Assert.assertTrue(found.hasNext());
+            Assert.assertEquals(expected.getRecord().getInt(1), found.getRecord().getInt(1));
+            Assert.assertEquals(expected.getRecord().getLong(0), found.getRecord().getLong(0));
+        }
+        Assert.assertFalse(found.hasNext());
+    }
+
+    private static Unordered4Map newCountMap(int resizes) {
+        return new Unordered4Map(ColumnType.INT, new SingleColumnType(ColumnType.LONG), 64, 0.7, resizes);
+    }
 
     @Test
     public void testAllValueTypes() throws Exception {

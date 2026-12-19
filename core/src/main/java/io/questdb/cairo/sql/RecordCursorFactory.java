@@ -488,6 +488,10 @@ public interface RecordCursorFactory extends Closeable, Sinkable, Plannable {
         return supportsTimeFrameCursor();
     }
 
+    default boolean supportsConcurrentExecutions() {
+        return false;
+    }
+
     /**
      * Returns true if the factory supports page frame cursor.
      *

@@ -38,6 +38,7 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.griffin.engine.functions.BinaryFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -48,6 +49,7 @@ public class MultiApproxPercentileDoubleGroupByFunction extends ArrayFunction im
     private final Function percentileFunc;
     private final int percentilesPos;
     private final int precision;
+    private GroupByAllocator allocator;
     private int histogramIndex;
     private ObjList<DoubleHistogram> histograms = new ObjList<>();
     private boolean isShared;
@@ -84,7 +86,7 @@ public class MultiApproxPercentileDoubleGroupByFunction extends ArrayFunction im
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
         final DoubleHistogram histogram;
         if (histograms.size() <= histogramIndex) {
-            histograms.extendAndSet(histogramIndex, histogram = new DoubleHistogram(1000, precision));
+            histograms.extendAndSet(histogramIndex, histogram = DoubleHistogram.forGroupBy(1000, precision, allocator));
             histogram.setAutoResize(true);
         } else {
             histogram = histograms.getQuick(histogramIndex);
@@ -204,8 +206,23 @@ public class MultiApproxPercentileDoubleGroupByFunction extends ArrayFunction im
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return false;
+    }
+
+    @Override
+    public void reusePoolFrom(int slot) {
+        histogramIndex = slot;
+    }
+
+    @Override
+    public void setAllocator(GroupByAllocator allocator) {
+        this.allocator = allocator;
     }
 
     @Override
@@ -223,6 +240,11 @@ public class MultiApproxPercentileDoubleGroupByFunction extends ArrayFunction im
         return false;
     }
 
+    @Override
+    public void toTop() {
+        BinaryFunction.super.toTop();
+        reusePoolFrom(0);
+    }
     @Override
     public void toTopShared() {
         percentileFunc.toTop();

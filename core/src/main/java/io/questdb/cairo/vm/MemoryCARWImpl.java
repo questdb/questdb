@@ -46,12 +46,12 @@ import org.jetbrains.annotations.Nullable;
  */
 public class MemoryCARWImpl extends AbstractMemoryCR implements MemoryCARW, Mutable {
     private static final Log LOG = LogFactory.getLog(MemoryCARWImpl.class);
-    private final long initialSize;
     private final Long256Acceptor long256Acceptor = this::putLong256;
     private final int maxPages;
     private final String maxPagesConfigKey;
     private final int memoryTag;
     private long appendAddress = 0;
+    private long initialSize;
     // Per-query native memory tracker bound by the owning factory / function at
     // cursor or init() time. Null when no per-query limit applies; all
     // Unsafe.{malloc,realloc,free} calls degrade to the global-only overloads
@@ -181,6 +181,15 @@ public class MemoryCARWImpl extends AbstractMemoryCR implements MemoryCARW, Muta
         putLong256(hexString, start, end, long256Acceptor);
     }
 
+    /**
+     * Sets the bytes the first allocation of memory that holds none takes, see
+     * {@link #MemoryCARWImpl(long, int, int, String, long)}, for its next use.
+     */
+    public void setInitialSize(long initialSize) {
+        assert pageAddress == 0;
+        this.initialSize = Math.max(initialSize, 1);
+    }
+
     @Override
     public void setMemoryTracker(@Nullable MemoryTracker tracker) {
         if (tracker != memoryTracker && pageAddress != 0) {
@@ -232,7 +241,7 @@ public class MemoryCARWImpl extends AbstractMemoryCR implements MemoryCARW, Muta
         }
 
         final long oldSize = size();
-        long newSize = getNewSize(requiredSize, oldSize);
+        long newSize = limitGrowth(requiredSize, getNewSize(requiredSize, oldSize));
 
         // sometimes the resize request ends up being the same
         // as existing memory size
@@ -287,6 +296,14 @@ public class MemoryCARWImpl extends AbstractMemoryCR implements MemoryCARW, Muta
             return requiredSize > oldSize ? Math.min(Math.max(size, oldSize * 2), pageSize) : size;
         }
         return getNewPageCount(requiredSize, oldSize) << sizeMsb;
+    }
+
+    /**
+     * The size a growth of the memory to hold {@code requiredSize} bytes takes, from {@code newSize}, the size the page
+     * steps give it: the steps by default.
+     */
+    protected long limitGrowth(long requiredSize, long newSize) {
+        return newSize;
     }
 
     protected final void handleMemoryReallocation(long newBaseAddress, long newSize) {

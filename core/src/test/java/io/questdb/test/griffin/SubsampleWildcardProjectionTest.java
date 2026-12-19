@@ -34,19 +34,28 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.engine.functions.IntFunction;
 import io.questdb.griffin.engine.functions.rnd.LongSequenceFunctionFactory;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.griffin.plan.logical.LogicalPlanPrinter;
 import io.questdb.std.IntList;
+import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
+import io.questdb.test.tools.TestUtils.CursorFunctionFactory;
+import org.jetbrains.annotations.Nullable;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -898,7 +907,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final int[] counts = new int[5];
             final String name = "subsample_counted_input";
-            registerFactory(name, new FunctionFactory() {
+            registerFactory(name, new CursorFunctionFactory() {
                 @Override
                 public int getResultType(IntList argTypes) {
                     return ColumnType.CURSOR;
@@ -914,7 +923,58 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                     counts[0]++;
                     final Function delegate = new LongSequenceFunctionFactory().newInstance(position, args, argPositions, configuration, context);
                     final RecordCursorFactory base = delegate.getRecordCursorFactory();
-                    return new CursorFunction(new AbstractRecordCursorFactory(base.getMetadata()) {
+                    class CountedFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
+                        private CountedFactory() {
+                            super(base.getMetadata());
+                        }
+
+                        @Override
+                        public ExplainNode explain(ObjList<CharSequence> arguments) {
+                            return new ExplainNode("Function Scan").table(name);
+                        }
+
+                        @Override
+                        public BatchSource newBatchSource(IntList columnIndexes) {
+                            final BatchSource source = ((BatchSourceProvider) base).newBatchSource(columnIndexes);
+                            return new BatchSource() {
+                                private boolean opened;
+
+                                @Override
+                                public void close() {
+                                    source.close();
+                                    CountedFactory.this.close();
+                                }
+
+                                @Override
+                                public BatchView next() {
+                                    counts[3]++;
+                                    return source.next();
+                                }
+
+                                @Override
+                                public void beginOpen(BatchOpen batchOpen) throws SqlException {
+                                    final SqlExecutionContext context = batchOpen.getExecutionContext();
+                                    BatchOpen.openInPlace(source, context);
+                                    opened = true;
+                                    counts[1]++;
+                                }
+
+                                @Override
+                                public @Nullable Throwable release(@Nullable Throwable failure) {
+                                    try {
+                                        if (opened) {
+                                            opened = false;
+                                            counts[4]++;
+                                        }
+                                        failure = source.release(failure);
+                                        return failure;
+                                    } catch (Throwable th) {
+                                        return Misc.foldCleanupFailure(failure, th);
+                                    }
+                                }
+                            };
+                        }
+
                         @Override
                         public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
                             counts[1]++;
@@ -979,7 +1039,8 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                             counts[2]++;
                             delegate.close();
                         }
-                    });
+                    }
+                    return new CursorFunction(new CountedFactory());
                 }
             });
             try {
@@ -1003,8 +1064,7 @@ public class SubsampleWildcardProjectionTest extends AbstractCairoTest {
                 final int iterations = counts[3];
                 final int factories = counts[0];
                 assertQuery(sql).assertsPlanContaining(name);
-                // ExplainPlanFactory initializes its base cursor once, without iterating it.
-                Assert.assertEquals(opens + 1, counts[1]);
+                Assert.assertEquals(opens + (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? 0 : 1), counts[1]);
                 Assert.assertEquals(iterations, counts[3]);
                 Assert.assertEquals(factories + 1, counts[0]);
                 Assert.assertEquals(counts[0], counts[2]);

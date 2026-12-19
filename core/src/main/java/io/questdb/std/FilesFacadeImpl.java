@@ -503,6 +503,11 @@ public class FilesFacadeImpl implements FilesFacade {
     }
 
     @Override
+    public long openRODirect(LPSZ name) {
+        return Files.openRODirect(name);
+    }
+
+    @Override
     public long openRONoCache(LPSZ path) {
         return Files.openRONoCache(path);
     }

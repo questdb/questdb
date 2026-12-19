@@ -47,7 +47,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndGeoHashFunctionFactory implements FunctionFactory {
+public class RndGeoHashFunctionFactory implements RndFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -80,7 +80,7 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Primitive newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -123,7 +123,7 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
         return ColumnType.getGeoHashTypeWithBits(bits);
     }
 
-    private static class RndByteFunction extends GeoByteFunction implements Function {
+    private static class RndByteFunction extends GeoByteFunction implements Primitive {
 
         private final int bits;
         private Rnd rnd;
@@ -135,7 +135,12 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
 
         @Override
         public byte getGeoByte(Record rec) {
-            return (byte) rnd.nextGeoHash(bits);
+            return (byte) nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
+            return rnd.nextGeoHash(bits);
         }
 
         @Override
@@ -144,22 +149,12 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val("rnd_geohash(").val(bits).val(')');
         }
     }
 
-    private static class RndGeoIntFunction extends GeoIntFunction implements Function {
+    private static class RndGeoIntFunction extends GeoIntFunction implements Primitive {
 
         private final int bits;
         private Rnd rnd;
@@ -171,12 +166,17 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
 
         @Override
         public int getGeoInt(Record rec) {
-            return (int) rnd.nextGeoHash(bits);
+            return (int) nextBits(rnd);
         }
 
         @Override
         public short getGeoShort(Record rec) {
-            return (byte) rnd.nextGeoHash(bits);
+            return (byte) nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
+            return rnd.nextGeoHash(bits);
         }
 
         @Override
@@ -185,22 +185,12 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val("rnd_geohash(").val(bits).val(')');
         }
     }
 
-    private static class RndLongFunction extends GeoLongFunction implements Function {
+    private static class RndLongFunction extends GeoLongFunction implements Primitive {
 
         private final int bits;
         private Rnd rnd;
@@ -212,12 +202,17 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
 
         @Override
         public long getGeoLong(Record rec) {
-            return rnd.nextGeoHash(bits);
+            return nextBits(rnd);
         }
 
         @Override
         public short getGeoShort(Record rec) {
-            return (byte) rnd.nextGeoHash(bits);
+            return (byte) nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
+            return rnd.nextGeoHash(bits);
         }
 
         @Override
@@ -226,22 +221,12 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val("rnd_geohash(").val(bits).val(')');
         }
     }
 
-    private static class RndShortFunction extends GeoShortFunction implements Function {
+    private static class RndShortFunction extends GeoShortFunction implements Primitive {
 
         private final int bits;
         private Rnd rnd;
@@ -253,22 +238,17 @@ public class RndGeoHashFunctionFactory implements FunctionFactory {
 
         @Override
         public short getGeoShort(Record rec) {
-            return (short) rnd.nextGeoHash(bits);
+            return (short) nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
+            return rnd.nextGeoHash(bits);
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

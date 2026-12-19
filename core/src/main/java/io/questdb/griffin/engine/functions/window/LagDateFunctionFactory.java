@@ -44,7 +44,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
 
-public class LagDateFunctionFactory extends AbstractWindowFunctionFactory {
+public class LagDateFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     private static final String SIGNATURE = LeadLagWindowFunctionFactoryHelper.LAG_NAME + "(MV)";
 

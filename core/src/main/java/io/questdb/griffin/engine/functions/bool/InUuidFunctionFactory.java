@@ -215,7 +215,7 @@ public final class InUuidFunctionFactory implements MembershipFunctionFactory {
         }
     }
 
-    private static void addUUIDToSet(Function func, int argPosition, LongLongHashSet set) throws SqlException {
+    public static void addUUIDToSet(Function func, int argPosition, LongLongHashSet set) throws SqlException {
         switch (ColumnType.tagOf(func.getType())) {
             case ColumnType.VARCHAR:
                 Utf8Sequence value2 = func.getVarcharA(null);
@@ -264,7 +264,7 @@ public final class InUuidFunctionFactory implements MembershipFunctionFactory {
         }
     }
 
-    private static @NotNull LongLongHashSet makeUUIDHashSet(int argCount) {
+    public static @NotNull LongLongHashSet makeUUIDHashSet(int argCount) {
         return new LongLongHashSet(argCount, 0.6, Numbers.LONG_NULL, LongLongHashSet.UUID_STRATEGY);
     }
 

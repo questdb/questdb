@@ -38,15 +38,21 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryPendingException;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionSuspension;
+import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.ColumnBuffer;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
-import io.questdb.mp.continuation.CancellationBinding;
-import io.questdb.mp.continuation.Fiber;
-import io.questdb.mp.continuation.FiberCancellationSignal;
+import io.questdb.griffin.engine.functions.table.TableFunctionArguments;
 import io.questdb.mp.continuation.FiberWaitCoordinator;
-import io.questdb.mp.continuation.SuspensionScope;
+import io.questdb.mp.continuation.TaskWait;
+import io.questdb.mp.continuation.TaskWaitRegistration;
 import io.questdb.mp.continuation.TimerShards;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -55,7 +61,7 @@ import io.questdb.std.Os;
 import io.questdb.std.datetime.millitime.MillisecondClock;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.Objects;
 
 /**
  * {@code sleep(seconds)} is a table function that parks the current SQL
@@ -64,13 +70,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * callers run {@code sleep(1)} as a top-level query, instead of wrapping it
  * in {@code SELECT sleep(1)}.
  *
- * <p>A Fiber uses its token-qualified wait coordinator. Synchronous callers
- * use {@link Os#sleep(long)}.
+ * <p>A Fiber waits in place for the deadline's timer, see
+ * {@link TaskWait#awaitInPlace}. Synchronous callers use {@link Os#sleep(long)}.
  *
  * <p>The sleep is paced by {@code griffin.query.continuation.wake.interval}:
  * the body wakes on each tick to probe timeout and connection state, while
  * query cancellation signals the wait directly. The body re-arms a fresh
- * timer entry until total elapsed time reaches the requested duration.
+ * control check until its deadline timer completes.
+ *
+ * <p>The batch source registers the deadline as a task wait of its open, which
+ * the cursor's consumer parks on, see {@link BatchOpen}.
  */
 public class SleepFunctionFactory implements FunctionFactory {
     private static final long MAX_SLEEP_MILLIS = 24L * 60 * 60 * 1_000;
@@ -179,36 +188,146 @@ public class SleepFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class SleepRecordCursorFactory extends AbstractRecordCursorFactory {
+    private static class SleepRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         private final Function arg;
         private final int argPosition;
+        private final TableFunctionArguments arguments;
         private final SleepRecordCursor cursor = new SleepRecordCursor();
+        // the wait of the cursor or of the batch source, which owns the factory, for the deadline's timer
+        private final TaskWaitRegistration timer = new TaskWaitRegistration(this::registerTimer);
+        private MillisecondClock clock;
+        private long deadlineMillis;
+        private TimerShards shards;
 
         public SleepRecordCursorFactory(Function arg, int argPosition) {
             super(METADATA);
             this.arg = arg;
             this.argPosition = argPosition;
+            this.arguments = new TableFunctionArguments(arg);
+        }
+
+        @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("sleep").detail("duration", arguments.getQuick(0));
         }
 
         @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
-            arg.init(null, executionContext);
-            final double seconds = arg.getDouble(null);
-            if (Double.isNaN(seconds) || Double.isInfinite(seconds) || seconds < 0) {
-                throw CairoException.nonCritical().position(argPosition)
-                        .put("sleep duration must be a finite non-negative number of seconds [value=").put(seconds).put(']');
-            }
-            final double millisD = seconds * 1_000d;
-            if (millisD > MAX_SLEEP_MILLIS) {
-                throw CairoException.nonCritical().position(argPosition)
-                        .put("sleep duration exceeds 24 hour maximum [value=").put(seconds).put(']');
-            }
-            final long sleepMillis = (long) millisD;
-            if (sleepMillis > 0) {
-                sleep(executionContext, sleepMillis);
+            final long millis = readDurationMillis(executionContext);
+            if (millis > 0) {
+                startDeadline(executionContext, millis);
+                awaitDeadline(executionContext);
             }
             cursor.of(executionContext.getMicrosecondTimestamp());
             return cursor;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            final BatchView batch = new BatchView(columnIndexes.size(), 1);
+            return new BatchSource() {
+                private boolean hasRow;
+
+                /**
+                 * Evaluates the duration, then waits for its deadline, each in a step of the open that can suspend.
+                 */
+                @Override
+                public void beginOpen(BatchOpen open) throws SqlException {
+                    batch.open(open.getExecutionContext().getMemoryTracker());
+                    open.await(this::openDuration);
+                    open.then(this::publish);
+                }
+
+                @Override
+                public void close() {
+                    CairoException.rethrowCleanupFailure(release(null));
+                    Misc.free(batch);
+                    Misc.free(SleepRecordCursorFactory.this);
+                }
+
+                @Override
+                public @Nullable BatchView next() {
+                    if (!hasRow) {
+                        return null;
+                    }
+                    hasRow = false;
+                    return batch;
+                }
+
+                @Override
+                public @Nullable Throwable release(@Nullable Throwable failure) {
+                    failure = Misc.freeBestEffort(failure, timer);
+                    failure = arguments.release(failure);
+                    hasRow = false;
+                    return batch.release(failure);
+                }
+
+                @Override
+                public long reportedSize() {
+                    return 1;
+                }
+
+                /**
+                 * Registers the timer of the deadline with the open's task-wait sink until it passes; a wake before the
+                 * deadline keeps it.
+                 */
+                private void awaitDeadline(BatchOpen open) {
+                    final SqlExecutionContext executionContext = open.getExecutionContext();
+                    final int reason = timer.getReason();
+                    timer.close();
+                    if (reason == FiberWaitCoordinator.REASON_SHUTDOWN) {
+                        throw CairoException.nonCritical().put("sleep aborted, connection closing");
+                    }
+                    executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottle();
+                    if (reason == FiberWaitCoordinator.REASON_CANCEL || timer.isCancelled()) {
+                        throw CairoException.queryCancelled();
+                    }
+                    if (clock.getTicks() >= deadlineMillis) {
+                        return;
+                    }
+                    executionContext.bindTaskWait(timer);
+                    Objects.requireNonNull(TaskWait.current()).accept(timer);
+                    throw QueryPendingException.INSTANCE;
+                }
+
+                private void openDuration(BatchOpen open) throws SqlException {
+                    final SqlExecutionContext executionContext = open.getExecutionContext();
+                    final long millis = readDurationMillis(executionContext);
+                    arguments.close();
+                    if (millis > 0) {
+                        startDeadline(executionContext, millis);
+                        open.await(this::awaitDeadline);
+                    }
+                }
+
+                private void publish(BatchOpen open) {
+                    final long timestamp = open.getExecutionContext().getMicrosecondTimestamp();
+                    for (int i = 0, n = batch.getColumnCount(); i < n; i++) {
+                        final ColumnBuffer column = batch.getBuffer(i, ColumnType.TIMESTAMP_MICRO);
+                        column.clear();
+                        column.appendLong(timestamp);
+                        column.publish(batch.getColumn(i), null);
+                    }
+                    batch.setRowCount(1);
+                    hasRow = true;
+                }
+            };
+        }
+
+        private long readDurationMillis(SqlExecutionContext executionContext) throws SqlException {
+            try (var ignored = arguments.open(executionContext)) {
+                final double seconds = arg.getDouble(null);
+                if (Double.isNaN(seconds) || Double.isInfinite(seconds) || seconds < 0) {
+                    throw CairoException.nonCritical().position(argPosition)
+                            .put("sleep duration must be a finite non-negative number of seconds [value=").put(seconds).put(']');
+                }
+                final double millisD = seconds * 1_000d;
+                if (millisD > MAX_SLEEP_MILLIS) {
+                    throw CairoException.nonCritical().position(argPosition)
+                            .put("sleep duration exceeds 24 hour maximum [value=").put(seconds).put(']');
+                }
+                return (long) millisD;
+            }
         }
 
         @Override
@@ -226,112 +345,47 @@ public class SleepFunctionFactory implements FunctionFactory {
             Misc.free(arg);
         }
 
-        private static void sleep(SqlExecutionContext executionContext, long sleepMillis) {
-            final CairoConfiguration configuration = executionContext.getCairoEngine().getConfiguration();
-            final MillisecondClock clock = configuration.getMillisecondClock();
-            final long wakeIntervalMillis = Math.max(1, configuration.getQueryContinuationWakeIntervalMillis());
-            final long deadline = clock.getTicks() + sleepMillis;
-            final TimerShards shards = executionContext.getCairoEngine().getTimerShards();
-
-            final Fiber fiber = SqlExecutionSuspension.currentFiber();
-            if (fiber != null) {
-                final FiberWaitCoordinator coordinator = fiber.getWaitCoordinator();
-                FiberCancellationSignal cancellationSignal = SuspensionScope.getCancellationSignal();
-                long cancellationSignalGeneration = SuspensionScope.getCancellationSignalGeneration();
-                FiberCancellationSignal supplementalCancellationSignal =
-                        SuspensionScope.getSupplementalCancellationSignal();
-                final long supplementalCancellationSignalGeneration =
-                        SuspensionScope.getSupplementalCancellationSignalGeneration();
-                if (cancellationSignal == null) {
-                    final CancellationBinding cancellationBinding = SuspensionScope.getCancellationBindingScratch();
-                    executionContext.getCircuitBreaker().copyCancelledFlagTo(cancellationBinding);
-                    final AtomicBoolean cancelledFlag = cancellationBinding.getFlag();
-                    if (cancelledFlag instanceof FiberCancellationSignal signal) {
-                        cancellationSignal = signal;
-                        cancellationSignalGeneration = cancellationBinding.getGeneration(cancelledFlag);
+        /**
+         * Waits for the deadline: a fiber keeps its stack, see {@link TaskWait#awaitInPlace}, until the deadline's timer,
+         * the query's cancellation or the periodic control check fires each wait, and a thread polls.
+         */
+        private void awaitDeadline(SqlExecutionContext executionContext) {
+            if (SqlExecutionSuspension.currentFiber() != null) {
+                while (clock.getTicks() < deadlineMillis) {
+                    executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
+                    executionContext.bindTaskWait(timer);
+                    final int reason;
+                    try {
+                        reason = TaskWait.awaitInPlace(timer);
+                    } finally {
+                        timer.close();
                     }
-                }
-                if (supplementalCancellationSignal == cancellationSignal) {
-                    supplementalCancellationSignal = null;
-                }
-                while (true) {
-                    throwIfCancelled(
-                            executionContext,
-                            cancellationSignal,
-                            cancellationSignalGeneration,
-                            supplementalCancellationSignal,
-                            supplementalCancellationSignalGeneration
-                    );
-                    long now = clock.getTicks();
-                    long remaining = deadline - now;
-                    if (remaining <= 0) {
-                        return;
-                    }
-                    long chunk = Math.min(remaining, wakeIntervalMillis);
-                    final int sourceCount = 1
-                            + (cancellationSignal != null ? 1 : 0)
-                            + (supplementalCancellationSignal != null ? 1 : 0);
-                    long token = fiber.tryBeginWaitBuild(sourceCount);
-                    if (token == Fiber.TOKEN_REFUSED) {
+                    if (reason == FiberWaitCoordinator.REASON_SHUTDOWN) {
                         throw CairoException.nonCritical().put("sleep aborted, connection closing");
                     }
-                    try {
-                        if (cancellationSignal != null
-                                && !coordinator.armCancellation(
-                                token,
-                                cancellationSignal,
-                                cancellationSignalGeneration
-                        )) {
-                            throw CairoException.nonCritical().put("sleep aborted, connection closing");
-                        }
-                        if (supplementalCancellationSignal != null
-                                && !coordinator.armCancellation(
-                                token,
-                                supplementalCancellationSignal,
-                                supplementalCancellationSignalGeneration
-                        )) {
-                            throw CairoException.nonCritical().put("sleep aborted, connection closing");
-                        }
-                        if (!coordinator.armTimer(token, shards, clock, chunk)) {
-                            throw CairoException.nonCritical().put("sleep aborted, connection closing");
-                        }
-                        int reason = fiber.suspendWait(token, FiberWaitCoordinator.REASON_NONE);
-                        if (reason == FiberWaitCoordinator.REASON_NONE) {
-                            break;
-                        }
-                        if (reason == FiberWaitCoordinator.REASON_SHUTDOWN) {
-                            throw CairoException.nonCritical().put("sleep aborted, connection closing");
-                        }
-                        if (reason == FiberWaitCoordinator.REASON_CANCEL) {
-                            executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
-                            throw CairoException.queryCancelled();
-                        }
-                    } finally {
-                        coordinator.teardownWait(token);
+                    if (reason == FiberWaitCoordinator.REASON_CANCEL || timer.isCancelled()) {
+                        executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
+                        throw CairoException.queryCancelled();
                     }
                 }
+                return;
             }
 
             // Legacy polling fallback.
-            while (clock.getTicks() < deadline) {
+            while (clock.getTicks() < deadlineMillis) {
                 executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
                 Os.sleep(1);
             }
         }
 
-        private static void throwIfCancelled(
-                SqlExecutionContext executionContext,
-                @Nullable FiberCancellationSignal cancellationSignal,
-                long cancellationSignalGeneration,
-                @Nullable FiberCancellationSignal supplementalCancellationSignal,
-                long supplementalCancellationSignalGeneration
-        ) {
-            executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedNoThrottleOrYield();
-            if ((cancellationSignal != null && cancellationSignal.isCancelled(cancellationSignalGeneration))
-                    || (supplementalCancellationSignal != null
-                    && supplementalCancellationSignal.isCancelled(supplementalCancellationSignalGeneration))) {
-                throw CairoException.queryCancelled();
-            }
+        private boolean registerTimer(FiberWaitCoordinator coordinator, long token) {
+            return coordinator.armTimer(token, shards, clock, Math.max(0, deadlineMillis - clock.getTicks()));
+        }
+
+        private void startDeadline(SqlExecutionContext executionContext, long millis) {
+            clock = executionContext.getCairoEngine().getConfiguration().getMillisecondClock();
+            shards = executionContext.getCairoEngine().getTimerShards();
+            deadlineMillis = clock.getTicks() + millis;
         }
     }
 

@@ -56,8 +56,12 @@ import io.questdb.cairo.lv.LiveViewInstance;
 import io.questdb.cairo.lv.LiveViewRefreshJob;
 import io.questdb.cairo.lv.LiveViewRefreshStats;
 import io.questdb.cairo.lv.LiveViewWindow;
+import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCARW;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.batch.BatchRuntime;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.log.LogLevel;
 import io.questdb.std.Chars;
@@ -87,7 +91,6 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-
 /**
  * The localized out-of-order repair publishes as a timeline range splice rather
  * than as a whole-timeline retire.
@@ -2658,6 +2661,271 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
     }
 
     @Test
+    public void testAppliedFileFailureDuringFirstAndResumedRepair() throws Exception {
+        final AtomicBoolean armed = new AtomicBoolean();
+        final AtomicBoolean failed = new AtomicBoolean();
+        final FilesFacade ff = new TestFilesFacadeImpl() {
+            @Override
+            public long openRO(LPSZ file) {
+                if (Utf8s.containsAscii(file, "/base~") && Utf8s.containsAscii(file, "/2026-01-05") && Utf8s.endsWithAscii(file, "/x.d")
+                        && armed.compareAndSet(true, false)) {
+                    failed.set(true);
+                    return -1;
+                }
+                return super.openRO(file);
+            }
+        };
+        assertMemoryLeak(ff, () -> {
+            for (boolean resumed : new boolean[]{false, true}) {
+                setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, resumed ? 1 : 100);
+                execute("create table base (ts timestamp,sym symbol,x long) timestamp(ts) partition by day wal");
+                final String reference = "select ts,sym,sum(x) over (partition by sym order by ts range '3' day preceding) s from base";
+                execute("create live view lv flush every 100ms start from now as " + reference);
+                final LiveViewInstance view = engine.getLiveViewRegistry().getViewInstance("lv");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    for (int day = 1; day <= HISTORY_COMMITS; day++) {
+                        setCurrentMicros(currentMicros + 200_000);
+                        execute(String.format("insert into base values ('2026-01-%02d','a',%d)", day, day));
+                        drainWalQueue();
+                        drainJob(job);
+                        drainWalQueue();
+                    }
+                    final long oldGeneration = generation(view);
+                    final long oldFaults = view.getRefreshFaultCount();
+                    setCurrentMicros(currentMicros + 200_000);
+                    execute("insert into base values ('2026-01-03T12:00:00Z','a',100)");
+                    drainWalQueue();
+                    engine.releaseAllReaders();
+                    if (resumed) {
+                        job.processNotificationsForTest();
+                        Assert.assertNotNull(view.getSuspendedRepair());
+                    }
+                    failed.set(false);
+                    armed.set(true);
+                    for (int turn = 0; turn < 16 && !failed.get(); turn++) {
+                        job.processNotificationsForTest();
+                    }
+                    Assert.assertTrue("the applied-base column open must fail", failed.get());
+                    Assert.assertEquals(oldFaults + 1, view.getRefreshFaultCount());
+                    Assert.assertNull(view.getSuspendedRepair());
+                    Assert.assertFalse(view.isWindowStateDirty());
+                    if (resumed) {
+                        Assert.assertTrue(view.getO3ReplayScanRows() >= HISTORY_COMMITS);
+                    } else {
+                        Assert.assertEquals(oldGeneration, generation(view));
+                        Assert.assertEquals(HISTORY_COMMITS, durableRowCount(view));
+                    }
+                    driveRefreshToQuiescence(job);
+                    assertSqlCursors(reference, "select * from lv");
+                    Assert.assertFalse(view.isInvalid());
+                }
+                execute("drop live view lv");
+                execute("drop table base");
+            }
+        });
+    }
+
+    @Test
+    public void testWalWriterFailureDuringFirstAndResumedRepair() throws Exception {
+        final FailingOutputAllocation ff = new FailingOutputAllocation();
+        setProperty(PropertyKey.CAIRO_WAL_WRITER_DATA_APPEND_PAGE_SIZE, 16_384);
+        assertMemoryLeak(ff, () -> {
+            final String label = "'" + "x".repeat(9000) + "'";
+            for (boolean resumed : new boolean[]{false, true}) {
+                setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, resumed ? 1 : 100);
+                execute("create table base (ts timestamp,sym symbol,x long,label varchar) timestamp(ts) partition by day wal");
+                final String reference = "select ts,sym,label,sum(x) over (partition by sym order by ts range '30' second preceding) s from base";
+                execute("create live view lv flush every 100ms start from now as " + reference);
+                final LiveViewInstance view = engine.getLiveViewRegistry().getViewInstance("lv");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    for (int commit = 1; commit <= HISTORY_COMMITS; commit++) {
+                        setCurrentMicros(currentMicros + 200_000);
+                        execute("insert into base values ('" + timestamp(commit * 10) + "','a'," + commit + "," + label + ")");
+                        drainWalQueue();
+                        drainJob(job);
+                        drainWalQueue();
+                    }
+                    final long oldGeneration = generation(view);
+                    final long oldFaults = view.getRefreshFaultCount();
+                    setCurrentMicros(currentMicros + 200_000);
+                    execute("insert into base values ('" + timestamp(25) + "','a',100," + label + ")");
+                    drainWalQueue();
+                    if (resumed) {
+                        job.processNotificationsForTest();
+                        Assert.assertNotNull(view.getSuspendedRepair());
+                    }
+                    ff.arm();
+                    for (int turn = 0; turn < 16 && !ff.failed(); turn++) {
+                        job.processNotificationsForTest();
+                    }
+                    Assert.assertTrue("the replacement WAL must fail while appending its label column", ff.failed());
+                    Assert.assertEquals(oldFaults + 1, view.getRefreshFaultCount());
+                    Assert.assertNull(view.getSuspendedRepair());
+                    Assert.assertFalse(view.isWindowStateDirty());
+                    if (resumed) {
+                        Assert.assertTrue("the failed continuation must rebuild from the base", view.getO3ReplayScanRows() >= HISTORY_COMMITS);
+                    } else {
+                        Assert.assertEquals(oldGeneration, generation(view));
+                        Assert.assertEquals(HISTORY_COMMITS, durableRowCount(view));
+                    }
+                    driveRefreshToQuiescence(job);
+                    assertSqlCursors(reference, "select * from lv");
+                    Assert.assertFalse(view.isInvalid());
+                }
+                execute("drop live view lv");
+                execute("drop table base");
+            }
+        });
+    }
+
+    @Test
+    public void testFailureInFirstAndResumedRepairOutput() throws Exception {
+        assertMemoryLeak(() -> {
+            for (boolean resumed : new boolean[]{false, true}) {
+                setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, resumed ? 1 : 100);
+                final AtomicBoolean fail = new AtomicBoolean();
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record rec, int count) {
+                        if (fail.compareAndSet(true, false)) {
+                            throw CairoException.critical(0).put("injected repair output failure");
+                        }
+                        return true;
+                    }
+                });
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    execute("create table base (ts timestamp, sym symbol, x long) timestamp(ts) partition by day wal");
+                    final String reference = "select ts,sym,sum(x) over w s,case when sum(x) over w > 0 "
+                            + "then test_latched_counter() else false end observed from base "
+                            + "window w as (partition by sym order by ts range '30' second preceding)";
+                    execute("create live view lv flush every 100ms start from now as " + reference);
+                    final LiveViewInstance view = buildHistory(job);
+                    final long oldGeneration = generation(view);
+                    final long oldRows = durableRowCount(view);
+                    final long oldFaults = view.getRefreshFaultCount();
+                    setCurrentMicros(currentMicros + 200_000);
+                    execute("insert into base values ('" + timestamp(25) + "','a',100)");
+                    drainWalQueue();
+                    if (resumed) {
+                        Assert.assertTrue(job.processNotificationsForTest());
+                        Assert.assertNotNull(view.getSuspendedRepair());
+                    }
+                    fail.set(true);
+                    for (int i = 0; fail.get() && i < 16; i++) {
+                        job.processNotificationsForTest();
+                    }
+                    Assert.assertFalse("the projected output must throw", fail.get());
+                    Assert.assertEquals(oldFaults + 1, view.getRefreshFaultCount());
+                    Assert.assertNull(view.getSuspendedRepair());
+                    Assert.assertFalse(view.isWindowStateDirty());
+                    Assert.assertFalse(view.isInvalid());
+                    if (resumed) {
+                        Assert.assertTrue("a resumed turn must rebuild from the base", view.getO3ReplayScanRows() >= HISTORY_COMMITS);
+                    } else {
+                        Assert.assertEquals(oldGeneration, generation(view));
+                        Assert.assertEquals(oldRows, durableRowCount(view));
+                    }
+                    driveRefreshToQuiescence(job);
+                    assertSqlCursors(reference, "select * from lv");
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+                execute("drop live view lv");
+                execute("drop table base");
+            }
+        });
+    }
+
+    @Test
+    public void testLocalizedRepairFoldBoundaryForRowAndTimeBudgets() throws Exception {
+        assertMemoryLeak(() -> {
+            final int capacity = BatchRuntime.BATCH_ROW_COUNT;
+            for (int budget : new int[]{1, Math.max(1, capacity - 1), 2 * capacity + 1, 0}) {
+                final boolean timed = budget == 0;
+                final int foldSize = configuration.getSqlQueryEngine() == QueryEngine.BATCH ? capacity : 1;
+                final int groupRows = (timed ? foldSize : budget) * 2 + 5;
+                final int accepted = groupRows - (groupRows + 3) / 4;
+                final String reference = "select ts,sym,x,sum(x) over (partition by sym order by ts range '30' second preceding) s "
+                        + "from base where x%4<>1";
+                execute("create table base (ts timestamp, sym symbol, x long) timestamp(ts) partition by day wal");
+                final boolean[] advanceClock = {false};
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(Record rec, int count) {
+                        if (advanceClock[0]) {
+                            setCurrentMicros(currentMicros + 2);
+                        }
+                        return true;
+                    }
+                });
+                execute("create live view lv flush every 100ms start from now as " + reference + " and test_latched_counter()");
+                final LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
+                try (LiveViewRefreshJob job = new LiveViewRefreshJob(0, engine, 1)) {
+                    for (int commit = 1; commit <= HISTORY_COMMITS; commit++) {
+                        setCurrentMicros(currentMicros + 200_000);
+                        execute("insert into base select '" + timestamp(commit * 10) + "'::timestamp,'a',x from long_sequence(" + groupRows + ")");
+                        drainWalQueue();
+                        drainJob(job);
+                        drainWalQueue();
+                    }
+                    final long initialGeneration = generation(instance);
+                    final long initialRows = durableRowCount(instance);
+                    Assert.assertEquals(HISTORY_COMMITS * accepted, initialRows);
+                    final long firstTs = snapshotTimeline(instance).getQuick(ENTRY_MAX_TIMESTAMP);
+                    final long interval = 10_000_000;
+                    setProperty(PropertyKey.CAIRO_LIVE_VIEW_CHECKPOINT_REPAIR_REPLAY_MAX_ROWS, timed ? 0 : budget);
+                    setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_TURN_MAX_DURATION_MICROS, timed ? 1L : 10_000_000L);
+                    try {
+                        advanceClock[0] = timed;
+                        setCurrentMicros(currentMicros + 200_000);
+                        execute("insert into base values ('" + timestamp(25) + "','a',100)");
+                        drainWalQueue();
+                        int parkedTurns = 0;
+                        boolean parkedInsideGroup = false;
+                        long previous = 0;
+                        while (job.processNotificationsForTest()) {
+                            final LiveViewCheckpointRepairSession parked = instance.getSuspendedRepair();
+                            if (parked == null) {
+                                continue;
+                            }
+                            Assert.assertTrue(++parkedTurns < groupRows * 10);
+                            final long ts = parked.getResumeFromTs();
+                            final long skip = parked.getResumeSkipRows();
+                            final long addedTs = firstTs + 15_000_000;
+                            final boolean addedGroup = ts == addedTs;
+                            parkedInsideGroup |= !addedGroup && skip < accepted;
+                            final long folded = (addedGroup ? 2 : (ts - firstTs) / interval) * accepted
+                                    + (ts > addedTs ? 1 : 0) + skip;
+                            final long advance = folded - previous;
+                            Assert.assertTrue("resume must advance", advance > 0);
+                            Assert.assertTrue("budget=" + budget + ", advanced=" + advance,
+                                    timed ? advance <= capacity : advance < (long) budget + capacity);
+                            previous = folded;
+                        }
+                        drainWalQueue();
+                        Assert.assertTrue("a turn must stop inside a timestamp group", parkedInsideGroup);
+                        Assert.assertNull(instance.getSuspendedRepair());
+                        Assert.assertEquals(initialGeneration + 1, generation(instance));
+                        final LongList after = snapshotTimeline(instance);
+                        for (int group = 0; group < HISTORY_COMMITS; group++) {
+                            Assert.assertEquals("effective row position at root " + group,
+                                    (group + 1L) * accepted + (group >= 2 ? 1 : 0),
+                                    after.getQuick(group * ENTRY_SIZE + ENTRY_EFFECTIVE_POSITION));
+                        }
+                        assertSqlCursors("(" + reference + ") order by ts,x", "lv order by ts,x");
+                        assertNoRefreshFaults("lv");
+                    } finally {
+                        TestLatchedCounterFunctionFactory.reset(null);
+                    }
+                }
+                setProperty(PropertyKey.CAIRO_LIVE_VIEW_REFRESH_TURN_MAX_DURATION_MICROS, 10_000_000L);
+                execute("drop live view lv");
+                execute("drop table base");
+            }
+        });
+    }
+
+    @Test
     public void testLocalizedRepairYieldsAndResumesAcrossRefreshTurns() throws Exception {
         // The same localized repair as testLocalizedO3ReplaySplicesTheTimelineInPlace,
         // driven one base row per turn. The replay stops on its per-turn row budget,
@@ -3034,7 +3302,7 @@ public class LiveViewCheckpointTimelineRepairTest extends AbstractLiveViewTest {
                         repairDescriptorCount()
                 );
                 Assert.assertFalse("a cancellation is not a refresh failure", instance.isInvalid());
-                Assert.assertTrue(instance.getRefreshFaultCount() > faultsBefore);
+                Assert.assertEquals(faultsBefore, instance.getRefreshFaultCount());
                 Assert.assertEquals(generationBefore, generation(instance));
                 Assert.assertEquals(processedBefore, instance.getLastProcessedSeqTxn());
                 Assert.assertEquals(HISTORY_COMMITS, durableRowCount(instance));

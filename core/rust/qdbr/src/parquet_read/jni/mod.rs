@@ -1,6 +1,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod buffers;
+mod decode_progress;
 mod file_decoder;
 mod partition_decoder;
 

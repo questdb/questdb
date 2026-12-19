@@ -279,6 +279,11 @@ public interface FilesFacade {
 
     long openRO(LPSZ name);
 
+    /**
+     * Opens a file for reading past the OS page cache; see {@link Files#openRODirect}.
+     */
+    long openRODirect(LPSZ name);
+
     long openRONoCache(LPSZ path);
 
     long openRW(LPSZ name, int opts);

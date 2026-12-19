@@ -24,7 +24,9 @@
 
 package io.questdb.griffin.engine.groupby;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.std.Mutable;
+import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.str.AbstractCharSequence;
 import io.questdb.std.str.Utf16Sink;
@@ -155,16 +157,15 @@ public class GroupByCharSink implements Utf16Sink, CharSequence, Mutable {
     }
 
     private void checkCapacity(int nChars) {
-        int capacity = capacity();
-        int len = length();
-        int requiredCapacity = len + nChars;
-        if (capacity > 0 && requiredCapacity <= capacity) {
+        final int capacity = capacity();
+        final long required = (long) length() + nChars;
+        if (capacity > 0 && required <= capacity) {
             return;
         }
-        int newCapacity = Math.max(capacity, MIN_CAPACITY);
-        while (newCapacity < requiredCapacity) {
-            newCapacity *= 2;
+        if (required > Integer.MAX_VALUE) {
+            throw CairoException.nonCritical().put("string aggregation buffer capacity exceeded");
         }
+        final int newCapacity = (int) Math.min(Integer.MAX_VALUE, Numbers.ceilPow2(Math.max(MIN_CAPACITY, required)));
         long newSize = ((long) newCapacity << 1) + HEADER_SIZE;
         if (ptr == 0) {
             ptr = allocator.malloc(newSize);

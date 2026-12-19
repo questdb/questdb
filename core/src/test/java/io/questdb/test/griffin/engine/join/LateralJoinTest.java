@@ -26,15 +26,26 @@ package io.questdb.test.griffin.engine.join;
 
 import io.questdb.ParanoiaState;
 import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.BindCallContext;
+import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.functions.groupby.CountAggregate;
+import io.questdb.griffin.engine.functions.groupby.CountDoubleGroupByFunction;
+import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.engine.functions.test.TestFaultFunctionFactory;
 import io.questdb.griffin.engine.functions.test.TestTimestampCounterFactory;
 import io.questdb.std.Chars;
+import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
@@ -45,8 +56,8 @@ import org.junit.Assert;
 import org.junit.Ignore;
 import org.junit.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
-
 public class LateralJoinTest extends AbstractCairoTest {
 
     // over the tables of createCorrelatedRightJoinTables(), the trade that refund 100 matches for
@@ -231,6 +242,91 @@ public class LateralJoinTest extends AbstractCairoTest {
             assertException(qualifiedOuterColumn, qualifiedOuterColumn.lastIndexOf("o.id"), "boolean expression expected");
             String outerColumn = sql.formatted("id");
             assertException(outerColumn, outerColumn.lastIndexOf("id"), "boolean expression expected");
+        });
+    }
+
+    @Test
+    public void testCorrelatedAggregateDeclaredEmptyResultKeepsLeftJoin() throws Exception {
+        // An aggregate that declares what it returns over no rows takes the plan that groups the inner rows by the
+        // correlation key and left-joins the groups: an outer row without inner rows reads NULL, zero, or true.
+        assertMemoryLeak(() -> {
+            createCorrelatedAggregateTables();
+            assertQuery("SELECT a.k, l.r FROM a CROSS JOIN LATERAL (SELECT stddev_samp(b.v) r FROM b WHERE b.k = a.k) l ORDER BY a.k")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Encode sort
+                              keys: [k]
+                                SelectedRecord
+                                    Hash Left Outer Join Light
+                                      condition: l.__qdb_outer_ref__0_k=a.k
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: a
+                                        Hash
+                                            SelectedRecord
+                                                Async Group By workers: 1
+                                                  keys: [__qdb_outer_ref__0_k]
+                                                  values: [stddev_samp(v)]
+                                                  filter: null
+                                                    PageFrame
+                                                        Row forward scan
+                                                        Frame forward scan on: b
+                            """);
+            final String[][] cases = {
+                    {"stddev_samp(b.v)", "1.4142135623730951", "null", "null"},
+                    {"string_agg(b.s, ',')", "a,b", "c", ""},
+                    {"arg_max(b.s, b.v)", "b", "c", ""},
+                    {"approx_percentile(b.v, 0.5)", "1.0", "5.0", "null"},
+                    {"first_not_null(b.v)", "1.0", "5.0", "null"},
+                    {"bool_and(b.f)", "true", "false", "false"},
+                    {"corr(b.v, b.w)", "1.0", "null", "null"},
+                    {"count(b.v)", "2", "1", "0"},
+                    {"count_distinct(b.s)", "2", "1", "0"},
+                    {"isOrdered(b.l)", "true", "true", "true"}
+            };
+            for (String[] c : cases) {
+                final String sql = "SELECT a.k, l.r FROM a CROSS JOIN LATERAL (SELECT " + c[0] + " r FROM b WHERE b.k = a.k) l ORDER BY a.k";
+                assertQuery(sql)
+                        .noLeakCheck()
+                        .withPlanContaining("Hash Left Outer Join Light\n")
+                        .withPlanNotContaining(" filter (where ")
+                        .returns("k\tr\n1\t" + c[1] + "\n2\t" + c[2] + "\n3\t" + c[3] + "\n");
+            }
+        });
+    }
+
+    @Test
+    public void testCorrelatedAggregateUnknownEmptyResultRunsOverEmptyGroup() throws Exception {
+        // An extension aggregate that declares its empty-group value (ZERO) takes the left-join path and restores
+        // zero for outer rows without inner rows.
+        assertMemoryLeak(() -> {
+            try (
+                    CairoEngine extended = new CairoEngine(configuration) {
+                        @Override
+                        public Iterable<FunctionFactory> getFunctionFactories() {
+                            final ArrayList<FunctionFactory> factories = new ArrayList<>();
+                            factories.add(new ExtensionCountFunctionFactory());
+                            super.getFunctionFactories().forEach(factories::add);
+                            return factories;
+                        }
+                    };
+                    SqlExecutionContext context = TestUtils.createSqlExecutionCtx(extended)
+            ) {
+                createCorrelatedAggregateTables(extended, context);
+                final String[][] cases = {
+                        {"ext_count(b.v)", "2", "1", "0"},
+                        {"ext_count(b.v) + count(b.v)", "4", "2", "0"}
+                };
+                for (String[] c : cases) {
+                    assertQuery("SELECT a.k, l.r FROM a CROSS JOIN LATERAL (SELECT " + c[0] + " r FROM b WHERE b.k = a.k) l ORDER BY a.k")
+                            .withEngine(extended)
+                            .withContext(context)
+                            .noLeakCheck()
+                            .withPlanContaining("Hash Left Outer Join Light\n")
+                            .withPlanNotContaining(" filter (where ")
+                            .returns("k\tr\n1\t" + c[1] + "\n2\t" + c[2] + "\n3\t" + c[3] + "\n");
+                }
+            }
         });
     }
 
@@ -31062,6 +31158,58 @@ public class LateralJoinTest extends AbstractCairoTest {
     private void createTrades(String rows) throws Exception {
         execute("CREATE TABLE trades (order_id INT, qty DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
         execute("INSERT INTO trades VALUES " + rows);
+    }
+
+    private static void createCorrelatedAggregateTables() throws SqlException {
+        createCorrelatedAggregateTables(engine, sqlExecutionContext);
+    }
+
+    private static void createCorrelatedAggregateTables(CairoEngine engine, SqlExecutionContext context) throws SqlException {
+        engine.execute("CREATE TABLE a (k INT)", context);
+        engine.execute("INSERT INTO a VALUES (1), (2), (3)", context);
+        engine.execute("CREATE TABLE b (k INT, v DOUBLE, w DOUBLE, l LONG, s STRING, f BOOLEAN)", context);
+        engine.execute("INSERT INTO b VALUES (1, 1.0, 10.0, 1, 'a', true), (1, 3.0, 30.0, 1, 'b', true), (2, 5.0, 7.0, 5, 'c', false)", context);
+    }
+
+    // An aggregate of an extension: it counts like count() and declares EmptyGroupValue.ZERO.
+    private static class ExtensionCountFunctionFactory implements CountAggregate {
+        @Override
+        public int getGroupByFlags(ObjList<BoundExpression> args, BindCallContext bindContext) {
+            return BoundExpression.SCALAR_STATE
+                    | BoundExpression.SELF_CONTAINED_STATE
+                    | BoundExpression.BATCH_COMPUTATION
+                    | BoundExpression.HASH_JOIN_FUSIBLE;
+        }
+
+        @Override
+        public int getResultType(IntList argTypes) {
+            return ColumnType.LONG;
+        }
+
+        @Override
+        public int getSampleByFlags() {
+            return GroupByFunction.SAMPLE_BY_FILL_ALL;
+        }
+
+        @Override
+        public String getSignature() {
+            return "ext_count(D)";
+        }
+
+        @Override
+        public boolean isArgumentReadForEveryRow() {
+            return true;
+        }
+
+        @Override
+        public boolean isGroupBy() {
+            return true;
+        }
+
+        @Override
+        public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+            return new CountDoubleGroupByFunction(args.getQuick(0));
+        }
     }
 
     @FunctionalInterface

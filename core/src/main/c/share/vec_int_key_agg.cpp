@@ -237,10 +237,11 @@ kIntMaxDouble(to_int_fn to_int, jlong pRosti, jlong pKeys, jlong pDouble, jlong 
                 return JNI_FALSE;
             }
             *reinterpret_cast<int32_t *>(pKey) = key;
-            *reinterpret_cast<jdouble *>(pVal) = d < D_MAX ? d : D_MIN;
-        } else {
+            *reinterpret_cast<jdouble *>(pVal) = std::isfinite(d) ? d : D_MIN;
+        } else if (std::isfinite(d)) {
+            // NaN and +/-Infinity are NULL, as Numbers.isNull(double) tests
             const jdouble old = *reinterpret_cast<jdouble *>(pVal);
-            *reinterpret_cast<jdouble *>(pVal) = MAX(d < D_MAX ? d : D_MIN, old);
+            *reinterpret_cast<jdouble *>(pVal) = max_ordered(d, old);
         }
     }
     return JNI_TRUE;
@@ -377,10 +378,11 @@ kIntMinDouble(to_int_fn to_int, jlong pRosti, jlong pKeys, jlong pDouble, jlong 
                 return JNI_FALSE;
             }
             *reinterpret_cast<int32_t *>(pKey) = key;
-            *reinterpret_cast<jdouble *>(pVal) = d > D_MIN ? d : D_MAX;
-        } else {
+            *reinterpret_cast<jdouble *>(pVal) = std::isfinite(d) ? d : D_MAX;
+        } else if (std::isfinite(d)) {
+            // NaN and +/-Infinity are NULL, as Numbers.isNull(double) tests
             const jdouble old = *reinterpret_cast<jdouble *>(pVal);
-            *reinterpret_cast<jdouble *>(pVal) = MIN((d > D_MIN ? d : D_MAX), old);
+            *reinterpret_cast<jdouble *>(pVal) = min_ordered(d, old);
         }
     }
     return JNI_TRUE;
@@ -580,8 +582,7 @@ kIntSumLong256WrapUp(jlong pRosti, jint valueOffset, jlong n0, jlong n1, jlong n
     auto map = reinterpret_cast<rosti_t *>(pRosti);
     const auto value_offset = map->value_offsets_[valueOffset];
     const auto count_offset = map->value_offsets_[valueOffset + 1];
-
-    // populate null value
+    // populate null value first: an earlier wrap-up may have added the NULL key with no value of this aggregate
     if (valueAtNullCount > 0) {
         auto nullKey = reinterpret_cast<int32_t *>(map->slot_initial_values_)[0];
         auto res = find(map, nullKey);
@@ -897,8 +898,7 @@ static jboolean kIntSumLongWrapUp(jlong pRosti, jint valueOffset, jlong valueAtN
     auto map = reinterpret_cast<rosti_t *>(pRosti);
     const auto value_offset = map->value_offsets_[valueOffset];
     const auto count_offset = map->value_offsets_[valueOffset + count_idx];
-
-    // populate null value
+    // populate null value first: an earlier wrap-up may have added the NULL key with no value of this aggregate
     if (valueAtNullCount > 0) {
         auto nullKey = reinterpret_cast<int32_t *>(map->slot_initial_values_)[0];
         auto res = find(map, nullKey);
@@ -952,6 +952,7 @@ static jboolean kIntAvgLongWrapUp(jlong pRosti, jint valueOffset, jdouble valueA
             if (PREDICT_FALSE(res.first == UL_MAX)) {
                 return JNI_FALSE;
             }
+            // the slot holds the sum as T until the pass below divides it
             *reinterpret_cast<int32_t *>(dest) = nullKey;
             *reinterpret_cast<T *>(dest + value_offset) = 0;
             *reinterpret_cast<jlong *>(dest + count_offset) = valueAtNullCount;
@@ -1068,8 +1069,7 @@ Java_io_questdb_std_Rosti_keyedIntSumDoubleWrapUp(JNIEnv *env, jclass cl, jlong 
     auto map = reinterpret_cast<rosti_t *>(pRosti);
     const auto value_offset = map->value_offsets_[valueOffset];
     const auto count_offset = map->value_offsets_[valueOffset + 1];
-
-    // populate null value
+    // populate null value first: an earlier wrap-up may have added the NULL key with no value of this aggregate
     if (valueAtNullCount > 0) {
         auto nullKey = reinterpret_cast<int32_t *>(map->slot_initial_values_)[0];
         auto res = find(map, nullKey);
@@ -1354,8 +1354,7 @@ Java_io_questdb_std_Rosti_keyedIntNSumDoubleWrapUp(JNIEnv *env, jclass cl, jlong
     const auto value_offset = map->value_offsets_[valueOffset];
     const auto c_offset = map->value_offsets_[valueOffset + 1];
     const auto count_offset = map->value_offsets_[valueOffset + 2];
-
-    // populate null value
+    // populate null value first: an earlier wrap-up may have added the NULL key with no value of this aggregate
     if (valueAtNullCount > 0) {
         auto nullKey = reinterpret_cast<int32_t *>(map->slot_initial_values_)[0];
         auto res = find(map, nullKey);
@@ -1379,6 +1378,19 @@ Java_io_questdb_std_Rosti_keyedIntNSumDoubleWrapUp(JNIEnv *env, jclass cl, jlong
     const auto ctrl = map->ctrl_;
     const auto shift = map->slot_size_shift_;
     const auto slots = map->slots_;
+    for (size_t i = 0; i < capacity; i++) {
+        ctrl_t c = ctrl[i];
+        if (c > -1) {
+            const auto src = slots + (i << shift);
+            auto count = *reinterpret_cast<jlong *>(src + count_offset);
+            if (PREDICT_FALSE(count == 0)) {
+                *reinterpret_cast<jdouble *>(src + value_offset) = D_NAN;
+            } else {
+                *reinterpret_cast<jdouble *>(src + value_offset) += *reinterpret_cast<jdouble *>(src + c_offset);
+            }
+        }
+    }
+
     for (size_t i = 0; i < capacity; i++) {
         ctrl_t c = ctrl[i];
         if (c > -1) {
@@ -1443,7 +1455,7 @@ Java_io_questdb_std_Rosti_keyedIntMinDoubleMerge(JNIEnv *env, jclass cl, jlong p
             } else {
                 auto pVal = map_a->slots_ + res.first + value_offset;
                 const jdouble old = *reinterpret_cast<jdouble *>(pVal);
-                *reinterpret_cast<jdouble *>(pVal) = MIN((std::isnan(d) ? D_MAX : d), old);
+                *reinterpret_cast<jdouble *>(pVal) = min_ordered(std::isnan(d) ? D_MAX : d, old);
             }
         }
     }
@@ -1473,9 +1485,9 @@ Java_io_questdb_std_Rosti_keyedIntMinDoubleWrapUp(JNIEnv *env, jclass cl, jlong 
             *reinterpret_cast<int32_t *>(dest) = nullKey;
             *reinterpret_cast<jdouble *>(dest + value_offset) = valueAtNull;
         } else {
-            *reinterpret_cast<jdouble *>(dest + value_offset) = MIN(valueAtNull,
-                                                                    *reinterpret_cast<jdouble *>(dest +
-                                                                                                 value_offset));
+            *reinterpret_cast<jdouble *>(dest + value_offset) = min_ordered(valueAtNull,
+                                                                            *reinterpret_cast<jdouble *>(dest +
+                                                                                                         value_offset));
         }
     }
 
@@ -1541,7 +1553,7 @@ Java_io_questdb_std_Rosti_keyedIntMaxDoubleMerge(JNIEnv *env, jclass cl, jlong p
                 *reinterpret_cast<jdouble *>(pVal) = std::isnan(d) ? D_MIN : d;
             } else {
                 const jdouble old = *reinterpret_cast<jdouble *>(pVal);
-                *reinterpret_cast<jdouble *>(pVal) = MAX(std::isnan(d) ? D_MIN : d, old);
+                *reinterpret_cast<jdouble *>(pVal) = max_ordered(std::isnan(d) ? D_MIN : d, old);
             }
         }
     }
@@ -1571,9 +1583,9 @@ Java_io_questdb_std_Rosti_keyedIntMaxDoubleWrapUp(JNIEnv *env, jclass cl, jlong 
             *reinterpret_cast<int32_t *>(dest) = nullKey;
             *reinterpret_cast<jdouble *>(dest + value_offset) = valueAtNull;
         } else {
-            *reinterpret_cast<jdouble *>(dest + value_offset) = MAX(valueAtNull,
-                                                                    *reinterpret_cast<jdouble *>(dest +
-                                                                                                 value_offset));
+            *reinterpret_cast<jdouble *>(dest + value_offset) = max_ordered(valueAtNull,
+                                                                            *reinterpret_cast<jdouble *>(dest +
+                                                                                                         value_offset));
         }
     }
 

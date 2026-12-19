@@ -36,7 +36,6 @@ import io.questdb.cairo.NativeTimestampFinder;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
-import io.questdb.cairo.TableWriter;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.TimestampFinder;
 import io.questdb.cairo.file.BlockFileReader;
@@ -54,6 +53,7 @@ import io.questdb.griffin.RecordToRowCopier;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.TableWriterSink;
 import io.questdb.griffin.engine.groupby.TimestampSampler;
 import io.questdb.griffin.engine.groupby.TimestampSamplerFactory;
 import io.questdb.griffin.model.IntervalUtils;
@@ -2133,6 +2133,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
 
         if (refreshContext.intervalIterator != null) {
             LOG.info().$("refreshing materialized view [view=").$(viewToken)
+                    .$(", engine=").$(refreshSqlExecutionContext.getQueryEngine().getName())
                     .$(", baseTable=").$(baseTableToken)
                     .$(", fromTxn=").$(lastRefreshTxn)
                     .$(", toTxn=").$(refreshContext.toBaseTxn)
@@ -3191,106 +3192,106 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
                         replacementTimestampHi = intervalIterator.getTimestampHi();
 
                         final long scanStart = System.nanoTime();
+                        final long insertedRows;
                         try (RecordCursor cursor = factory.getCursor(refreshSqlExecutionContext)) {
-                            final Record record = cursor.getRecord();
-                            final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-                            long insertedRows = 0;
-                            while (cursor.hasNext()) {
-                                final long timestamp = record.getTimestamp(cursorTimestampIndex);
-                                if (timestamp < replacementTimestampLo || timestamp >= replacementTimestampHi) {
-                                    throw CairoException.nonCritical()
-                                            .put("timestamp out of replace range [expected=").ts(driver, replacementTimestampLo)
-                                            .put(", ").ts(driver, replacementTimestampHi)
-                                            .put(", actual=").ts(driver, timestamp)
-                                            .put(']');
-                                }
-                                final TableWriter.Row row = walWriter.newRow(timestamp);
-                                try {
-                                    copier.copy(refreshSqlExecutionContext, record, row);
-                                } catch (ImplicitCastException e) {
-                                    appendCastErrorColumns(viewTableToken, copier, factory.getMetadata(), walWriter.getMetadata(), record, e);
-                                    throw e;
-                                }
-                                row.append();
-                                insertedRows++;
-                            }
-                            final long scanNanos = System.nanoTime() - scanStart;
-                            final long scanRangeTsUnits = intervalIterator.getTimestampHi() - intervalIterator.getTimestampLo();
-
-                            // Check if we've inserted a lot of rows in a single iteration.
-                            if (insertedRows > batchSize && i < maxRetries && refreshContext.naturalStep > 1) {
-                                // Yes, the transaction is large, thus try once again with a proportionally smaller step.
-                                final double transactionRatio = (double) batchSize / insertedRows;
-                                refreshContext.naturalStep = Math.max((long) (transactionRatio * refreshContext.naturalStep) - 1, 1);
-                                computePerClusterSteps(
-                                        refreshContext.refreshIntervals,
-                                        refreshContext.approxBucketSize,
-                                        refreshContext.naturalStep,
-                                        refreshContext.stepPerInterval
+                            try {
+                                insertedRows = TableWriterSink.copyRange(
+                                        refreshSqlExecutionContext,
+                                        walWriter,
+                                        cursor,
+                                        copier,
+                                        cursorTimestampIndex,
+                                        replacementTimestampLo,
+                                        replacementTimestampHi
                                 );
-                                walWriter.rollback();
-                                LOG.info().$("inserted too many rows in a single iteration, retrying with a reduced step [view=").$(viewTableToken)
-                                        .$(", insertedRows=").$(insertedRows)
-                                        .$(", batchSize=").$(batchSize)
-                                        .$(", intervalStep=").$(refreshContext.naturalStep)
-                                        .I$();
-                                continue OUTER;
+                            } catch (ImplicitCastException e) {
+                                appendCastErrorColumns(
+                                        viewTableToken,
+                                        copier,
+                                        factory.getMetadata(),
+                                        walWriter.getMetadata(),
+                                        cursor.getRecord(),
+                                        e
+                                );
+                                throw e;
                             }
+                        }
+                        final long scanNanos = System.nanoTime() - scanStart;
+                        final long scanRangeTsUnits = intervalIterator.getTimestampHi() - intervalIterator.getTimestampLo();
 
-                            // Iteration is past the retry gate -- accumulate its
-                            // scan metrics. They fold into the EMA only when the
-                            // next commit succeeds; any subsequent rollback (OOM,
-                            // commit failure) discards them via the for-loop
-                            // restart, which re-declares these locals at zero.
-                            pendingScanSampleNanos += scanNanos;
-                            pendingScanRangeTsUnits += scanRangeTsUnits;
+                        // Check if we've inserted a lot of rows in a single iteration.
+                        if (insertedRows > batchSize && i < maxRetries && refreshContext.naturalStep > 1) {
+                            // Yes, the transaction is large, thus try once again with a proportionally smaller step.
+                            final double transactionRatio = (double) batchSize / insertedRows;
+                            refreshContext.naturalStep = Math.max((long) (transactionRatio * refreshContext.naturalStep) - 1, 1);
+                            computePerClusterSteps(
+                                    refreshContext.refreshIntervals,
+                                    refreshContext.approxBucketSize,
+                                    refreshContext.naturalStep,
+                                    refreshContext.stepPerInterval
+                            );
+                            walWriter.rollback();
+                            LOG.info().$("inserted too many rows in a single iteration, retrying with a reduced step [view=").$(viewTableToken)
+                                    .$(", insertedRows=").$(insertedRows)
+                                    .$(", batchSize=").$(batchSize)
+                                    .$(", intervalStep=").$(refreshContext.naturalStep)
+                                    .I$();
+                            continue OUTER;
+                        }
 
-                            rowCount += insertedRows;
-                            if (rowCount >= commitTarget) {
-                                final long commitStart = System.nanoTime();
-                                if (intervalIterator.isLast()) {
-                                    commitMatView(
+                        // Iteration is past the retry gate -- accumulate its
+                        // scan metrics. They fold into the EMA only when the
+                        // next commit succeeds; any subsequent rollback (OOM,
+                        // commit failure) discards them via the for-loop
+                        // restart, which re-declares these locals at zero.
+                        pendingScanSampleNanos += scanNanos;
+                        pendingScanRangeTsUnits += scanRangeTsUnits;
+
+                        rowCount += insertedRows;
+                        if (rowCount >= commitTarget) {
+                            final long commitStart = System.nanoTime();
+                            if (intervalIterator.isLast()) {
+                                commitMatView(
+                                        viewState,
+                                        walWriter,
+                                        refreshContext,
+                                        factory,
+                                        copier,
+                                        expiryPolicyVersion,
+                                        refreshTriggerTimestamp,
+                                        replacementTimestampLo,
+                                        replacementTimestampHi
+                                );
+                                hasCommittedMatView = true;
+                            } else {
+                                final long lo = replacementTimestampLo;
+                                final long hi = replacementTimestampHi;
+                                fencedCommitWithParams(
+                                        walWriter,
+                                        lo,
+                                        hi,
+                                        WAL_DEDUP_MODE_REPLACE_RANGE
+                                );
+                                runBatchCommittedSeamForTesting();
+                                if (walWriter.getMetadata().getMetadataVersion() != copierMetadataVersion) {
+                                    copier = rebuildRecordToRowCopier(
                                             viewState,
+                                            viewTableToken,
                                             walWriter,
-                                            refreshContext,
                                             factory,
-                                            copier,
-                                            expiryPolicyVersion,
-                                            refreshTriggerTimestamp,
-                                            replacementTimestampLo,
-                                            replacementTimestampHi
+                                            isPositional,
+                                            viewDefinition.getSqlDefinitionSeqTxn()
                                     );
-                                    hasCommittedMatView = true;
-                                } else {
-                                    final long lo = replacementTimestampLo;
-                                    final long hi = replacementTimestampHi;
-                                    fencedCommitWithParams(
-                                            walWriter,
-                                            lo,
-                                            hi,
-                                            WAL_DEDUP_MODE_REPLACE_RANGE
-                                    );
-                                    runBatchCommittedSeamForTesting();
-                                    if (walWriter.getMetadata().getMetadataVersion() != copierMetadataVersion) {
-                                        copier = rebuildRecordToRowCopier(
-                                                viewState,
-                                                viewTableToken,
-                                                walWriter,
-                                                factory,
-                                                isPositional,
-                                                viewDefinition.getSqlDefinitionSeqTxn()
-                                        );
-                                        copierMetadataVersion = walWriter.getMetadata().getMetadataVersion();
-                                    }
+                                    copierMetadataVersion = walWriter.getMetadata().getMetadataVersion();
                                 }
-                                viewState.recordCommitNanos(System.nanoTime() - commitStart);
-                                viewState.recordScanMetrics(pendingScanSampleNanos, pendingScanRangeTsUnits);
-                                pendingScanSampleNanos = 0L;
-                                pendingScanRangeTsUnits = 0L;
-
-                                replacementTimestampLo = replacementTimestampHi;
-                                commitTarget = rowCount + batchSize;
                             }
+                            viewState.recordCommitNanos(System.nanoTime() - commitStart);
+                            viewState.recordScanMetrics(pendingScanSampleNanos, pendingScanRangeTsUnits);
+                            pendingScanSampleNanos = 0L;
+                            pendingScanRangeTsUnits = 0L;
+
+                            replacementTimestampLo = replacementTimestampHi;
+                            commitTarget = rowCount + batchSize;
                         }
                     }
 
@@ -3430,6 +3431,7 @@ public class MatViewRefreshJob implements Job, QuietCloseable {
             Misc.free(factory);
             return refreshNoIntervals(viewState, walWriter, refreshContext, prevRefreshStartTimestamp, refreshTriggerTimestamp);
         }
+        engine.getMetrics().markMatViewRefresh(refreshSqlExecutionContext.getQueryEngine());
         return true;
     }
 

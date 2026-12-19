@@ -191,6 +191,10 @@ final class OptimiserContext implements Mutable {
         return callBinder.getCallArguments();
     }
 
+    boolean hasIntrinsicIntegerCall(CharSequence name, BoundExpression left, BoundExpression right) {
+        return callBinder.hasIntrinsicIntegerCall(name, left, right);
+    }
+
     SqlExecutionContext getExecutionContext() {
         return executionContext;
     }

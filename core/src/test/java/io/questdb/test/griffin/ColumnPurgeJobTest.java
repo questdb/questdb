@@ -811,6 +811,29 @@ public class ColumnPurgeJobTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testPurgeJobReloadsPendingTasksUnderBatchEngine() throws Exception {
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
+        assertMemoryLeak(() -> {
+            setCurrentMicros(0);
+            final String logTableName;
+            try (ColumnPurgeJob purgeJob = createPurgeJob()) {
+                logTableName = purgeJob.getLogTableName();
+                TableToken tn = new TableToken("tbl_name", "tbl_name", null, 123, false, false, false);
+                appendTaskToQueue(createTask(tn, "col", 1, ColumnType.INT, 43, 11, "2022-03-29", -1));
+                purgeJob.run();
+            }
+            final StringSink pending = new StringSink();
+            printSql("SELECT count() FROM " + logTableName + " WHERE completed = null", pending);
+            TestUtils.assertEquals("count\n1\n", pending);
+            try (ColumnPurgeJob purgeJob = createPurgeJob()) {
+                Assert.assertEquals(0, purgeJob.getOutstandingPurgeTasks());
+            }
+            printSql("SELECT count() FROM " + logTableName + " WHERE completed = null", pending);
+            TestUtils.assertEquals("count\n0\n", pending);
+        });
+    }
+
+    @Test
     public void testPurgeLimitsTaskLoadOnRestart() throws Exception {
         assertMemoryLeak(() -> {
             setCurrentMicros(0);

@@ -49,7 +49,7 @@ import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
-public class MinDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class MinDoubleWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
     public static final MaxDoubleWindowFunctionFactory.DoubleComparator LESS_THAN = (a, b) -> Numbers.compare(a, b) < 0;
     public static final String NAME = "min";
     private static final String SIGNATURE = NAME + "(D)";
@@ -174,7 +174,7 @@ public class MinDoubleWindowFunctionFactory extends AbstractWindowFunctionFactor
                         map = MapFactory.createUnorderedMap(
                                 configuration,
                                 partitionByKeyTypes,
-                                valueTypes
+                                valueTypes, false, !liveView || rowsLo == Long.MIN_VALUE
                         );
                         mem = Vm.getCARWInstance(
                                 configuration.getSqlWindowStorePageSize(),

@@ -30,6 +30,11 @@ parameters:
   - name: testCommitModeMember
     type: string
     default: ""
+  # How the batch engine's scans read column files in the tests (-Dquestdb.test.batch.read.mode).
+  # Empty leaves the suite default, mapped files, and lets QueryFuzzTest draw the mode from its seed.
+  - name: testBatchReadMode
+    type: string
+    default: ""
 
 steps:
   - ${{ if eq(parameters.isCheckoutEnabled, true) }}:
@@ -79,6 +84,9 @@ steps:
       # Empty unless the Windows-only step before the tests moves the test root. Defined here for the
       # same reason.
       echo "##vso[task.setvariable variable=TEST_TMPDIR_OPT]"
+      # The flag of testBatchReadMode, empty when the suite default applies.
+      batchReadMode="${{ parameters.testBatchReadMode }}"
+      echo "##vso[task.setvariable variable=TEST_BATCH_READ_MODE_OPT]${batchReadMode:+-Dquestdb.test.batch.read.mode=$batchReadMode}"
     displayName: "Select Maven settings (local proxy vs default)"
   - bash: |
       rm -rf /tmp/junit* /tmp/surefire-agent /tmp/libquestdbr* /tmp/libqdbsqllogic*
@@ -363,7 +371,7 @@ steps:
         -DfailIfNoTests=false
         -Dsurefire.failIfNoSpecifiedTests=false
         $(WEB_CONSOLE_PROFILE)
-        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT) $(TEST_TMPDIR_OPT)"
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT) $(TEST_TMPDIR_OPT) $(TEST_BATCH_READ_MODE_OPT)"
       jdkVersionOption: $(jdk)
       ${{ if ne(parameters.testCommitModeGroup, '') }}:
         testRunTitle: "$(TEST_RUN_TITLE)"
@@ -392,7 +400,7 @@ steps:
         -DfailIfNoTests=false
         -Dsurefire.failIfNoSpecifiedTests=false
         $(WEB_CONSOLE_PROFILE)
-        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT)"
+        $(CLIENT_PROFILE) $(MAVEN_RUN_OPTS) $(RUST_NATIVE_ARGS) $(TEST_COMMIT_MODE_OPT) $(TEST_BATCH_READ_MODE_OPT)"
       jdkVersionOption: $(jdk)
       ${{ if ne(parameters.testCommitModeGroup, '') }}:
         testRunTitle: "$(TEST_RUN_TITLE)"
@@ -427,6 +435,10 @@ steps:
       )
   - ${{ if ne(parameters.testCommitModeGroup, '') }}:
       - template: verify-test-commit-mode.yml
+  - ${{ if ne(parameters.testBatchReadMode, '') }}:
+      - template: verify-test-batch-read-mode.yml
+        parameters:
+          mode: ${{ parameters.testBatchReadMode }}
 
   - bash: find . -name '*.profraw' -delete
     displayName: "Clean stale profraw files"

@@ -51,6 +51,12 @@ public final class Files {
     // The default varies across kernel versions and distros, so we use the same value as for vm.max_map_count.
     public static final long DEFAULT_FILE_LIMIT = 65536;
     public static final long DEFAULT_MAP_COUNT_LIMIT = 65536;
+    /**
+     * The alignment of the file offset, the length and the buffer address of reads through {@link #openRODirect}. Direct
+     * IO requires a multiple of the logical block size of the device, which is 512 bytes or 4 KiB on common disks and
+     * SSDs: 4096 is a multiple of both.
+     */
+    public static final int DIRECT_IO_ALIGNMENT = 4096;
     public static final int DT_DIR = 4;
     public static final int DT_FILE = 8;
     public static final int DT_LNK = 10; // soft link
@@ -672,6 +678,18 @@ public final class Files {
         }
     }
 
+    /**
+     * Opens a file for reading past the OS page cache: O_DIRECT on Linux and FreeBSD, F_NOCACHE on macOS,
+     * FILE_FLAG_NO_BUFFERING on Windows. On a file system without direct IO, such as tmpfs before Linux 6.6,
+     * it falls back to a regular buffered open. Every read through the descriptor must align its file offset,
+     * length and buffer address to {@link #DIRECT_IO_ALIGNMENT}; a read that reaches the end of the file
+     * returns the bytes up to it. The descriptor is unique: it never shares an OS file with the cached
+     * descriptors of {@link #openRO(LPSZ)}.
+     */
+    public static long openRODirect(LPSZ lpsz) {
+        return fdCache.createUniqueFdNonCached(openRODirect(lpsz.ptr()));
+    }
+
     public static long openRONoCache(LPSZ path) {
         return fdCache.createUniqueFdNonCached(openRO(path.ptr()));
     }
@@ -740,6 +758,17 @@ public final class Files {
 
     public static short readNonNegativeShort(long fd, long offset) {
         return readNonNegativeShort(toOsFd(fd), offset);
+    }
+
+    /**
+     * {@link #read} with the outcome of its first preads scripted, for tests of the short reads and errors that a test
+     * cannot make a file return: each of the {@code outcomeCount} longs at {@code outcomes} caps the bytes its pread
+     * asks for when non-negative, or fails the pread with that errno negated. Not on Windows, where a read issues a
+     * single ReadFile.
+     */
+    @TestOnly
+    public static long readScripted(long fd, long address, long len, long offset, long outcomes, long outcomeCount) {
+        return readScripted(fdCache.toOsFd(fd), address, len, offset, outcomes, outcomeCount);
     }
 
     public static boolean remove(LPSZ lpsz) {
@@ -966,6 +995,8 @@ public final class Files {
 
     private native static int openAppend(long lpszName);
 
+    private native static int openRODirect(long lpszName);
+
     private native static int openRW(long lpszName);
 
     private native static int openRWExisting0(long lpszName);
@@ -985,6 +1016,8 @@ public final class Files {
     private native static long readNonNegativeLong(int fd, long offset);
 
     private native static short readNonNegativeShort(int fd, long offset);
+
+    private native static long readScripted(int fd, long address, long len, long offset, long outcomes, long outcomeCount);
 
     private native static boolean rmdir(long lpsz);
 

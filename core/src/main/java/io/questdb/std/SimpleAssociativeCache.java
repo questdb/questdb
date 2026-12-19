@@ -31,6 +31,9 @@ import io.questdb.metrics.NullLongGauge;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.Function;
+import java.util.function.Predicate;
+
 /**
  * Thread-unsafe cache implementation.
  */
@@ -126,8 +129,34 @@ public class SimpleAssociativeCache<V> implements AssociativeCache<V> {
     }
 
     @Override
+    public void invalidate(@NotNull CharSequence key, Predicate<V> matches) {
+        for (int i = lo(key), hi = i + blocks; i < hi && keys[i] != null; i++) {
+            if (values[i] != null && Chars.equals(key, keys[i]) && matches.test(values[i])) {
+                final V value = values[i];
+                values[i] = null;
+                cachedGauge.dec();
+                Misc.freeIfCloseable(value);
+                return;
+            }
+        }
+    }
+
+    @Override
     public V poll(@NotNull CharSequence key) {
         return poll(keyIndex(key));
+    }
+
+    @Override
+    public V poll(@NotNull CharSequence key, Function<V, V> acquire) {
+        final int index = keyIndex(key);
+        if (index != NOT_FOUND) {
+            final V lease = acquire.apply(values[index]);
+            if (lease != null) {
+                hitCounter.inc();
+                return lease;
+            }
+        }
+        return poll(index);
     }
 
     public @Nullable V poll(int keyIndex) {
@@ -223,6 +252,19 @@ public class SimpleAssociativeCache<V> implements AssociativeCache<V> {
             cachedGauge.dec();
         }
         Misc.freeIfCloseable(evictedValue);
+    }
+
+    @Override
+    public void putShared(@NotNull CharSequence key, @NotNull V value) {
+        final int index = keyIndex(key);
+        if (index != NOT_FOUND) {
+            final V previous = values[index];
+            values[index] = value;
+            if (previous != value) {
+                Misc.freeIfCloseable(previous);
+            }
+        }
+        put(key, value);
     }
 
     private int lo(CharSequence key) {

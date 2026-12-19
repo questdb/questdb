@@ -336,9 +336,14 @@ public class HttpConnectionCountTest extends AbstractBootstrapTest {
                                             public void onRequestComplete(
                                                     HttpConnectionContext context
                                             ) throws PeerDisconnectedException, PeerIsSlowToReadException {
-                                                super.onRequestComplete(context);
-                                                await(limitBarrier);
-                                                await(endBarrier);
+                                                // A query handed to the query host leaves through
+                                                // PeerIsSlowToReadException; the connection is held either way.
+                                                try {
+                                                    super.onRequestComplete(context);
+                                                } finally {
+                                                    await(limitBarrier);
+                                                    await(endBarrier);
+                                                }
                                             }
                                         };
                                     }

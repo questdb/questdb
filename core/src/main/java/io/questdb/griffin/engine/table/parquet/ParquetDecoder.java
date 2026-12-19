@@ -28,6 +28,7 @@ import io.questdb.cairo.sql.DecodeResourceReleaser;
 import io.questdb.cairo.sql.PageFrameMemoryPool;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Common decoding interface for parquet row group data.
@@ -86,6 +87,39 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
     );
 
     /**
+     * Decodes the specified row range like {@link #decodeRowGroup(RowGroupBuffers, DirectIntList, int, int, int)},
+     * as a window of the row group whose windows decompress each page once through {@code progress}, see
+     * {@link ParquetDecodeProgress}. A decoder that {@link #isDecodeProgressSupported() does not support progress}
+     * decodes the range from the first page of each chunk.
+     */
+    default void decodeRowGroup(
+            RowGroupBuffers buffers,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            ParquetDecodeProgress progress
+    ) {
+        decodeRowGroup(buffers, columns, rowGroup, rowLo, rowHi);
+    }
+
+    /**
+     * The bytes of the decompressed pages that a decode of rows {@code [rowLo, rowHi)} of the columns through
+     * {@code progress} would hold, which a reader reserves before the decode: the decode, as
+     * {@link #decodeRowGroup(RowGroupBuffers, DirectIntList, int, int, int, ParquetDecodeProgress)} or a decode of rows a
+     * filter keeps among them through the progress, resumes the directories of the chunks' pages that the measure reads
+     * into the progress. The native allocator {@code allocator} charges what the measure reads into the progress.
+     */
+    long windowPageBytes(
+            long allocator,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            ParquetDecodeProgress progress
+    );
+
+    /**
      * Decodes a row group applying a row filter. Rows not in the filter are skipped.
      *
      * @param buffers      target buffers
@@ -105,6 +139,29 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
             int rowHi,
             DirectLongList filteredRows
     );
+
+    /**
+     * Decodes rows {@code filteredRows} like
+     * {@link #decodeRowGroupWithRowFilter(RowGroupBuffers, int, DirectIntList, int, int, int, DirectLongList)}. With
+     * {@code isCopyingVarchars}, it copies the VARCHAR values of those rows out of their pages into the buffers, so the
+     * buffers hold no page and cost the bytes of the rows they keep. With a {@code progress}, the rows are a window of
+     * the row group, whose windows decompress each page once, see {@link ParquetDecodeProgress}. A decoder that cannot
+     * copy the values leaves them in their pages, and one that does not
+     * {@link #isDecodeProgressSupported() support progress} decodes the rows from the first page of each chunk.
+     */
+    default void decodeRowGroupPacked(
+            RowGroupBuffers buffers,
+            int columnOffset,
+            DirectIntList columns,
+            int rowGroup,
+            int rowLo,
+            int rowHi,
+            DirectLongList filteredRows,
+            boolean isCopyingVarchars,
+            @Nullable ParquetDecodeProgress progress
+    ) {
+        decodeRowGroupWithRowFilter(buffers, columnOffset, columns, rowGroup, rowLo, rowHi, filteredRows);
+    }
 
     /**
      * Decodes a row group applying a row filter, filling unfiltered positions
@@ -189,6 +246,14 @@ public interface ParquetDecoder extends DecodeResourceReleaser {
      * Used together with {@link #getFileAddr()} for file identity checks.
      */
     long getFileSize();
+
+    /**
+     * Whether a decode through a {@link ParquetDecodeProgress} resumes the chunks of a row group decoded in
+     * windows, so that each of its pages decompresses once.
+     */
+    default boolean isDecodeProgressSupported() {
+        return false;
+    }
 
     /**
      * Releases a native resource previously handed out by {@link #takeDecodeResource()}.

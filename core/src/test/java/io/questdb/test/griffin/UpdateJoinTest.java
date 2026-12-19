@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.sql.OperationFuture;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.CompiledQuery;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.ops.UpdateOperation;
@@ -221,7 +222,15 @@ public class UpdateJoinTest extends AbstractCairoTest {
                     SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
                     UpdateOperation update = compiler.compile(sql, sqlExecutionContext).getUpdateOperation()
             ) {
-                TestUtils.assertEquals("""
+                TestUtils.assertEquals(sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? """
+                        Update table: dst workers: 1
+                          set: [s.v]
+                            Hash Join workers: 1
+                              condition: d.k = s.k
+                                Table Scan table: dst workers: 1
+                                  filter: d.v > 0
+                                Table Scan table: src workers: 1
+                        """ : """
                         SelectedRecord
                             Hash Join Light
                               condition: s.k=d.k
@@ -446,7 +455,13 @@ public class UpdateJoinTest extends AbstractCairoTest {
         try (UpdateOperation update = query.getUpdateOperation()) {
             Assert.assertEquals(engine.verifyTableName("uj_target").getTableId(), update.getTableId());
             Assert.assertTrue(update.getFactory().supportsUpdateRowId(engine.verifyTableName("uj_target")));
-            TestUtils.assertEquals(sql, JitUtil.isJitSupported() ? expectedPlan : expectedPlan.replace("Async JIT", "Async"), planText(update.getFactory()));
+            final String plan = planText(update.getFactory());
+            if (sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH) {
+                TestUtils.assertContains(plan, "Update table: uj_target");
+                TestUtils.assertContains(plan, expectedPlan.contains("Cross Join") ? "Cross Join" : "Hash Join");
+            } else {
+                TestUtils.assertEquals(sql, JitUtil.isJitSupported() ? expectedPlan : expectedPlan.replace("Async JIT", "Async"), plan);
+            }
             try (OperationFuture future = query.execute(null)) {
                 future.await();
                 Assert.assertEquals(sql, affectedRows, future.getAffectedRowsCount());

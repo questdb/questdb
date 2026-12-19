@@ -114,6 +114,7 @@ public class MessageBusImpl implements MessageBus {
     private final MPSequence queryCacheEventPubSeq;
     private final MCSequence queryCacheEventSubSeq;
     private final ConcurrentQueue<QueryTrace> queryTraceQueue;
+    private volatile boolean queryHostRequired;
     private volatile QueryParallelFiberDispatcher queryParallelFiberDispatcher;
     private final MPSequence tableWriterEventPubSeq;
     private final RingQueue<TableWriterTask> tableWriterEventQueue;
@@ -642,6 +643,11 @@ public class MessageBusImpl implements MessageBus {
     }
 
     @Override
+    public boolean isQueryHostRequired() {
+        return queryHostRequired;
+    }
+
+    @Override
     public synchronized void setPageFrameReduceDispatcher(@Nullable PageFrameReduceDispatcher dispatcher) {
         if (dispatcher != null && pageFrameReduceDispatcher != null && pageFrameReduceDispatcher != dispatcher) {
             throw new IllegalStateException("page frame reduce dispatcher is already configured");
@@ -656,6 +662,17 @@ public class MessageBusImpl implements MessageBus {
                 && queryParallelFiberDispatcher != dispatcher) {
             throw new IllegalStateException("query parallel fiber dispatcher is already configured");
         }
+        if (dispatcher != null) {
+            queryHostRequired = true;
+        }
         queryParallelFiberDispatcher = dispatcher;
+    }
+
+    @Override
+    public synchronized void uninstallQueryParallelFiberDispatcher(QueryParallelFiberDispatcher dispatcher) {
+        if (queryParallelFiberDispatcher == dispatcher) {
+            queryParallelFiberDispatcher = null;
+            queryHostRequired = false;
+        }
     }
 }

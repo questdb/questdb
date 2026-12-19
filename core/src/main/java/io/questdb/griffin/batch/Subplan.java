@@ -1,0 +1,44 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch;
+
+import io.questdb.cairo.sql.RecordMetadata;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * A described plan: the descriptor of its pipeline, which owns everything the pipeline runs, the metadata and the
+ * description of its output. {@code localBuild} is the driver segment of the pipeline whose drivers feed the local
+ * sinks of the hash build that reads the plan, or null.
+ */
+record Subplan(PipelineDescriptor pipeline, RecordMetadata metadata, ExplainNode node, @Nullable SegmentDescriptor localBuild) {
+
+    Subplan(PipelineDescriptor pipeline, RecordMetadata metadata, ExplainNode node) {
+        this(pipeline, metadata, node, null);
+    }
+
+    Subplan withLocalBuild(SegmentDescriptor segment) {
+        return new Subplan(pipeline, metadata, node, segment);
+    }
+}

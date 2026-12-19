@@ -56,7 +56,7 @@ import io.questdb.std.ObjList;
  */
 public final class SymbolKeyExtractor implements Mutable {
     private static final ExpressionVisitor WITHIN_CALLS = expression -> expression instanceof FunctionExpression call
-            && "within".equals(call.getName()) ? TreeWalk.STOP : TreeWalk.CONTINUE;
+            && "within".equals(call.getIntrinsicName()) ? TreeWalk.STOP : TreeWalk.CONTINUE;
     private final KeySet excluded = new KeySet();
     private final ObjList<BoundExpression> excludedConjuncts;
     private final KeySet included = new KeySet();
@@ -184,11 +184,11 @@ public final class SymbolKeyExtractor implements Mutable {
     }
 
     private static boolean isEquals(FunctionExpression call) {
-        return call.getArgumentCount() == 2 && "=".equals(call.getName());
+        return call.isEquality();
     }
 
     private static boolean isIn(FunctionExpression call) {
-        return "in".equals(call.getName()) && call.getArgumentCount() > 1;
+        return "in".equals(call.getIntrinsicName()) && call.getArgumentCount() > 1;
     }
 
     private static boolean isIntegerKey(int type) {
@@ -220,12 +220,12 @@ public final class SymbolKeyExtractor implements Mutable {
     }
 
     private static boolean isNot(FunctionExpression call) {
-        return "not".equals(call.getName()) && call.getArgumentCount() == 1
+        return "not".equals(call.getIntrinsicName()) && call.getArgumentCount() == 1
                 && call.argumentAt(0) instanceof FunctionExpression inner && isIn(inner);
     }
 
     private static boolean isNotEquals(FunctionExpression call) {
-        final String name = call.getName();
+        final String name = call.getIntrinsicName();
         return call.getArgumentCount() == 2 && ("!=".equals(name) || "<>".equals(name));
     }
 

@@ -142,23 +142,9 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory,
         int stride;
         final int timestampType = ColumnType.getImplicitTimestampType(timestampFunc.getType());
         if (periodFunc.isConstant() && tzFunc.isConstant()) {
-            // validate timezone and parse timezone into rules, that provide the offset by timestamp
-            final CharSequence timezone = tzFunc.getStrA(null);
-            if (timezone == null) {
-                throw SqlException.$(argPositions.getQuick(3), "NULL timezone");
-            }
-            final TimeZoneRules timeZoneRules;
-            try {
-                timeZoneRules = ColumnType.getTimestampDriver(timestampType).getTimezoneRules(DateLocaleFactory.EN_LOCALE, timezone);
-            } catch (CairoException e) {
-                throw SqlException.position(argPositions.getQuick(3)).put(e.getFlyweightMessage());
-            }
-
+            final TimeZoneRules timeZoneRules = constantZone(tzFunc.getStrA(null), timestampType, argPositions.getQuick(3));
             final char period = periodFunc.getChar(null);
-            final TimestampDriver.TimestampAddMethod periodAddFunc = ColumnType.getTimestampDriver(timestampType).getAddMethod(period);
-            if (periodAddFunc == null) {
-                throw SqlException.$(argPositions.getQuick(0), "invalid time period [unit=").put(period).put(']');
-            }
+            final TimestampDriver.TimestampAddMethod periodAddFunc = TimestampAddFunctionFactory.addMethod(period, timestampType, argPositions.getQuick(0));
 
             if (strideFunc.isConstant()) {
                 if ((stride = strideFunc.getInt(null)) != Numbers.INT_NULL) {
@@ -208,7 +194,52 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory,
                 && TimestampAddFunctionFactory.preservesOrder(call.argumentAt(2).getDataType(), type, period, periodAddFunction, stride);
     }
 
-    private static long compute(long timestamp, TimeZoneRules timeZoneRules, int stride, TimestampDriver.TimestampAddMethod periodAddFunction) {
+    public static long add(
+            TimestampDriver timestampDriver,
+            long timestamp,
+            int stride,
+            char period,
+            CharSequence tz,
+            int stridePosition,
+            int periodPosition,
+            int timezonePosition
+    ) {
+        if (timestamp == Numbers.LONG_NULL) {
+            return Numbers.LONG_NULL;
+        }
+
+        if (stride == Numbers.INT_NULL) {
+            throw CairoException.nonCritical().position(stridePosition).put("`null` is not a valid stride");
+        }
+
+        if (tz == null) {
+            throw CairoException.nonCritical().position(timezonePosition).put("NULL timezone");
+        }
+        final TimeZoneRules timeZoneRules;
+        try {
+            timeZoneRules = timestampDriver.getTimezoneRules(DateLocaleFactory.EN_LOCALE, tz);
+        } catch (CairoException e) {
+            throw e.position(timezonePosition);
+        }
+        final TimestampDriver.TimestampAddMethod periodAddFunc = timestampDriver.getAddMethod(period);
+        if (periodAddFunc == null) {
+            throw CairoException.nonCritical().position(periodPosition).put("invalid period [period=").put(period).put(']');
+        }
+        return compute(timestamp, timeZoneRules, stride, periodAddFunc);
+    }
+
+    public static TimeZoneRules constantZone(CharSequence timezone, int timestampType, int position) throws SqlException {
+        if (timezone == null) {
+            throw SqlException.$(position, "NULL timezone");
+        }
+        try {
+            return ColumnType.getTimestampDriver(timestampType).getTimezoneRules(DateLocaleFactory.EN_LOCALE, timezone);
+        } catch (CairoException e) {
+            throw SqlException.position(position).put(e.getFlyweightMessage());
+        }
+    }
+
+    public static long compute(long timestamp, TimeZoneRules timeZoneRules, int stride, TimestampDriver.TimestampAddMethod periodAddFunction) {
         if (timestamp == Numbers.LONG_NULL) {
             return Numbers.LONG_NULL;
         }
@@ -500,29 +531,7 @@ public class TimestampAddWithTimezoneFunctionFactory implements FunctionFactory,
             final char period = periodFunc.getChar(rec);
             final CharSequence tz = tzFunc.getStrA(rec);
 
-            // validation
-            if (timestamp == Numbers.LONG_NULL) {
-                return Numbers.LONG_NULL;
-            }
-
-            if (stride == Numbers.INT_NULL) {
-                throw CairoException.nonCritical().position(stridePosition).put("`null` is not a valid stride");
-            }
-
-            if (tz == null) {
-                throw CairoException.nonCritical().position(timezonePosition).put("NULL timezone");
-            }
-            final TimeZoneRules timeZoneRules;
-            try {
-                timeZoneRules = timestampDriver.getTimezoneRules(DateLocaleFactory.EN_LOCALE, tz);
-            } catch (CairoException e) {
-                throw e.position(timezonePosition);
-            }
-            final TimestampDriver.TimestampAddMethod periodAddFunc = timestampDriver.getAddMethod(period);
-            if (periodAddFunc == null) {
-                throw CairoException.nonCritical().position(periodPosition).put("invalid period [period=").put(period).put(']');
-            }
-            return compute(timestamp, timeZoneRules, stride, periodAddFunc);
+            return add(timestampDriver, timestamp, stride, period, tz, stridePosition, periodPosition, timezonePosition);
         }
 
         @Override

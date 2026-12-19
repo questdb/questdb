@@ -25,17 +25,24 @@
 package io.questdb.griffin;
 
 import io.questdb.ParanoiaState;
+import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
 import io.questdb.cairo.GenericRecordMetadata;
+import io.questdb.cairo.IndexType;
 import io.questdb.cairo.RecordSink;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.VirtualRecord;
+import io.questdb.griffin.batch.BatchExpression;
+import io.questdb.griffin.batch.BatchPlanGenerator;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.ExpressionPlanData;
 import io.questdb.griffin.engine.functions.CursorFunction;
+import io.questdb.griffin.engine.functions.DeferredScalarBooleanFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunction;
 import io.questdb.griffin.engine.functions.MonotonicTimestampFunctionFactory;
@@ -77,6 +84,8 @@ import io.questdb.griffin.engine.functions.constants.TimestampConstant;
 import io.questdb.griffin.engine.functions.constants.UuidConstant;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.engine.functions.groupby.FirstGeoHashGroupByFunctionShort;
+import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
+import io.questdb.griffin.engine.functions.table.WaitWalFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.griffin.model.IntervalSearch;
 import io.questdb.griffin.model.ScalarTimestampBoundHolder;
@@ -86,10 +95,12 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.CursorExpression;
 import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.OuterColumnExpression;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.RequirementFact;
+import io.questdb.griffin.plan.logical.Subquery;
 import io.questdb.griffin.plan.logical.TypeExpression;
 import io.questdb.griffin.plan.logical.WindowSpec;
 import io.questdb.std.BitSet;
@@ -100,6 +111,7 @@ import io.questdb.std.Mutable;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.ObjectPool;
+import io.questdb.std.QuietCloseable;
 import io.questdb.std.RetainedCapacity;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
@@ -109,6 +121,11 @@ import org.jetbrains.annotations.Nullable;
  * input layout, evaluates constant calls for the binder, and generates sub-queries on demand.
  */
 public final class FunctionInstantiator implements Mutable {
+    // the plan data of the described expressions the batch kernels compile for, innermost last, with the scalar copies
+    // of each, see #enterBatchPlanData
+    private final ObjList<ExpressionPlanData> batchPlanData = new ObjList<>();
+    private final QuietCloseable batchPlanDataExit = this::exitBatchPlanData;
+    private final ObjList<ExpressionPlanData.ScalarCopies> batchScalarCopies = new ObjList<>();
     private final MonotonicTimestampFunctionFactory.ConstantArguments constantArguments = new MonotonicTimestampFunctionFactory.ConstantArguments();
     // the arguments the function of a call discards, see FunctionFactory.markDiscardedArguments()
     private final BitSet discardedArguments = new BitSet(BitSet.BITS_PER_WORD);
@@ -119,7 +136,12 @@ public final class FunctionInstantiator implements Mutable {
     // A pruning bound publishes its value to the consumers of the same sub-query over the output of its scan only.
     private final CursorScopeMap<ScalarTimestampBoundHolder> sharedBounds = new CursorScopeMap<>();
     private final SubqueryCompiler subqueryCompiler;
+    private final ObjList<FunctionExpression> walWaitCalls = new ObjList<>();
+    private BatchSubqueryPreparer batchSubqueryPreparer;
+    private CairoEngine engine;
+    private TableFunctionSources functionSources;
     private boolean hasOversizedInstantiationFrame;
+    private ObjList<WaitWalFunction.Target> walTargets;
     private int workerCloneDepth;
 
     /**
@@ -172,6 +194,7 @@ public final class FunctionInstantiator implements Mutable {
             };
         }
         return switch (ColumnType.tagOf(constant.getDataType())) {
+            case ColumnType.ARRAY_STRING -> constant.getStringArrayValue();
             case ColumnType.TIMESTAMP -> TimestampConstant.newInstance(constant.getLongValue(), constant.getDataType());
             case ColumnType.STRING -> StrConstant.fromValue(constant.getStrValue());
             case ColumnType.SYMBOL -> SymbolConstant.fromValue(constant.getStrValue());
@@ -219,11 +242,18 @@ public final class FunctionInstantiator implements Mutable {
         if (record == null) {
             throw new IllegalStateException("record column has no metadata");
         }
+        return new RecordColumn(index, recordMetadata(record));
+    }
+
+    private static RecordMetadata recordMetadata(OutputSchema schema) {
         final GenericRecordMetadata metadata = new GenericRecordMetadata();
-        for (int i = 0, n = record.getColumnCount(); i < n; i++) {
-            metadata.add(new TableColumnMetadata(Chars.toString(record.getColumnName(i)), record.getColumnType(i)));
+        for (int i = 0, n = schema.getColumnCount(); i < n; i++) {
+            final OutputSchema fields = schema.getMetadata(i);
+            metadata.add(new TableColumnMetadata(Chars.toString(schema.getColumnName(i)), schema.getColumnType(i), IndexType.NONE, 0,
+                    schema.isSymbolTableStatic(i), fields != null ? recordMetadata(fields) : null));
         }
-        return new RecordColumn(index, metadata);
+        metadata.setTimestampIndex(schema.getTimestampIndex());
+        return metadata;
     }
 
     public void beginWorkerClones() {
@@ -236,10 +266,48 @@ public final class FunctionInstantiator implements Mutable {
     }
 
     /**
+     * Binds {@code wait} to the WAL target of {@code call} for the execution. The plan binds a call of the statement
+     * more than once, as the scan's intervals and the SAMPLE BY bucket read one FROM: the bound copies of a call, which
+     * keep its position, share its target.
+     */
+    public void bindWalWait(FunctionExpression call, WaitWalFunction wait) {
+        int index = -1;
+        for (int i = 0, n = walWaitCalls.size(); i < n; i++) {
+            final FunctionExpression bound = walWaitCalls.getQuick(i);
+            if (bound.getPosition() == call.getPosition() && LogicalPlans.isSameExpression(bound, call)) {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0) {
+            index = walWaitCalls.size();
+            walWaitCalls.add(call);
+            if (walTargets == null) {
+                walTargets = new ObjList<>();
+            }
+            walTargets.add(new WaitWalFunction.Target());
+        }
+        wait.enableSavedWait(walTargets.getQuick(index));
+    }
+
+    public ObjList<WaitWalFunction.Target> takeWalTargets() {
+        final ObjList<WaitWalFunction.Target> targets = walTargets;
+        walTargets = null;
+        walWaitCalls.clear();
+        return targets;
+    }
+
+    /**
      * Releases per-expression state without ending the statement's retention window.
      */
     public void reset() {
         clear(false);
+    }
+
+    void setBatchSupport(CairoEngine engine, TableFunctionSources functionSources, BatchSubqueryPreparer batchSubqueryPreparer) {
+        this.engine = engine;
+        this.functionSources = functionSources;
+        this.batchSubqueryPreparer = batchSubqueryPreparer;
     }
 
     private void clear(boolean isEndOfStatement) {
@@ -261,12 +329,24 @@ public final class FunctionInstantiator implements Mutable {
             instantiations.rewind(0);
         }
         sharedBounds.clear();
+        takeWalTargets();
         workerCloneDepth = 0;
         CairoException.rethrowCleanupFailure(failure);
     }
 
     public void endWorkerClones() {
         workerCloneDepth--;
+    }
+
+    /** Prepares a physical child using its consumer's page-frame policy. */
+    public BatchRecordCursorFactory prepareBatchSubquery(CursorExpression cursor, SqlExecutionContext context, boolean pageFrames) throws SqlException {
+        final boolean previous = context.isPageFrameRead();
+        context.setPageFrameRead(pageFrames);
+        try {
+            return (BatchRecordCursorFactory) generateSubquery(cursor, context, true);
+        } finally {
+            context.setPageFrameRead(previous);
+        }
     }
 
     /**
@@ -307,13 +387,34 @@ public final class FunctionInstantiator implements Mutable {
      * generates, also when a worker clone generates it.
      */
     public RecordCursorFactory generateSubquery(CursorExpression cursor, SqlExecutionContext executionContext) throws SqlException {
+        return generateSubquery(cursor, executionContext, false);
+    }
+
+    private RecordCursorFactory generateSubquery(CursorExpression cursor, SqlExecutionContext executionContext, boolean prepare) throws SqlException {
         final int cloneDepth = workerCloneDepth;
         workerCloneDepth = 0;
         try {
-            return subqueryCompiler.generateSubquery(cursor.getSubquery(), executionContext);
+            return prepare && batchSubqueryPreparer != null
+                    ? batchSubqueryPreparer.prepare(cursor.getSubquery(), executionContext)
+                    : subqueryCompiler.generateSubquery(cursor.getSubquery(), executionContext);
         } finally {
             workerCloneDepth = cloneDepth;
         }
+    }
+
+    /**
+     * The engine of the compiler the instantiator builds functions for.
+     */
+    public CairoEngine getEngine() {
+        return engine;
+    }
+
+    /**
+     * An owned factory of the table function source {@code plan}: the one binding created, once, and then a new one
+     * from the source's call for each execution that builds the source again.
+     */
+    public RecordCursorFactory takeSourceFactory(FunctionSourcePlan plan, SqlExecutionContext executionContext) throws SqlException {
+        return functionSources.takeSourceFactory(plan, executionContext);
     }
 
     /**
@@ -329,6 +430,31 @@ public final class FunctionInstantiator implements Mutable {
      */
     public Function instantiate(BoundExpression expression, OutputSchema input, SqlExecutionContext executionContext) throws SqlException {
         return instantiate(expression, input, null, executionContext);
+    }
+
+    Function instantiateRecordExpression(BoundExpression expression, OutputSchema input, RecordMetadata metadata,
+                                         SqlExecutionContext context) throws SqlException {
+        return instantiateRecordExpression(expression, input, metadata, context, null);
+    }
+
+    /**
+     * {@code saved}: the memoizers of a batch kernel whose waits register with the task-wait sink it runs under, or null.
+     */
+    private Function instantiateRecordExpression(BoundExpression expression, OutputSchema input, RecordMetadata metadata,
+                                                 SqlExecutionContext context, @Nullable ObjList<MemoizerFunction> saved) throws SqlException {
+        if (context.getQueryEngine() == QueryEngine.BATCH) {
+            final Function kernel = BatchExpression.recordArgument(expression, input, metadata, this, context, saved);
+            if (kernel != null) {
+                return kernel;
+            }
+        }
+        return instantiate(expression, input, metadata, context);
+    }
+
+    Function instantiateScanBound(BoundExpression expression, OutputSchema input, RecordMetadata metadata, SqlExecutionContext context,
+                                  @Nullable ObjList<MemoizerFunction> saved) throws SqlException {
+        return (expression.getFunctionFlags() & BoundExpression.RUNTIME_CONSTANT) != 0
+                ? instantiateRecordExpression(expression, input, metadata, context, saved) : instantiate(expression, input, metadata, context);
     }
 
     /**
@@ -373,16 +499,90 @@ public final class FunctionInstantiator implements Mutable {
         checkAdministrativeCalls(expression, executionContext);
         final int mark = instantiations.getPos();
         try {
-            return instantiateNew(expression, input, metadata, executionContext);
+            final ChildCompiler children = executionContext.getQueryEngine() == QueryEngine.BATCH
+                    ? arg -> BatchExpression.recordArgument(arg, input, metadata, this, executionContext, null) : null;
+            return instantiateNew(expression, input, metadata, executionContext, null, children);
         } finally {
             instantiations.rewind(mark);
         }
     }
 
+    /**
+     * Builds the call over the arguments {@code arguments} compiles, which can read values another stage computed for
+     * them. The bound flags of the call describe its arguments as bound, so they are not checked against the result.
+     */
+    public Function instantiateCall(FunctionExpression call, ChildCompiler arguments, SqlExecutionContext executionContext) throws SqlException {
+        final int count = call.getArgumentCount();
+        final ObjList<Function> args = new ObjList<>(count);
+        final IntList positions = new IntList(count);
+        try {
+            for (int i = 0; i < count; i++) {
+                args.add(arguments.compile(call.argumentAt(i)));
+                positions.add(call.getArgumentPosition(i));
+            }
+            FunctionResolver.wrapRuntimeConstants(call, args);
+            final FunctionFactoryDescriptor overload = call.getOverload();
+            return resolver.createFunction(overload, call.getPosition(), overload.getName(), count == 0 ? null : args,
+                    count == 0 ? null : positions, executionContext);
+        } catch (Throwable th) {
+            Misc.freeObjList(args, th);
+            throw th;
+        }
+    }
+
+    public FunctionExpression bindCast(BoundExpression from, int to, int position, SqlExecutionContext context) throws SqlException {
+        final ObjList<Function> probes = new ObjList<>(2);
+        probes.add(FunctionResolver.createColumn(position, 0, from.getDataType(), false));
+        probes.add(typeConstant(to));
+        final IntList positions = new IntList(2);
+        positions.add(position);
+        positions.add(position);
+        final FunctionFactoryDescriptor factory = resolver.selectOverload("cast", position, probes, positions, context);
+        final ObjList<BoundExpression> args = new ObjList<>(2);
+        args.add(from);
+        args.add(new TypeExpression().of(to, position));
+        return new FunctionExpression().of(factory, args, positions, to, from.getFunctionFlags(), position);
+    }
+
+    /**
+     * A FILL value for a column of {@code targetType}: cast when the column is an array, while a value of another
+     * type converts through its getters, as legacy's fill reads it. The caller owns the returned root.
+     */
+    public Function instantiateFillValue(BoundExpression value, int targetType, OutputSchema input, RecordMetadata metadata,
+                                         SqlExecutionContext executionContext) throws SqlException {
+        return convertFillValue(value, targetType, instantiate(value, input, metadata, executionContext), executionContext);
+    }
+
+    public Function convertFillValue(BoundExpression value, int targetType, Function fill, SqlExecutionContext executionContext) throws SqlException {
+        if (fill.getType() == targetType || !ColumnType.isArray(targetType)) {
+            return fill;
+        }
+        final Function cast = resolver.createImplicitCast(value.getPosition(), fill, targetType, executionContext);
+        if (cast == null) {
+            // legacy fills with the value as it is and fails reading an array from it
+            final int type = fill.getType();
+            Misc.free(fill);
+            throw SqlException.$(value.getPosition(), "fill value of type ").put(ColumnType.nameOf(type))
+                    .put(" cannot fill column of type ").put(ColumnType.nameOf(targetType));
+        }
+        return cast;
+    }
+
     public Function instantiateUpdateAssignment(BoundExpression expression, int targetType, OutputSchema input,
                                                 RecordMetadata metadata, SqlExecutionContext executionContext) throws SqlException {
+        return instantiateUpdateAssignment(expression, targetType, input, metadata, executionContext, null);
+    }
+
+    public Function instantiateUpdateAssignment(BoundExpression expression, int targetType, OutputSchema input, RecordMetadata metadata,
+                                                SqlExecutionContext executionContext, @Nullable ChildCompiler compiler) throws SqlException {
         if (metadata.getColumnCount() != input.getColumnCount()) {
             throw new IllegalStateException("bound function input metadata has changed");
+        }
+        if (compiler != null) {
+            final Function compiled = compiler.compile(expression);
+            if (compiled != null) {
+                return convertUpdateFunction(compiled, targetType, expression.getPosition(), executionContext);
+            }
         }
         return convertUpdateFunction(instantiate(expression, input, metadata, executionContext), targetType,
                 expression.getPosition(), executionContext);
@@ -399,6 +599,27 @@ public final class FunctionInstantiator implements Mutable {
             RecordMetadata metadata,
             SqlExecutionContext executionContext
     ) throws SqlException {
+        return instantiateWindow(expression, input, metadata, executionContext, null);
+    }
+
+    public WindowFunction instantiateWindow(
+            FunctionExpression expression,
+            OutputSchema input,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            @Nullable ObjList<MemoizerFunction> saved
+    ) throws SqlException {
+        return instantiateWindow(expression, input, metadata, executionContext, saved, null);
+    }
+
+    public WindowFunction instantiateWindow(
+            FunctionExpression expression,
+            OutputSchema input,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext,
+            @Nullable ObjList<MemoizerFunction> saved,
+            @Nullable ChildCompiler children
+    ) throws SqlException {
         assert expression.isWindow();
         if (executionContext.getWindowContext().isEmpty()) {
             throw SqlException.emptyWindowContext(expression.getPosition());
@@ -409,7 +630,7 @@ public final class FunctionInstantiator implements Mutable {
         checkAdministrativeCalls(expression, executionContext);
         final int mark = instantiations.getPos();
         try {
-            return (WindowFunction) instantiateNew(expression, input, metadata, executionContext);
+            return (WindowFunction) instantiateNew(expression, input, metadata, executionContext, saved, children);
         } finally {
             instantiations.rewind(mark);
         }
@@ -545,6 +766,42 @@ public final class FunctionInstantiator implements Mutable {
         }
     }
 
+    private static Function typeConstant(int dataType) {
+        if (ColumnType.isGeoHash(dataType)) {
+            return GeoHashTypeConstant.getInstanceByPrecision(ColumnType.getGeoHashBits(dataType));
+        }
+        if (ColumnType.isDecimal(dataType)) {
+            return new DecimalTypeConstant(ColumnType.getDecimalPrecision(dataType), ColumnType.getDecimalScale(dataType));
+        }
+        return Constants.getTypeConstant(dataType);
+    }
+
+    private static Function deferScalar(Function function, CursorExpression cursor, SqlExecutionContext executionContext) {
+        return executionContext.getQueryEngine() == QueryEngine.BATCH && function instanceof DeferredScalarBooleanFunction.Scalar scalar
+                && SqlExecutionRequirements.requiresLiveWalProgress(cursor) ? new DeferredScalarBooleanFunction(scalar) : function;
+    }
+
+    /**
+     * Makes the batch kernels this instantiator compiles select their overloads through {@code planData}, the plan data
+     * of a described expression, and share the results of scalar sub-queries through {@code copies}, or none for null,
+     * until the returned scope closes; scopes nest.
+     */
+    public QuietCloseable enterBatchPlanData(ExpressionPlanData planData, @Nullable ExpressionPlanData.ScalarCopies copies) {
+        batchPlanData.add(planData);
+        batchScalarCopies.add(copies);
+        return batchPlanDataExit;
+    }
+
+    public @Nullable ExpressionPlanData getBatchPlanData() {
+        final int n = batchPlanData.size();
+        return n > 0 ? batchPlanData.getQuick(n - 1) : null;
+    }
+
+    public @Nullable ExpressionPlanData.ScalarCopies getBatchScalarCopies() {
+        final int n = batchScalarCopies.size();
+        return n > 0 ? batchScalarCopies.getQuick(n - 1) : null;
+    }
+
     private static void closeWorkers(ObjList<? extends ObjList<? extends Function>> workers, Throwable primary) {
         for (int i = 0, n = workers.size(); i < n; i++) {
             PerWorkerFunctionList.close(workers.getQuick(i), primary);
@@ -593,6 +850,11 @@ public final class FunctionInstantiator implements Mutable {
             }
         }
         return targetType == ColumnType.SYMBOL && function instanceof NullConstant ? SymbolConstant.NULL : function;
+    }
+
+    private void exitBatchPlanData() {
+        batchPlanData.popLast();
+        batchScalarCopies.popLast();
     }
 
     private Function evaluateConstantCall(
@@ -655,11 +917,40 @@ public final class FunctionInstantiator implements Mutable {
         return false;
     }
 
+    public Function instantiateBatchExpression(BoundExpression expression, OutputSchema input, RecordMetadata metadata,
+                                               SqlExecutionContext executionContext, ObjList<MemoizerFunction> saved) throws SqlException {
+        final Function function;
+        if (saved == null || !SqlExecutionRequirements.requiresLiveWalProgress(expression)) {
+            function = instantiate(expression, input, metadata, executionContext);
+        } else {
+            final int mark = instantiations.getPos();
+            try {
+                function = instantiateNew(expression, input, metadata, executionContext, saved, null);
+            } finally {
+                instantiations.rewind(mark);
+            }
+        }
+        return expression.getDataType() == ColumnType.CURSOR
+                ? BatchPlanGenerator.cursorArgument(function, expression, executionContext) : function;
+    }
+
+    public Function instantiateWithArguments(FunctionExpression expression, OutputSchema input, RecordMetadata metadata,
+                                             SqlExecutionContext context, @Nullable ObjList<MemoizerFunction> saved, ChildCompiler children) throws SqlException {
+        final boolean mayWait = saved != null && SqlExecutionRequirements.requiresLiveWalProgress(expression);
+        final int mark = instantiations.getPos();
+        try {
+            return instantiateNew(expression, input, metadata, context, mayWait ? saved : null, children);
+        } finally {
+            instantiations.rewind(mark);
+        }
+    }
+
     private Function instantiateCall(
             FunctionExpression call,
             InstantiationArguments frame,
             OutputSchema input,
-            SqlExecutionContext executionContext
+            SqlExecutionContext executionContext,
+            @Nullable ObjList<MemoizerFunction> saved
     ) throws SqlException {
         final int count = call.getArgumentCount();
         FunctionFactoryDescriptor overload = call.getOverload();
@@ -721,6 +1012,12 @@ public final class FunctionInstantiator implements Mutable {
                     && groupBy.getSampleByFlags() != overload.getFactory().getSampleByFlags()) {
                 throw new IllegalStateException("declared sample by flags differ from the built function: " + overload.getFactory().getSignature());
             }
+            if (saved != null && function instanceof WaitWalFunction wait) {
+                bindWalWait(call, wait);
+            }
+            if (count == 2 && call.argumentAt(1) instanceof CursorExpression cursor) {
+                return deferScalar(function, cursor, executionContext);
+            }
             return function;
         } catch (Throwable th) {
             Misc.free(function, th);
@@ -754,14 +1051,7 @@ public final class FunctionInstantiator implements Mutable {
             return constantFunction(constant);
         }
         if (expression instanceof TypeExpression type) {
-            final int dataType = type.getDataType();
-            if (ColumnType.isGeoHash(dataType)) {
-                return GeoHashTypeConstant.getInstanceByPrecision(ColumnType.getGeoHashBits(dataType));
-            }
-            if (ColumnType.isDecimal(dataType)) {
-                return new DecimalTypeConstant(ColumnType.getDecimalPrecision(dataType), ColumnType.getDecimalScale(dataType));
-            }
-            return Constants.getTypeConstant(dataType);
+            return typeConstant(type.getDataType());
         }
         if (expression instanceof CursorExpression cursor) {
             final int shared = sharedBounds.indexOf(cursor, input);
@@ -772,7 +1062,7 @@ public final class FunctionInstantiator implements Mutable {
             try {
                 if (cursor.isBoolean()) {
                     assert GenerationFault.SUBQUERY.isClear();
-                    return BooleanSubQueryFunction.maybeWrap(function, cursor.getPosition());
+                    return deferScalar(BooleanSubQueryFunction.maybeWrap(function, cursor.getPosition()), cursor, executionContext);
                 }
                 if (ColumnType.isTimestamp(cursor.getDataType())) {
                     assert GenerationFault.SUBQUERY.isClear();
@@ -802,6 +1092,15 @@ public final class FunctionInstantiator implements Mutable {
         throw new IllegalStateException("unexpected bound expression");
     }
 
+    private Function instantiateNew(
+            BoundExpression expression,
+            OutputSchema input,
+            RecordMetadata metadata,
+            SqlExecutionContext executionContext
+    ) throws SqlException {
+        return instantiateNew(expression, input, metadata, executionContext, null, null);
+    }
+
     /**
      * Builds the function of a bound expression, its arguments first. A call nests as deep as the
      * configured expression depth allows, so only this method recurses, and its frame stays small: the
@@ -811,7 +1110,9 @@ public final class FunctionInstantiator implements Mutable {
             BoundExpression expression,
             OutputSchema input,
             RecordMetadata metadata,
-            SqlExecutionContext executionContext
+            SqlExecutionContext executionContext,
+            @Nullable ObjList<MemoizerFunction> saved,
+            @Nullable ChildCompiler children
     ) throws SqlException {
         if (!(expression instanceof FunctionExpression call)) {
             return instantiateLeaf(expression, input, metadata, executionContext);
@@ -822,13 +1123,41 @@ public final class FunctionInstantiator implements Mutable {
             hasOversizedInstantiationFrame = true;
         }
         try {
+            final boolean isPageFrameRead = call.getOverload().getFactory().isCursorArgumentReadAsPageFrames();
             for (int i = 0; i < count; i++) {
                 // Reserve every slot before construction; each returned child is
                 // immediately owned by this frame until its factory consumes it.
-                frame.functions.setQuick(i, instantiateNew(call.argumentAt(i), input, metadata, executionContext));
+                final BoundExpression argument = call.argumentAt(i);
+                final boolean mayWait = saved != null && SqlExecutionRequirements.requiresLiveWalProgress(argument);
+                // the factory reads the page frames of the sub-query that generates for this argument
+                final boolean isFrameArgument = isPageFrameRead && argument instanceof CursorExpression;
+                final boolean wasPageFrameRead = executionContext.isPageFrameRead();
+                if (isFrameArgument) {
+                    executionContext.setPageFrameRead(true);
+                }
+                Function child;
+                try {
+                    child = children != null ? children.compile(argument) : null;
+                    if (child == null) {
+                        child = instantiateNew(argument, input, metadata, executionContext, mayWait ? saved : null, children);
+                    }
+                } finally {
+                    if (isFrameArgument) {
+                        executionContext.setPageFrameRead(wasPageFrameRead);
+                    }
+                }
+                frame.functions.setQuick(i, child);
+                if (saved != null && !child.isConstant() && !(argument instanceof ColumnExpression)
+                        && !ColumnType.isCursor(child.getType())) {
+                    final MemoizerFunction memo = MemoizerFunction.newInstance(child);
+                    if (memo != null) {
+                        frame.functions.setQuick(i, memo);
+                        saved.add(memo);
+                    }
+                }
                 frame.positions.setQuick(i, call.getArgumentPosition(i));
             }
-            return instantiateCall(call, frame, input, executionContext);
+            return instantiateCall(call, frame, input, executionContext, saved);
         } catch (Throwable th) {
             Misc.freeObjList(frame.functions, th);
             throw th;
@@ -1103,6 +1432,16 @@ public final class FunctionInstantiator implements Mutable {
             }
             return functions.capacity() > MAX_IDLE_CAPACITY || positions.capacity() > MAX_IDLE_CAPACITY;
         }
+    }
+
+    @FunctionalInterface
+    interface BatchSubqueryPreparer {
+        RecordCursorFactory prepare(Subquery subquery, SqlExecutionContext executionContext) throws SqlException;
+    }
+
+    @FunctionalInterface
+    public interface ChildCompiler {
+        Function compile(BoundExpression expression) throws SqlException;
     }
 
     @FunctionalInterface

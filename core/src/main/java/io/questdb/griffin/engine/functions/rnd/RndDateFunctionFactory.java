@@ -29,7 +29,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DateFunction;
@@ -37,7 +36,7 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 
-public class RndDateFunctionFactory implements FunctionFactory {
+public class RndDateFunctionFactory implements RndFunctionFactory {
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.DATE;
@@ -59,11 +58,11 @@ public class RndDateFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
+    public Primitive newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return new Func();
     }
 
-    private static class Func extends DateFunction implements Function {
+    private static class Func extends DateFunction implements Primitive {
         private final long lo;
         private final long range;
         private Rnd rnd;
@@ -75,22 +74,17 @@ public class RndDateFunctionFactory implements FunctionFactory {
 
         @Override
         public long getDate(Record rec) {
+            return nextBits(rnd);
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             return lo + rnd.nextPositiveLong() % range;
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

@@ -36,10 +36,16 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TextPlanSink;
+import io.questdb.griffin.batch.BatchOpen;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.BatchView;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.griffin.model.QueryModel;
@@ -119,6 +125,7 @@ public class TableSourceTest extends AbstractCairoTest {
                 unregisterConstantFilterInputs();
             }
 
+            Assert.assertEquals(1, falseFactory.closeCount);
             final TrackingFactory trueFactory = new TrackingFactory(null);
             final ConstantFilter trueFilter = new ConstantFilter(true, null, null);
             registerConstantFilterInputs(trueFactory, trueFilter);
@@ -140,8 +147,8 @@ public class TableSourceTest extends AbstractCairoTest {
     public void testConstantPredicatesRemoveFilterFactory() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
-            assertSource("SELECT value FROM lp_source WHERE TRUE", "value\n10\n20\n30\n", "Frame forward scan", false);
-            assertSource("SELECT value FROM lp_source WHERE FALSE", "value\n", "Empty table", false);
+            assertSource("SELECT value FROM lp_source WHERE TRUE", "value\n10\n20\n30\n", "Frame forward scan", "Table Scan", false);
+            assertSource("SELECT value FROM lp_source WHERE FALSE", "value\n", "Empty table", "Empty Scan", false);
         });
     }
 
@@ -149,15 +156,15 @@ public class TableSourceTest extends AbstractCairoTest {
     public void testDesignatedTimestampOrderUsesScan() throws Exception {
         assertMemoryLeak(() -> {
             createRows();
-            assertSource("SELECT value FROM lp_source ORDER BY ts ASC", "value\n10\n20\n30\n", "Frame forward scan", true);
-            assertSource("SELECT value FROM lp_source ORDER BY ts DESC", "value\n30\n20\n10\n", "Frame backward scan", true);
-            assertSource("SELECT value FROM lp_source ORDER BY ts DESC LIMIT 2", "value\n30\n20\n", "Frame backward scan", true);
+            assertSource("SELECT value FROM lp_source ORDER BY ts ASC", "value\n10\n20\n30\n", "Frame forward scan", "Table Scan", true);
+            assertSource("SELECT value FROM lp_source ORDER BY ts DESC", "value\n30\n20\n10\n", "Frame backward scan", "order: ts desc", true);
+            assertSource("SELECT value FROM lp_source ORDER BY ts DESC LIMIT 2", "value\n30\n20\n", "Frame backward scan", "order: ts desc", true);
             assertSource("SELECT ts AS event_time, value FROM lp_source ORDER BY event_time DESC", """
                     event_time	value
                     2020-01-01T00:00:02.000000Z	30
                     2020-01-01T00:00:01.000000Z	20
                     2020-01-01T00:00:00.000000Z	10
-                    """, "Frame backward scan", true);
+                    """, "Frame backward scan", "order: ts desc", true);
         });
     }
 
@@ -289,13 +296,13 @@ public class TableSourceTest extends AbstractCairoTest {
         engine.getFunctionFactoryCache().getFactories().remove("lp_constant_filter");
     }
 
-    private void assertSource(String sql, String expected, String planFragment, boolean hasOrder) throws Exception {
+    private void assertSource(String sql, String expected, String legacyPlan, String batchPlan, boolean hasOrder) throws Exception {
         try (SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
             for (int reuse = 0; reuse < 2; reuse++) {
                 try (RecordCursorFactory factory = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()) {
                     final TextPlanSink plan = new TextPlanSink();
                     plan.of(factory, sqlExecutionContext);
-                    TestUtils.assertContains(plan.getSink(), planFragment);
+                    TestUtils.assertContains(plan.getSink(), sqlExecutionContext.getQueryEngine() == QueryEngine.BATCH ? batchPlan : legacyPlan);
                     Assert.assertFalse(plan.getSink().toString(), Chars.contains(plan.getSink(), "Filter"));
                     if (hasOrder) {
                         Assert.assertFalse(plan.getSink().toString(), Chars.contains(plan.getSink(), "Sort"));
@@ -350,7 +357,7 @@ public class TableSourceTest extends AbstractCairoTest {
         }
     }
 
-    private static class TrackingFactory extends AbstractRecordCursorFactory {
+    private static class TrackingFactory extends AbstractRecordCursorFactory implements BatchSourceProvider, BatchSource {
         private final RuntimeException closeFailure;
         private int closeCount;
 
@@ -358,6 +365,36 @@ public class TableSourceTest extends AbstractCairoTest {
             super(new GenericRecordMetadata().add(new TableColumnMetadata("ts", ColumnType.TIMESTAMP)));
             ((GenericRecordMetadata) getMetadata()).setTimestampIndex(0);
             this.closeFailure = closeFailure;
+        }
+
+        @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("lp_constant_source");
+        }
+
+        @Override
+        public int getScanDirection() {
+            return SCAN_DIRECTION_FORWARD;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return this;
+        }
+
+        @Override
+        public BatchView next() {
+            throw new AssertionError("constant filters must not read the source");
+        }
+
+        @Override
+        public void beginOpen(BatchOpen batchOpen) {
+            throw new AssertionError("constant filters must not open the source");
+        }
+
+        @Override
+        public @Nullable Throwable release(@Nullable Throwable failure) {
+            return failure;
         }
 
         @Override

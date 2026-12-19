@@ -27,13 +27,17 @@ package io.questdb.griffin.engine.functions.test;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionInstantiator;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.AggregateKernel;
+import io.questdb.griffin.batch.AggregateKernelFactory;
 import io.questdb.griffin.engine.functions.GroupByFunction;
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
-public class TestSumStringGroupByFunctionFactory implements FunctionFactory {
+public class TestSumStringGroupByFunctionFactory implements AggregateKernelFactory {
     @Override
     public int getSampleByFlags() {
         return GroupByFunction.SAMPLE_BY_FILL_VALUE
@@ -58,8 +62,8 @@ public class TestSumStringGroupByFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public boolean isGroupBy() {
-        return true;
+    public AggregateKernel newAggregateKernel(FunctionExpression call, FunctionInstantiator.ChildCompiler arguments, GroupByAllocator allocator) {
+        return TestSumKernel.STRING;
     }
 
     @Override

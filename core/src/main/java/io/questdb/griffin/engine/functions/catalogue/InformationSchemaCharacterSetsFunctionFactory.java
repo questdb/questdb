@@ -38,6 +38,10 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -72,7 +76,7 @@ public class InformationSchemaCharacterSetsFunctionFactory implements FunctionFa
         return new CursorFunction(new CharSetsCursorFactory(), true);
     }
 
-    private static class CharSetsCursorFactory extends AbstractRecordCursorFactory {
+    private static class CharSetsCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         private final CharSetsRecordCursor cursor = new CharSetsRecordCursor();
 
         private CharSetsCursorFactory() {
@@ -80,10 +84,20 @@ public class InformationSchemaCharacterSetsFunctionFactory implements FunctionFa
         }
 
         @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("information_schema.character_sets");
+        }
+
+        @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) {
             executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
             cursor.toTop();
             return cursor;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

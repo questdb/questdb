@@ -27,6 +27,9 @@ package io.questdb.std;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.function.Function;
+import java.util.function.Predicate;
+
 /**
  * No-op cache implementation. It doesn't cache anything and simply closes given objects.
  */
@@ -46,12 +49,26 @@ public class NoOpAssociativeCache<V> implements AssociativeCache<V> {
     }
 
     @Override
+    public void invalidate(@NotNull CharSequence key, Predicate<V> matches) {
+    }
+
+    @Override
     public V poll(@NotNull CharSequence key) {
         return null;
     }
 
     @Override
+    public V poll(@NotNull CharSequence key, Function<V, V> acquire) {
+        return null;
+    }
+
+    @Override
     public void put(@NotNull CharSequence key, @Nullable V value) {
+        Misc.freeIfCloseable(value);
+    }
+
+    @Override
+    public void putShared(@NotNull CharSequence key, @NotNull V value) {
         Misc.freeIfCloseable(value);
     }
 }

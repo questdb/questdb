@@ -327,7 +327,7 @@ public class ColumnPurgeJob extends SynchronizedJob implements Closeable {
                     .$("SELECT * FROM \"")
                     .$(tableToken.getTableName())
                     .$("\" WHERE completed = null")
-                    .compile(sqlExecutionContext).getRecordCursorFactory();
+                    .compile(sqlExecutionContext, tableToken).getRecordCursorFactory();
         } catch (Throwable e) {
             LOG.error().$("failed to reload column version purge tasks").$(e).$();
             return;

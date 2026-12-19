@@ -49,6 +49,7 @@ import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCM;
 import io.questdb.cairo.vm.api.MemoryCMARW;
 import io.questdb.cairo.vm.api.MemoryCMR;
+import io.questdb.griffin.batch.ResultBatch;
 import io.questdb.griffin.engine.ops.UpdateOperation;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -166,16 +167,19 @@ public class UpdateOperatorImpl implements QuietCloseable, UpdateOperator {
 
                 // Update may be queued and requester already disconnected, force check someone still waits for it
                 op.forceTestTimeout();
-                // Row by row updates for now
-                // This should happen parallel per file (partition and column)
                 PageFrameSequence.enterUntrackedScope();
                 try (RecordCursor recordCursor = factory.getCursor(sqlExecutionContext)) {
-                    Record masterRecord = recordCursor.getRecord();
+                    final ResultBatch batch = ResultBatch.of(recordCursor);
+                    final Record masterRecord = recordCursor.getRecord();
+                    if (batch != null && batch.ensureRows() && batch.getUpdateTxn() != tableWriter.getTxn()) {
+                        throw CairoException.nonCritical().put("update target snapshot changed [table=").put(tableToken.getTableName())
+                                .put(", readerTxn=").put(batch.getUpdateTxn()).put(", writerTxn=").put(tableWriter.getTxn()).put(']');
+                    }
 
                     long prevRow = 0;
                     long minRow = -1;
                     long lastRowId = Long.MIN_VALUE;
-                    while (recordCursor.hasNext()) {
+                    while (batch == null ? recordCursor.hasNext() : batch.advanceRow()) {
                         long rowId = masterRecord.getUpdateRowId();
 
                         // Some joins expand results set and returns same row multiple times

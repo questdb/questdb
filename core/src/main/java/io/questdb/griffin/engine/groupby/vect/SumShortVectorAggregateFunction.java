@@ -59,8 +59,10 @@ public class SumShortVectorAggregateFunction extends LongFunction implements Vec
         // a SHORT column top reads as 0
         if (address != 0) {
             sum.add(Vect.sumShort(address, frameRowCount));
+            count.increment();
+        } else if (frameRowCount > 0) {
+            count.increment();
         }
-        count.increment();
     }
 
     @Override

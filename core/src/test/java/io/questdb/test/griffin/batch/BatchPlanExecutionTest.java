@@ -1,0 +1,5699 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.batch;
+
+import io.questdb.Metrics;
+import io.questdb.PropertyKey;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.MicrosTimestampDriver;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.SqlJitMode;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.TableToken;
+import io.questdb.cairo.TableWriterAPI;
+import io.questdb.cairo.mv.MatViewRefreshSqlExecutionContext;
+import io.questdb.cairo.read.ColumnReadMode;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.sql.AtomicBooleanCircuitBreaker;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.PageFrame;
+import io.questdb.cairo.sql.PageFrameCursor;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.TableReferenceOutOfDateException;
+import io.questdb.cutlass.SelectCache;
+import io.questdb.cutlass.parquet.HybridColumnMaterializer;
+import io.questdb.cutlass.parquet.ParquetExportMode;
+import io.questdb.griffin.QueryPendingException;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.QueryRegistry;
+import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.griffin.batch.BatchArtifactCache;
+import io.questdb.griffin.batch.BatchExplain;
+import io.questdb.griffin.batch.BatchExecution;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.BatchRuntime;
+import io.questdb.griffin.batch.BatchTestHooks;
+import io.questdb.griffin.batch.ExchangeEvidence;
+import io.questdb.griffin.batch.ExecutionScope;
+import io.questdb.griffin.batch.Handle;
+import io.questdb.griffin.batch.ResultBatch;
+import io.questdb.griffin.batch.TableScan;
+import io.questdb.griffin.engine.QueryProgress;
+import io.questdb.griffin.engine.ops.UpdateOperation;
+import io.questdb.griffin.engine.table.parquet.ParquetCompression;
+import io.questdb.griffin.engine.table.parquet.ParquetVersion;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
+import io.questdb.griffin.engine.functions.constants.LongConstant;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.functions.test.TestCloseCounterFunctionFactory;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.griffin.plan.logical.PlanNodePools;
+import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.ScanPlan;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.mp.continuation.FiberWaitCoordinator;
+import io.questdb.mp.continuation.TaskWait;
+import io.questdb.std.AssociativeCache;
+import io.questdb.std.BytecodeAssembler;
+import io.questdb.std.Chars;
+import io.questdb.std.ConcurrentAssociativeCache;
+import io.questdb.std.DefaultConcurrentCacheConfiguration;
+import io.questdb.std.FlyweightMessageContainer;
+import io.questdb.std.IntHashSet;
+import io.questdb.std.IntIntHashMap;
+import io.questdb.std.IntList;
+import io.questdb.std.LongList;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import io.questdb.std.QuietCloseable;
+import io.questdb.std.Rnd;
+import io.questdb.std.SimpleAssociativeCache;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.griffin.CustomisableRunnable;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
+import org.junit.Assert;
+import org.junit.Test;
+import java.util.Arrays;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+
+public class BatchPlanExecutionTest extends AbstractCairoTest {
+    // the rows of table t of createPlanSplitTables, its ids in scan order
+    private static final int PLAN_SPLIT_T_ROWS = 20_000;
+
+    // the shapes of PLAN_SPLIT_SHAPES with a LONG parameter
+    private static final String[] PLAN_SPLIT_BIND_SHAPES = {
+            "SELECT id, v FROM t WHERE v > $1 AND k = 'k1'",
+            "SELECT k, count() c, sum(id) s FROM t WHERE id > $1 GROUP BY k ORDER BY k",
+            "SELECT t.id, u.w FROM t JOIN u ON k WHERE t.id > $1",
+            "SELECT id, row_number() OVER (PARTITION BY k ORDER BY ts) rn FROM t WHERE id > $1",
+            "SELECT id, v FROM t WHERE v > (SELECT avg(v) FROM t WHERE id > $1)",
+            "SELECT k FROM t WHERE id > $1 UNION SELECT k FROM u"
+    };
+
+    // the aggregate families, beside the shapes of BatchCachedPlanBenchmark, that return their rows in legacy's order:
+    // aggregates and SAMPLE BY whose drivers keep partial states, a FILL over them, grouping sets, a linear fill from
+    // FROM to TO and the fused order-sensitive aggregate
+    private static final PlanSplitShape[] PLAN_SPLIT_AGGREGATE_ORDERED_SHAPES = {
+            new PlanSplitShape("SELECT count() c, sum(id) s, min(id) mn, max(ts) mx FROM t WHERE id < 7_000", true, false, true),
+            new PlanSplitShape("SELECT k, count() c, sum(id) s FROM t WHERE k = 'k1' GROUP BY k", true, false, true),
+            new PlanSplitShape("SELECT k, count() c, sum(v) s FROM t WHERE id < 7_000 GROUP BY ROLLUP(k)", true, false, true),
+            new PlanSplitShape("SELECT ts, count() c, sum(id) s FROM t WHERE id < 7_000 SAMPLE BY 30m ALIGN TO FIRST OBSERVATION", true, false, true),
+            new PlanSplitShape("SELECT ts, count() c, sum(id) s FROM t WHERE id % 3_600 < 600 SAMPLE BY 10m FILL(PREV) ALIGN TO FIRST OBSERVATION",
+                    false, false, true),
+            new PlanSplitShape("SELECT ts, avg(v) a, haversine_dist_deg(v % 80, v % 80, ts) h FROM t WHERE id % 3_600 < 600 SAMPLE BY 10m "
+                    + "FROM '1970-01-01' TO '1970-01-01T07' FILL(LINEAR)", false, false, true),
+            new PlanSplitShape("SELECT count() c, sum(id) s FROM (SELECT k, id, rnd_int(0, 9, 0) r FROM t WHERE id < 7_000) WHERE r >= 0", true, false, true)
+    };
+
+    // the aggregate families with a LONG parameter, over the tables of createPlanSplitTables: keyed and global
+    // aggregates whose drivers keep partial states and serial ones, grouping sets, SAMPLE BY whose drivers keep partial
+    // states, with FILL(PREV) over them and with order-sensitive aggregates, and serial ones with FILL(NULL), FILL(42),
+    // FILL(LINEAR) from FROM to TO and in a time zone, the fused order-sensitive aggregate, keyed and global, a GROUP
+    // BY over a scan the plan proves empty, a FILL over a sort of a calendar SAMPLE BY and a partitioned aggregate over
+    // a UNION ALL
+    private static final PlanSplitAggregateShape[] PLAN_SPLIT_AGGREGATE_SHAPES = {
+            new PlanSplitAggregateShape("SELECT k, count() c, sum(id) s, min(id) m FROM t WHERE id > $1 GROUP BY k", false, true, true),
+            new PlanSplitAggregateShape("SELECT k, count() c, sum(v) s FROM t WHERE id > $1 GROUP BY k", false, true, true),
+            new PlanSplitAggregateShape("SELECT count() c, sum(id) s, min(id) mn, max(ts) mx FROM t WHERE id > $1", true, true, true),
+            new PlanSplitAggregateShape("SELECT count() c, avg(v) a FROM t WHERE id > $1", true, true, true),
+            new PlanSplitAggregateShape("SELECT k, count() c, sum(v) s FROM t WHERE id > $1 GROUP BY ROLLUP(k)", false, true, true),
+            new PlanSplitAggregateShape("SELECT ts, count() c, sum(id) s FROM t WHERE id > $1 SAMPLE BY 30m ALIGN TO FIRST OBSERVATION", true, true, true),
+            new PlanSplitAggregateShape("SELECT ts, k, count() c, max(id) m FROM t WHERE id > $1 SAMPLE BY 30m ALIGN TO FIRST OBSERVATION", true, true, true),
+            new PlanSplitAggregateShape("SELECT ts, first(v) f, last(id) l FROM t WHERE id > $1 SAMPLE BY 1h ALIGN TO FIRST OBSERVATION", true, true, true),
+            new PlanSplitAggregateShape("SELECT ts, count() c, sum(id) s FROM t WHERE id % 3_600 < 600 AND id > $1 SAMPLE BY 10m FILL(PREV) "
+                    + "ALIGN TO FIRST OBSERVATION", true, true, true),
+            new PlanSplitAggregateShape("SELECT ts, k, sum(v) s FROM t WHERE id % 3_600 < 600 AND id > $1 SAMPLE BY 10m FILL(NULL) "
+                    + "ALIGN TO FIRST OBSERVATION", true, true, true),
+            new PlanSplitAggregateShape("SELECT ts, sum(v) s, count() c FROM t WHERE id % 3_600 < 600 AND id > $1 SAMPLE BY 10m FILL(42) "
+                    + "ALIGN TO FIRST OBSERVATION", true, true, true),
+            // the distance interpolates through the values of its state
+            new PlanSplitAggregateShape("SELECT ts, avg(v) a, haversine_dist_deg(v % 80, v % 80, ts) h, sum(id) s FROM t WHERE id % 3_600 < 600 "
+                    + "AND id > $1 SAMPLE BY 10m FROM '1970-01-01' TO '1970-01-01T07' FILL(LINEAR)", true, true, true),
+            new PlanSplitAggregateShape("SELECT ts, avg(v) a FROM t WHERE id % 3_600 < 600 AND id > $1 SAMPLE BY 1h FILL(LINEAR) "
+                    + "ALIGN TO CALENDAR TIME ZONE 'Europe/Berlin'", true, true, true),
+            new PlanSplitAggregateShape("SELECT k, count(r) c, sum(id) s FROM (SELECT k, id, rnd_int(0, 9, 0) r FROM t WHERE id > $1) GROUP BY k", false, true, true),
+            new PlanSplitAggregateShape("SELECT count() c, sum(id) s FROM (SELECT k, id, rnd_int(0, 9, 0) r FROM t WHERE id > $1) WHERE r >= 0", true, true, true),
+            new PlanSplitAggregateShape("SELECT k, count() c FROM t WHERE 1 = 2 GROUP BY k", false, true, false),
+            // the FILL orders the buckets of the calendar SAMPLE BY through a sort descriptor, so a later execution
+            // instantiates the plan instead of generating it again, as it did while sorts had no descriptors
+            new PlanSplitAggregateShape("SELECT ts, sum(v) s FROM t WHERE id % 3_600 < 600 AND id > $1 SAMPLE BY 10m FROM '1970-01-01' TO '1970-01-01T07' "
+                    + "FILL(42)", true, true, true),
+            // the set's branches are described, so one driver aggregates it serially and more drivers aggregate its
+            // rows in partitions, both from descriptors
+            new PlanSplitAggregateShape("SELECT k, count() c, sum(id) s FROM (SELECT k, id FROM t WHERE id > $1 UNION ALL SELECT k, w FROM u) GROUP BY k",
+                    false, true, true),
+            // sub-queries that read the parameter, which an execution builds from their plans: in an aggregate's
+            // argument, which one driver aggregates, in a computed key, in a SAMPLE BY with and without a fill, in an
+            // aggregate over a set, and in the filter under partial aggregates, whose drivers each read their own
+            new PlanSplitAggregateShape("SELECT k, sum(CASE WHEN id > (SELECT max(w) FROM u WHERE w > $1) THEN id ELSE 0 END) s FROM t GROUP BY k",
+                    false, true, true),
+            new PlanSplitAggregateShape("SELECT CASE WHEN id > (SELECT max(w) * 100 FROM u WHERE w > $1) THEN 'hi' ELSE 'lo' END g, count() c FROM t "
+                    + "GROUP BY 1", false, true, true),
+            new PlanSplitAggregateShape("SELECT ts, max(CASE WHEN id > (SELECT max(w) FROM u WHERE w > $1) THEN id END) m FROM t SAMPLE BY 1h "
+                    + "ALIGN TO FIRST OBSERVATION", true, true, true),
+            new PlanSplitAggregateShape("SELECT ts, sum(CASE WHEN id > (SELECT max(w) FROM u WHERE w > $1) THEN id END) s FROM t WHERE id % 3_600 < 600 "
+                    + "SAMPLE BY 10m FILL(PREV) ALIGN TO FIRST OBSERVATION", true, true, true),
+            new PlanSplitAggregateShape("SELECT k, count() c, sum(CASE WHEN id > (SELECT max(w) FROM u WHERE w > $1) THEN id ELSE 0 END) s "
+                    + "FROM (SELECT k, id FROM t WHERE id > $1 UNION ALL SELECT k, w FROM u) GROUP BY k", false, true, true),
+            new PlanSplitAggregateShape("SELECT k, count() c, max(id) m FROM t WHERE v > (SELECT max(w) / 100 FROM u WHERE w > $1) GROUP BY k",
+                    false, true, true)
+    };
+
+    // the shapes of the converted families with a LONG parameter, over the tables of createPlanSplitTables and of
+    // createDescribedTables: JIT filters with a SYMBOL binding, computed and lazy projections, LIMITs over the scan,
+    // symbol patterns, static intervals, an index read and a scan of Parquet partitions; the read of an index in key
+    // order, whose fetch of the rows of each key generated each execution while it had no descriptor, under a LIMIT,
+    // under a JIT filter and a projection with an offset LIMIT, and under a filter over it; and a filter that reads the
+    // frames of its scan, a volatile predicate over rows whose batches span whole frames, which generated each execution
+    // while it had no descriptor
+    private static final String[] PLAN_SPLIT_DESCRIBED_SHAPES = {
+            "SELECT id, v FROM t WHERE v > $1 AND k = 'k1'",
+            "SELECT id, v * 2 w, k FROM t WHERE id > $1",
+            "SELECT id + $1 a, a * 2 b FROM t WHERE k = 'k2'",
+            "SELECT id, v FROM t WHERE id > $1 LIMIT -3",
+            "SELECT id, v FROM t WHERE id > $1 LIMIT 5, 9",
+            "SELECT id FROM t WHERE k ~ 'k[12]' AND id > $1",
+            "SELECT id, v FROM t WHERE ts IN '1970-01-01T02' AND id > $1",
+            "SELECT id, k FROM ti WHERE k = 'k3' AND id > $1",
+            "SELECT id, k FROM ti WHERE k != 'k3' AND id > $1",
+            "SELECT id, k FROM ti WHERE k ~ 'k[12]' AND id > $1",
+            "SELECT id, v FROM tp WHERE v > $1 AND id % 3 = 0",
+            // a filter over a projection in the drivers, and a gate that the parameter of each execution opens or not
+            "SELECT id, w FROM (SELECT id, v * 2 w FROM t WHERE id > $1) WHERE w > 150",
+            "SELECT id, v FROM t WHERE $1 > 15 LIMIT 4",
+            "SELECT id, v FROM ti WHERE k IN ('k1', 'k3') AND ts IN '1970-01-01T02' AND id > $1 ORDER BY k LIMIT 3",
+            "SELECT id + $1 x FROM ti WHERE k IN ('k2', 'k4') AND ts IN '1970-01-01T02' AND v > 90 ORDER BY k DESC LIMIT 2, 5",
+            "SELECT * FROM (SELECT id, v FROM ti WHERE k IN ('k1', 'k3') AND ts IN '1970-01-01T02' AND id > $1 ORDER BY k) WHERE v > 97.5",
+            "SELECT id, rnd_int(1, 2, 0) > 0 z FROM t WHERE rnd_int(1, 2, 0) > 0 AND id % 97 = $1 % 97"
+    };
+
+    // the shapes with sub-queries of plans made of converted families, with a LONG parameter, over the tables of
+    // createPlanSplitTables and of createDescribedTables: a scalar sub-query in a filter, which each driver reads, and
+    // in a projection, the keys of an index read and a symbol IN from a sub-query, a sub-query in a sub-query, and the
+    // newest timestamp of a table, which its sub-query reads from the end of a backward scan
+    private static final String[] PLAN_SPLIT_SUBQUERY_SHAPES = {
+            "SELECT id, v FROM t WHERE v - 93 > (SELECT id % 7 FROM t WHERE id = $1)",
+            "SELECT id, v FROM t WHERE v > (SELECT v FROM t WHERE id = $1) AND id < 300",
+            "SELECT id, v < (SELECT v FROM t WHERE id = $1) l FROM t WHERE id < 30",
+            "SELECT id, k FROM ti WHERE k IN (SELECT k FROM ti WHERE id = $1) AND id < 60",
+            "SELECT id FROM t WHERE k IN (SELECT k FROM t WHERE id = $1) AND id < 40",
+            "SELECT id FROM t WHERE v = (SELECT v FROM t WHERE id = (SELECT id + 1 FROM t WHERE id = $1)) AND id < 500",
+            // two sub-queries, which an execution builds from the plan of each
+            "SELECT id FROM t WHERE v > (SELECT v FROM t WHERE id = $1) AND v < (SELECT v FROM t WHERE id = $1 + 7) AND id < 400",
+            "SELECT id, v FROM ti WHERE ts >= (SELECT max(ts) FROM ti) AND id > $1"
+    };
+
+    // the shapes of scans whose intervals runtime values bound, with a LONG parameter, over the table t of
+    // createPlanSplitTables: parameters, a sub-query, text, and a function of the timestamp that the intervals invert,
+    // also by the value of a sub-query, which the residual reads from the bound that the intervals share with it, below
+    // and between two sub-queries, and as the master of a join; testPlanSplitNowBoundsEachExecution reads now()
+    private static final String[] PLAN_SPLIT_INTERVAL_SHAPES = {
+            "SELECT id, v FROM t WHERE ts BETWEEN ($1 * 1_000_000)::TIMESTAMP AND (($1 + 5) * 1_000_000)::TIMESTAMP",
+            "SELECT id, v FROM t WHERE ts < (SELECT ts FROM t WHERE id = $1)",
+            "SELECT id FROM t WHERE ts < ('1970-01-01T00:00:0' || ($1 % 7))",
+            "SELECT id FROM t WHERE dateadd('s', 3, ts) < ($1 * 1_000_000)::TIMESTAMP AND v > 2",
+            "SELECT id FROM t WHERE dateadd('s', 3, ts) = ($1 * 1_000_000)::TIMESTAMP",
+            // a static interval after a runtime one, which the intervals hold in their place
+            "SELECT id, v FROM t WHERE ts > ($1 * 1_000_000)::TIMESTAMP AND ts < '1970-01-01T00:01:30'",
+            "SELECT id, v FROM t WHERE ts < '1970-01-01T00:01:30' AND ts > ($1 * 1_000_000)::TIMESTAMP",
+            "SELECT id FROM t WHERE dateadd('s', 3, ts) < (SELECT ts FROM t WHERE id = $1) AND v > 3",
+            "SELECT id FROM t WHERE dateadd('s', 3, ts) BETWEEN (SELECT ts FROM t WHERE id = $1) AND (SELECT ts FROM t WHERE id = $1 + 30)",
+            "SELECT t.id, u.w FROM t JOIN u ON k WHERE dateadd('s', 3, t.ts) < (SELECT ts FROM t WHERE id = $1)"
+    };
+
+    // the reads of a posting index whose fetches and sources build for each execution, with a LONG parameter, over the
+    // table tk of createIndexSourceTable: the read of the index in key order, under a LIMIT and in the order of each
+    // key's rows descending, whose fetch reads the rows back from the frames of its Parquet partitions, and the distinct
+    // keys of the index over the whole table, over static intervals and over runtime ones, which generated each
+    // execution while they had no descriptors
+    private static final String[] PLAN_SPLIT_INDEX_SOURCE_SHAPES = {
+            "SELECT id, v FROM tk WHERE k IN ('k1', 'k3') AND ts IN '1970-01-01T02' AND id > $1 ORDER BY k LIMIT 30",
+            "SELECT id, v FROM tk WHERE k IN ('k1', 'k3') AND ts IN '1970-01-01T02' AND id > $1 ORDER BY k, ts DESC",
+            "SELECT DISTINCT k FROM tk",
+            "SELECT DISTINCT k FROM tk WHERE ts < '1970-01-01T03'",
+            "SELECT DISTINCT k FROM tk WHERE ts > ($1 * 1_000_000)::TIMESTAMP"
+    };
+
+    // the shapes of the scans of read_parquet() with a LONG parameter, over the file e.parquet of
+    // testPlanSplitParquetScansMatchLegacy: rows whose drivers filter them, which skip the row groups the statistics of
+    // the filter's conditions rule out, an aggregate over them, and the rows of the call as one RECORD column, whose
+    // segment generated each execution while it had no descriptor
+    private static final String[] PLAN_SPLIT_PARQUET_SHAPES = {
+            "SELECT x, d, s, ts FROM read_parquet('e.parquet') WHERE x > $1 * 1_000",
+            "SELECT x, d FROM read_parquet('e.parquet') WHERE x % 3 = 0 AND x < $1 * 100",
+            "SELECT s, count() c, sum(d) t FROM read_parquet('e.parquet') WHERE x > $1 GROUP BY s ORDER BY s",
+            "SELECT x, count() c FROM (SELECT x, read_parquet('e.parquet') r FROM long_sequence($1 % 3 + 1)) GROUP BY x ORDER BY x"
+    };
+
+    // the shapes of table functions whose arguments read a LONG parameter: plain, filtered and projected rows, seeded
+    // random values, timestamps, and a wait of no whole millisecond
+    private static final String[] PLAN_SPLIT_FUNCTION_SHAPES = {
+            "SELECT x FROM long_sequence($1)",
+            "SELECT x, x * 2 y FROM long_sequence($1) WHERE x % 3 = 0",
+            "SELECT x, rnd_int(1, 100, 0) r FROM long_sequence($1, 5, 7)",
+            "SELECT * FROM generate_series(1, $1, 2)",
+            "SELECT * FROM generate_series(0::TIMESTAMP, ($1 * 1_000_000)::TIMESTAMP, '7s')",
+            "SELECT 1 x FROM sleep($1 * 0)"
+    };
+
+    // set operations whose later executions generate their plan again, as a branch's scan whose runtime intervals keep
+    // no template under the test hook builds once, see BatchTestHooks#setIntervalTemplatesDeclined, with a LONG
+    // parameter, over the tables of createPlanSplitTables and of createDescribedTables: such a branch as either branch of
+    // a concatenation, a branch of a UNION and the right input of EXCEPT
+    private static final String[] PLAN_SPLIT_GENERATED_SET_SHAPES = {
+            "SELECT id FROM t WHERE id > $1 AND v > 97 UNION ALL SELECT id FROM ti WHERE ts < dateadd('y', 1, now()) AND v > 98",
+            "SELECT id FROM ti WHERE ts < dateadd('y', 1, now()) AND v > 98 UNION ALL SELECT id FROM t WHERE id > $1 AND v > 97",
+            "SELECT k FROM t WHERE id > $1 UNION SELECT k FROM ti WHERE ts < dateadd('y', 1, now()) AND k IN ('k1', 'k9')",
+            "SELECT k FROM t WHERE id > $1 EXCEPT SELECT k FROM ti WHERE ts < dateadd('y', 1, now()) AND k IN ('k1', 'k9')"
+    };
+    // the shapes of the sorts, windows, LATEST ON and SELECT DISTINCT with a LONG parameter, over the tables of
+    // createPlanSplitTables and of createDescribedTables
+    private static final String[] PLAN_SPLIT_ORDERED_SHAPES = {
+            // a full sort, a sort that computes its payload for the rows it emits, and Top K with a constant bound, a
+            // bound the parameter sets, a negative bound and an offset
+            "SELECT id, v, k FROM t WHERE id > $1 AND v < 3 ORDER BY v DESC, k, id",
+            "SELECT id, v * 2 w, k FROM t WHERE id > $1 AND v < 2 ORDER BY id DESC",
+            "SELECT id, v FROM t WHERE id > $1 ORDER BY id DESC LIMIT 5",
+            "SELECT id, v FROM t WHERE v > 40 ORDER BY id DESC LIMIT $1",
+            "SELECT id, v FROM t WHERE id > $1 ORDER BY v, id LIMIT -4",
+            "SELECT id, v FROM t WHERE id > $1 ORDER BY id LIMIT 3, 9",
+            // a sort over a backward scan, whose ties keep the order of the scan row ids
+            "SELECT id, k FROM (SELECT id, k, ts FROM t WHERE id > $1 ORDER BY ts DESC LIMIT 3_000) ORDER BY k",
+            // windows: ROWS and RANGE frames over the delivered order, which stream, a ranking whose partitions the
+            // drivers compute, and a materialized window whose retained rows keep the scan's pages for the columns it
+            // passes on
+            "SELECT id, sum(v) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) s FROM t WHERE id > $1",
+            "SELECT id, avg(v) OVER (ORDER BY ts RANGE BETWEEN 10 SECOND PRECEDING AND CURRENT ROW) a FROM t WHERE id > $1",
+            "SELECT id, row_number() OVER (PARTITION BY k ORDER BY v DESC, id) rn FROM t WHERE id > $1",
+            "SELECT id, k, v, rank() OVER (ORDER BY v) r FROM t WHERE id > $1 AND id < 5_000",
+            // functions whose first pass reads the rows backward, over the input order and over an order of their own,
+            // and a function of SYMBOL values
+            "SELECT id, last_value(v) OVER () l FROM t WHERE id > $1 AND id < 3_000",
+            "SELECT id, last_value(v) OVER (ORDER BY v DESC, id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) l FROM t WHERE id > $1 AND id < 3_000",
+            "SELECT id, lag(k) OVER (ORDER BY ts) p FROM t WHERE id > $1 AND id < 3_000",
+            // two rankings over one order, and a ranking over the winners of a LATEST ON, which reads no segment
+            "SELECT id, rank() OVER (ORDER BY v) r, dense_rank() OVER (ORDER BY v) d FROM t WHERE id > $1 AND id < 3_000",
+            "SELECT k, id, rank() OVER (ORDER BY v) r FROM (SELECT * FROM t WHERE id > $1 LATEST ON ts PARTITION BY k)",
+            // LATEST ON: by a SYMBOL key, by a key whose hash partitions the drivers choose, over listed keys, through
+            // the index of every key, and through the index of listed keys, whose sources evaluate the candidate
+            // predicate
+            "SELECT id, k, v, ts FROM t WHERE id > $1 LATEST ON ts PARTITION BY k",
+            "SELECT id, k, v, ts FROM t WHERE id > $1 LATEST ON ts PARTITION BY v",
+            "SELECT id, k, v, ts FROM t WHERE k IN ('k1', 'k3') AND id < 20_000 - $1 LATEST ON ts PARTITION BY k",
+            "SELECT id, k, v, ts FROM t WHERE k = 'k2' AND id > $1 LATEST ON ts PARTITION BY k",
+            "SELECT id, k, v, ts FROM t WHERE k != 'k3' AND id > $1 LATEST ON ts PARTITION BY k",
+            // over a derived input, which it reads to its end
+            "SELECT id, k, v, ts FROM (SELECT * FROM t WHERE id > $1 LIMIT 5_000) LATEST ON ts PARTITION BY k",
+            "SELECT id, k, v, ts FROM ti LATEST ON ts PARTITION BY k",
+            "SELECT id, k, v, ts FROM ti WHERE k = 'k2' AND id < 20_000 - $1 LATEST ON ts PARTITION BY k",
+            "SELECT id, k, v, ts FROM ti WHERE k IN ('k1', 'k3') AND id % 7 = $1 % 7 LATEST ON ts PARTITION BY k",
+            // SELECT DISTINCT over a window, of tuples and of the tuples of each timestamp
+            "SELECT DISTINCT k, max(v) OVER (PARTITION BY k) m FROM t WHERE id > $1",
+            "SELECT DISTINCT ts, k, max(v) OVER () m FROM t WHERE id > $1 AND id < 2_000"
+    };
+
+    // set operations whose lanes are described, with a LONG parameter, over the tables of createPlanSplitTables, of
+    // createDescribedTables and t2 of testPlanSplitSetLanesMatchLegacy: a branch that reads an index in key order, which
+    // generated each execution while the fetch of its rows had no descriptor, as either branch of a concatenation, a
+    // branch of a UNION and the right input of EXCEPT; and at four drivers the lanes that feed partial aggregates or a
+    // parallel DISTINCT, which generated each execution while the lanes had no descriptors: in the drivers of the
+    // branches' scans, of a UNION ALL, of an INTERSECT over a filtered right branch, of three branches, of an EXCEPT,
+    // whose left drivers probe the right drivers' tuples, and of a UNION, and behind a fan-out of the operation, of an
+    // EXCEPT, a UNION and a UNION over a computed branch, and the DISTINCT; one driver aggregates the operation's rows
+    // serially
+    private static final String[] PLAN_SPLIT_LANE_SET_SHAPES = {
+            "SELECT id FROM t WHERE id > $1 AND v > 97 UNION ALL SELECT * FROM (SELECT id FROM ti WHERE k IN ('k1', 'k3') AND ts IN '1970-01-01T02' AND v > 98 ORDER BY k)",
+            "SELECT * FROM (SELECT id FROM ti WHERE k IN ('k1', 'k3') AND ts IN '1970-01-01T02' AND v > 98 ORDER BY k) UNION ALL SELECT id FROM t WHERE id > $1 AND v > 97",
+            "SELECT k FROM t WHERE id > $1 UNION SELECT k FROM (SELECT k, v FROM ti WHERE k IN ('k1', 'k9') AND ts IN '1970-01-01T02' ORDER BY k)",
+            "SELECT k FROM t WHERE id > $1 EXCEPT SELECT k FROM (SELECT k, v FROM ti WHERE k IN ('k1', 'k9') AND ts IN '1970-01-01T02' ORDER BY k)",
+            "SELECT v, count() c FROM (SELECT v FROM t WHERE id > $1 UNION ALL SELECT v FROM t WHERE id < 100) GROUP BY v ORDER BY v",
+            "SELECT k, count() c FROM (SELECT k FROM t WHERE id > $1 INTERSECT SELECT k FROM u WHERE w > 20) GROUP BY k ORDER BY k",
+            "SELECT k, sum(id) s FROM (SELECT k, id FROM t WHERE id > $1 UNION ALL SELECT k, id FROM t WHERE id < 300 UNION ALL SELECT k, id FROM ti WHERE id < 50) "
+                    + "GROUP BY k ORDER BY k",
+            "SELECT v, count() c FROM (SELECT v FROM t EXCEPT SELECT v FROM t2) GROUP BY v ORDER BY v",
+            "SELECT v, count() c FROM (SELECT v FROM t UNION SELECT v FROM t2) GROUP BY v ORDER BY v",
+            "SELECT v, count() c FROM (SELECT v FROM t WHERE id > $1 EXCEPT SELECT v FROM t2) GROUP BY v ORDER BY v",
+            "SELECT v, count() c FROM (SELECT v FROM t WHERE id > $1 UNION SELECT v FROM t2) GROUP BY v ORDER BY v",
+            "SELECT x, count() c FROM (SELECT id % 7 x FROM t WHERE id > $1 UNION SELECT w FROM u) GROUP BY x ORDER BY x",
+            "SELECT count() c FROM (SELECT DISTINCT k, row_number() OVER (PARTITION BY k) % 2 p FROM t WHERE id > $1)"
+    };
+
+    // the shapes of the converted join families with a LONG parameter, over the tables of createPlanSplitTables and of
+    // createJoinTables: hash joins of each kind, whose build the drivers of its input's scan collect at four workers, a
+    // chain of three, a count-only probe, block joins, ASOF and LT lookups and a sweep, SPLICE without keys, whose keyed
+    // form legacy joins wrongly over these tables, a projection behind a fan-out, an ON condition that folds to false,
+    // HORIZON and WINDOW joins serial and parallel; scans that a join reads directly over intervals runtime values
+    // bound, the master of a lookup and of a WINDOW join, which built once while their intervals had no template; and
+    // join expressions that read a sub-query, which generated each execution: an UNNEST's array, a WINDOW join's
+    // aggregate argument and a HORIZON slave's filter, serial and parallel
+    private static final PlanSplitJoinShape[] PLAN_SPLIT_JOIN_SHAPES = {
+            new PlanSplitJoinShape("SELECT t.id, u.w FROM t JOIN u ON k WHERE t.id % 1_000 < $1", true),
+            // a JIT filter of the scan the probes read, each driver's copy of which holds a reference on the plan's
+            // native code
+            new PlanSplitJoinShape("SELECT t.id, u.w FROM t LEFT JOIN u ON t.k = u.k WHERE t.v > $1 AND t.id < 3_000", true),
+            new PlanSplitJoinShape("SELECT t.id, u.w FROM t LEFT JOIN u ON t.k = u.k WHERE t.id % 1_000 < $1", true),
+            new PlanSplitJoinShape("SELECT t.id, u.w FROM (SELECT * FROM t WHERE id % 1_000 < $1 AND id % 5 < 3) t RIGHT JOIN u ON t.k = u.k", true),
+            new PlanSplitJoinShape("SELECT t.id, u.w FROM (SELECT * FROM t WHERE id % 1_000 < $1 AND id % 5 < 3) t FULL JOIN u ON t.k = u.k", true),
+            new PlanSplitJoinShape("SELECT t.id, u.w, y.c, v.w x FROM t JOIN u ON t.k = u.k LEFT JOIN y ON t.k = y.k JOIN u v ON u.w = v.w "
+                    + "WHERE t.id % 1_000 < $1", true),
+            // the drivers of the probing scan count the matches of the last step into their partial aggregates, as
+            // many as each execution runs, and the first adds the build rows a RIGHT step's probes matched none of
+            new PlanSplitJoinShape("SELECT count() FROM t LEFT JOIN u ON t.k = u.k WHERE t.id % 1_000 < $1", true),
+            new PlanSplitJoinShape("SELECT count() FROM t RIGHT JOIN u ON t.k = u.k AND t.id % 1_000 < $1 AND t.id % 5 < 3", true),
+            // a keyed aggregate over the probes' rows, which partitions its groups into tasks, and a sort over it
+            new PlanSplitJoinShape("SELECT t.k, count() c, sum(u.w) s FROM t LEFT JOIN u ON t.k = u.k WHERE t.id % 1_000 < $1 GROUP BY t.k ORDER BY t.k",
+                    true),
+            // a window over the merged count, whose descriptors read the drivers' partials by handle
+            new PlanSplitJoinShape("SELECT c, row_number() OVER () rn FROM (SELECT count() c FROM t LEFT JOIN u ON t.k = u.k WHERE t.id % 1_000 < $1)",
+                    true),
+            new PlanSplitJoinShape("SELECT t.id, u.w FROM t CROSS JOIN u WHERE t.id % 1_000 < $1", true),
+            new PlanSplitJoinShape("SELECT t.id, u.w FROM t LEFT JOIN u ON t.id % 5 * 10 > u.w WHERE t.id % 1_000 < $1", true),
+            new PlanSplitJoinShape("SELECT t.id, q.p FROM t ASOF JOIN q ON k WHERE t.id % 1_000 < $1", true),
+            new PlanSplitJoinShape("SELECT t.id, q.p FROM t ASOF JOIN q WHERE t.id % 1_000 < $1", true),
+            new PlanSplitJoinShape("SELECT t.id, q.p FROM t LT JOIN q ON k WHERE t.id % 1_000 < $1", true),
+            new PlanSplitJoinShape("SELECT t.id, r.p2 FROM t ASOF JOIN (SELECT k, ts, p * 2 p2 FROM q) r ON k WHERE t.id % 1_000 < $1", true),
+            new PlanSplitJoinShape("SELECT t.id, q.p FROM (SELECT * FROM t WHERE id % 1_000 < $1) t SPLICE JOIN q", true),
+            // the projection over a join that ends on one driver, which the drivers behind a fan-out compute at four workers
+            new PlanSplitJoinShape("SELECT t.id, length(t.k || $1::STRING || q.p::STRING) n FROM (SELECT * FROM t WHERE id % 1_000 < $1) t SPLICE JOIN q",
+                    true),
+            // an ON condition that folds to false, whose step reads no row of the input it NULL-extends
+            new PlanSplitJoinShape("SELECT t.id, u.w FROM t LEFT JOIN u ON t.k = u.k AND 1 = 2 WHERE t.id % 1_000 < $1", true),
+            new PlanSplitJoinShape("SELECT t.id, h.offset, q.p FROM t HORIZON JOIN q ON (k) LIST (0s) AS h", true),
+            new PlanSplitJoinShape("SELECT t.id, h.offset, q.p FROM (SELECT * FROM t WHERE id % 1_000 < $1) t HORIZON JOIN (q WHERE p > 30) q ON (k) "
+                    + "LIST (-1s, 1s) AS h", true),
+            new PlanSplitJoinShape("SELECT t.id, sum(q.p) s FROM t WINDOW JOIN q ON (k) RANGE BETWEEN 10 seconds PRECEDING AND 10 seconds FOLLOWING", true),
+            new PlanSplitJoinShape("SELECT t.id, sum(q.p) s FROM (SELECT * FROM t WHERE id % 1_000 < $1) t WINDOW JOIN q ON (k) "
+                    + "RANGE BETWEEN 10 seconds PRECEDING AND 10 seconds FOLLOWING", true),
+            new PlanSplitJoinShape("SELECT t.id, q.p FROM t ASOF JOIN q ON k WHERE t.ts < ($1 * 100_000_000)::TIMESTAMP", true),
+            new PlanSplitJoinShape("SELECT t.id, sum(q.p) s FROM t WINDOW JOIN q ON (k) RANGE BETWEEN 10 seconds PRECEDING AND 10 seconds FOLLOWING "
+                    + "WHERE t.ts < ($1 * 100_000_000)::TIMESTAMP", true),
+            new PlanSplitJoinShape("SELECT t.id, e.x FROM t, UNNEST(CASE WHEN t.v > (SELECT min(w) FROM u WHERE w > $1) THEN ARRAY[1.0, 2.0] ELSE ARRAY[3.0] END) e(x) "
+                    + "WHERE t.id < 50", true),
+            new PlanSplitJoinShape("SELECT t.id, sum(CASE WHEN q.p > (SELECT min(w) FROM u WHERE w > $1) THEN q.p END) s FROM t WINDOW JOIN q ON (k) "
+                    + "RANGE BETWEEN 10 seconds PRECEDING AND 10 seconds FOLLOWING WHERE t.id % 1_000 < 5", true),
+            new PlanSplitJoinShape("SELECT t.id, h.offset, q.p FROM (SELECT * FROM t WHERE id % 1_000 < 5) t HORIZON JOIN (q WHERE p > (SELECT min(p) FROM q "
+                    + "WHERE p > $1)) q ON (k) LIST (-1s, 1s) AS h", true),
+            new PlanSplitJoinShape("SELECT t.id, h.offset, q.p FROM t HORIZON JOIN (q WHERE p > (SELECT min(p) FROM q WHERE p > $1)) q ON (k) LIST (-1s, 1s) AS h "
+                    + "WHERE t.id % 1_000 < 5", true)
+    };
+
+    // set operations over branches of converted families, with a LONG parameter, over the tables of
+    // createPlanSplitTables: UNION ALL, with casts and SYMBOL columns, UNION over SYMBOL and numeric columns, EXCEPT,
+    // INTERSECT and their ALL forms, nested operations, whose concatenations and merges take the branches of the nested
+    // ones, merges in ascending and descending timestamp order, a branch of NULLs cast to the other branch's type, a
+    // cast of the rows of an EXCEPT, a LIMIT and a filter over an operation, and branches that read a sub-query, whose
+    // plans the set's plan describes, as either branch of a merge, a branch of a UNION and the right input of EXCEPT;
+    // branches that sort, as either branch of a concatenation, a branch of a UNION and the right input of EXCEPT, a
+    // merge that sorts its right branch into its order and a sort over the operation, which generated each execution
+    // while sorts had no descriptors; and the shared result of a decorrelated join that two branches read, whose join
+    // and sort have descriptors
+    private static final String[] PLAN_SPLIT_SET_SHAPES = {
+            "SELECT id, v FROM t WHERE id > $1 AND v > 95 UNION ALL SELECT w, w * 1.5 FROM u",
+            "SELECT id, k FROM t WHERE id > $1 AND v < 1 UNION ALL SELECT w::INT, k FROM u",
+            "SELECT k FROM t WHERE id > $1 UNION SELECT k FROM u",
+            "SELECT id % 7 m FROM t WHERE id > $1 UNION SELECT w FROM u",
+            "SELECT k FROM t WHERE id > $1 EXCEPT SELECT k FROM u WHERE w > 20",
+            "SELECT k, id % 3 r FROM t WHERE id > $1 INTERSECT SELECT k, w % 3 FROM u",
+            "SELECT id % 5 r FROM t WHERE id > $1 AND v < 3 EXCEPT ALL SELECT w % 5 FROM u",
+            "SELECT id % 5 r FROM t WHERE id > $1 AND v < 3 INTERSECT ALL SELECT w % 5 FROM u",
+            "(SELECT k FROM t WHERE id > $1 UNION ALL SELECT k FROM u) EXCEPT SELECT k FROM u WHERE w > 30",
+            "SELECT id FROM t WHERE id > $1 AND v > 98 UNION ALL SELECT w FROM u UNION ALL SELECT id FROM t WHERE id < 3",
+            "SELECT id, ts FROM t WHERE id > $1 AND v > 98 UNION ALL SELECT id, ts FROM t WHERE v < 1 UNION ALL SELECT id, ts FROM t WHERE id % 1_000 = 0 ORDER BY ts",
+            "SELECT id, ts FROM t WHERE id > $1 AND v > 98 UNION ALL SELECT id, ts FROM t WHERE v < 1 ORDER BY ts DESC",
+            "SELECT id, NULL s FROM t WHERE id > $1 AND v > 98 UNION ALL SELECT w, k::STRING FROM u",
+            "(SELECT (id % 5)::INT r FROM t WHERE id > $1 AND v < 3 EXCEPT SELECT (w % 5)::INT FROM u) UNION ALL SELECT id FROM t WHERE id < 3",
+            "SELECT id, v FROM t WHERE id > $1 UNION ALL SELECT w, w FROM u LIMIT -3",
+            "SELECT x FROM (SELECT id x FROM t WHERE id > $1 AND v > 98 UNION ALL SELECT w FROM u) WHERE x > 100 LIMIT 4",
+            "SELECT id, ts FROM t WHERE id > $1 AND v > 98 UNION ALL SELECT id, ts FROM t WHERE v < (SELECT min(w) / 10 FROM u) ORDER BY ts",
+            "SELECT id, ts FROM t WHERE v < (SELECT min(w) / 10 FROM u) UNION ALL SELECT id, ts FROM t WHERE id > $1 AND v > 98 ORDER BY ts",
+            "SELECT k FROM t WHERE id > $1 UNION SELECT k FROM u WHERE w > (SELECT min(w) FROM u)",
+            "SELECT k FROM t WHERE id > $1 EXCEPT SELECT k FROM u WHERE w > (SELECT min(w) FROM u)",
+            "SELECT id FROM t WHERE id > $1 AND v > 97 UNION ALL SELECT * FROM (SELECT w FROM u ORDER BY w DESC)",
+            "SELECT * FROM (SELECT w FROM u ORDER BY w DESC) UNION ALL SELECT id FROM t WHERE id > $1 AND v > 97",
+            "SELECT id, ts FROM t WHERE id > $1 AND v > 98 UNION ALL SELECT * FROM (SELECT id, ts FROM t ORDER BY ts DESC LIMIT 5) ORDER BY ts",
+            "SELECT k FROM t WHERE id > $1 UNION SELECT k FROM u ORDER BY k",
+            "SELECT k FROM t WHERE id > $1 UNION SELECT k FROM (SELECT k, w FROM u ORDER BY w DESC LIMIT 5)",
+            "SELECT k FROM t WHERE id > $1 EXCEPT SELECT k FROM (SELECT k, w FROM u ORDER BY w DESC LIMIT 5)",
+            """
+            SELECT o.id, l.v FROM (SELECT id, k FROM t WHERE id < 8 AND id > $1 - 10) o JOIN LATERAL (
+                SELECT u.w v FROM u WHERE u.k = o.k AND u.w > o.id
+                UNION ALL
+                SELECT t.id v FROM t WHERE t.k = o.k AND t.id > o.id AND t.id < 30
+            ) l ORDER BY 1, 2
+            """
+    };
+
+    // the shapes of BatchCachedPlanBenchmark, over the tables of createPlanSplitTables
+    private static final PlanSplitShape[] PLAN_SPLIT_SHAPES = {
+            new PlanSplitShape("SELECT id, v FROM t WHERE v > 50 AND k = 'k1'", true, false, true),
+            // the sort over the aggregate, the hash join and the window have descriptors, so a later execution
+            // instantiates them
+            new PlanSplitShape("SELECT k, count() c, sum(id) s FROM t GROUP BY k ORDER BY k", false, false, true),
+            new PlanSplitShape("SELECT t.id, u.w FROM t JOIN u ON k", false, false, true),
+            new PlanSplitShape("SELECT id, row_number() OVER (PARTITION BY k ORDER BY ts) rn FROM t", false, false, true),
+            // the aggregate of the sub-query and the filter that reads it are both described, so a later execution
+            // instantiates the sub-query of each driver from the sub-query's plan
+            new PlanSplitShape("SELECT id, v FROM t WHERE v > (SELECT avg(v) FROM t)", false, true, true),
+            new PlanSplitShape("SELECT k FROM t UNION SELECT k FROM u", false, false, true),
+            // the converted families: a projection that computes, a lazy projection whose columns read earlier ones, a
+            // LIMIT over the scan, a symbol pattern, static intervals, and a CASE whose arms cast to a wide type
+            new PlanSplitShape("SELECT id, v * 2 w, k FROM t WHERE id < 7_000", true, false, true),
+            new PlanSplitShape("SELECT id + 1 a, a * 2 b FROM t WHERE k = 'k2'", true, false, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE v > 90 LIMIT -3", true, false, true),
+            // the IR has no regular expression, so this filter runs its kernel
+            new PlanSplitShape("SELECT id FROM t WHERE k ~ 'k[12]' AND id % 3 = 0", false, false, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE ts IN '1970-01-01T02' AND v < 2", true, false, true),
+            new PlanSplitShape("SELECT id, CASE WHEN id % 2 = 0 THEN id::DECIMAL(30, 2) ELSE v::DECIMAL(25, 1) END d FROM t WHERE id < 50",
+                    true, false, true),
+            // sorts: a full sort, one that computes its payload, Top K, a negative bound, and a sort over a scan the plan
+            // proves empty, which generated each execution while sorts had no descriptors
+            new PlanSplitShape("SELECT id, v, k FROM t WHERE v < 2 ORDER BY v DESC, k, id", true, false, true),
+            new PlanSplitShape("SELECT id, v * 2 w FROM t WHERE v < 2 ORDER BY id DESC", true, false, true),
+            new PlanSplitShape("SELECT id, v FROM t ORDER BY id DESC LIMIT 5", false, false, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE v > 90 ORDER BY v, id LIMIT -4", true, false, true),
+            new PlanSplitShape("SELECT k, v FROM t WHERE 1 = 2 ORDER BY v", false, false, true),
+            // windows: a streamed frame, a materialized ranking, and a window whose CASE argument casts its arms
+            new PlanSplitShape("SELECT id, sum(v) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) s FROM t", false, false, true),
+            new PlanSplitShape("SELECT id, row_number() OVER (PARTITION BY k ORDER BY v DESC, id) rn FROM t WHERE id < 3_000", true, false, true),
+            new PlanSplitShape("SELECT id, max(CASE WHEN id % 2 = 0 THEN id::DECIMAL(30, 2) ELSE v::DECIMAL(25, 1) END) OVER (PARTITION BY k) m FROM t WHERE id < 50",
+                    true, false, true),
+            // LATEST ON and SELECT DISTINCT
+            new PlanSplitShape("SELECT id, k, v, ts FROM t LATEST ON ts PARTITION BY k", false, false, true),
+            new PlanSplitShape("SELECT DISTINCT k, max(v) OVER (PARTITION BY k) m FROM t", false, false, true),
+            // set operations over branches of converted families: a UNION ALL that casts, an EXCEPT, an INTERSECT, a merge
+            // in timestamp order, an EXCEPT over a UNION ALL, and a LIMIT over a UNION ALL
+            new PlanSplitShape("SELECT id, v FROM t WHERE v > 95 UNION ALL SELECT w, w FROM u", true, false, true),
+            new PlanSplitShape("SELECT k FROM t EXCEPT SELECT k FROM u WHERE w > 20", true, false, true),
+            new PlanSplitShape("SELECT k, id % 3 r FROM t INTERSECT SELECT k, w % 3 FROM u", false, false, true),
+            new PlanSplitShape("SELECT id, ts FROM t WHERE v > 98 UNION ALL SELECT id, ts FROM t ORDER BY ts", true, false, true),
+            new PlanSplitShape("(SELECT k FROM t UNION ALL SELECT k FROM u) EXCEPT SELECT k FROM u WHERE w > 30", true, false, true),
+            new PlanSplitShape("SELECT id, v FROM t UNION ALL SELECT w, w FROM u LIMIT -3", false, false, true),
+            // sub-queries of converted families, which hold no JIT filter: one that each driver of the scan reads, one
+            // in a projection, a symbol IN and a bound of the scan's intervals; runtime intervals, and table functions
+            new PlanSplitShape("SELECT id, v FROM t WHERE v - 95 > (SELECT id % 7 FROM t LIMIT 1)", false, true, true),
+            new PlanSplitShape("SELECT id, v < (SELECT v FROM t LIMIT 3, 4) l FROM t WHERE id < 30", true, false, 1, true),
+            new PlanSplitShape("SELECT id FROM t WHERE k IN (SELECT k FROM t LIMIT 2) AND id < 40", false, false, 1, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE ts < (SELECT ts FROM t LIMIT 5, 6)", false, false, 1, true),
+            new PlanSplitShape("SELECT id, v FROM t WHERE ts < dateadd('y', 100, now()) AND id < 9", true, false, true),
+            new PlanSplitShape("SELECT x, x * 2 y FROM long_sequence(100) WHERE x % 3 = 0", false, false, true),
+            new PlanSplitShape("SELECT * FROM generate_series(1, 9, 2)", false, false, true),
+            // the join families: a hash join that preserves its master, a block join and a chain of hash joins
+            new PlanSplitShape("SELECT t.id, u.w FROM t LEFT JOIN u ON k", false, false, true),
+            new PlanSplitShape("SELECT t.id, u.w FROM t CROSS JOIN u WHERE t.id < 3_000", true, false, true),
+            new PlanSplitShape("SELECT t.id, u.w, v.k FROM t JOIN u ON t.k = u.k JOIN u v ON u.w = v.w", false, false, true)
+    };
+
+    // the shapes of the families that generated each execution while they had no descriptors, which hold no JIT filter,
+    // over the tables of createPlanSplitTables, of createDescribedTables and of createJoinTables: the read of an index in
+    // key order, a filter over the frames of its scan, lanes of the drivers of a UNION ALL's branches, of a fan-out
+    // over an EXCEPT and of a parallel DISTINCT, the master of a lookup over intervals now() bounds, and the newest
+    // timestamp of a table, which a sub-query reads from the end of a backward scan
+    private static final PlanSplitShape[] PLAN_SPLIT_CONVERTED_SHAPES = {
+            new PlanSplitShape("SELECT id, v FROM ti WHERE k IN ('k1', 'k3') AND ts IN '1970-01-01T02' ORDER BY k LIMIT 3", false, false, true),
+            new PlanSplitShape("SELECT id, rnd_int(1, 2, 0) > 0 z FROM t WHERE rnd_int(1, 2, 0) > 0 AND id % 97 = 0", false, false, true),
+            new PlanSplitShape("SELECT v, count() c FROM (SELECT v FROM t UNION ALL SELECT v FROM t) GROUP BY v ORDER BY v", false, false, true),
+            new PlanSplitShape("SELECT w, count() c FROM (SELECT id % 50 w FROM t EXCEPT SELECT w FROM u) GROUP BY w ORDER BY w", false, false, true),
+            new PlanSplitShape("SELECT count() c FROM (SELECT DISTINCT k, row_number() OVER (PARTITION BY k) % 2 p FROM t)", false, false, true),
+            new PlanSplitShape("SELECT t.id, q.p FROM t ASOF JOIN q ON k WHERE t.ts < dateadd('y', 100, now())", false, false, true),
+            new PlanSplitShape("SELECT id, v FROM ti WHERE ts >= (SELECT max(ts) FROM ti)", false, false, 1, true)
+    };
+
+    // a join whose ON condition waits for WAL, over the tables of createPlanSplitTables and the WAL table waiting
+    private static final String PLAN_SPLIT_WAITING_JOIN = "SELECT t.id, u.w FROM t LEFT JOIN u ON t.k = u.k AND (t.id = 1 OR wait_wal_table('waiting')) "
+            + "WHERE t.id % 1_000 < $1";
+
+    @Test
+    public void testCompiledSymbolSlotInitializesOnce() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table input (k symbol, x int)");
+            execute("insert into input values ('a',1),('b',2)");
+            final AtomicInteger calls = new AtomicInteger();
+            final Function value = new StrConstant("b") {
+                @Override
+                public void init(SymbolTableSource symbols, SqlExecutionContext context) {
+                    calls.incrementAndGet();
+                }
+            };
+            final BindVariableServiceImpl variables = new BindVariableServiceImpl(configuration) {
+                @Override
+                public Function getFunction(int index) {
+                    return index == 0 ? value : super.getFunction(index);
+                }
+            };
+            variables.setStr(0, "b");
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), variables)) {
+                context.setQueryEngine(QueryEngine.BATCH);
+                context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+                try (RecordCursorFactory plan = select("select x from input where k=$1", context)) {
+                    int interpreted = 0;
+                    for (int mode : new int[]{SqlJitMode.JIT_MODE_DISABLED, SqlJitMode.JIT_MODE_ENABLED, SqlJitMode.JIT_MODE_ENABLED}) {
+                        calls.set(0);
+                        context.setJitMode(mode);
+                        try (RecordCursor cursor = plan.getCursor(context)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(2, cursor.getRecord().getInt(0));
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                        if (mode == SqlJitMode.JIT_MODE_DISABLED) {
+                            interpreted = calls.get();
+                        } else {
+                            Assert.assertEquals(interpreted + (plan.usesCompiledFilter() ? 1 : 0), calls.get());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSampleByReleasesGridParameters() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table data (ts timestamp, v int) timestamp(ts)");
+            execute("insert into data values (1,1),(90000000000,2)");
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            final String zone = " align to calendar time zone case when length(($1::long)::symbol) = 2 then 'UTC' else 'invalid' end";
+            bindVariableService.setLong(0, 10);
+            for (String sample : new String[]{"select ts, sum(v) v from data sample by 1d fill(null)",
+                    "select ts, sum(v) v, v as k from data sample by 1d fill(prev)"}) {
+                try (RecordCursorFactory plan = select(sample + zone)) {
+                    final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS);
+                    bindVariableService.setLong(0, 1);
+                    Assert.assertThrows(SqlException.class, () -> plan.getCursor(sqlExecutionContext));
+                    Assert.assertEquals(sample, idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS));
+                    bindVariableService.setLong(0, 10);
+                    try (RecordCursor cursor = plan.getCursor(sqlExecutionContext)) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(1, cursor.getRecord().getLong(1));
+                    }
+                    Assert.assertEquals(sample, idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testLimitReleasesFunctionsAfterReadingBounds() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table input as (select x from long_sequence(10))");
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            final String length = "length(($1::long)::symbol)";
+            for (String clause : new String[]{"limit " + length, "limit -" + length, "order by x desc limit " + length}) {
+                bindVariableService.setLong(0, 123);
+                try (RecordCursorFactory plan = select("select x from input " + clause)) {
+                    final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS);
+                    for (int digits = 3; digits >= 2; digits--) {
+                        bindVariableService.setLong(0, digits == 3 ? 123 : 10);
+                        try (RecordCursor cursor = plan.getCursor(sqlExecutionContext)) {
+                            for (int i = 0; i < digits; i++) {
+                                final int value = clause.startsWith("order") ? 10 - i : clause.startsWith("limit -") ? 11 - digits + i : i + 1;
+                                assertNext(cursor, value);
+                            }
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                        Assert.assertEquals(clause, idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_FUNC_RSS));
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCachedPlanBindingsSurviveCompilerReuse() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table input as (select x from long_sequence(2))");
+            final String sql = "select x + $1 from input";
+            final BindVariableServiceImpl a = new BindVariableServiceImpl(configuration);
+            final BindVariableServiceImpl b = new BindVariableServiceImpl(configuration);
+            a.setLong(0, 10);
+            b.setLong(0, 20);
+            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), a);
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), b);
+                 AssociativeCache<RecordCursorFactory> cache = new SimpleAssociativeCache<>(1, 1);
+                 SqlCompiler compiler = engine.getSqlCompiler()) {
+                left.setQueryEngine(QueryEngine.BATCH);
+                right.setQueryEngine(QueryEngine.BATCH);
+                // a failure before the generation adopts the roots the binder prepared, then at each descriptor the first
+                // execution instantiates once it adopted them and before the plan reaches the cache, fails the
+                // compilation, which frees what it prepared and built, and leaves the compiler compiling
+                try (InstantiationCounts counts = new InstantiationCounts(engine)) {
+                    counts.failGenerations(true);
+                    TestUtils.assertContains(Assert.assertThrows(CairoException.class, () -> compiler.compile(sql, left)).getFlyweightMessage(),
+                            "injected generation failure");
+                    counts.failGenerations(false);
+                    for (int failAt = 1; ; failAt++) {
+                        counts.failAt(failAt);
+                        try {
+                            final RecordCursorFactory compiled = compiler.compile(sql, left).getRecordCursorFactory();
+                            counts.failAt(0);
+                            SelectCache.release(cache, sql, compiled, true);
+                            break;
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "injected instantiation failure");
+                        }
+                    }
+                }
+                try (RecordCursorFactory other = compiler.compile("select 'str' value", left).getRecordCursorFactory();
+                     RecordCursor unrelated = other.getCursor(left)) {
+                    Assert.assertTrue(unrelated.hasNext());
+                    TestUtils.assertEquals("str", unrelated.getRecord().getStrA(0));
+                }
+                try (RecordCursorFactory firstLease = SelectCache.poll(cache, sql);
+                     RecordCursorFactory secondLease = SelectCache.poll(cache, sql)) {
+                    Assert.assertTrue(QueryProgress.sharesPlan(firstLease, secondLease));
+                    try (RecordCursor first = firstLease.getCursor(left)) {
+                        // with the plan in the cache, a failure at each descriptor of the second execution fails its open
+                        // alone: the plan builds it again on the next open
+                        try (InstantiationCounts counts = new InstantiationCounts(engine)) {
+                            for (int failAt = 1; ; failAt++) {
+                                counts.failAt(failAt);
+                                try {
+                                    secondLease.getCursor(right).close();
+                                    break;
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(e.getFlyweightMessage(), "injected instantiation failure");
+                                }
+                            }
+                        }
+                        assertNext(first, 11);
+                        assertNext(first, 12);
+                        Assert.assertFalse(first.hasNext());
+                    }
+                    try (RecordCursor first = firstLease.getCursor(left); RecordCursor second = secondLease.getCursor(right)) {
+                        assertNext(first, 11);
+                        assertNext(second, 21);
+                        assertNext(first, 12);
+                        assertNext(second, 22);
+                        Assert.assertFalse(first.hasNext());
+                        Assert.assertFalse(second.hasNext());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCatalogueConstantsOnConcurrentPlanExecutions() throws Exception {
+        assertMemoryLeak(() -> {
+            final String sql = "select current_user(), session_user(), now(), now_ns(), current_schemas(x=1), "
+                    + "pg_catalog.current_schemas(x=2), format_type(x::int,2), pg_is_in_recovery(), "
+                    + "pg_catalog.pg_is_in_recovery(), pg_catalog.age(x), typeof(x::decimal(34,2)), "
+                    + "current_catalog(), current_data_id(), current_database(), current_schema(), "
+                    + "current_setting('server_version_num'), pg_catalog.pg_table_is_visible(x::int), "
+                    + "pg_get_partkeydef(x::int), pg_get_expr('v',x::int), pg_get_expr('v',x::int,true), "
+                    + "pg_catalog.current_database(), pg_catalog.current_schema(), pg_catalog.pg_get_partkeydef(x::int), "
+                    + "pg_catalog.pg_get_expr('v',x::int), pg_catalog.pg_get_expr('v',x::int,false), "
+                    + "pg_catalog.version(), pg_catalog.pg_get_userbyid(x::int), version(), "
+                    + "pg_advisory_unlock_all(), build() from long_sequence(2051)";
+            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 1).with(new SessionIdentity("alice", "alice-login"));
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 1).with(new SessionIdentity("bob", "bob-login"))) {
+                left.setQueryEngine(QueryEngine.LEGACY);
+                final StringSink reference = new StringSink();
+                try (RecordCursorFactory oracle = select(sql, left); RecordCursor cursor = oracle.getCursor(left)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    printCatalogueConstants(oracle, cursor, reference);
+                }
+                left.setQueryEngine(QueryEngine.BATCH);
+                right.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory plan = select(sql, left)) {
+                    for (int pass = 0; pass < 2; pass++) {
+                        final long aliceNow = 123_456_789L + pass;
+                        final long bobNow = 987_654_321L + pass;
+                        left.setNowAndFixClock(aliceNow, ColumnType.TIMESTAMP_NANO);
+                        right.setNowAndFixClock(bobNow, ColumnType.TIMESTAMP_NANO);
+                        final StringSink actual = new StringSink();
+                        try (RecordCursor first = plan.getCursor(left); RecordCursor second = plan.getCursor(right)) {
+                            for (int row = 0; row < 2051; row++) {
+                                assertCatalogueRow(plan, first, "alice", "alice-login", aliceNow, reference, actual);
+                                assertCatalogueRow(plan, second, "bob", "bob-login", bobNow, reference, actual);
+                            }
+                            Assert.assertFalse(first.hasNext());
+                            Assert.assertFalse(second.hasNext());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testVolatileResultReadsOnlyDemandedValues() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table random_input as (select x from long_sequence(4103))");
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+                context.setQueryEngine(QueryEngine.BATCH);
+                final Rnd expected = new Rnd(42, 7);
+                final Rnd actual = new Rnd(42, 7);
+                context.setRandom(actual);
+                try (RecordCursorFactory factory = select("select x, rnd_long() a, rnd_long() b from random_input where x%3=1 limit 19", context);
+                     RecordCursor cursor = factory.getCursor(context)) {
+                    for (int row = 0; row < 19; row++) {
+                        Assert.assertTrue(cursor.hasNext());
+                        Assert.assertEquals(3L * row + 1, cursor.getRecord().getLong(0));
+                        final int column = row % 2 + 1;
+                        final long value = expected.nextLong();
+                        Assert.assertEquals(value, cursor.getRecord().getLong(column));
+                        Assert.assertEquals(value, cursor.getRecord().getLong(column));
+                    }
+                    Assert.assertFalse(cursor.hasNext());
+                    Assert.assertEquals(expected.nextLong(), actual.nextLong());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testSystemClockUsesTheReadingExecution() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+                left.setQueryEngine(QueryEngine.BATCH);
+                right.setQueryEngine(QueryEngine.BATCH);
+                final String sql = "select systimestamp() + 1L, systimestamp_ns() from long_sequence(8) where x%3=1";
+                try (RecordCursorFactory plan = select(sql, left)) {
+                    for (SqlExecutionContextImpl context : List.of(left, right, left)) {
+                        final long base = context == left ? 123_456_789L : 987_654_321L;
+                        try (RecordCursor cursor = plan.getCursor(context)) {
+                            for (int row = 0; row < 3; row++) {
+                                Assert.assertTrue(cursor.hasNext());
+                                for (int read = 0; read < 2; read++) {
+                                    final long nanos = base + 10_000L * row + 1_000L * read;
+                                    context.setNowAndFixClock(nanos, ColumnType.TIMESTAMP_NANO);
+                                    Assert.assertEquals(nanos / 1000 + 1, cursor.getRecord().getTimestamp(0));
+                                    Assert.assertEquals(nanos, cursor.getRecord().getTimestamp(1));
+                                }
+                            }
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testChangedBindSignatureFailsBeforeOpeningAnExecution() throws Exception {
+        assertMemoryLeak(() -> {
+            final BindVariableServiceImpl binds = new BindVariableServiceImpl(configuration);
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), binds)) {
+                context.setQueryEngine(QueryEngine.BATCH);
+                for (String query : new String[]{"select x + $1::long from long_sequence(3)", "select x from long_sequence(:size)"}) {
+                    binds.clear();
+                    binds.setLong(0, 2);
+                    binds.setLong("size", 2);
+                    try (RecordCursorFactory plan = select(query, context)) {
+                        binds.clear();
+                        binds.setStr(0, "text");
+                        binds.setStr("size", "text");
+                        Assert.assertThrows(TableReferenceOutOfDateException.class, () -> {
+                            try (RecordCursor ignored = plan.getCursor(context)) {
+                                Assert.fail("opened a plan with a changed parameter type");
+                            }
+                        });
+                        Assert.assertNull(context.getMemoryTracker());
+                        binds.clear();
+                        binds.setLong(0, 2);
+                        binds.setLong("size", 2);
+                        try (RecordCursor current = plan.getCursor(context)) {
+                            assertNext(current, query.contains("+") ? 3 : 1);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCacheInvalidationOnlyRetiresMatchingPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            try (AssociativeCache<RecordCursorFactory> shared = new ConcurrentAssociativeCache<>(DefaultConcurrentCacheConfiguration.DEFAULT);
+                 AssociativeCache<RecordCursorFactory> local = new SimpleAssociativeCache<>(2, 1);
+                 SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+                context.setQueryEngine(QueryEngine.BATCH);
+                for (AssociativeCache<RecordCursorFactory> cache : List.of(shared, local)) {
+                    try (RecordCursorFactory old = select("select 1::long", context);
+                         RecordCursorFactory replacement = select("select 2::long", context)) {
+                        SelectCache.release(cache, "key", QueryProgress.acquireSharedPlan(old), true);
+                        try (RecordCursorFactory first = SelectCache.poll(cache, "key");
+                             RecordCursorFactory second = SelectCache.poll(cache, "key")) {
+                            Assert.assertNotSame(first, second);
+                            Assert.assertTrue(QueryProgress.sharesPlan(first, second));
+                            old.close();
+                            try (RecordCursor cursor = first.getCursor(context)) {
+                                SelectCache.release(cache, "key", QueryProgress.acquireSharedPlan(replacement), true);
+                                SelectCache.release(cache, "key", QueryProgress.acquireSharedPlan(first), false);
+                                try (RecordCursorFactory latest = SelectCache.poll(cache, "key")) {
+                                    Assert.assertTrue(QueryProgress.sharesPlan(replacement, latest));
+                                    SelectCache.release(cache, "key", QueryProgress.acquireSharedPlan(latest), false);
+                                    Assert.assertNull(SelectCache.poll(cache, "key"));
+                                    replacement.close();
+                                    try (RecordCursor next = latest.getCursor(context)) {
+                                        assertNext(next, 2);
+                                    }
+                                }
+                                assertNext(cursor, 1);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testOverlappingExecutionsOutliveCompiler() throws Exception {
+        assertMemoryLeak(() -> {
+            final BindVariableServiceImpl leftBinds = new BindVariableServiceImpl(configuration);
+            final BindVariableServiceImpl rightBinds = new BindVariableServiceImpl(configuration);
+            leftBinds.setLong(0, 10);
+            rightBinds.setLong(0, 100);
+            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), leftBinds);
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), rightBinds)) {
+                left.setQueryEngine(QueryEngine.BATCH);
+                right.setQueryEngine(QueryEngine.BATCH);
+                RecordCursorFactory plan;
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    plan = compiler.compile("select x + $1::long v from long_sequence(4100) where x % 2 = 1", left).getRecordCursorFactory();
+                }
+                try (plan) {
+                    try (SqlCompiler compiler = engine.getSqlCompiler();
+                         RecordCursorFactory other = compiler.compile("select 17 z from long_sequence(3)", right).getRecordCursorFactory()) {
+                        Assert.assertEquals("z", other.getMetadata().getColumnName(0));
+                    }
+                    try (RecordCursor first = plan.getCursor(left)) {
+                        assertNext(first, 11);
+                        try (RecordCursor second = plan.getCursor(right)) {
+                            Assert.assertNotSame(first, second);
+                            Assert.assertNotNull(left.getMemoryTracker());
+                            Assert.assertNotNull(right.getMemoryTracker());
+                            Assert.assertNotSame(left.getMemoryTracker(), right.getMemoryTracker());
+                            assertNext(second, 101);
+                            assertNext(first, 13);
+                            second.setDeliveryPaused(true);
+                            assertNext(first, 15);
+                            second.setDeliveryPaused(false);
+                            assertNext(second, 103);
+                        }
+                        Assert.assertNull(right.getMemoryTracker());
+                        assertNext(first, 17);
+                        rightBinds.setLong(0, 200);
+                        try (RecordCursor next = plan.getCursor(right)) {
+                            assertNext(next, 201);
+                            assertNext(first, 19);
+                        }
+                    }
+                    Assert.assertNull(left.getMemoryTracker());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testParallelOpensUseBoundPlan() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table readings as (select x id, (x % 4)::int k, ('v' || x)::varchar v, timestamp_sequence(0, 1000000) ts from long_sequence(65)) timestamp(ts) partition by day");
+            execute("create view reading_view as (select id, k, ts from readings where id > 3)");
+            final String[] queries = {
+                    "select k, count(), sum(id) from readings where id in (3, 7, 11, 27, 29) group by k order by k",
+                    "select a.id, b.v from reading_view a join readings b on (a.id = b.id) where b.k = 1 order by a.id",
+                    "select t.id, s.v from readings t asof join readings s on (k) order by t.id",
+                    "select t.id, s.v, h.offset from readings t horizon join readings s on (k) list (0s, 1s) as h order by t.id, h.offset",
+                    "select row_number() over (partition by k order by id) n, v from readings order by v",
+                    "select id from readings where id = (select max(id) from readings) union all select x from long_sequence(3)",
+                    "select ts, sum(id) from readings sample by 15s fill(prev) align to first observation",
+                    "show columns from readings"
+            };
+            try (BatchEngineTest.PlanCapacityWorkers ignored = new BatchEngineTest.PlanCapacityWorkers(2);
+                 SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 2).with(sqlExecutionContext.getSecurityContext());
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 2).with(sqlExecutionContext.getSecurityContext())) {
+                left.setQueryEngine(QueryEngine.BATCH);
+                right.setQueryEngine(QueryEngine.BATCH);
+                for (String sql : queries) {
+                    RecordCursorFactory plan;
+                    final StringBuilder sqlText = new StringBuilder(sql);
+                    try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                        plan = compiler.compile(sqlText, left).getRecordCursorFactory();
+                    }
+                    sqlText.setLength(0);
+                    try (plan; RecordCursor first = plan.getCursor(left);
+                         RecordCursor second = plan.getCursor(right);
+                         RecordCursorFactory oracle = select(sql, sqlExecutionContext)) {
+                        Assert.assertNotSame(first, second);
+                        try (RecordCursor expected = oracle.getCursor(sqlExecutionContext)) {
+                            TestUtils.assertEquals(expected, oracle.getMetadata(), second, plan.getMetadata(), false);
+                        }
+                        try (RecordCursor expected = oracle.getCursor(sqlExecutionContext)) {
+                            TestUtils.assertEquals(expected, oracle.getMetadata(), first, plan.getMetadata(), false);
+                        }
+                    } catch (AssertionError e) {
+                        throw new AssertionError(sql, e);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testClosingAnOldPhysicalCursorLeavesReopenedCursorAlone() throws Exception {
+        assertMemoryLeak(() -> {
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory plan = select("select x from long_sequence(3)")) {
+                final RecordCursorFactory physical = plan.getBaseFactory();
+                final RecordCursor previous = physical.getCursor(sqlExecutionContext);
+                try (previous) {
+                    assertNext(previous, 1);
+                }
+                try (RecordCursor current = physical.getCursor(sqlExecutionContext)) {
+                    assertNext(current, 1);
+                    previous.close();
+                    assertNext(current, 2);
+                    current.toTop();
+                    assertNext(current, 1);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCancelledExecutionLeavesSiblingOpen() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+                final AtomicBooleanCircuitBreaker breaker = new AtomicBooleanCircuitBreaker(engine);
+                left.setQueryEngine(QueryEngine.BATCH);
+                right.setQueryEngine(QueryEngine.BATCH);
+                right.with(breaker);
+                try (RecordCursorFactory plan = select("select x from long_sequence(4100)", left);
+                     RecordCursor first = plan.getCursor(left)) {
+                    try (RecordCursor second = plan.getCursor(right)) {
+                        assertNext(first, 1);
+                        assertNext(second, 1);
+                        breaker.cancel();
+                        final CairoException failure = Assert.assertThrows(CairoException.class, () -> {
+                            while (second.hasNext()) {
+                                second.getRecord().getLong(0);
+                            }
+                        });
+                        Assert.assertTrue(failure.isInterruption());
+                    }
+                    Assert.assertNull(right.getMemoryTracker());
+                    assertNext(first, 2);
+                    breaker.reset();
+                    try (RecordCursor reopened = plan.getCursor(right)) {
+                        assertNext(reopened, 1);
+                        assertNext(first, 3);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testEvictedPlanKeepsActiveExecutions() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlExecutionContextImpl left = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
+                 SqlExecutionContextImpl right = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+                left.setQueryEngine(QueryEngine.BATCH);
+                right.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory plan = select("select x from long_sequence(3)", left);
+                     RecordCursor first = plan.getCursor(left); RecordCursor second = plan.getCursor(right)) {
+                    assertNext(first, 1);
+                    assertNext(second, 1);
+                    plan.close();
+                    Assert.assertThrows(IllegalStateException.class, () -> plan.getCursor(right));
+                    assertNext(first, 2);
+                    second.close();
+                    assertNext(first, 3);
+                    Assert.assertFalse(first.hasNext());
+                }
+                Assert.assertNull(left.getMemoryTracker());
+                Assert.assertNull(right.getMemoryTracker());
+            }
+        });
+    }
+
+    @Test
+    public void testSiblingExecutionsOnOneContextCloseOutOfOrder() throws Exception {
+        assertMemoryLeak(() -> {
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (RecordCursorFactory plan = select("select x from long_sequence(8193)");
+                 RecordCursor first = plan.getCursor(sqlExecutionContext)) {
+                final var firstTracker = sqlExecutionContext.getMemoryTracker();
+                try (RecordCursor second = plan.getCursor(sqlExecutionContext)) {
+                    final var secondTracker = sqlExecutionContext.getMemoryTracker();
+                    Assert.assertNotNull(firstTracker);
+                    Assert.assertNotNull(secondTracker);
+                    Assert.assertNotSame(firstTracker, secondTracker);
+                    assertNext(first, 1);
+                    second.setDeliveryPaused(true);
+                    first.close();
+                    Assert.assertSame(secondTracker, sqlExecutionContext.getMemoryTracker());
+                    second.setDeliveryPaused(false);
+                    for (int i = 1; i <= 8193; i++) {
+                        assertNext(second, i);
+                    }
+                }
+                Assert.assertNull(sqlExecutionContext.getMemoryTracker());
+            }
+        });
+    }
+
+    @Test
+    public void testTwoWorkerThreadsOpenOnePreparedFactory() throws Exception {
+        assertMemoryLeak(() -> {
+            try (SqlExecutionContextImpl preparation = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
+                 ExecutorService workers = Executors.newFixedThreadPool(2)) {
+                preparation.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory plan = select("select x from long_sequence(4099)", preparation)) {
+                    final CyclicBarrier ready = new CyclicBarrier(2);
+                    final Future<Void> first = workers.submit(() -> readOnWorker(plan, ready));
+                    final Future<Void> second = workers.submit(() -> readOnWorker(plan, ready));
+                    first.get(30, TimeUnit.SECONDS);
+                    second.get(30, TimeUnit.SECONDS);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitAggregateShapesMatchLegacy() throws Exception {
+        // a plan of the aggregate families instantiates each execution after its first from its descriptors, which
+        // generates nothing, compiles nothing and selects no overload, at one driver and at four, where the drivers of
+        // a segment keep partial states that the aggregate over the segment merges; each execution returns legacy's
+        // rows, with its own parameter values, after toTop, new data and compiler reuse; a partitioned aggregate over a
+        // set of described branches is described too; a plan with a one-shot part generates each execution and
+        // returns legacy's rows; a plan whose table changed
+        // its structure fails each open with the out-of-date error, on which the caller compiles again
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (int shape = 0; shape < PLAN_SPLIT_AGGREGATE_SHAPES.length; shape++) {
+                        final PlanSplitAggregateShape aggregate = PLAN_SPLIT_AGGREGATE_SHAPES[shape];
+                        final String sql = aggregate.sql();
+                        try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+                            context.getBindVariableService().setLong(0, 10);
+                            context.setQueryEngine(QueryEngine.BATCH);
+                            final RecordCursorFactory plan;
+                            try {
+                                plan = compiler.compile(sql, context).getRecordCursorFactory();
+                            } finally {
+                                context.setQueryEngine(QueryEngine.LEGACY);
+                            }
+                            try (plan) {
+                                final long[][] parameters = {{10, 20, 30}, {10, 20, 30}, {40, 60, 80}, {40, 60, 80}};
+                                for (int step = 0; step < parameters.length; step++) {
+                                    if (step == 1) {
+                                        final long first = 30_001 + 1_000L * shape;
+                                        engine.execute("INSERT INTO t (id, k, v, ts) SELECT x + " + first + ", ('k' || (x % 7))::SYMBOL, (x % 50)::DOUBLE, "
+                                                + "((x + " + first + ") * 1_000_000)::TIMESTAMP FROM long_sequence(1_000)", context);
+                                    } else if (step == 3) {
+                                        try (RecordCursorFactory other = compiler.compile("SELECT 'str' value, 1.5 d FROM long_sequence(2)", context).getRecordCursorFactory();
+                                             RecordCursor cursor = other.getCursor(context)) {
+                                            Assert.assertTrue(cursor.hasNext());
+                                            TestUtils.assertEquals("str", cursor.getRecord().getStrA(0));
+                                        }
+                                    }
+                                    final ObjList<String> expected = new ObjList<>();
+                                    for (int i = 0; i < contexts.size(); i++) {
+                                        context.getBindVariableService().setLong(0, parameters[step][i]);
+                                        contexts.getQuick(i).getBindVariableService().setLong(0, parameters[step][i]);
+                                        expected.add(aggregate.rows(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY)));
+                                    }
+                                    counts.take();
+                                    assertPlanSplitRowsConcurrently(plan, contexts, expected, aggregate.isOrdered());
+                                    final String executed = counts.take();
+                                    if (aggregate.isDescribed()) {
+                                        TestUtils.assertContains(sql + ", step " + step, executed, counts(0, 0, 0) + " classes=0 sel=0");
+                                    } else {
+                                        // the plan's own execution and its spare serve two, the first round builds both
+                                        TestUtils.assertContains(sql + ", step " + step, executed, "generations=" + (step == 0 ? 2 : 1) + " ");
+                                    }
+                                }
+                                engine.execute("ALTER TABLE t ADD COLUMN extra" + shape + " INT", context);
+                                for (int i = 0; i < contexts.size() && aggregate.readsTable(); i++) {
+                                    final SqlExecutionContextImpl reader = contexts.getQuick(i);
+                                    Assert.assertThrows(TableReferenceOutOfDateException.class, () -> plan.getCursor(reader));
+                                    Assert.assertNull(reader.getMemoryTracker());
+                                }
+                            }
+                            context.getBindVariableService().setLong(0, 40);
+                            TestUtils.assertEquals(aggregate.rows(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY)),
+                                    aggregate.rows(printPlanSplitRows(compiler, context, sql, QueryEngine.BATCH)));
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitAggregateInstantiationFailuresLeakNothing() throws Exception {
+        // a failure at each descriptor that the first execution of an aggregate plan instantiates, in the session that
+        // compiles it, fails the compilation and leaks nothing; a failure at each descriptor that a later execution
+        // instantiates, the scan, each driver's filter and partial state, the bucket stage, the segment, the aggregate,
+        // the fill and the pipeline, fails that open only, leaks nothing, and the plan serves the next open from its
+        // descriptors, as the execution that stayed open serves its rows, at one driver and at four
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 2);
+                try {
+                    for (PlanSplitAggregateShape aggregate : PLAN_SPLIT_AGGREGATE_SHAPES) {
+                        if (!aggregate.isDescribed()) {
+                            continue;
+                        }
+                        final String sql = aggregate.sql();
+                        context.getBindVariableService().setLong(0, 15);
+                        for (int i = 0; i < contexts.size(); i++) {
+                            contexts.getQuick(i).getBindVariableService().setLong(0, 15);
+                        }
+                        final String expected = aggregate.rows(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                        try (InstantiationCounts counts = new InstantiationCounts(engine)) {
+                            int compileFailures = 0;
+                            context.setQueryEngine(QueryEngine.BATCH);
+                            RecordCursorFactory compiled = null;
+                            try {
+                                for (int failAt = 1; compiled == null; failAt++) {
+                                    counts.failAt(failAt);
+                                    try {
+                                        compiled = compiler.compile(sql, context).getRecordCursorFactory();
+                                    } catch (CairoException e) {
+                                        TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
+                                        compileFailures++;
+                                    }
+                                }
+                            } finally {
+                                counts.failAt(0);
+                                context.setQueryEngine(QueryEngine.LEGACY);
+                            }
+                            Assert.assertTrue(sql, compileFailures > 2);
+                            try (RecordCursorFactory plan = compiled; RecordCursor first = plan.getCursor(contexts.getQuick(0))) {
+                                int failures = 0;
+                                for (int failAt = 1; ; failAt++) {
+                                    counts.take();
+                                    counts.failAt(failAt);
+                                    try (RecordCursor second = plan.getCursor(contexts.getQuick(1))) {
+                                        counts.failAt(0);
+                                        assertPlanSplitCursor(plan, second, expected, aggregate.isOrdered());
+                                        break;
+                                    } catch (CairoException e) {
+                                        TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
+                                        Assert.assertNull(contexts.getQuick(1).getMemoryTracker());
+                                        failures++;
+                                    }
+                                }
+                                // the failures of a later execution are those of its first
+                                Assert.assertEquals(sql, compileFailures, failures);
+                                TestUtils.assertContains(sql, counts.take(), "generations=0 ");
+                                assertPlanSplitCursor(plan, first, expected, aggregate.isOrdered());
+                            }
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitParallelSampleByReadsTheDriversBuckets() throws Exception {
+        // the SAMPLE BY over four drivers buckets each row in its driver, whose partial state appends the bucket to
+        // the first row of each group it passes on, and the SAMPLE BY that merges the partial states reads those
+        // buckets rather than computing them: each execution builds the bucket stage of each driver and one that reads
+        // the input's buckets, from its descriptors from the second on; on one driver the SAMPLE BY buckets its rows
+        // itself; both return legacy's rows
+        final String sql = "SELECT ts, k, count() c, max(id) m FROM t WHERE id > 10 SAMPLE BY 30m ALIGN TO FIRST OBSERVATION";
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 1);
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (BucketCounts counts = new BucketCounts(engine);
+                     RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                    final String buckets = drivers > 1 ? "computed=4 read=1" : "computed=1 read=0";
+                    Assert.assertEquals("generations=1 " + buckets, counts.take());
+                    try (RecordCursor first = plan.getCursor(context)) {
+                        // the plan's own execution, built as it compiled
+                        Assert.assertEquals("generations=0 computed=0 read=0", counts.take());
+                        try (RecordCursor second = plan.getCursor(contexts.getQuick(0))) {
+                            Assert.assertEquals("generations=0 " + buckets, counts.take());
+                            assertPlanSplitCursor(plan, second, expected);
+                        }
+                        assertPlanSplitCursor(plan, first, expected);
+                    }
+                } finally {
+                    context.setQueryEngine(QueryEngine.LEGACY);
+                    Misc.freeObjList(contexts);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitAggregateReadingASubqueryBuildsItFromItsPlan() throws Exception {
+        // an aggregate and a SAMPLE BY whose expressions read a sub-query, an aggregate's argument, a computed key, and
+        // the bounds of a SAMPLE BY's grid, with a fill and without: the compilation generates the plan and its sub-queries, and each execution its
+        // pool builds after the first instantiates the sub-query from its plan as the aggregate's functions build, which
+        // generates nothing, at one driver and at four, and each returns legacy's rows, also after the sub-query's table
+        // has new data, see also PLAN_SPLIT_AGGREGATE_SHAPES
+        final String[] queries = {
+                "SELECT k, sum(CASE WHEN id > (SELECT max(w) FROM u) THEN id ELSE 0 END) s FROM t GROUP BY k",
+                "SELECT ts, max(CASE WHEN id > (SELECT max(w) FROM u) THEN id END) m FROM t SAMPLE BY 1h ALIGN TO FIRST OBSERVATION",
+                "SELECT CASE WHEN id > (SELECT max(w) * 100 FROM u) THEN 'hi' ELSE 'lo' END g, count() c FROM t GROUP BY 1",
+                "SELECT ts, count() c FROM t SAMPLE BY 1h FROM (SELECT min(ts) + 1_800_000_000 FROM t) TO '1970-01-01T05'",
+                "SELECT ts, count() c FROM t SAMPLE BY 1h FROM (SELECT min(ts) + 1_800_000_000 FROM t) TO (SELECT min(ts) + 14_400_000_000 FROM t)",
+                "SELECT ts, sum(id) s FROM t WHERE id % 3_600 < 600 SAMPLE BY 10m FROM (SELECT min(ts) FROM t) TO (SELECT min(ts) + 21_600_000_000 FROM t) FILL(NULL)"
+        };
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (int query = 0; query < queries.length; query++) {
+                        final String sql = queries[query];
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        try (InstantiationCounts counts = new InstantiationCounts(engine);
+                             RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                            // the plan and its sub-queries
+                            final String compiled = counts.take();
+                            final int generations = Integer.parseInt(compiled.substring("generations=".length(), compiled.indexOf(' ')));
+                            Assert.assertTrue(sql, generations > 1);
+                            for (int round = 0; round < 3; round++) {
+                                if (round == 2) {
+                                    engine.execute("INSERT INTO u VALUES ('k9', " + (7_000 + 1_000 * query) + ")", context);
+                                }
+                                final String expected = sortedRows(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                                final ObjList<String> all = new ObjList<>();
+                                for (int i = 0; i < contexts.size(); i++) {
+                                    all.add(expected);
+                                }
+                                counts.take();
+                                assertPlanSplitRowsConcurrently(plan, contexts, all, false);
+                                TestUtils.assertContains(sql + ", round " + round, counts.take(), "generations=0 ");
+                            }
+                        } finally {
+                            context.setQueryEngine(QueryEngine.LEGACY);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitCompilesNothing() throws Exception {
+        // an execution the plan generates after its first finds the code the first compiled: it repeats its
+        // generations and the IR serializations of its JIT filters, and compiles no JIT filter and defines no class;
+        // the first generation defines a class once for all its drivers, the same classes as with one driver, and
+        // serializes the IR of a JIT filter once for all of them; an execution of a plan made of converted families
+        // generates nothing, serializes no IR and selects no overload, see testPlanSplitDescribedShapesMatchLegacy
+        final ObjList<PlanSplitShape> shapes = new ObjList<>(PLAN_SPLIT_SHAPES);
+        shapes.addAll(new ObjList<>(PLAN_SPLIT_AGGREGATE_ORDERED_SHAPES));
+        shapes.addAll(new ObjList<>(PLAN_SPLIT_CONVERTED_SHAPES));
+        final String[] serialClasses = new String[shapes.size()];
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                createDescribedTables(engine, context);
+                createJoinTables(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (int index = 0; index < shapes.size(); index++) {
+                        final PlanSplitShape shape = shapes.getQuick(index);
+                        final String expected = printPlanSplitRows(compiler, context, shape.sql, QueryEngine.LEGACY);
+                        final int generations = 1 + (shape.hasDriverSubquery ? 1 : shape.subqueries);
+                        final int serializations = shape.hasJitFilter ? 1 : 0;
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        try (PlanSplitCounts counts = new PlanSplitCounts(engine);
+                             RecordCursorFactory plan = compiler.compile(shape.sql, context).getRecordCursorFactory()) {
+                            Assert.assertEquals(shape.sql, shape.hasJitFilter, plan.usesCompiledFilter());
+                            final String compiled = counts.take();
+                            TestUtils.assertContains(shape.sql, compiled, counts(generations, serializations, shape.hasJitFilter ? 1 : 0));
+                            final String classes = compiled.substring(compiled.indexOf(" classes="), compiled.indexOf(" sel="));
+                            // the arms of the CASE cast to the common DECIMAL type, an overload the first build selects
+                            Assert.assertEquals(shape.sql, shape.sql.contains("CASE"), !compiled.endsWith(" sel=0"));
+                            if (drivers == 1) {
+                                serialClasses[index] = classes;
+                            } else {
+                                Assert.assertEquals(shape.sql, serialClasses[index], classes);
+                            }
+                            // the plan's own execution serves executions one at a time
+                            for (int i = 0; i < 3; i++) {
+                                assertPlanSplitRows(plan, context, expected);
+                            }
+                            Assert.assertEquals(shape.sql, counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                            // three at once take the plan's execution and build two, of which one stays as the spare
+                            for (int round = 0; round < 3; round++) {
+                                final int generated = shape.isDescribed ? 0 : round == 0 ? 2 : 1;
+                                assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                                TestUtils.assertContains(shape.sql + ", round " + round, counts.take(),
+                                        counts(generated * generations, generated * serializations, 0) + " classes=0 sel=" + (shape.isDescribed ? "0" : ""));
+                            }
+                        } finally {
+                            context.setQueryEngine(QueryEngine.LEGACY);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE ti", context);
+                    engine.execute("DROP TABLE tp", context);
+                    dropJoinTables(engine, context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitConcurrentInstantiationsOverlap() throws Exception {
+        // four opens of a described plan at once: the plan's own execution serves one, and the three others
+        // instantiate the plan's descriptors at the same time, each waiting inside its instantiation until the other two
+        // are inside theirs, which a lock over the instantiation would never let happen; they generate, serialize,
+        // compile, define and select nothing, and each returns legacy's rows
+        final ObjList<PlanSplitShape> shapes = new ObjList<>(PLAN_SPLIT_SHAPES);
+        shapes.addAll(new ObjList<>(PLAN_SPLIT_AGGREGATE_ORDERED_SHAPES));
+        shapes.addAll(new ObjList<>(PLAN_SPLIT_CONVERTED_SHAPES));
+        // a set operation of 70 columns that casts two columns of its right branch, whose casts read a schema of the
+        // description: its lookup index serves the instantiations at once
+        shapes.add(new PlanSplitShape("SELECT * FROM w1 UNION ALL SELECT * FROM w2", false, false, true));
+        runPlanSplit(4, (engine, compiler, context) -> {
+            createDescribedTables(engine, context);
+            createJoinTables(engine, context);
+            final StringSink wide = new StringSink();
+            for (int table = 1; table <= 2; table++) {
+                wide.clear();
+                wide.put("CREATE TABLE w").put(table).put(" AS (SELECT");
+                for (int i = 0; i < 70; i++) {
+                    wide.put(i > 0 ? ", " : " ").put("(x + ").put(i).put(table == 2 && i < 2 ? ")::INT c" : ") c").put(i);
+                }
+                engine.execute(wide.put(" FROM long_sequence(50))").toString(), context);
+            }
+            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 4);
+            try {
+                for (int index = 0; index < shapes.size(); index++) {
+                    final PlanSplitShape shape = shapes.getQuick(index);
+                    Assert.assertTrue(shape.sql, shape.isDescribed);
+                    final String expected = printPlanSplitRows(compiler, context, shape.sql, QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (PlanSplitCounts counts = new PlanSplitCounts(engine);
+                         RecordCursorFactory plan = compiler.compile(shape.sql, context).getRecordCursorFactory()) {
+                        counts.take();
+                        counts.overlapInstantiations(contexts.size() - 1);
+                        assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                        Assert.assertEquals(shape.sql, contexts.size() - 1, counts.overlapInstantiations(0));
+                        Assert.assertEquals(shape.sql, counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                    } catch (Throwable th) {
+                        throw new AssertionError(shape.sql, th);
+                    } finally {
+                        context.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                }
+            } finally {
+                Misc.freeObjList(contexts);
+                engine.execute("DROP TABLE w1", context);
+                engine.execute("DROP TABLE w2", context);
+                engine.execute("DROP TABLE ti", context);
+                engine.execute("DROP TABLE tp", context);
+                dropJoinTables(engine, context);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitEvictedPlanKeepsActiveExecutions() throws Exception {
+        // the evicted plan releases its references on the native code of its filter, and the open executions, the
+        // plan's own and one instantiated later from the plan's descriptors, which runs the plan's code, keep theirs
+        // until they close
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x id, (x % 100)::DOUBLE v FROM long_sequence(5_000))");
+            try (SqlExecutionContextImpl left = newPlanSplitContext();
+                 SqlExecutionContextImpl right = newPlanSplitContext();
+                 PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+                final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+                try (RecordCursorFactory plan = select("SELECT id FROM t WHERE v > 97 AND id < 4_000", left)) {
+                    Assert.assertTrue(plan.usesCompiledFilter());
+                    Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                    counts.take();
+                    try (RecordCursor first = plan.getCursor(left); RecordCursor second = plan.getCursor(right)) {
+                        Assert.assertEquals(counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                        Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                        assertNext(first, 98);
+                        assertNext(second, 98);
+                        plan.close();
+                        Assert.assertThrows(IllegalStateException.class, () -> plan.getCursor(right));
+                        Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                        assertRemainingIds(second, 99);
+                        second.close();
+                        Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                        assertRemainingIds(first, 99);
+                    }
+                    Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                }
+                Assert.assertNull(left.getMemoryTracker());
+                Assert.assertNull(right.getMemoryTracker());
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitFailedGenerationReleasesItsCode() throws Exception {
+        // a generation fails at the second of its three JIT filters after the first took its native code: at compile
+        // time the failure frees the plan's cache with that code, and in a later execution the plan keeps its code;
+        // the second branch's scan, whose runtime intervals keep no template under the test hook, builds once and keeps
+        // the plan generating its executions, see BatchTestHooks#setIntervalTemplatesDeclined
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x id, (x % 100)::DOUBLE v, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(5_000)) TIMESTAMP(ts)");
+            final String sql = "SELECT id FROM t WHERE v > 97 AND id < 4_000 UNION ALL SELECT id FROM t WHERE ts < dateadd('y', 1, now()) AND v < 1 AND id < 300"
+                    + " UNION ALL SELECT id FROM t WHERE id = 1";
+            engine.getBatchTestHooks().setIntervalTemplatesDeclined(true);
+            try (SqlExecutionContextImpl left = newPlanSplitContext(); SqlExecutionContextImpl right = newPlanSplitContext()) {
+                final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+                final AtomicInteger serialized = new AtomicInteger();
+                final BatchTestHooks.CompileObserver failure = new BatchTestHooks.CompileObserver() {
+                    @Override
+                    public void onGenerate() {
+                    }
+
+                    @Override
+                    public void onJitCompile() {
+                    }
+
+                    @Override
+                    public void onJitSerialize() {
+                        if (serialized.incrementAndGet() == 2) {
+                            throw CairoException.nonCritical().put("injected generation failure");
+                        }
+                    }
+                };
+                engine.getBatchTestHooks().setCompileObserver(failure);
+                try {
+                    TestUtils.assertContains(Assert.assertThrows(CairoException.class, () -> select(sql, left)).getFlyweightMessage(),
+                            "injected generation failure");
+                } finally {
+                    engine.getBatchTestHooks().setCompileObserver(null);
+                }
+                Assert.assertEquals(2, serialized.getAndSet(0));
+                Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                try (RecordCursorFactory plan = select(sql, left); RecordCursor first = plan.getCursor(left)) {
+                    assertNext(first, 98);
+                    Assert.assertEquals(idle + 3, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                    engine.getBatchTestHooks().setCompileObserver(failure);
+                    try {
+                        TestUtils.assertContains(Assert.assertThrows(CairoException.class, () -> plan.getCursor(right)).getFlyweightMessage(),
+                                "injected generation failure");
+                    } finally {
+                        engine.getBatchTestHooks().setCompileObserver(null);
+                    }
+                    Assert.assertEquals(2, serialized.get());
+                    Assert.assertEquals(idle + 3, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                    try (RecordCursor second = plan.getCursor(right)) {
+                        Assert.assertEquals(idle + 3, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                        assertNext(second, 98);
+                        assertRemainingUnionIds(second);
+                    }
+                    assertRemainingUnionIds(first);
+                }
+                Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+            } finally {
+                engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitJitSymbolKeysFollowEachExecution() throws Exception {
+        // executions that share the native code of k = 'x' look 'x' up in each batch's dictionary: absent, then
+        // present, then under another key after TRUNCATE rebuilt the dictionary
+        runPlanSplit(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE s (k SYMBOL, x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR", context);
+            engine.execute("INSERT INTO s VALUES ('a', 1, 0), ('b', 2, 3_600_000_000)", context);
+            final String sql = "SELECT x FROM s WHERE k = 'x'";
+            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 3);
+            context.setQueryEngine(QueryEngine.BATCH);
+            try (PlanSplitCounts counts = new PlanSplitCounts(engine);
+                 RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                Assert.assertTrue(plan.usesCompiledFilter());
+                final String[] inserts = {
+                        null,
+                        "INSERT INTO s VALUES ('x', 3, 7_200_000_000)",
+                        "INSERT INTO s VALUES ('c', 4, 0), ('x', 5, 3_600_000_000)"
+                };
+                final String[] expected = {"x\n", "x\n3\n", "x\n5\n"};
+                for (int step = 0; step < inserts.length; step++) {
+                    if (step == 2) {
+                        engine.execute("TRUNCATE TABLE s", context);
+                    }
+                    if (inserts[step] != null) {
+                        engine.execute(inserts[step], context);
+                    }
+                    TestUtils.assertEquals(expected[step], printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                    counts.take();
+                    assertPlanSplitRows(plan, context, expected[step]);
+                    for (int round = 0; round < 2; round++) {
+                        assertPlanSplitRowsConcurrently(plan, contexts, expected[step]);
+                    }
+                    TestUtils.assertContains(counts.take(), " jit=0 classes=0");
+                }
+            } finally {
+                context.setQueryEngine(QueryEngine.LEGACY);
+                Misc.freeObjList(contexts);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitMatchesLegacy() throws Exception {
+        // executions the plan generates after its first, with code from the plan's cache, return legacy's rows after
+        // toTop, new data, new parameter values and compiler reuse
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (int shape = 0; shape < PLAN_SPLIT_BIND_SHAPES.length; shape++) {
+                        final String sql = PLAN_SPLIT_BIND_SHAPES[shape];
+                        try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+                            context.getBindVariableService().setLong(0, 10);
+                            context.setQueryEngine(QueryEngine.BATCH);
+                            final RecordCursorFactory plan;
+                            try {
+                                plan = compiler.compile(sql, context).getRecordCursorFactory();
+                            } finally {
+                                context.setQueryEngine(QueryEngine.LEGACY);
+                            }
+                            try (plan) {
+                                final long[][] parameters = {{10, 20, 30}, {10, 20, 30}, {40, 60, 80}, {40, 60, 80}};
+                                for (int step = 0; step < parameters.length; step++) {
+                                    if (step == 1) {
+                                        final long first = 20_001 + 1_000L * shape;
+                                        engine.execute("INSERT INTO t SELECT x + " + first + ", ('k' || (x % 7))::SYMBOL, (x % 50)::DOUBLE, "
+                                                + "((x + " + first + ") * 1_000_000)::TIMESTAMP FROM long_sequence(1_000)", context);
+                                    } else if (step == 3) {
+                                        try (RecordCursorFactory other = compiler.compile("SELECT 'str' value, 1.5 d FROM long_sequence(2)", context).getRecordCursorFactory();
+                                             RecordCursor cursor = other.getCursor(context)) {
+                                            Assert.assertTrue(cursor.hasNext());
+                                            TestUtils.assertEquals("str", cursor.getRecord().getStrA(0));
+                                        }
+                                    }
+                                    final ObjList<String> expected = new ObjList<>();
+                                    for (int i = 0; i < contexts.size(); i++) {
+                                        context.getBindVariableService().setLong(0, parameters[step][i]);
+                                        contexts.getQuick(i).getBindVariableService().setLong(0, parameters[step][i]);
+                                        expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                                    }
+                                    counts.take();
+                                    assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), " jit=0 classes=0");
+                                }
+                            }
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql, e);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitPlanClosedWhileAnExecutionGenerates() throws Exception {
+        // the plan closes while a later execution generates: the execution compiles code of its own, which the closed
+        // cache does not keep, and frees it when it closes; the scan, whose runtime intervals keep no template under
+        // the test hook, builds once and keeps the plan generating its executions
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x id, (x % 100)::DOUBLE v, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(5_000)) TIMESTAMP(ts)");
+            engine.getBatchTestHooks().setIntervalTemplatesDeclined(true);
+            try (SqlExecutionContextImpl left = newPlanSplitContext(); SqlExecutionContextImpl right = newPlanSplitContext()) {
+                final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+                try (RecordCursorFactory plan = select("SELECT id FROM t WHERE ts < dateadd('y', 1, now()) AND v > 97 AND id < 4_000", left);
+                     RecordCursor first = plan.getCursor(left)) {
+                    assertNext(first, 98);
+                    final AtomicInteger compiles = new AtomicInteger();
+                    engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
+                        @Override
+                        public void onGenerate() {
+                            plan.close();
+                        }
+
+                        @Override
+                        public void onJitCompile() {
+                            compiles.incrementAndGet();
+                        }
+
+                        @Override
+                        public void onJitSerialize() {
+                        }
+                    });
+                    final RecordCursor second;
+                    try {
+                        second = plan.getCursor(right);
+                    } finally {
+                        engine.getBatchTestHooks().setCompileObserver(null);
+                    }
+                    try (second) {
+                        Assert.assertEquals(1, compiles.get());
+                        Assert.assertEquals(idle + 2, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                        assertNext(second, 98);
+                        assertRemainingIds(second, 99);
+                    }
+                    Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                    Assert.assertThrows(IllegalStateException.class, () -> plan.getCursor(right));
+                    assertRemainingIds(first, 99);
+                }
+                Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+            } finally {
+                engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitRechecksJitModeAtOpen() throws Exception {
+        // a plan prepared with JIT enabled runs under contexts of other JIT modes: an execution generated under
+        // FORCE_SCALAR compiles the scalar code once and later ones find it; an execution runs its compiled filter
+        // only under the mode it compiled it for, which the scratch memory the compiled filter takes shows, and
+        // returns legacy's rows either way; a scan whose runtime intervals keep no template under the test hook builds
+        // once and keeps the plan generating its executions, and a plan without it instantiates them, which compiles
+        // nothing and runs the plan's code only under the mode of its compilation
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x id, ('k' || (x % 5))::SYMBOL k, (x % 100)::DOUBLE v, (x * 1_000_000)::TIMESTAMP ts "
+                    + "FROM long_sequence(5_000)) TIMESTAMP(ts)");
+            engine.getBatchTestHooks().setIntervalTemplatesDeclined(true);
+            try {
+                assertJitModesAtOpen("SELECT id, v FROM t WHERE ts < dateadd('y', 1, now()) AND v > 90 AND k = 'k1'", new String[]{
+                        counts(1, 1, 1) + " classes=0 sel=0" + "|" + counts(1, 1, 0) + " classes=0 sel=0",
+                        counts(1, 1, 0) + " classes=0 sel=0",
+                        counts(1, 0, 0) + " classes=0 sel=0"
+                }, new String[]{"-++", "+-+", "---"});
+            } finally {
+                engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
+            }
+            assertJitModesAtOpen("SELECT id, v FROM t WHERE v > 90 AND k = 'k1'", new String[]{"", "", ""}, new String[]{"--+", "+--", "-+-"});
+        });
+    }
+
+    @Test
+    public void testPlanSplitConcurrentExecutionsOwnTheirState() throws Exception {
+        // two executions of one cached plan, open at once on two threads, each hold an execution of their own: the scan
+        // their cursor reads and their entry in the query registry; once both closed, the next two opens take the same
+        // two executions back from the plan's pool
+        assertMemoryLeak(() -> {
+            createPlanSplitTables(engine, sqlExecutionContext);
+            final String sql = "SELECT id, v FROM t";
+            try (SqlExecutionContextImpl left = newPlanSplitContext();
+                 SqlExecutionContextImpl right = newPlanSplitContext();
+                 RecordCursorFactory plan = select(sql, left)) {
+                final ObjList<SqlExecutionContextImpl> contexts = new ObjList<>();
+                contexts.add(left);
+                contexts.add(right);
+                final ObjList<TableScan> first = readConcurrently(plan, contexts, sql);
+                final ObjList<TableScan> second;
+                try (InstantiationCounts counts = new InstantiationCounts(engine)) {
+                    second = readConcurrently(plan, contexts, sql);
+                    // the second opens build no execution: they take back the two the first opens left in the pool
+                    Assert.assertEquals(instantiations(0, 0), counts.take());
+                }
+                if (!isExplicitRead()) {
+                    Assert.assertNotNull(first.getQuick(0));
+                    Assert.assertNotNull(first.getQuick(1));
+                    Assert.assertNotSame(first.getQuick(0), first.getQuick(1));
+                    Assert.assertTrue(first.getQuick(0) == second.getQuick(0) && first.getQuick(1) == second.getQuick(1)
+                            || first.getQuick(0) == second.getQuick(1) && first.getQuick(1) == second.getQuick(0));
+                }
+                Assert.assertNull(left.getMemoryTracker());
+                Assert.assertNull(right.getMemoryTracker());
+            }
+            Assert.assertEquals(0, registeredExecutions(sql));
+        });
+    }
+
+    @Test
+    public void testPlanSplitReadersReadTheirOwnExecution() throws Exception {
+        // the readers that take a plan's rows apart from its cursor read an execution of their own while other
+        // executions of the plan are open: the frames of the plan's scan, which touch() and the HTTP export of a temp
+        // table read, and the frames of a cursor's scan, which the parquet export of a cursor's batches reads; the
+        // export mode reads the plan only
+        assertMemoryLeak(() -> {
+            createPlanSplitTables(engine, sqlExecutionContext);
+            final String sql = "SELECT id, v FROM t";
+            final String touchSql = "SELECT touch(SELECT * FROM t)";
+            final String touched;
+            try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                touched = printPlanSplitRows(compiler, sqlExecutionContext, touchSql, QueryEngine.LEGACY);
+            }
+            final ObjList<SqlExecutionContextImpl> contexts = new ObjList<>();
+            for (int i = 0; i < 5; i++) {
+                contexts.add(newPlanSplitContext());
+            }
+            try (RecordCursorFactory plan = selectFrames(sql, contexts.getQuick(0));
+                 RecordCursorFactory touch = select(touchSql, contexts.getQuick(3))) {
+                final BatchRecordCursorFactory batch = (BatchRecordCursorFactory) plan.getBaseFactory();
+                Assert.assertTrue(batch.hasFrameRows());
+                if (isExplicitRead()) {
+                    // compiled for its rows, the plan reads the column files explicitly, which leaves it no frames
+                    try (RecordCursorFactory rows = select(sql, contexts.getQuick(0))) {
+                        Assert.assertFalse(((BatchRecordCursorFactory) rows.getBaseFactory()).hasFrameRows());
+                    }
+                }
+                try (RecordCursor cursor = plan.getCursor(contexts.getQuick(0))) {
+                    assertNext(cursor, 1);
+                    final TableScan scan = Objects.requireNonNull(Objects.requireNonNull(ResultBatch.of(cursor)).getProjectionScan());
+                    final PageFrameCursor cursorFrames = scan.getPageFrameCursor();
+                    Assert.assertEquals(ParquetExportMode.BATCH_COLUMNS, ParquetExportMode.determineExportMode(plan, false, contexts.getQuick(1)));
+                    try (BatchExecution.Frames frames = batch.openFrames(contexts.getQuick(1))) {
+                        Assert.assertNotSame(cursorFrames, frames.getPageFrameCursor());
+                        Assert.assertEquals(PLAN_SPLIT_T_ROWS, frameRows(frames.getPageFrameCursor()));
+                    }
+                    try (RecordCursor other = plan.getCursor(contexts.getQuick(2));
+                         HybridColumnMaterializer materializer = new HybridColumnMaterializer()) {
+                        final ResultBatch batches = Objects.requireNonNull(ResultBatch.of(other));
+                        materializer.setUpBatch(batch, batches, contexts.getQuick(2).getMemoryTracker());
+                        Assert.assertNotNull(materializer.getBatchFrames());
+                        Assert.assertSame(Objects.requireNonNull(batches.getProjectionScan()).getPageFrameCursor(), materializer.getBatchFrames());
+                        Assert.assertNotSame(cursorFrames, materializer.getBatchFrames());
+                    }
+                    for (int id = 2; id <= PLAN_SPLIT_T_ROWS; id++) {
+                        assertNext(cursor, id);
+                    }
+                    Assert.assertFalse(cursor.hasNext());
+                }
+                // closed frames return their execution to the plan, so more opens than the plan's pool holds generate none
+                try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+                    for (int i = 0; i < 3; i++) {
+                        try (BatchExecution.Frames frames = batch.openFrames(contexts.getQuick(1))) {
+                            Assert.assertEquals(PLAN_SPLIT_T_ROWS, frameRows(frames.getPageFrameCursor()));
+                        }
+                    }
+                    Assert.assertEquals(counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                }
+                // the same readers on five threads, all open at once before any reads
+                final CyclicBarrier opened = new CyclicBarrier(contexts.size());
+                try (ExecutorService threads = Executors.newFixedThreadPool(contexts.size())) {
+                    final ObjList<Future<Void>> results = new ObjList<>();
+                    results.add(threads.submit(() -> {
+                        try (RecordCursor cursor = plan.getCursor(contexts.getQuick(0))) {
+                            opened.await(30, TimeUnit.SECONDS);
+                            for (int id = 1; id <= PLAN_SPLIT_T_ROWS; id++) {
+                                assertNext(cursor, id);
+                            }
+                            Assert.assertFalse(cursor.hasNext());
+                        }
+                        return null;
+                    }));
+                    for (int i = 1; i < 3; i++) {
+                        final SqlExecutionContextImpl context = contexts.getQuick(i);
+                        results.add(threads.submit(() -> {
+                            try (BatchExecution.Frames frames = batch.openFrames(context)) {
+                                opened.await(30, TimeUnit.SECONDS);
+                                Assert.assertEquals(PLAN_SPLIT_T_ROWS, frameRows(frames.getPageFrameCursor()));
+                            }
+                            return null;
+                        }));
+                    }
+                    for (int i = 3; i < 5; i++) {
+                        final SqlExecutionContextImpl context = contexts.getQuick(i);
+                        results.add(threads.submit(() -> {
+                            final StringSink actual = new StringSink();
+                            try (RecordCursor cursor = touch.getCursor(context)) {
+                                opened.await(30, TimeUnit.SECONDS);
+                                CursorPrinter.println(cursor, touch.getMetadata(), actual);
+                            }
+                            TestUtils.assertEquals(touched, actual);
+                            return null;
+                        }));
+                    }
+                    for (int i = 0, n = results.size(); i < n; i++) {
+                        results.getQuick(i).get(60, TimeUnit.SECONDS);
+                    }
+                }
+            } finally {
+                Misc.freeObjList(contexts);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitClosedPlanKeepsOpenExecutions() throws Exception {
+        // closing the plan while a cursor and the frames of two other executions are open leaves each valid until it
+        // closes: the plan opens no execution any more, and the last close frees what the executions hold
+        assertMemoryLeak(() -> {
+            createPlanSplitTables(engine, sqlExecutionContext);
+            final String sql = "SELECT id, v FROM t";
+            try (SqlExecutionContextImpl left = newPlanSplitContext();
+                 SqlExecutionContextImpl right = newPlanSplitContext()) {
+                final RecordCursorFactory plan = selectFrames(sql, left);
+                final BatchRecordCursorFactory batch = (BatchRecordCursorFactory) plan.getBaseFactory();
+                try (RecordCursor cursor = plan.getCursor(left);
+                     BatchExecution.Frames frames = batch.openFrames(right);
+                     BatchExecution.Frames more = batch.openFrames(right)) {
+                    assertNext(cursor, 1);
+                    Assert.assertEquals(1, registeredExecutions(sql));
+                    plan.close();
+                    Assert.assertThrows(IllegalStateException.class, () -> plan.getCursor(right));
+                    Assert.assertThrows(IllegalStateException.class, () -> batch.openFrames(right));
+                    Assert.assertEquals(PLAN_SPLIT_T_ROWS, frameRows(more.getPageFrameCursor()));
+                    more.close();
+                    Assert.assertEquals(PLAN_SPLIT_T_ROWS, frameRows(frames.getPageFrameCursor()));
+                    frames.close();
+                    for (int id = 2; id <= PLAN_SPLIT_T_ROWS; id++) {
+                        assertNext(cursor, id);
+                    }
+                    Assert.assertFalse(cursor.hasNext());
+                    Assert.assertEquals(1, registeredExecutions(sql));
+                }
+                Assert.assertEquals(0, registeredExecutions(sql));
+                Assert.assertNull(left.getMemoryTracker());
+                Assert.assertNull(right.getMemoryTracker());
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitFailedOpensReturnTheirExecution() throws Exception {
+        // an open of the frames or the cursor of a cached plan whose table changed fails with the out-of-date signal
+        // and returns its execution to the plan: repeated failed opens generate no execution, and the plan closes with
+        // nothing leaked
+        assertMemoryLeak(() -> {
+            createPlanSplitTables(engine, sqlExecutionContext);
+            final String sql = "SELECT id, v FROM t";
+            try (SqlExecutionContextImpl context = newPlanSplitContext();
+                 RecordCursorFactory plan = selectFrames(sql, context)) {
+                final BatchRecordCursorFactory batch = (BatchRecordCursorFactory) plan.getBaseFactory();
+                try (BatchExecution.Frames frames = batch.openFrames(context)) {
+                    Assert.assertEquals(PLAN_SPLIT_T_ROWS, frameRows(frames.getPageFrameCursor()));
+                }
+                execute("ALTER TABLE t ADD COLUMN z INT");
+                try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+                    for (int i = 0; i < 3; i++) {
+                        Assert.assertThrows(TableReferenceOutOfDateException.class, () -> batch.openFrames(context));
+                        Assert.assertThrows(TableReferenceOutOfDateException.class, () -> plan.getCursor(context));
+                    }
+                    Assert.assertEquals(counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                }
+                Assert.assertEquals(0, registeredExecutions(sql));
+                Assert.assertNull(context.getMemoryTracker());
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitDescribedPlanAuthorizesEachExecution() throws Exception {
+        // each execution of a plan built only from descriptors builds the frames of its empty scan, which authorize the
+        // read of the table under its own context: a denied execution fails its open while the others serve their
+        // rows, and the plan stays reusable
+        assertMemoryLeak(() -> {
+            createPlanSplitTables(engine, sqlExecutionContext);
+            final String sql = "SELECT * FROM t WHERE 1 = 2 LIMIT 3";
+            final StringSink expected = new StringSink();
+            try (RecordCursorFactory oracle = select(sql); RecordCursor cursor = oracle.getCursor(sqlExecutionContext)) {
+                CursorPrinter.println(cursor, oracle.getMetadata(), expected);
+            }
+            final AllowAllSecurityContext denying = new AllowAllSecurityContext() {
+                @Override
+                public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+                    authorizeSelectOnAnyColumn(tableToken);
+                }
+
+                @Override
+                public void authorizeSelectOnAnyColumn(TableToken tableToken) {
+                    throw CairoException.nonCritical().put("permission denied");
+                }
+            };
+            try (SqlExecutionContextImpl allowed = newPlanSplitContext();
+                 SqlExecutionContextImpl other = newPlanSplitContext();
+                 SqlExecutionContextImpl denied = newPlanSplitContext();
+                 InstantiationCounts counts = new InstantiationCounts(engine);
+                 RecordCursorFactory plan = select(sql, allowed)) {
+                denied.with(denying);
+                denied.setQueryEngine(QueryEngine.BATCH);
+                Assert.assertEquals(instantiations(1, 3), counts.take());
+                try (RecordCursor first = plan.getCursor(allowed)) {
+                    for (int i = 0; i < 2; i++) {
+                        TestUtils.assertContains(Assert.assertThrows(CairoException.class, () -> plan.getCursor(denied)).getFlyweightMessage(),
+                                "permission denied");
+                        try (RecordCursor second = plan.getCursor(other)) {
+                            assertPlanSplitCursor(plan, second, expected);
+                        }
+                    }
+                    assertPlanSplitCursor(plan, first, expected);
+                }
+                // the denied open instantiated the spare, which the allowed opens took back
+                Assert.assertEquals(instantiations(0, 3), counts.take());
+                Assert.assertEquals(0, registeredExecutions(sql));
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitDescribedPlanInstantiatesEachExecution() throws Exception {
+        // a plan whose descriptors all build their objects for every execution, a LIMIT over a scan the plan proves
+        // empty, builds each execution after its first from its descriptors: none generates the plan again, each builds
+        // the function of its own LIMIT bound, as a plan that generates each execution again builds it, each returns
+        // legacy's rows, and each function closes once; the plan's own execution and its spare instantiate nothing when
+        // they serve again
+        // enables the test_close_counter() instrumentation
+        setProperty(PropertyKey.DEV_MODE_ENABLED, "true");
+        runPlanSplit(4, (engine, compiler, context) -> {
+            // the same LIMIT over a scan whose runtime intervals keep no template under the test hook, which builds
+            // once, see BatchTestHooks#setIntervalTemplatesDeclined
+            createDescribedTables(engine, context);
+            final String regenerating = "SELECT k, id FROM ti WHERE ts < dateadd('y', 1, now()) AND id < 0 LIMIT length(test_close_counter('abc'))";
+            final String described = "SELECT * FROM t WHERE 1 = 2 LIMIT length(test_close_counter('abc'))";
+            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 3);
+            try {
+                final IntList built = new IntList();
+                for (String sql : new String[]{regenerating, described}) {
+                    final boolean isDescribed = sql == described;
+                    final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                    TestCloseCounterFunctionFactory.reset();
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    engine.getBatchTestHooks().setIntervalTemplatesDeclined(!isDescribed);
+                    try (InstantiationCounts counts = new InstantiationCounts(engine);
+                         RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                        final String compiled = counts.take();
+                        if (isDescribed) {
+                            // the first execution instantiates the plan, its source and its LIMIT in the compiling session
+                            Assert.assertEquals(instantiations(1, 3), compiled);
+                        }
+                        built.add(TestCloseCounterFunctionFactory.created());
+                        for (int round = 0; round < 3; round++) {
+                            final int created = TestCloseCounterFunctionFactory.created();
+                            assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                            // three at once take the plan's execution and the spare, and build the others
+                            final int executions = round == 0 ? 2 : 1;
+                            final String executed = counts.take();
+                            if (isDescribed) {
+                                Assert.assertEquals("round " + round, instantiations(0, 3 * executions), executed);
+                            } else {
+                                TestUtils.assertContains("round " + round, executed, "generations=" + executions + " ");
+                            }
+                            built.add(TestCloseCounterFunctionFactory.created() - created);
+                        }
+                    } finally {
+                        engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
+                        context.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                    Assert.assertEquals(sql, TestCloseCounterFunctionFactory.created(), TestCloseCounterFunctionFactory.closeCalls());
+                    Assert.assertEquals(sql, 0, TestCloseCounterFunctionFactory.multiClosed());
+                }
+                // an instantiation builds the functions a generation builds, at compilation and at each execution
+                for (int i = 0; i < 4; i++) {
+                    Assert.assertEquals("step " + i, built.getQuick(i), built.getQuick(i + 4));
+                }
+                Assert.assertEquals(2, built.getQuick(1));
+            } finally {
+                Misc.freeObjList(contexts);
+                engine.execute("DROP TABLE ti", context);
+                engine.execute("DROP TABLE tp", context);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitFailedInstantiationLeavesThePlanReusable() throws Exception {
+        // a failure at each descriptor that the first execution instantiates, in the session that compiles the plan,
+        // fails the compilation and leaks nothing; a failure at each descriptor a later execution instantiates, or a
+        // later generation of a plan that is not reusable instantiates, fails that open only, and the plan serves the
+        // next one; both a plan built only from descriptors and plans of one-shot operators, and plans that read
+        // sub-queries, in a filter, a projection, the keys of an index read, a symbol IN and a runtime interval,
+        // intervals that now() bounds, table functions and an UPDATE's scan of its rows
+        assertMemoryLeak(() -> {
+            createPlanSplitTables(engine, sqlExecutionContext);
+            createDescribedTables(engine, sqlExecutionContext);
+            final String[] queries = {
+                    "SELECT * FROM t WHERE 1 = 2 LIMIT 3",
+                    "SELECT id, v FROM t WHERE v > 90 LIMIT -3",
+                    "SELECT k, count() c FROM t WHERE id > 10 GROUP BY k ORDER BY k LIMIT 2",
+                    "SELECT t.id, u.w FROM t JOIN u ON k LIMIT 4",
+                    "SELECT * FROM (SELECT k, count() c FROM t WHERE id > 10 GROUP BY k UNION SELECT k, count() c FROM u GROUP BY k) ORDER BY k, c",
+                    "SELECT id, v FROM t WHERE v - 93 > (SELECT id % 7 FROM t WHERE id = 10)",
+                    "SELECT id, v < (SELECT v FROM t WHERE id = 20) l FROM t WHERE id < 30",
+                    "SELECT id, k FROM ti WHERE k IN (SELECT k FROM ti WHERE id = 3) AND id < 60",
+                    "SELECT id FROM t WHERE k IN (SELECT k FROM t WHERE id = 3) AND id < 40",
+                    "SELECT id, v FROM t WHERE ts < (SELECT ts FROM t WHERE id = 12)",
+                    "SELECT id, v FROM t WHERE ts < dateadd('y', 100, now()) AND id < 9",
+                    "SELECT * FROM generate_series(1, 9, 2)",
+                    "SELECT x, x * 2 y FROM long_sequence(9) WHERE x % 3 = 0"
+            };
+            for (String sql : queries) {
+                final StringSink expected = new StringSink();
+                try (RecordCursorFactory oracle = select(sql); RecordCursor cursor = oracle.getCursor(sqlExecutionContext)) {
+                    CursorPrinter.println(cursor, oracle.getMetadata(), expected);
+                }
+                try (SqlExecutionContextImpl left = newPlanSplitContext(); SqlExecutionContextImpl right = newPlanSplitContext();
+                     InstantiationCounts counts = new InstantiationCounts(engine)) {
+                    int failures = 0;
+                    for (int failAt = 1; ; failAt++) {
+                        counts.failAt(failAt);
+                        try (RecordCursorFactory plan = select(sql, left)) {
+                            counts.failAt(0);
+                            assertPlanSplitRows(plan, left, expected.toString());
+                            break;
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
+                            failures++;
+                        }
+                    }
+                    Assert.assertTrue(sql, failures > 0);
+                    try (RecordCursorFactory plan = select(sql, left)) {
+                        try (RecordCursor first = plan.getCursor(left)) {
+                            for (int failAt = 1; ; failAt++) {
+                                counts.take();
+                                counts.failAt(failAt);
+                                try (RecordCursor second = plan.getCursor(right)) {
+                                    counts.failAt(0);
+                                    assertPlanSplitCursor(plan, second, expected);
+                                    break;
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
+                                }
+                            }
+                            assertPlanSplitCursor(plan, first, expected);
+                        }
+                        assertPlanSplitRows(plan, right, expected.toString());
+                    }
+                    Assert.assertNull(left.getMemoryTracker());
+                    Assert.assertNull(right.getMemoryTracker());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitInstantiationIsInert() throws Exception {
+        // a later execution of a plan built only from descriptors instantiates without reading its LIMIT bound or
+        // registering a wait: an open that fails at its first step, the read of its table, has read no bound and met no
+        // wait; that execution, back in the plan's pool, then opens under the pending-injection harness, which pauses
+        // every step of the open and every position of the instantiated pipeline, and resumes to legacy's rows; both
+        // over a scan the plan proves empty, and over a filtered scan in a described driver segment
+        assertMemoryLeak(() -> {
+            createPlanSplitTables(engine, sqlExecutionContext);
+            // the descriptors each later execution instantiates: the pipeline, its source and its LIMIT, and the
+            // segment's scan and filter
+            assertInstantiationIsInert("SELECT * FROM t WHERE 1 = 2 LIMIT $1", 3);
+            assertInstantiationIsInert("SELECT * FROM t WHERE v > 90 LIMIT $1", 5);
+            // the scan, whose runtime interval reads the bound: the pipeline, the segment and the scan
+            assertInstantiationIsInert("SELECT * FROM t WHERE ts < ($1 * 1_000_000)::TIMESTAMP", 3);
+            // the pipeline, the segment, its scan, the filter that reads the sub-query, which then instantiates the
+            // pipeline, the segment, the scan, the filter and the projection of the sub-query, and the LIMIT
+            assertInstantiationIsInert("SELECT * FROM t WHERE v > (SELECT v FROM t WHERE id = 7) AND id < 50 LIMIT $1", 10, true);
+            // the keys of an index read: the scan instantiates the sub-query's descriptors before the filter of its
+            // segment and the LIMIT
+            createDescribedTables(engine, sqlExecutionContext);
+            assertInstantiationIsInert("SELECT * FROM ti WHERE k IN (SELECT k FROM ti WHERE id = 3) AND id < 60 LIMIT $1", 10, true);
+        });
+    }
+
+    @Test
+    public void testPlanSplitScanBuiltOncePlanGeneratesEachExecution() throws Exception {
+        // a plan whose scan builds once, as a scan whose runtime intervals keep no template does under the test hook,
+        // see BatchTestHooks#setIntervalTemplatesDeclined, generates its plan again for each execution its pool
+        // builds, and each returns legacy's rows: under a LIMIT, under a JIT filter and a projection with an offset
+        // LIMIT, whose native code a generated execution's plan holds a reference on, which it releases once the
+        // execution's generation ends, under a negative LIMIT, the read of an index in key order under a filter, the
+        // master of a lookup, which the join reads directly, and the distinct keys of a posting index, all of which
+        // instantiate each execution without the hook
+        final String[] queries = {
+                "SELECT id, v FROM ti WHERE ts < dateadd('y', 1, now()) AND v > 90 LIMIT 3",
+                "SELECT id + 1 x FROM ti WHERE ts < dateadd('y', 1, now()) AND v > 90 LIMIT 2, 5",
+                "SELECT id FROM ti WHERE ts < dateadd('y', 1, now()) LIMIT -2",
+                "SELECT * FROM (SELECT id, v FROM ti WHERE k IN ('k1', 'k3') AND ts < dateadd('y', 1, now()) ORDER BY k) WHERE v > 97.5",
+                "SELECT t.id, q.p FROM t ASOF JOIN q ON k WHERE t.ts < dateadd('y', 1, now()) AND t.id % 1_000 < 5",
+                "SELECT DISTINCT k FROM tk WHERE ts < dateadd('y', 1, now())"
+        };
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                createDescribedTables(engine, context);
+                createJoinTables(engine, context);
+                createIndexSourceTable(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                engine.getBatchTestHooks().setIntervalTemplatesDeclined(true);
+                try {
+                    for (String sql : queries) {
+                        final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        try (InstantiationCounts counts = new InstantiationCounts(engine);
+                             RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                            TestUtils.assertContains(sql, counts.take(), "generations=1 ");
+                            for (int round = 0; round < 3; round++) {
+                                assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                                // three at once take the plan's execution and the spare, and generate the others
+                                TestUtils.assertContains(sql + ", round " + round, counts.take(), "generations=" + (round == 0 ? 2 : 1) + " ");
+                            }
+                        } finally {
+                            context.setQueryEngine(QueryEngine.LEGACY);
+                        }
+                    }
+                } finally {
+                    engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE ti", context);
+                    engine.execute("DROP TABLE tp", context);
+                    engine.execute("DROP TABLE tk", context);
+                    dropJoinTables(engine, context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitOutputSchemaFrozenAfterDetach() throws Exception {
+        // the schemas of a plan the compilation detaches are shared by every execution of the plan: a wide one builds its
+        // lookup indexes as it detaches, so readers on several threads find every column, and every change fails
+        final PlanNodePools pools = new PlanNodePools(configuration);
+        final ProjectPlan project = pools.projects.next();
+        final OutputSchema output = project.getOutput();
+        final OutputSchema nested = new OutputSchema().add(1, "a", ColumnType.LONG, true);
+        for (int i = 0; i < 70; i++) {
+            output.add(100 + i, "c" + i, ColumnType.LONG, i == 0 ? nested : null, true);
+        }
+        pools.detachPlan();
+        final int threads = 4;
+        final CyclicBarrier start = new CyclicBarrier(threads);
+        try (ExecutorService executor = Executors.newFixedThreadPool(threads)) {
+            final ObjList<Future<Void>> lookups = new ObjList<>(threads);
+            for (int t = 0; t < threads; t++) {
+                lookups.add(executor.submit(() -> {
+                    start.await(30, TimeUnit.SECONDS);
+                    for (int round = 0; round < 100; round++) {
+                        for (int i = 0; i < 70; i++) {
+                            Assert.assertEquals(i, output.getColumnIndexById(100 + i));
+                            Assert.assertEquals(i, output.getColumnIndexQuiet("C" + i));
+                        }
+                        Assert.assertEquals(-1, output.getColumnIndexById(99));
+                    }
+                    return null;
+                }));
+            }
+            for (int t = 0; t < threads; t++) {
+                lookups.getQuick(t).get(60, TimeUnit.SECONDS);
+            }
+        }
+        final IntList kept = new IntList();
+        kept.add(1);
+        final ObjList<Runnable> changes = new ObjList<>();
+        changes.add(() -> output.add(1, "x", ColumnType.INT, true));
+        changes.add(output::clear);
+        changes.add(() -> output.copyFrom(nested));
+        changes.add(() -> output.protectName(0));
+        changes.add(() -> output.remove(0));
+        changes.add(() -> output.retain(kept));
+        changes.add(() -> output.setColumnId(0, 7));
+        changes.add(() -> output.setColumnName(0, "y", null));
+        changes.add(() -> output.setColumnType(0, ColumnType.INT));
+        changes.add(() -> output.setSymbolTableStatic(0, true));
+        changes.add(() -> output.setTimestampColumnId(100));
+        changes.add(() -> output.setTimestampIndex(0));
+        changes.add(() -> output.getMetadata(0).add(2, "b", ColumnType.INT, true));
+        for (int i = 0, n = changes.size(); i < n; i++) {
+            TestUtils.assertContains("change " + i, Assert.assertThrows(IllegalStateException.class, changes.getQuick(i)::run).getMessage(),
+                    "output schema of a detached plan is frozen");
+        }
+        Assert.assertEquals(70, output.getColumnCount());
+        Assert.assertEquals("c0", output.getColumnName(0).toString());
+        // the next plan of the pools is a new one, which binding changes
+        pools.projects.next().getOutput().add(1, "x", ColumnType.INT, true);
+    }
+
+    @Test
+    public void testPlanSplitScanAuthorizesColumnsOfADetachedPlan() throws Exception {
+        // a scan of a detached plan orders the columns it authorizes as the plan detaches, the referenced ones by their
+        // first reference and the others in table order, and readers on several threads read that order, which no
+        // read changes
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a (x LONG)");
+            final PlanNodePools pools = new PlanNodePools(configuration);
+            final ScanPlan scan = pools.scans.next().of(engine.verifyTableName("a"), 0, 0);
+            final IntIntHashMap positions = new IntIntHashMap();
+            for (int i = 0; i < 40; i++) {
+                scan.getOutput().add(100 + i, "c" + i, ColumnType.LONG, true);
+                scan.getSourceColumnIndexes().add(39 - i);
+                if (i % 2 == 0) {
+                    positions.put(100 + i, 1_000 - i);
+                }
+            }
+            scan.markReferencedColumns(positions);
+            // the referenced columns c38, c36, ..., c0 read table columns 1, 3, ..., 39, the others c39, c37, ..., c1
+            // table columns 0, 2, ..., 38
+            final IntList indexes = new IntList();
+            final ObjList<CharSequence> names = new ObjList<>();
+            for (int i = 38; i >= 0; i -= 2) {
+                indexes.add(39 - i);
+                names.add("c" + i);
+            }
+            for (int i = 39; i >= 1; i -= 2) {
+                indexes.add(39 - i);
+                names.add("c" + i);
+            }
+            // a scan that binding still plans orders them as it is read
+            final ObjList<CharSequence> planned = new ObjList<>();
+            scan.collectAuthorizedColumnNames(planned);
+            Assert.assertEquals(names.toString(), planned.toString());
+            TestUtils.assertEquals(indexes, scan.getAuthorizedColumnIndexes());
+            pools.detachPlan();
+            final int threads = 4;
+            final CyclicBarrier start = new CyclicBarrier(threads);
+            try (ExecutorService executor = Executors.newFixedThreadPool(threads)) {
+                final ObjList<Future<Void>> reads = new ObjList<>(threads);
+                for (int t = 0; t < threads; t++) {
+                    reads.add(executor.submit(() -> {
+                        final ObjList<CharSequence> sink = new ObjList<>();
+                        start.await(30, TimeUnit.SECONDS);
+                        for (int round = 0; round < 1_000; round++) {
+                            TestUtils.assertEquals(indexes, scan.getAuthorizedColumnIndexes());
+                            sink.clear();
+                            scan.collectAuthorizedColumnNames(sink);
+                            Assert.assertEquals(names.toString(), sink.toString());
+                        }
+                        return null;
+                    }));
+                }
+                for (int t = 0; t < threads; t++) {
+                    reads.getQuick(t).get(60, TimeUnit.SECONDS);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitStandaloneSchemaFreezes() throws Exception {
+        // a schema that no detached plan holds, such as the input of the casts a description builds, freezes as a
+        // detached plan's schema does: a wide one builds its lookup indexes, readers on several threads find every
+        // column, and every change fails
+        final OutputSchema schema = new OutputSchema();
+        for (int i = 0; i < 70; i++) {
+            schema.add(i, "c" + i, ColumnType.LONG, true);
+        }
+        schema.freeze();
+        TestUtils.assertContains(Assert.assertThrows(IllegalStateException.class, () -> schema.add(70, "x", ColumnType.INT, true)).getMessage(),
+                "output schema of a detached plan is frozen");
+        final int threads = 4;
+        final CyclicBarrier start = new CyclicBarrier(threads);
+        try (ExecutorService executor = Executors.newFixedThreadPool(threads)) {
+            final ObjList<Future<Void>> lookups = new ObjList<>(threads);
+            for (int t = 0; t < threads; t++) {
+                lookups.add(executor.submit(() -> {
+                    start.await(30, TimeUnit.SECONDS);
+                    for (int round = 0; round < 100; round++) {
+                        for (int i = 0; i < 70; i++) {
+                            Assert.assertEquals(i, schema.getColumnIndexById(i));
+                        }
+                        Assert.assertEquals(-1, schema.getColumnIndexById(70));
+                    }
+                    return null;
+                }));
+            }
+            for (int t = 0; t < threads; t++) {
+                lookups.getQuick(t).get(60, TimeUnit.SECONDS);
+            }
+        }
+        Assert.assertEquals(70, schema.getColumnCount());
+    }
+
+    @Test
+    public void testPlanSplitScopeSharesObjectsByHandle() throws Exception {
+        // descriptors share the objects of one execution by handle, which compares by identity: each scope holds its
+        // own object under a handle, a handle no descriptor filled names nothing, and a handle names one object
+        final Handle<String> segment = new Handle<>("driver segment");
+        final Handle<String> other = new Handle<>("driver segment");
+        try (BatchArtifactCache artifacts = new BatchArtifactCache()) {
+            final ExecutionScope first = new ExecutionScope(4, artifacts, null, null, sqlExecutionContext, new ObjList<>(), new ObjList<>());
+            final ExecutionScope second = new ExecutionScope(1, null, null, null, sqlExecutionContext, new ObjList<>(), new ObjList<>());
+            first.put(segment, "first");
+            second.put(segment, "second");
+            Assert.assertEquals("first", first.get(segment));
+            Assert.assertEquals("second", second.get(segment));
+            TestUtils.assertContains(Assert.assertThrows(IllegalStateException.class, () -> first.get(other)).getMessage(),
+                    "execution has no driver segment yet");
+            TestUtils.assertContains(Assert.assertThrows(IllegalStateException.class, () -> first.put(segment, "again")).getMessage(),
+                    "execution already has its driver segment");
+            Assert.assertEquals("first", first.get(segment));
+            Assert.assertThrows(NullPointerException.class, () -> first.put(other, null));
+            first.put(other, "other");
+            Assert.assertEquals("other", first.get(other));
+            Assert.assertEquals("first", first.get(segment));
+            Assert.assertEquals(4, first.getDriverCount());
+            Assert.assertEquals(1, second.getDriverCount());
+            Assert.assertSame(artifacts, first.getArtifacts());
+            Assert.assertNull(second.getArtifacts());
+            Assert.assertSame(sqlExecutionContext, first.getExecutionContext());
+            Assert.assertEquals("driver segment", segment.toString());
+        }
+    }
+
+    @Test
+    public void testPlanSplitDescribedResultReadsOnlyDemandedValuesInEachExecution() throws Exception {
+        // the lazy projections of a described plan compute a volatile value when a stage, or the result, first reads it:
+        // each execution, with a random generator of its own seeded alike, computes the values of the rows its filter
+        // and its LIMIT read, from its own projection, and nothing of the rows past them
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE random_input AS (SELECT x FROM long_sequence(4_103))");
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
+                 InstantiationCounts counts = new InstantiationCounts(engine)) {
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory plan = select("SELECT x, a FROM (SELECT x, rnd_long() a FROM random_input) WHERE a > 0 LIMIT 7", context)) {
+                    counts.take();
+                    for (int execution = 0; execution < 3; execution++) {
+                        final Rnd expected = new Rnd(42, 7);
+                        final Rnd actual = new Rnd(42, 7);
+                        context.setRandom(actual);
+                        // the second open, while the first is open, instantiates an execution of its own
+                        try (RecordCursor held = execution == 1 ? plan.getCursor(context) : null) {
+                            context.setRandom(actual);
+                            try (RecordCursor cursor = plan.getCursor(context)) {
+                                int rows = 0;
+                                for (long x = 1; rows < 7; x++) {
+                                    final long value = expected.nextLong();
+                                    if (value > 0) {
+                                        Assert.assertTrue(cursor.hasNext());
+                                        Assert.assertEquals(x, cursor.getRecord().getLong(0));
+                                        Assert.assertEquals(value, cursor.getRecord().getLong(1));
+                                        rows++;
+                                    }
+                                }
+                                Assert.assertFalse(cursor.hasNext());
+                                Assert.assertEquals(expected.nextLong(), actual.nextLong());
+                            }
+                            Assert.assertNotEquals(execution == 1, held == null);
+                        }
+                    }
+                    TestUtils.assertContains(counts.take(), "generations=0 ");
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitJitBindingsFollowEachExecution() throws Exception {
+        // the compiled filter of each execution reads its own bindings: the symbol key of a named and of an indexed
+        // parameter, which each execution's context binds to another value, over the plan's one native code
+        runPlanSplit(4, (engine, compiler, context) -> {
+            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 3);
+            try {
+                for (String sql : new String[]{"SELECT id, v FROM t WHERE k = :key AND v > 95", "SELECT id, v FROM t WHERE k = $1 AND v > 95"}) {
+                    final boolean isNamed = sql.contains(":key");
+                    final String[] keys = {"k1", "k3", "missing"};
+                    final ObjList<String> expected = new ObjList<>();
+                    for (int i = 0; i < keys.length; i++) {
+                        bind(context, isNamed, keys[i]);
+                        bind(contexts.getQuick(i), isNamed, keys[i]);
+                        expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                    }
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (PlanSplitCounts counts = new PlanSplitCounts(engine);
+                         RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                        Assert.assertTrue(sql, plan.usesCompiledFilter());
+                        counts.take();
+                        for (int round = 0; round < 2; round++) {
+                            assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                        }
+                        TestUtils.assertContains(sql, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                    } finally {
+                        context.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                }
+            } finally {
+                Misc.freeObjList(contexts);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitDescribedShapesMatchLegacy() throws Exception {
+        // a plan made of converted families instantiates each execution after its first from its descriptors, which
+        // generates nothing, compiles nothing and selects no overload, and each execution returns legacy's rows, with
+        // its own parameter values, after toTop, new data and compiler reuse, at one driver and at four; a plan whose
+        // table changed its structure fails each open with the out-of-date error, on which the caller compiles again
+        assertDescribedShapesMatchLegacy(PLAN_SPLIT_DESCRIBED_SHAPES);
+    }
+
+    @Test
+    public void testPlanSplitSubqueriesMatchLegacy() throws Exception {
+        // a plan whose expressions read sub-queries of converted families instantiates each execution after its first,
+        // and each of its sub-queries from the plan of the sub-query, which generates nothing, compiles nothing and
+        // selects no overload, and each execution returns legacy's rows with its own parameter values, after toTop,
+        // new data and compiler reuse; a table the sub-query reads that changed its structure fails each open with the
+        // out-of-date error
+        assertDescribedShapesMatchLegacy(PLAN_SPLIT_SUBQUERY_SHAPES);
+    }
+
+    @Test
+    public void testPlanSplitRuntimeIntervalsMatchLegacy() throws Exception {
+        // a scan whose intervals runtime values bound builds them for each execution after the first from the template
+        // the plan's description extracted, without extracting them again: nothing generates, compiles or selects an
+        // overload, and each execution evaluates its own bounds as it opens, which returns legacy's rows
+        assertDescribedShapesMatchLegacy(PLAN_SPLIT_INTERVAL_SHAPES);
+    }
+
+    @Test
+    public void testPlanSplitWaitsSuspendAfterInstantiation() throws Exception {
+        // an execution instantiated from the plan's descriptors, while the plan's own execution is open, suspends at the
+        // waits of its open and resumes once the wait fires, as its first execution does: a step that waits reads a
+        // sub-query before or after its wait, a sub-query whose own read waits, intervals whose bounds wait and read a
+        // sub-query, and a table function whose argument waits; each instantiated execution generates nothing and
+        // returns legacy's rows. The test counts the waits of the open, to which an asynchronous read would add its own
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 0);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE waiting (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE w AS (SELECT x::TIMESTAMP ts, x v, (x % 3)::INT k FROM long_sequence(50)) TIMESTAMP(ts) PARTITION BY DAY");
+            final String waits = "CASE WHEN wait_wal_table('waiting') THEN ";
+            final String[] queries = {
+                    "SELECT v FROM w WHERE v IN (" + waits + "1 ELSE 2 END, 3) AND v <= (SELECT v FROM w WHERE v = 40)",
+                    "SELECT v FROM w WHERE v <= (SELECT v FROM w WHERE v = 40) AND v IN (" + waits + "1 ELSE 2 END, 3)",
+                    "SELECT v, v IN (" + waits + "1 ELSE 2 END) m, v < (SELECT v FROM w WHERE v = 30) l FROM w",
+                    "SELECT v FROM w WHERE v < (SELECT v FROM w WHERE v = " + waits + "9 END)",
+                    "SELECT v FROM w WHERE ts > " + waits + "10::TIMESTAMP END AND ts < (SELECT ts FROM w WHERE v = 40)",
+                    "SELECT x FROM long_sequence(" + waits + "3 END)"
+            };
+            for (String sql : queries) {
+                execute("INSERT INTO waiting VALUES (1)");
+                drainWalQueue();
+                final StringSink expected = new StringSink();
+                printSql(sql, expected);
+                try (SqlExecutionContextImpl owner = newPlanSplitContext();
+                     SqlExecutionContextImpl reader = newPlanSplitContext();
+                     InstantiationCounts counts = new InstantiationCounts(engine);
+                     RecordCursorFactory plan = select(sql, owner);
+                     RecordCursor first = plan.getCursor(owner)) {
+                    counts.take();
+                    execute("INSERT INTO waiting VALUES (1)");
+                    final StringSink actual = new StringSink();
+                    Assert.assertEquals(sql, 1, suspendedRows(plan, reader, actual));
+                    TestUtils.assertEquals(sql, expected, actual);
+                    TestUtils.assertContains(sql, counts.take(), "generations=0 ");
+                    assertPlanSplitCursor(plan, first, expected);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitNowBoundsEachExecution() throws Exception {
+        // the intervals that now() bounds evaluate as each execution opens, from the time its statement started, which
+        // each context fixes: three executions at once, two of them instantiated from the template of the intervals,
+        // read the rows of their own time, again after toTop, as legacy reads them at that time
+        runPlanSplit(1, (engine, compiler, context) -> {
+            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 1, 3);
+            try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+                // now(), and the date variable of interval text, which a function of the intervals evaluates
+                for (String sql : new String[]{
+                        "SELECT id, v FROM t WHERE ts BETWEEN dateadd('s', -3, now()) AND now() AND v > 1",
+                        "SELECT id, v FROM t WHERE ts IN '$today' AND id < 30"
+                }) {
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    final RecordCursorFactory plan;
+                    try {
+                        plan = compiler.compile(sql, context).getRecordCursorFactory();
+                    } finally {
+                        context.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                    try (plan) {
+                        for (long round = 0; round < 3; round++) {
+                            final ObjList<String> expected = new ObjList<>();
+                            for (int i = 0; i < contexts.size(); i++) {
+                                // the executions read rows on alternating days, and their own seconds of each day
+                                final long day = (i + round) % 2 * 86_400_000_000L;
+                                contexts.getQuick(i).setNowAndFixClock(day + (10 + 7 * i + 100 * round) * 1_000_000, ColumnType.TIMESTAMP);
+                                expected.add(printPlanSplitRows(compiler, contexts.getQuick(i), sql, QueryEngine.LEGACY));
+                            }
+                            counts.take();
+                            assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                            Assert.assertEquals(sql + ", round " + round, counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                        }
+                    }
+                }
+            } finally {
+                Misc.freeObjList(contexts);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitDriversReadTheScalarSubqueryOnce() throws Exception {
+        // the four drivers of a scan whose predicate compares with a scalar sub-query read the value that one of them
+        // loads: in each execution the plan instantiates, the sub-query reads its row once, as legacy reads it, and the
+        // execution returns legacy's rows
+        runPlanSplit(4, (engine, compiler, context) -> {
+            final String sql = "SELECT id FROM t WHERE id - 19_990 > (SELECT x FROM long_sequence(1) WHERE test_latched_counter())";
+            TestLatchedCounterFunctionFactory.reset(null);
+            final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+            Assert.assertEquals(1, TestLatchedCounterFunctionFactory.getCount());
+            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 1);
+            try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+                context.setQueryEngine(QueryEngine.BATCH);
+                final RecordCursorFactory plan;
+                try {
+                    plan = compiler.compile(sql, context).getRecordCursorFactory();
+                } finally {
+                    context.setQueryEngine(QueryEngine.LEGACY);
+                }
+                try (plan; RecordCursor first = plan.getCursor(context)) {
+                    for (int round = 0; round < 3; round++) {
+                        counts.take();
+                        TestLatchedCounterFunctionFactory.reset(null);
+                        assertPlanSplitRows(plan, contexts.getQuick(0), expected);
+                        Assert.assertEquals("round " + round, 1, TestLatchedCounterFunctionFactory.getCount());
+                        TestUtils.assertContains(counts.take(), "generations=0 ");
+                    }
+                    assertPlanSplitCursor(plan, first, expected);
+                }
+            } finally {
+                Misc.freeObjList(contexts);
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitFirstExecutionKeepsWhatTheDescriptionBuilt() throws Exception {
+        // the first execution of a plan takes what the description of the plan built for it as the sub-queries it read
+        // generated: the scan of an index read whose keys a sub-query reads, and of intervals that a sub-query bounds,
+        // and a table function's source; the compiling session instantiates every descriptor of that execution once,
+        // and none of the sub-queries' again, which their own generations instantiated
+        assertMemoryLeak(() -> {
+            createPlanSplitTables(engine, sqlExecutionContext);
+            createDescribedTables(engine, sqlExecutionContext);
+            final String[] queries = {
+                    // the pipeline, the segment, the scan, the filter of its drivers; the sub-query's pipeline, segment,
+                    // scan, filter and projection
+                    "SELECT id, k FROM ti WHERE k IN (SELECT k FROM ti WHERE id = 3) AND id < 60",
+                    // the pipeline, the segment, the scan, the projection; the sub-query's pipeline, segment, scan,
+                    // filter and projection
+                    "SELECT id, v FROM t WHERE ts < (SELECT ts FROM t WHERE id = 12)",
+                    // the pipeline and the source
+                    "SELECT * FROM generate_series(1, 9, 2)"
+            };
+            final String[] compiled = {instantiations(2, 9), instantiations(2, 9), instantiations(1, 2)};
+            try (SqlExecutionContextImpl left = newPlanSplitContext(); InstantiationCounts counts = new InstantiationCounts(engine)) {
+                for (int i = 0; i < queries.length; i++) {
+                    final StringSink expected = new StringSink();
+                    try (RecordCursorFactory oracle = select(queries[i]); RecordCursor cursor = oracle.getCursor(sqlExecutionContext)) {
+                        CursorPrinter.println(cursor, oracle.getMetadata(), expected);
+                    }
+                    counts.take();
+                    try (RecordCursorFactory plan = select(queries[i], left)) {
+                        Assert.assertEquals(queries[i], compiled[i], counts.take());
+                        assertPlanSplitRows(plan, left, expected.toString());
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitTextBoundsEachExecution() throws Exception {
+        // a STRING parameter that bounds the intervals of a scan reads as a timestamp of the scan's column as each
+        // execution opens, text finer than the column as the first value not before it: three executions at once, two
+        // of them instantiated from the template of the intervals, read the rows of their own parameter, as legacy reads
+        // them
+        runPlanSplit(1, (engine, compiler, context) -> {
+            final String sql = "SELECT id, v FROM t WHERE ts < $1 AND ts > '1970-01-01T00:00:01'";
+            final String[][] parameters = {
+                    {"1970-01-01T00:00:05", "1970-01-01T00:00:03.0000005", "1970-01-01T00:00:09.9"},
+                    {"1970-01-01T00:00:07.0000001", "1970-01-01T00:00:02", "1970-01-01T00:00:04.000001"},
+                    // nanoseconds, which the bound converts to the column's microseconds
+                    {"1970-01-01T00:00:05.000000500", "1970-01-01T00:00:03.999999999", "1970-01-01T00:00:06.000000001"}
+            };
+            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 1, 3);
+            try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+                context.getBindVariableService().setStr(0, parameters[0][0]);
+                context.setQueryEngine(QueryEngine.BATCH);
+                final RecordCursorFactory plan;
+                try {
+                    plan = compiler.compile(sql, context).getRecordCursorFactory();
+                } finally {
+                    context.setQueryEngine(QueryEngine.LEGACY);
+                }
+                try (plan) {
+                    for (int step = 0; step < parameters.length; step++) {
+                        final ObjList<String> expected = new ObjList<>();
+                        for (int i = 0; i < contexts.size(); i++) {
+                            context.getBindVariableService().setStr(0, parameters[step][i]);
+                            contexts.getQuick(i).getBindVariableService().setStr(0, parameters[step][i]);
+                            expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                        }
+                        counts.take();
+                        assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                        Assert.assertEquals("step " + step, counts(0, 0, 0) + " classes=0 sel=0", counts.take());
+                    }
+                    // text that is no timestamp fails the open of an instantiated execution as legacy's open fails
+                    context.getBindVariableService().setStr(0, "1970-13-45");
+                    contexts.getQuick(1).getBindVariableService().setStr(0, "1970-13-45");
+                    final Throwable legacy = Assert.assertThrows(Throwable.class, () -> printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                    try (RecordCursor first = plan.getCursor(contexts.getQuick(0))) {
+                        Assert.assertNotNull(first);
+                        final Throwable batch = Assert.assertThrows(Throwable.class, () -> assertPlanSplitRows(plan, contexts.getQuick(1), ""));
+                        Assert.assertEquals(failure(legacy), failure(batch));
+                    }
+                    Assert.assertNull(contexts.getQuick(1).getMemoryTracker());
+                }
+            } finally {
+                Misc.freeObjList(contexts);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitTableFunctionsMatchLegacy() throws Exception {
+        // the source of a table function builds for each execution after the first from a factory of its own, which the
+        // execution creates from the function's call: nothing generates, compiles or selects a batch overload, and each
+        // execution returns legacy's rows for its own parameter values, after toTop and compiler reuse
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (String sql : PLAN_SPLIT_FUNCTION_SHAPES) {
+                        try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+                            context.getBindVariableService().setLong(0, 10);
+                            context.setQueryEngine(QueryEngine.BATCH);
+                            final RecordCursorFactory plan;
+                            try {
+                                plan = compiler.compile(sql, context).getRecordCursorFactory();
+                            } finally {
+                                context.setQueryEngine(QueryEngine.LEGACY);
+                            }
+                            try (plan) {
+                                final long[][] parameters = {{10, 20, 30}, {40, 3, 0}, {7, 1, 25}};
+                                for (int step = 0; step < parameters.length; step++) {
+                                    if (step == 2) {
+                                        try (RecordCursorFactory other = compiler.compile("SELECT 'str' value, 1.5 d FROM long_sequence(2)", context).getRecordCursorFactory();
+                                             RecordCursor cursor = other.getCursor(context)) {
+                                            Assert.assertTrue(cursor.hasNext());
+                                            TestUtils.assertEquals("str", cursor.getRecord().getStrA(0));
+                                        }
+                                    }
+                                    final ObjList<String> expected = new ObjList<>();
+                                    for (int i = 0; i < contexts.size(); i++) {
+                                        context.getBindVariableService().setLong(0, parameters[step][i]);
+                                        contexts.getQuick(i).getBindVariableService().setLong(0, parameters[step][i]);
+                                        expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                                    }
+                                    counts.take();
+                                    assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                                }
+                            }
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitUpdateExecutedTwice() throws Exception {
+        // an UPDATE compiled once and applied three times, the second and the third while a reader holds the plan's own
+        // execution: those applications build their executions, the scan of the rows they write and the assignments,
+        // from the plan's descriptors, which generates nothing, a failure at each descriptor an application
+        // instantiates fails that application and writes nothing, and every application writes what legacy writes with
+        // the same parameter values; a failure at each descriptor its compilation instantiates fails the compilation and
+        // leaks nothing; assignments with conversions to the target's types and without
+        assertMemoryLeak(() -> {
+            final String table = "CREATE TABLE {t} AS (SELECT x id, (x % 10)::DOUBLE v, ('k' || (x % 3))::SYMBOL k, (x * 1_000_000)::TIMESTAMP ts"
+                    + " FROM long_sequence(5_000)) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL";
+            // the oracle runs on legacy
+            sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+            execute(table.replace("{t}", "up"));
+            execute(table.replace("{t}", "oracle"));
+            final String[] updates = {
+                    "UPDATE {t} SET v = v * 2 + $1, k = 'u' || $2 WHERE id % 7 = $3 AND v < (SELECT v FROM {t} WHERE id = 8)",
+                    "UPDATE {t} SET v = v + $1 WHERE id % 7 = $3 AND $2 <> 'x' AND id > (SELECT id FROM {t} WHERE id = 20)"
+            };
+            final Object[][] parameters = {{3L, "a", 1L}, {5L, "b", 2L}, {7L, "c", 1L}};
+            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 1, 2);
+            try (InstantiationCounts counts = new InstantiationCounts(engine); SqlCompiler compiler = engine.getSqlCompiler()) {
+                final SqlExecutionContextImpl batch = contexts.getQuick(0);
+                final SqlExecutionContextImpl reader = contexts.getQuick(1);
+                for (int u = 0; u < updates.length; u++) {
+                    final String update = updates[u];
+                    bindUpdate(parameters[0], batch, reader);
+                    int compileFailures = 0;
+                    for (int failAt = 1; ; failAt++) {
+                        counts.failAt(failAt);
+                        try (UpdateOperation ignored = compiler.compile(update.replace("{t}", "up"), batch).getUpdateOperation()) {
+                            break;
+                        } catch (CairoException e) {
+                            TestUtils.assertContains(e.getFlyweightMessage(), "injected instantiation failure");
+                            compileFailures++;
+                        }
+                    }
+                    counts.failAt(0);
+                    Assert.assertTrue(compileFailures > 0);
+                    final UpdateOperation operation = compiler.compile(update.replace("{t}", "up"), batch).getUpdateOperation();
+                    try (operation) {
+                        counts.take();
+                        for (int step = 0; step < parameters.length; step++) {
+                            bindUpdate(parameters[step], batch, reader);
+                            if (step == 0) {
+                                applyUpdate(operation, batch);
+                                Assert.assertEquals(instantiations(0, 0), counts.take());
+                            } else {
+                                try (RecordCursor held = operation.getFactory().getCursor(reader)) {
+                                    Assert.assertNotNull(held);
+                                    if (step == 1) {
+                                        int failures = 0;
+                                        for (int failAt = 1; ; failAt++) {
+                                            counts.failAt(failAt);
+                                            try {
+                                                applyUpdate(operation, batch);
+                                                break;
+                                            } catch (CairoException e) {
+                                                TestUtils.assertContains(e.getFlyweightMessage(), "injected instantiation failure");
+                                                failures++;
+                                                // nothing written: the table holds the rows of the earlier steps
+                                                assertSqlCursors("SELECT * FROM oracle", "SELECT * FROM up");
+                                            }
+                                        }
+                                        counts.failAt(0);
+                                        Assert.assertTrue(failures > 0);
+                                    } else {
+                                        applyUpdate(operation, batch);
+                                    }
+                                    TestUtils.assertContains(counts.take(), "generations=0 ");
+                                }
+                            }
+                            try (UpdateOperation oracle = compiler.compile(update.replace("{t}", "oracle"), sqlExecutionContext).getUpdateOperation()) {
+                                applyUpdate(oracle, sqlExecutionContext);
+                            }
+                            assertSqlCursors("SELECT * FROM oracle", "SELECT * FROM up");
+                        }
+                        // a target whose structure changed fails the application with the out-of-date error and keeps its rows
+                        execute("ALTER TABLE up ADD COLUMN extra" + u + " INT");
+                        execute("ALTER TABLE oracle ADD COLUMN extra" + u + " INT");
+                        Assert.assertThrows(TableReferenceOutOfDateException.class, () -> applyUpdate(operation, batch));
+                        assertSqlCursors("SELECT * FROM oracle", "SELECT * FROM up");
+                    }
+                }
+                Assert.assertNull(batch.getMemoryTracker());
+                Assert.assertNull(reader.getMemoryTracker());
+            } finally {
+                Misc.freeObjList(contexts);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitIndexSourcesMatchLegacy() throws Exception {
+        // the reads of a posting index whose rows its fetch reads back from Parquet frames, and of its distinct keys,
+        // instantiate each execution after the first from the plan's descriptors, which generates nothing, compiles
+        // nothing and selects no overload, and each execution returns legacy's rows, with its own parameter value, after
+        // toTop, new data, whose keys the index lists, and compiler reuse, at one driver and at four; once the table
+        // changed its structure, each open fails with the out-of-date error
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                createIndexSourceTable(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (int shape = 0; shape < PLAN_SPLIT_INDEX_SOURCE_SHAPES.length; shape++) {
+                        final String sql = PLAN_SPLIT_INDEX_SOURCE_SHAPES[shape];
+                        try {
+                            assertDescribedShapeMatchesLegacy(engine, compiler, context, contexts, sql, "tk", shape);
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE tk", context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitFailedInstantiationOfConvertedShapesLeaksNothing() throws Exception {
+        // a failure at each descriptor that the first execution of a plan of the converted families instantiates, in
+        // the session that compiles the plan, fails the compilation, and at each descriptor a later execution
+        // instantiates fails that open only: neither leaks, and the plan, compiled again, serves the next open, at one
+        // driver and at four; the reads of an index in key order and its distinct keys, a filter over the frames of its
+        // scan, the newest timestamp of a sub-query, intervals that share the value of a sub-query with the residual, and
+        // the scans of read_parquet()
+        final ObjList<String> shapes = new ObjList<>();
+        for (int i = PLAN_SPLIT_DESCRIBED_SHAPES.length - 4; i < PLAN_SPLIT_DESCRIBED_SHAPES.length; i++) {
+            shapes.add(PLAN_SPLIT_DESCRIBED_SHAPES[i]);
+        }
+        shapes.add(PLAN_SPLIT_SUBQUERY_SHAPES[PLAN_SPLIT_SUBQUERY_SHAPES.length - 1]);
+        for (int i = PLAN_SPLIT_INTERVAL_SHAPES.length - 3; i < PLAN_SPLIT_INTERVAL_SHAPES.length; i++) {
+            shapes.add(PLAN_SPLIT_INTERVAL_SHAPES[i]);
+        }
+        shapes.addAll(new ObjList<>(PLAN_SPLIT_INDEX_SOURCE_SHAPES));
+        shapes.addAll(new ObjList<>(PLAN_SPLIT_PARQUET_SHAPES));
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                createDescribedTables(engine, context);
+                createIndexSourceTable(engine, context);
+                writeParquet(engine, context, 20_000);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 2);
+                try {
+                    for (int i = 0, n = shapes.size(); i < n; i++) {
+                        final String sql = shapes.getQuick(i);
+                        try {
+                            assertInstantiationFailuresLeakNothing(compiler, context, contexts, sql);
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE ti", context);
+                    engine.execute("DROP TABLE tp", context);
+                    engine.execute("DROP TABLE tk", context);
+                    engine.execute("DROP TABLE e", context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitParquetScansMatchLegacy() throws Exception {
+        // the scans of read_parquet() build for each execution after the first from a factory of their own, which the
+        // execution creates from the call, with the conditions of the drivers' filter over functions of their own, and
+        // so do the rows of the call as one RECORD column over them: nothing generates, compiles or selects an
+        // overload, and each execution returns legacy's rows for its own parameter value, after toTop, a file written
+        // again with more rows and compiler reuse, at one driver and at four
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                writeParquet(engine, context, 20_000);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (int shape = 0; shape < PLAN_SPLIT_PARQUET_SHAPES.length; shape++) {
+                        final String sql = PLAN_SPLIT_PARQUET_SHAPES[shape];
+                        try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+                            context.getBindVariableService().setLong(0, 10);
+                            context.setQueryEngine(QueryEngine.BATCH);
+                            final RecordCursorFactory plan;
+                            try {
+                                plan = compiler.compile(sql, context).getRecordCursorFactory();
+                            } finally {
+                                context.setQueryEngine(QueryEngine.LEGACY);
+                            }
+                            try (plan) {
+                                final long[][] parameters = {{10, 20, 30}, {10, 20, 30}, {4, 6, 8}, {4, 6, 8}};
+                                for (int step = 0; step < parameters.length; step++) {
+                                    if (step == 1) {
+                                        writeParquet(engine, context, 20_000 + 2_000 * (shape + 1));
+                                    } else if (step == 3) {
+                                        try (RecordCursorFactory other = compiler.compile("SELECT 'str' value, 1.5 d FROM long_sequence(2)", context).getRecordCursorFactory();
+                                             RecordCursor cursor = other.getCursor(context)) {
+                                            Assert.assertTrue(cursor.hasNext());
+                                            TestUtils.assertEquals("str", cursor.getRecord().getStrA(0));
+                                        }
+                                    }
+                                    final ObjList<String> expected = new ObjList<>();
+                                    for (int i = 0; i < contexts.size(); i++) {
+                                        context.getBindVariableService().setLong(0, parameters[step][i]);
+                                        contexts.getQuick(i).getBindVariableService().setLong(0, parameters[step][i]);
+                                        expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                                    }
+                                    counts.take();
+                                    assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                                }
+                            }
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE e", context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitSequencedUpdateScanInstantiatesEachExecution() throws Exception {
+        // the scan of the rows that an UPDATE of a WAL table writes, which reads none, builds its frames for each
+        // execution after the first from the write metadata that planning read, which generated each execution while it
+        // had no descriptor: a later execution of the plan the UPDATE validates its values with, while the plan's own is
+        // open, instantiates without generating and returns no row, a failure at each descriptor it instantiates fails
+        // that open only and leaks nothing, and each application of the compiled UPDATE writes what legacy writes with
+        // the same parameter values
+        assertMemoryLeak(() -> {
+            final String table = "CREATE TABLE {t} (id LONG, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR WAL";
+            execute(table.replace("{t}", "up"));
+            execute(table.replace("{t}", "oracle"));
+            for (String name : new String[]{"up", "oracle"}) {
+                execute("INSERT INTO " + name + " SELECT x, (x % 10)::DOUBLE, (x * 1_000_000)::TIMESTAMP FROM long_sequence(5_000)");
+            }
+            drainWalQueue();
+            final String update = "UPDATE {t} SET v = v * 2 + $1 WHERE id % 7 = $2";
+            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 1, 2);
+            try (InstantiationCounts counts = new InstantiationCounts(engine); SqlCompiler compiler = engine.getSqlCompiler()) {
+                final SqlExecutionContextImpl batch = contexts.getQuick(0);
+                final SqlExecutionContextImpl reader = contexts.getQuick(1);
+                for (SqlExecutionContext context : new SqlExecutionContext[]{batch, reader, sqlExecutionContext}) {
+                    context.getBindVariableService().setLong(0, 3);
+                    context.getBindVariableService().setLong(1, 1);
+                }
+                int compileFailures = 0;
+                for (int failAt = 1; ; failAt++) {
+                    counts.failAt(failAt);
+                    try (UpdateOperation ignored = compiler.compile(update.replace("{t}", "up"), batch).getUpdateOperation()) {
+                        break;
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(e.getFlyweightMessage(), "injected instantiation failure");
+                        compileFailures++;
+                    }
+                }
+                counts.failAt(0);
+                Assert.assertTrue(compileFailures > 0);
+                counts.take();
+                try (UpdateOperation operation = compiler.compile(update.replace("{t}", "up"), batch).getUpdateOperation()) {
+                    TestUtils.assertContains(counts.take(), "generations=1 ");
+                    final RecordCursorFactory plan = Objects.requireNonNull(operation.getClientPlan());
+                    try (RecordCursor first = plan.getCursor(batch)) {
+                        int failures = 0;
+                        for (int failAt = 1; ; failAt++) {
+                            counts.failAt(failAt);
+                            try (RecordCursor second = plan.getCursor(reader)) {
+                                counts.failAt(0);
+                                Assert.assertFalse(second.hasNext());
+                                break;
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(e.getFlyweightMessage(), "injected instantiation failure");
+                                Assert.assertNull(reader.getMemoryTracker());
+                                failures++;
+                            }
+                        }
+                        // a later execution instantiates what the compilation instantiated
+                        Assert.assertEquals(compileFailures, failures);
+                        TestUtils.assertContains(counts.take(), "generations=0 ");
+                        Assert.assertFalse(first.hasNext());
+                    }
+                    for (long[] parameters : new long[][]{{3, 1}, {5, 2}}) {
+                        for (SqlExecutionContext context : new SqlExecutionContext[]{batch, sqlExecutionContext}) {
+                            context.getBindVariableService().setLong(0, parameters[0]);
+                            context.getBindVariableService().setLong(1, parameters[1]);
+                        }
+                        applyUpdate(operation, batch);
+                        try (UpdateOperation oracle = compiler.compile(update.replace("{t}", "oracle"), sqlExecutionContext).getUpdateOperation()) {
+                            applyUpdate(oracle, sqlExecutionContext);
+                        }
+                        drainWalQueue();
+                        assertSqlCursors("SELECT * FROM oracle", "SELECT * FROM up");
+                    }
+                }
+            } finally {
+                Misc.freeObjList(contexts);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitRefreshRangeBoundsEachExecution() throws Exception {
+        // a plan compiled for a materialized view refresh, whose scans of the base table read the refresh range through
+        // the parameters of the refresh's context, builds the intervals of each execution after the first from the
+        // template of its extraction, the range's parameters included, which built once while the range had no
+        // template: a later execution for a second refresh of another range, while the plan's own is open, instantiates
+        // without generating, and each returns legacy's rows for its own range; filtered, aggregated and joined to
+        // itself, whose sides both read the range
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (sym SYMBOL, price DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO base SELECT ('s' || (x % 3))::SYMBOL, x * 0.5, (x * 600_000_000)::TIMESTAMP FROM long_sequence(1_000)");
+            final String[] queries = {
+                    "SELECT ts, sym, price FROM base WHERE price > 100",
+                    "SELECT sym, count() c, sum(price) s FROM base GROUP BY sym ORDER BY sym",
+                    "SELECT a.ts, a.sym, a.price, b.price p FROM base a ASOF JOIN base b ON (sym)"
+            };
+            try (TableReader baseReader = engine.getReader("base");
+                 MatViewRefreshSqlExecutionContext own = new MatViewRefreshSqlExecutionContext(engine, 0);
+                 MatViewRefreshSqlExecutionContext later = new MatViewRefreshSqlExecutionContext(engine, 0);
+                 InstantiationCounts counts = new InstantiationCounts(engine)) {
+                own.of(baseReader);
+                later.of(baseReader);
+                own.setRange(MicrosTimestampDriver.floor("1970-01-02"), MicrosTimestampDriver.floor("1970-01-02T06"), ColumnType.TIMESTAMP);
+                later.setRange(MicrosTimestampDriver.floor("1970-01-04T03"), MicrosTimestampDriver.floor("1970-01-05"), ColumnType.TIMESTAMP);
+                for (String sql : queries) {
+                    final StringSink expectedOwn = new StringSink();
+                    final StringSink expectedLater = new StringSink();
+                    own.setQueryEngine(QueryEngine.LEGACY);
+                    later.setQueryEngine(QueryEngine.LEGACY);
+                    TestUtils.printSql(engine, own, sql, expectedOwn);
+                    TestUtils.printSql(engine, later, sql, expectedLater);
+                    Assert.assertNotEquals(sql, expectedOwn.toString(), expectedLater.toString());
+                    own.setQueryEngine(QueryEngine.BATCH);
+                    later.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory plan = select(sql, own)) {
+                        TestUtils.assertContains(sql, counts.take(), "generations=1 ");
+                        try (RecordCursor first = plan.getCursor(own); RecordCursor second = plan.getCursor(later)) {
+                            TestUtils.assertContains(sql, counts.take(), "generations=0 ");
+                            assertPlanSplitCursor(plan, second, expectedLater);
+                            assertPlanSplitCursor(plan, first, expectedOwn);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitSetShapesMatchLegacy() throws Exception {
+        // a set operation over branches of converted families instantiates each execution after its first from its
+        // descriptors and the descriptors of its branches, which generates nothing, compiles nothing and selects no
+        // overload, and each execution returns legacy's rows, with its own parameter values, after toTop, new data and
+        // compiler reuse, at one driver and at four, each with dictionaries of its own for the SYMBOL columns a UNION
+        // restores, which the new data adds keys to; once its table changed its structure, each open fails with the
+        // out-of-date error
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (int shape = 0; shape < PLAN_SPLIT_SET_SHAPES.length; shape++) {
+                        final String sql = PLAN_SPLIT_SET_SHAPES[shape];
+                        try {
+                            assertDescribedShapeMatchesLegacy(engine, compiler, context, contexts, sql, "t", shape);
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitSetOverGeneratedBranchGeneratesEachExecution() throws Exception {
+        // a set operation over a branch whose scan builds once, as a scan whose runtime intervals keep no template does
+        // under the test hook, generates its plan again for each execution its pool builds, each generating what the
+        // compilation generated, and each returns legacy's rows; the generated plans free the descriptors of their
+        // branches, whose JIT filters take no native code from the plan once every execution closed; at one driver and
+        // at four; without the hook each execution instantiates from the plan's descriptors
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                createDescribedTables(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                final ObjList<String> shapes = new ObjList<>(PLAN_SPLIT_GENERATED_SET_SHAPES);
+                shapes.addAll(new ObjList<>(PLAN_SPLIT_GENERATED_SET_SHAPES));
+                try {
+                    for (int shape = 0, n = shapes.size(); shape < n; shape++) {
+                        final String sql = shapes.getQuick(shape);
+                        final boolean isGenerated = shape < PLAN_SPLIT_GENERATED_SET_SHAPES.length;
+                        context.getBindVariableService().setLong(0, 10);
+                        for (int i = 0; i < contexts.size(); i++) {
+                            contexts.getQuick(i).getBindVariableService().setLong(0, 10);
+                        }
+                        final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                        final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        engine.getBatchTestHooks().setIntervalTemplatesDeclined(isGenerated);
+                        try (InstantiationCounts counts = new InstantiationCounts(engine);
+                             RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                            final String compiled = counts.take();
+                            final int generations = Integer.parseInt(compiled.substring("generations=".length(), compiled.indexOf(' ')));
+                            Assert.assertTrue(sql, generations > 0);
+                            for (int round = 0; round < 3; round++) {
+                                assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                                // three at once take the plan's execution and the spare, and generate the others, or
+                                // instantiate them from the plan's descriptors
+                                TestUtils.assertContains(sql + ", round " + round, counts.take(),
+                                        "generations=" + (isGenerated ? (round == 0 ? 2 : 1) * generations : 0) + " ");
+                            }
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers + ", generated " + isGenerated, e);
+                        } finally {
+                            engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
+                            context.setQueryEngine(QueryEngine.LEGACY);
+                        }
+                        Assert.assertEquals(sql, idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE ti", context);
+                    engine.execute("DROP TABLE tp", context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitSetLanesMatchLegacy() throws Exception {
+        // a set operation whose branch reads an index in key order, or whose rows feed partial aggregates or a parallel
+        // DISTINCT through the lanes of the drivers of its branches' scans or of a fan-out, instantiates each execution
+        // after its first from its descriptors, at one driver and at four, which generates nothing, compiles nothing and
+        // selects no overload, and each execution returns legacy's rows, with its own parameter values, after toTop, new
+        // data and compiler reuse; once its table changed its structure, each open fails with the out-of-date error
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                engine.execute("CREATE TABLE t2 AS (SELECT (x % 50)::DOUBLE v FROM long_sequence(100))", context);
+                createDescribedTables(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (int shape = 0; shape < PLAN_SPLIT_LANE_SET_SHAPES.length; shape++) {
+                        final String sql = PLAN_SPLIT_LANE_SET_SHAPES[shape];
+                        try {
+                            assertDescribedShapeMatchesLegacy(engine, compiler, context, contexts, sql, "t", shape);
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE t2", context);
+                    engine.execute("DROP TABLE ti", context);
+                    engine.execute("DROP TABLE tp", context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitFailedSetInstantiationLeaksNothing() throws Exception {
+        // a failure at each descriptor that the first execution of a set operation instantiates, in the session that
+        // compiles the plan, fails the compilation, and one at each descriptor that a later execution instantiates, from
+        // the plan's descriptors or as the plan generates it again, under the test hook, fails that open only; a later
+        // execution instantiates what the first did; each failure leaks nothing, no native code included, and the plan
+        // serves the next open with legacy's rows; at one driver and at four
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                engine.execute("CREATE TABLE t2 AS (SELECT (x % 50)::DOUBLE v FROM long_sequence(100))", context);
+                createDescribedTables(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 2);
+                final ObjList<String> shapes = new ObjList<>();
+                for (String sql : PLAN_SPLIT_SET_SHAPES) {
+                    shapes.add(sql);
+                }
+                for (String sql : PLAN_SPLIT_LANE_SET_SHAPES) {
+                    shapes.add(sql);
+                }
+                final int generatedShapes = shapes.size();
+                for (String sql : PLAN_SPLIT_GENERATED_SET_SHAPES) {
+                    shapes.add(sql);
+                }
+                try {
+                    for (int shape = 0, n = shapes.size(); shape < n; shape++) {
+                        final String sql = shapes.getQuick(shape);
+                        context.getBindVariableService().setLong(0, 10);
+                        for (int i = 0; i < contexts.size(); i++) {
+                            contexts.getQuick(i).getBindVariableService().setLong(0, 10);
+                        }
+                        final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                        final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        // the branch of a generated shape builds once under the hook, and the plan generates each execution
+                        engine.getBatchTestHooks().setIntervalTemplatesDeclined(shape >= generatedShapes);
+                        try (InstantiationCounts counts = new InstantiationCounts(engine)) {
+                            int failures = 0;
+                            for (int failAt = 1; ; failAt++) {
+                                counts.failAt(failAt);
+                                try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                                    counts.failAt(0);
+                                    assertPlanSplitRows(plan, contexts.getQuick(0), expected);
+                                    break;
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
+                                    Assert.assertEquals(sql, idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                                    failures++;
+                                }
+                            }
+                            Assert.assertTrue(sql, failures > 0);
+                            try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory();
+                                 RecordCursor first = plan.getCursor(contexts.getQuick(0))) {
+                                int laterFailures = 0;
+                                for (int failAt = 1; ; failAt++) {
+                                    counts.failAt(failAt);
+                                    try (RecordCursor second = plan.getCursor(contexts.getQuick(1))) {
+                                        counts.failAt(0);
+                                        assertPlanSplitCursor(plan, second, expected);
+                                        break;
+                                    } catch (CairoException e) {
+                                        TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
+                                        Assert.assertNull(sql, contexts.getQuick(1).getMemoryTracker());
+                                        laterFailures++;
+                                    }
+                                }
+                                Assert.assertEquals(sql, failures, laterFailures);
+                                assertPlanSplitCursor(plan, first, expected);
+                            }
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        } finally {
+                            engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
+                            context.setQueryEngine(QueryEngine.LEGACY);
+                        }
+                        Assert.assertEquals(sql, idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE t2", context);
+                    engine.execute("DROP TABLE ti", context);
+                    engine.execute("DROP TABLE tp", context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitSetInstantiationIsInert() throws Exception {
+        // a later execution of a set operation built only from descriptors instantiates without reading its LIMIT bound
+        // or registering a wait, the right input of an EXCEPT included, and resumes from every pause of its open and its
+        // pipelines to legacy's rows, see assertInstantiationIsInert
+        assertMemoryLeak(() -> {
+            createPlanSplitTables(engine, sqlExecutionContext);
+            // the pipeline, the concatenation, and of each branch its pipeline, segment and scan, the filter and the
+            // projection of t's driver, and the LIMIT
+            assertInstantiationIsInert("SELECT id FROM t WHERE v > 90 UNION ALL SELECT w FROM u LIMIT $1", 11);
+            // the pipeline of the left branch, its segment and scan, the filter and the projection of its driver, the
+            // set filter, the pipeline of its right input, that segment and scan, its driver's filter and projection, and
+            // the LIMIT
+            assertInstantiationIsInert("SELECT k FROM t WHERE id < 50 EXCEPT SELECT k FROM u WHERE w > 20 LIMIT $1", 12);
+        });
+    }
+
+    @Test
+    public void testPlanSplitDeferredSetCastsComputeEachExecutionsValues() throws Exception {
+        // a UNION ALL under a projection, whose branches compute volatile values, casts the INT values of its right
+        // branch to LONG as the projection reads them: each execution, with a random generator of its own seeded alike,
+        // computes legacy's values, from the casts it compiles itself; the plan's own execution, one instantiated while
+        // it is open, and the plan's again
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE a AS (SELECT x FROM long_sequence(3_000))");
+            execute("CREATE TABLE b AS (SELECT x FROM long_sequence(2_100))");
+            // the pipeline, the concatenation, of each branch its pipeline, segment, scan and lazy projection, the cast of
+            // the right branch, and the projection over the operation
+            assertDeferredSetMatchesLegacy("SELECT x + 1 y, r FROM (SELECT x, rnd_long() r FROM a UNION ALL SELECT x, rnd_int() FROM b)",
+                    "columns: [x, rnd_int::LONG]", 12);
+            // only the right branch computes volatile values, which it defers: the pipeline, the concatenation, of each
+            // branch its pipeline, segment and scan, the projection of a's driver, the lazy projection of the right branch,
+            // and the projection over the operation
+            assertDeferredSetMatchesLegacy("SELECT x + 1 y, r FROM (SELECT x, x * 2 r FROM a UNION ALL SELECT x, rnd_long() FROM b)",
+                    "columns: [x, rnd_long()]", 11);
+        });
+    }
+
+    @Test
+    public void testPlanSplitCoveringLatestOnReadsKeyOrderOfEachExecution() throws Exception {
+        // a LATEST ON over listed keys that a covering index reads emits the winners in the order the read reports for
+        // its keys: each execution the plan instantiates finds the index read of its own segment's scan, whose keys it
+        // reads, and returns legacy's rows, with its own parameter values, at one driver and at four
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                engine.execute("CREATE TABLE tc (ts TIMESTAMP, k SYMBOL INDEX TYPE POSTING INCLUDE(id, v), id LONG, v DOUBLE) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL",
+                        context);
+                engine.execute("INSERT INTO tc SELECT (x * 1_000_000)::TIMESTAMP, ('k' || (x % 5))::SYMBOL, x, (x % 100)::DOUBLE FROM long_sequence(20_000)", context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (String sql : new String[]{
+                            "SELECT k, id, v FROM tc WHERE k IN ('k3', 'k1') AND id < 20_000 - $1 LATEST ON ts PARTITION BY k",
+                            "SELECT k, id, v FROM tc WHERE k IN ('k4', 'k0', 'k2') AND id % 9 <> $1 % 9 LATEST ON ts PARTITION BY k"
+                    }) {
+                        final ObjList<String> expected = new ObjList<>();
+                        for (int i = 0; i < contexts.size(); i++) {
+                            context.getBindVariableService().setLong(0, 10 * (i + 1));
+                            contexts.getQuick(i).getBindVariableService().setLong(0, 10 * (i + 1));
+                            expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                        }
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        try (PlanSplitCounts counts = new PlanSplitCounts(engine);
+                             RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                            counts.take();
+                            for (int round = 0; round < 2; round++) {
+                                assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                            }
+                            TestUtils.assertContains(sql, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                        } finally {
+                            context.setQueryEngine(QueryEngine.LEGACY);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE tc", context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitFailedInstantiationOfOrderedShapesLeaksNothing() throws Exception {
+        // a failure at each descriptor that the first execution instantiates, as the plan compiles, fails the
+        // compilation and leaks nothing; a failure at each descriptor a later execution instantiates fails that open
+        // only, leaks nothing, and the plan serves the next open, at one driver and at four: sorts with a payload and
+        // over Top K candidates, windows with the stage ahead of them, LATEST ON whose sources evaluate a candidate
+        // predicate, SELECT DISTINCT, and stages that read a sub-query
+        final String[] queries = {
+                "SELECT id, v * 2 w, k FROM t WHERE v < 2 ORDER BY id DESC LIMIT 7",
+                "SELECT id, v FROM t WHERE v > 40 ORDER BY id DESC LIMIT $1",
+                "SELECT id, k, v, rank() OVER (ORDER BY v) r, row_number() OVER (PARTITION BY k ORDER BY v DESC, id) rn FROM t WHERE id < 3_000",
+                "SELECT id, sum(v) OVER (PARTITION BY k ORDER BY ts ROWS BETWEEN 3 PRECEDING AND CURRENT ROW) s FROM t WHERE id < 2_000",
+                "SELECT id, k, v, ts FROM ti WHERE k IN ('k1', 'k3') AND id < 20_000 - $1 LATEST ON ts PARTITION BY k",
+                "SELECT id, k, v, ts FROM t WHERE id > $1 LATEST ON ts PARTITION BY v",
+                "SELECT DISTINCT k, max(v) OVER (PARTITION BY k) m FROM t WHERE id > $1",
+                // a window argument and a candidate predicate that read a sub-query, which an instantiation builds from
+                // its plan
+                "SELECT id, sum(CASE WHEN k IN (SELECT k FROM u WHERE w <= $1) THEN v END) OVER (PARTITION BY k ORDER BY ts) s FROM t WHERE id < 2_000",
+                "SELECT id, k, v, ts FROM ti WHERE k IN ('k1', 'k3') AND v < (SELECT max(w) FROM u WHERE w <= $1) LATEST ON ts PARTITION BY k"
+        };
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                createDescribedTables(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 2);
+                try {
+                    for (String sql : queries) {
+                        context.getBindVariableService().setLong(0, 10);
+                        for (int i = 0; i < contexts.size(); i++) {
+                            contexts.getQuick(i).getBindVariableService().setLong(0, 10);
+                        }
+                        final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        try (InstantiationCounts counts = new InstantiationCounts(engine)) {
+                            int failures = 0;
+                            for (int failAt = 1; ; failAt++) {
+                                counts.failAt(failAt);
+                                try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                                    counts.failAt(0);
+                                    assertPlanSplitRows(plan, contexts.getQuick(0), expected);
+                                    break;
+                                } catch (CairoException e) {
+                                    TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
+                                    failures++;
+                                }
+                            }
+                            Assert.assertTrue(sql, failures > 0);
+                            try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory();
+                                 RecordCursor first = plan.getCursor(contexts.getQuick(0))) {
+                                counts.take();
+                                int laterFailures = 0;
+                                for (int failAt = 1; ; failAt++) {
+                                    counts.failAt(failAt);
+                                    try (RecordCursor second = plan.getCursor(contexts.getQuick(1))) {
+                                        counts.failAt(0);
+                                        assertPlanSplitCursor(plan, second, expected);
+                                        break;
+                                    } catch (CairoException e) {
+                                        TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
+                                        Assert.assertNull(sql, contexts.getQuick(1).getMemoryTracker());
+                                        laterFailures++;
+                                    }
+                                }
+                                // the pipeline, the segment, its scan, the stages of its drivers and those over it
+                                Assert.assertTrue(sql, laterFailures >= 4);
+                                TestUtils.assertContains(sql, counts.take(), "generations=0 ");
+                                assertPlanSplitCursor(plan, first, expected);
+                            }
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        } finally {
+                            context.setQueryEngine(QueryEngine.LEGACY);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE ti", context);
+                    engine.execute("DROP TABLE tp", context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitLatestOnStopsReadingInEachExecution() throws Exception {
+        // a LATEST ON over a table read newest first ends its input once every key the table can hold has won, which it
+        // counts from the symbol tables of its execution: each execution, the plan's own and one the plan instantiates
+        // while the first is open, evaluates the residual over the rows of one batch only
+        assertMemoryLeak(() -> {
+            execute("""
+                    CREATE TABLE r AS (
+                        SELECT timestamp_sequence('2024-01-01', 1_000_000) ts, x::INT a,
+                        (CASE WHEN x % 3 = 0 THEN 'A' WHEN x % 3 = 1 THEN 'B' ELSE 'C' END)::SYMBOL s
+                        FROM long_sequence(10_000)
+                    ) TIMESTAMP(ts)""");
+            final String expected = "a\ts\n9998\tC\n9999\tA\n10000\tB\n";
+            try (SqlExecutionContextImpl owner = newPlanSplitContext(); SqlExecutionContextImpl reader = newPlanSplitContext();
+                 InstantiationCounts counts = new InstantiationCounts(engine);
+                 RecordCursorFactory plan = select("SELECT a, s FROM r WHERE test_latched_counter() LATEST ON ts PARTITION BY s", owner)) {
+                counts.take();
+                try (RecordCursor first = plan.getCursor(owner); RecordCursor second = plan.getCursor(reader)) {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    assertPlanSplitCursor(plan, second, expected);
+                    Assert.assertEquals(BatchRuntime.BATCH_ROW_COUNT, TestLatchedCounterFunctionFactory.getCount());
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    assertPlanSplitCursor(plan, first, expected);
+                    Assert.assertEquals(BatchRuntime.BATCH_ROW_COUNT, TestLatchedCounterFunctionFactory.getCount());
+                }
+                TestUtils.assertContains(counts.take(), "generations=0 ");
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitLocatorsKeepPayloadInPlaceInEachExecution() throws Exception {
+        // under a query memory limit far below their payload, each execution of a plan, the plan's own and one the plan
+        // instantiates while the first is open, keeps the payload on the table's pages, or by locator over explicit
+        // reads, which leave it no pages: a sort whose entries hold the scan row ids of the rows of the frames its
+        // execution's scan keeps, and a window whose retained rows copy the column it reads and locate the payload it
+        // passes on
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sorted AS (SELECT x::INT id, '" + "z".repeat(2048) + "'::VARCHAR payload FROM long_sequence(32_768))");
+            execute("CREATE TABLE wide AS (SELECT x id, (x % 7)::INT k, rnd_double() d, ('" + "z".repeat(1024) + "' || x)::VARCHAR payload,"
+                    + " timestamp_sequence('2024-01-01', 1_000_000) ts FROM long_sequence(24_001)) TIMESTAMP(ts) PARTITION BY HOUR");
+            final String[] queries = {
+                    "SELECT id, payload FROM sorted ORDER BY id DESC",
+                    "SELECT id, payload FROM sorted ORDER BY id DESC LIMIT -6000",
+                    "SELECT id, payload, row_number() OVER (PARTITION BY k ORDER BY d) rn FROM wide"
+            };
+            final long[] limits = {640L << 10, 2L << 20, 8L << 20};
+            // over explicit reads the limits add what the locators take and the windows of the scan's driver, see
+            // BatchEngineTest.locatorReadLimit: a locator and a copy of id and of a NULL VARCHAR entry of each row the
+            // sort keeps, all 32_768 of sorted, or the candidates of the LIMIT up to the batch that reaches a compaction
+            // at 12_000, see BatchEngineTest#testWideNativeSortReadsPayloadFromPages; and the window's locators, which
+            // mapped frames keep too
+            final long[] readLimits = {
+                    BatchEngineTest.locatorReadLimit(engine, "sorted", limits[0], 32_768, true, 1, new String[]{"payload"}, Integer.BYTES, 16, 0),
+                    BatchEngineTest.locatorReadLimit(engine, "sorted", limits[1], 11_999 + 2_048, true, 2, new String[]{"payload"}, Integer.BYTES, 16, 0),
+                    BatchEngineTest.locatorReadLimit(engine, limits[2], new BatchEngineTest.LocatedRows("wide").skipping("id", "payload").emitting(1, "id", "payload"))
+            };
+            // the payload of the rows each operator emits, which the limits leave no room for: 2 KiB a row of sorted, of
+            // every row or of the 6_000 of the LIMIT, and at most 1_029 bytes a row of wide
+            final long[] payloadBytes = {32_768L * 2_048, 6_000L * 2_048, 24_001L * 1_029};
+            try (SqlExecutionContextImpl owner = newPlanSplitContext(); SqlExecutionContextImpl reader = newPlanSplitContext()) {
+                for (int i = 0; i < queries.length; i++) {
+                    final String sql = queries[i];
+                    final StringSink expected = new StringSink();
+                    printSql(sql, expected);
+                    try (InstantiationCounts counts = new InstantiationCounts(engine); RecordCursorFactory plan = select(sql, owner)) {
+                        counts.take();
+                        Assert.assertTrue(sql, readLimits[i] < payloadBytes[i]);
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, readLimits[i]);
+                        try (RecordCursor first = plan.getCursor(owner); RecordCursor second = plan.getCursor(reader)) {
+                            assertPlanSplitCursor(plan, second, expected);
+                            assertPlanSplitCursor(plan, first, expected);
+                        } finally {
+                            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+                        }
+                        TestUtils.assertContains(sql, counts.take(), "generations=0 ");
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitOrderedInstantiationIsInert() throws Exception {
+        // a later execution of a sort, a window, a LATEST ON or a SELECT DISTINCT instantiates without reading the
+        // LIMIT bound or registering a wait, and resumes from every pending step of its open and of its pipeline to
+        // legacy's rows, see testPlanSplitInstantiationIsInert
+        assertMemoryLeak(() -> {
+            createPlanSplitTables(engine, sqlExecutionContext);
+            // the pipeline, the segment, its scan, the filter of its driver, and the sort, whose payload drops k
+            assertInstantiationIsInert("SELECT id, v * 2 w FROM t WHERE v > 97 ORDER BY id DESC LIMIT $1", 6);
+            // the pipeline, the segment, its scan, the filter of its driver, the window and its functions, the projection
+            // over it and the LIMIT
+            assertInstantiationIsInert("SELECT id, row_number() OVER (ORDER BY v DESC, id) rn FROM t WHERE v > 97 LIMIT $1", 8);
+            // the pipeline, the segment, its scan, the filter of its driver, the LATEST ON and the LIMIT
+            assertInstantiationIsInert("SELECT id, k, v, ts FROM t WHERE v > 90 LATEST ON ts PARTITION BY k LIMIT $1", 6);
+            // the pipeline, the segment, its scan, the window and its functions, the projection over it, the DISTINCT and
+            // the LIMIT
+            assertInstantiationIsInert("SELECT DISTINCT k, max(v) OVER (PARTITION BY k) m FROM t LIMIT $1", 8);
+        });
+    }
+
+    @Test
+    public void testPlanSplitWindowSettlesRuntimeConstantInEachExecution() throws Exception {
+        // a window that cannot repeat a call reads a waiting value fixed for the execution, which the stage ahead of it
+        // settles or pre-evaluates, and one that can resumes the call: each execution, the plan's own and one the plan
+        // instantiates while the first is open, waits once for the WAL its value reads and returns legacy's rows, and
+        // none generates the plan again
+        // the test counts the polls that wait, to which the waits of asynchronous reads would add
+        setProperty(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 0);
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE waiting (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE w AS (SELECT x::TIMESTAMP ts, x v, (x % 3)::INT k FROM long_sequence(50)) TIMESTAMP(ts) PARTITION BY DAY");
+            final String following = "ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING";
+            final String[] queries = {
+                    "SELECT v, first_value(CASE WHEN wait_wal_table('waiting') THEN 7 END) OVER (ORDER BY ts " + following + ") m FROM w",
+                    "SELECT v, row_number() OVER (PARTITION BY wait_wal_table('waiting')) m FROM w",
+                    "SELECT v, max(wait_wal_table('waiting')::INT + v) OVER (PARTITION BY k ORDER BY ts " + following + ") m FROM w",
+                    "SELECT v, count(CASE WHEN wait_wal_table('waiting') THEN v END) OVER (PARTITION BY k ORDER BY ts " + following + ") m, "
+                            + "row_number() OVER (PARTITION BY wait_wal_table('waiting')) r FROM w",
+                    // a call whose waiting argument the stage pre-evaluates, and whose other argument it reads from the row
+                    "SELECT v, lag(CASE WHEN v <> 4 OR wait_wal_table('waiting') THEN v END, 1) OVER (ORDER BY ts) l, sum(v) OVER (ORDER BY ts "
+                            + following + ") s FROM w",
+                    // windows that resume the call that waits: an argument and a partition key, which they memoize
+                    "SELECT v, avg(CASE WHEN v <> 4 OR wait_wal_table('waiting') THEN v END) OVER (ORDER BY ts) a FROM w",
+                    "SELECT v, avg(v) OVER (PARTITION BY CASE WHEN v <> 4 OR wait_wal_table('waiting') THEN v END % 3 ORDER BY ts) a FROM w"
+            };
+            try (SqlExecutionContextImpl owner = newPlanSplitContext(); SqlExecutionContextImpl reader = newPlanSplitContext()) {
+                for (String sql : queries) {
+                    execute("INSERT INTO waiting VALUES (1)");
+                    drainWalQueue();
+                    final StringSink expected = new StringSink();
+                    printSql(sql, expected);
+                    try (InstantiationCounts counts = new InstantiationCounts(engine); RecordCursorFactory plan = select(sql, owner)) {
+                        counts.take();
+                        for (int execution = 0; execution < 3; execution++) {
+                            execute("INSERT INTO waiting VALUES (1)");
+                            // the second open, while the first is open, instantiates an execution of its own
+                            try (RecordCursor held = execution == 1 ? plan.getCursor(owner) : null) {
+                                final StringSink actual = new StringSink();
+                                Assert.assertEquals(sql, 1, planSplitWaitRows(plan, reader, actual));
+                                TestUtils.assertEquals(sql, expected, actual);
+                                Assert.assertNotEquals(execution == 1, held == null);
+                            }
+                        }
+                        TestUtils.assertContains(sql, counts.take(), "generations=0 ");
+                    }
+                }
+                // a window that fails to build after the stage ahead of it built frees both, with legacy's error: lag
+                // rejects the offset it reads from a column
+                final String failing = "SELECT v, lag(CASE WHEN v <> 4 OR wait_wal_table('waiting') THEN v END, v) OVER (ORDER BY ts), "
+                        + "sum(v) OVER (ORDER BY ts " + following + ") FROM w";
+                final SqlException legacy = Assert.assertThrows(SqlException.class, () -> select(failing));
+                final SqlException batch = Assert.assertThrows(SqlException.class, () -> select(failing, owner));
+                TestUtils.assertEquals(legacy.getFlyweightMessage(), batch.getFlyweightMessage());
+                Assert.assertEquals(legacy.getPosition(), batch.getPosition());
+            }
+            drainWalQueue();
+        });
+    }
+
+    @Test
+    public void testPlanSplitOrderedShapesMatchLegacy() throws Exception {
+        // plans of sorts, Top K over the candidates of the drivers, windows, LATEST ON over segments whose sources
+        // evaluate candidate predicates, and SELECT DISTINCT instantiate each execution after their first from their
+        // descriptors and return legacy's rows, see testPlanSplitDescribedShapesMatchLegacy
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                createDescribedTables(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (int shape = 0; shape < PLAN_SPLIT_ORDERED_SHAPES.length; shape++) {
+                        final String sql = PLAN_SPLIT_ORDERED_SHAPES[shape];
+                        final String table = sql.contains(" FROM ti ") ? "ti" : "t";
+                        try {
+                            assertDescribedShapeMatchesLegacy(engine, compiler, context, contexts, sql, table, shape);
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE ti", context);
+                    engine.execute("DROP TABLE tp", context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitStagesThatReadSubqueriesInstantiateEachExecution() throws Exception {
+        // a sort whose payload, a Top K whose candidates' filter, a window whose argument, a LATEST ON whose keys and a
+        // LATEST ON whose candidate predicate read a sub-query of the parameter instantiate each execution after the
+        // first from their descriptors, and the sub-query from its plan, which generates nothing, compiles nothing and
+        // selects no overload: each execution returns legacy's rows for its own parameter value, at one driver and at
+        // four; these stages generated each execution while their sub-queries had no plans of their own
+        final String[] queries = {
+                "SELECT id, v < (SELECT max(w) / 10 FROM u WHERE w <= $1) x FROM t WHERE v < 2 ORDER BY id DESC",
+                "SELECT id, v FROM t WHERE v < (SELECT max(w) / 10 FROM u WHERE w <= $1) ORDER BY id DESC LIMIT 7",
+                "SELECT id, sum(CASE WHEN k IN (SELECT k FROM u WHERE w <= $1) THEN v END) OVER (PARTITION BY k ORDER BY ts) s FROM t WHERE id < 3_000",
+                "SELECT id, k, v, ts FROM t WHERE k IN (SELECT k FROM u WHERE w <= $1) LATEST ON ts PARTITION BY k",
+                "SELECT id, k, v, ts FROM ti WHERE k IN ('k1', 'k3') AND v < (SELECT max(w) FROM u WHERE w <= $1) LATEST ON ts PARTITION BY k"
+        };
+        final long[][] parameters = {{10, 20, 30}, {30, 10, 20}};
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                createDescribedTables(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (String sql : queries) {
+                        context.getBindVariableService().setLong(0, 10);
+                        context.setQueryEngine(QueryEngine.BATCH);
+                        try (PlanSplitCounts counts = new PlanSplitCounts(engine);
+                             RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                            context.setQueryEngine(QueryEngine.LEGACY);
+                            for (long[] step : parameters) {
+                                final ObjList<String> expected = new ObjList<>();
+                                for (int i = 0; i < contexts.size(); i++) {
+                                    context.getBindVariableService().setLong(0, step[i]);
+                                    contexts.getQuick(i).getBindVariableService().setLong(0, step[i]);
+                                    expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                                }
+                                // the rows of the first two executions depend on their parameters
+                                Assert.assertNotEquals(sql, expected.getQuick(0), expected.getQuick(1));
+                                counts.take();
+                                assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                                TestUtils.assertContains(sql, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                            }
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        } finally {
+                            context.setQueryEngine(QueryEngine.LEGACY);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE ti", context);
+                    engine.execute("DROP TABLE tp", context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitSharedResultComputesOncePerExecution() throws Exception {
+        // both branches of a UNION ALL read the decorrelation domain of the master, a shared result, which each execution
+        // computes once for its readers: the master and the domain each evaluate the master's filter once a row, in the
+        // plan's own execution and in one that the plan generates while its own is open, and each returns legacy's rows
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE o (id INT, x INT)");
+            execute("CREATE TABLE a (id INT, x INT)");
+            execute("CREATE TABLE b (id INT, x INT)");
+            execute("INSERT INTO o VALUES (1, 1), (2, 2), (3, 3)");
+            execute("INSERT INTO a VALUES (10, 1), (11, 3), (12, 2), (0, 1), (20, 1)");
+            execute("INSERT INTO b VALUES (20, 1), (21, 1), (11, 3), (12, 5)");
+            final String sql = """
+                    SELECT o.id, l.v FROM (SELECT * FROM o WHERE test_latched_counter()) o JOIN LATERAL (
+                        SELECT a.id v FROM a WHERE a.x = o.x AND a.id > o.id
+                        UNION ALL
+                        SELECT b.id v FROM b WHERE b.x = o.x AND b.id > o.id
+                    ) l ORDER BY 1, 2
+                    """;
+            final StringSink expected = new StringSink();
+            try (RecordCursorFactory oracle = select(sql); RecordCursor cursor = oracle.getCursor(sqlExecutionContext)) {
+                CursorPrinter.println(cursor, oracle.getMetadata(), expected);
+            }
+            try (SqlExecutionContextImpl context = newPlanSplitContext()) {
+                final StringSink explained = new StringSink();
+                try (RecordCursorFactory explain = select("EXPLAIN " + sql, context); RecordCursor cursor = explain.getCursor(context)) {
+                    CursorPrinter.println(cursor, explain.getMetadata(), explained);
+                }
+                TestUtils.assertContains(explained, "Shared Result #1");
+                TestUtils.assertContains(explained, "Shared Read #1");
+                try (RecordCursorFactory plan = select(sql, context)) {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                    try (RecordCursor first = plan.getCursor(context)) {
+                        assertPlanSplitCursor(plan, first, expected);
+                        Assert.assertEquals(6, TestLatchedCounterFunctionFactory.getCount());
+                        try (RecordCursor second = plan.getCursor(context)) {
+                            assertPlanSplitCursor(plan, second, expected);
+                            Assert.assertEquals(12, TestLatchedCounterFunctionFactory.getCount());
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitDescribedSegmentSharesTheFirstDriversSymbolKeys() throws Exception {
+        // the filters of the four drivers of a segment match the symbol keys of a pattern once per execution: the first
+        // driver's filter publishes its keys in the execution's scope and the others read them, in a segment the plan
+        // describes, whose later executions build four filters from one descriptor, and in one it does not
+        runPlanSplit(4, (engine, compiler, context) -> {
+            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 1);
+            final AtomicInteger matches = new AtomicInteger();
+            final AtomicInteger instantiations = new AtomicInteger();
+            try {
+                for (String sql : new String[]{"SELECT id FROM t WHERE k ~ 'k[12]'", "SELECT count() c FROM t WHERE k ~ 'k[12]'"}) {
+                    final boolean isDescribed = !sql.contains("count");
+                    final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                        engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
+                            @Override
+                            public void onGenerate() {
+                            }
+
+                            @Override
+                            public void onInstantiate() {
+                                instantiations.incrementAndGet();
+                            }
+
+                            @Override
+                            public void onJitCompile() {
+                            }
+
+                            @Override
+                            public void onJitSerialize() {
+                            }
+
+                            @Override
+                            public void onSymbolKeyMatch() {
+                                matches.incrementAndGet();
+                            }
+                        });
+                        try {
+                            final SqlExecutionContextImpl reader = contexts.getQuick(0);
+                            // the plan's own execution, the spare, which the second open builds while the first is open, and both again
+                            for (int round = 0; round < 2; round++) {
+                                try (RecordCursor first = plan.getCursor(reader)) {
+                                    Assert.assertEquals(sql, 1, matches.getAndSet(0));
+                                    instantiations.set(0);
+                                    try (RecordCursor second = plan.getCursor(reader)) {
+                                        Assert.assertEquals(sql, 1, matches.getAndSet(0));
+                                        if (round == 0 && isDescribed) {
+                                            // the pipeline, the segment, its scan, and in each of its four drivers the
+                                            // filter and the projection that drops k
+                                            Assert.assertEquals(sql, 11, instantiations.get());
+                                        }
+                                        assertPlanSplitCursor(plan, second, expected);
+                                    }
+                                    assertPlanSplitCursor(plan, first, expected);
+                                }
+                            }
+                        } finally {
+                            engine.getBatchTestHooks().setCompileObserver(null);
+                        }
+                    } finally {
+                        context.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                }
+            } finally {
+                Misc.freeObjList(contexts);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitExplainSamplesTheIndexOfItsOwnExecution() throws Exception {
+        // EXPLAIN of a prepared plan whose index read it samples, while a cursor of the plan reads its first execution,
+        // takes an execution of its own, which it instantiates, and samples that execution's scan: the cursor reads its
+        // rows on, and the sampling leaves no reader open
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE priced (ts TIMESTAMP, k SYMBOL INDEX TYPE POSTING, amount LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO priced SELECT timestamp_sequence(0, 100), CASE WHEN x <= 95 THEN 'A' ELSE 'B' END, x FROM long_sequence(100)");
+            final BindVariableServiceImpl binds = new BindVariableServiceImpl(configuration);
+            binds.setStr(0, "A");
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), binds);
+                 InstantiationCounts counts = new InstantiationCounts(engine)) {
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory plan = select("SELECT amount FROM priced WHERE k = $1", context);
+                     RecordCursor active = plan.getCursor(context)) {
+                    assertNext(active, 1);
+                    final int readers = engine.getBusyReaderCount();
+                    counts.take();
+                    final BatchExplain explain = new BatchExplain(BatchExplain.LEVEL_TYPICAL);
+                    ((BatchRecordCursorFactory) plan.getBaseFactory()).explain(explain, context);
+                    final StringSink text = new StringSink();
+                    for (int i = 1, n = explain.getLineCount(); i <= n; i++) {
+                        text.put(explain.getLine(i)).put('\n');
+                    }
+                    TestUtils.assertContains(text, "Frame Scan");
+                    TestUtils.assertContains(text, "95 of 100 sampled rows, threshold 1/4");
+                    TestUtils.assertContains(counts.take(), "generations=0 instantiations=");
+                    Assert.assertEquals(readers, engine.getBusyReaderCount());
+                    for (int i = 2; i <= 95; i++) {
+                        assertNext(active, i);
+                    }
+                    Assert.assertFalse(active.hasNext());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitExplainSkipsTheIndexOfAnEmptyInput() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE priced (ts TIMESTAMP, k SYMBOL INDEX TYPE POSTING, amount LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL");
+            execute("INSERT INTO priced SELECT timestamp_sequence(0, 100), 'A', x FROM long_sequence(100)");
+            final BindVariableServiceImpl binds = new BindVariableServiceImpl(configuration);
+            binds.setStr(0, "A");
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), binds);
+                 InstantiationCounts counts = new InstantiationCounts(engine)) {
+                context.setQueryEngine(QueryEngine.BATCH);
+                try (RecordCursorFactory plan = select("SELECT * FROM (SELECT amount FROM priced WHERE k = $1 LIMIT 3) WHERE 1 = 2", context);
+                     RecordCursor active = plan.getCursor(context)) {
+                    counts.take();
+                    final BatchExplain explain = new BatchExplain(BatchExplain.LEVEL_TYPICAL);
+                    ((BatchRecordCursorFactory) plan.getBaseFactory()).explain(explain, context);
+                    final StringSink text = new StringSink();
+                    for (int i = 1, n = explain.getLineCount(); i <= n; i++) {
+                        text.put(explain.getLine(i)).put('\n');
+                    }
+                    TestUtils.assertContains(text, "Empty Scan");
+                    Assert.assertEquals(0, countOccurrences(text, "sampled rows"));
+                    Assert.assertEquals(instantiations(0, 0), counts.take());
+                    Assert.assertFalse(active.hasNext());
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitExplainSamplesTheSubqueriesOfItsOwnExecution() throws Exception {
+        // EXPLAIN of a prepared plan whose sub-queries read an index it samples, while a cursor of the plan reads its
+        // first execution, takes an execution of its own, which instantiates the sub-queries, and samples the scans of
+        // those sub-queries: a projection with a direct or nested sub-query, and one that each of two drivers reads, which
+        // EXPLAIN shows once for each driver; the cursor reads its rows on, as legacy returns them
+        runPlanSplit(2, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE priced (ts TIMESTAMP, k SYMBOL INDEX TYPE POSTING, amount LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                    context);
+            engine.execute("INSERT INTO priced SELECT timestamp_sequence(0, 100), CASE WHEN x <= 95 THEN 'A' ELSE 'B' END, x FROM long_sequence(100)",
+                    context);
+            final String[] queries = {
+                    "SELECT x, x < (SELECT amount FROM priced WHERE k = $1 LIMIT 3, 4) l FROM long_sequence(5)",
+                    "SELECT x, x < (SELECT x FROM long_sequence(1) WHERE x < (SELECT amount FROM priced WHERE k = $1 LIMIT 3, 4)) l FROM long_sequence(5)",
+                    "SELECT amount FROM priced WHERE amount - 90 > (SELECT amount FROM priced WHERE k = $1 LIMIT 3, 4)"
+            };
+            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 2, 1);
+            try (InstantiationCounts counts = new InstantiationCounts(engine)) {
+                final SqlExecutionContextImpl reader = contexts.getQuick(0);
+                for (String sql : queries) {
+                    context.getBindVariableService().setStr(0, "A");
+                    reader.getBindVariableService().setStr(0, "A");
+                    final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory();
+                         RecordCursor active = plan.getCursor(context)) {
+                        context.setQueryEngine(QueryEngine.LEGACY);
+                        Assert.assertTrue(active.hasNext());
+                        counts.take();
+                        final BatchExplain explain = new BatchExplain(BatchExplain.LEVEL_TYPICAL);
+                        ((BatchRecordCursorFactory) plan.getBaseFactory()).explain(explain, reader);
+                        final StringSink text = new StringSink();
+                        for (int i = 1, n = explain.getLineCount(); i <= n; i++) {
+                            text.put(explain.getLine(i)).put('\n');
+                        }
+                        final int subqueries = sql.startsWith("SELECT amount") ? 2 : 1;
+                        Assert.assertEquals(text.toString(), subqueries, countOccurrences(text, "Frame Scan"));
+                        Assert.assertEquals(text.toString(), subqueries, countOccurrences(text, "95 of 100 sampled rows, threshold 1/4"));
+                        TestUtils.assertContains(counts.take(), "generations=0 instantiations=");
+                        active.toTop();
+                        assertPlanSplitCursor(plan, active, expected);
+                    } finally {
+                        context.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                }
+            } finally {
+                Misc.freeObjList(contexts);
+                engine.execute("DROP TABLE priced", context);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitExecutionWithOtherDriversReadsItsSubqueries() throws Exception {
+        // a plan prepared with two drivers, each of which reads the sub-query of the scan's predicate, whose index read
+        // EXPLAIN samples, executes under contexts of one worker, whose one driver reads one copy of the sub-query, and
+        // of four, whose drivers beyond the two the description counted read copies of the first: each execution
+        // returns legacy's rows, and EXPLAIN, in an execution of its own, samples the copies its execution reads
+        runPlanSplit(4, (engine, compiler, context) -> {
+            engine.execute("CREATE TABLE priced (ts TIMESTAMP, k SYMBOL INDEX TYPE POSTING, amount LONG) TIMESTAMP(ts) PARTITION BY DAY BYPASS WAL",
+                    context);
+            engine.execute("INSERT INTO priced SELECT timestamp_sequence(0, 100), CASE WHEN x <= 95 THEN 'A' ELSE 'B' END, x FROM long_sequence(100)",
+                    context);
+            final String sql = "SELECT amount FROM priced WHERE amount - 90 > (SELECT amount FROM priced WHERE k = $1 LIMIT 3, 4)";
+            final ObjList<SqlExecutionContextImpl> contexts = new ObjList<>();
+            for (int workers : new int[]{2, 1, 4}) {
+                final SqlExecutionContextImpl reader = newPlanSplitContexts(engine, workers, 1).getQuick(0);
+                reader.getBindVariableService().setStr(0, "A");
+                contexts.add(reader);
+            }
+            try (InstantiationCounts counts = new InstantiationCounts(engine)) {
+                context.getBindVariableService().setStr(0, "A");
+                final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                final SqlExecutionContextImpl owner = contexts.getQuick(0);
+                for (int i = 1; i < contexts.size(); i++) {
+                    final SqlExecutionContextImpl reader = contexts.getQuick(i);
+                    // the plan's own execution is open, so EXPLAIN instantiates an execution under the reader's context,
+                    // which the reader's open then takes
+                    try (RecordCursorFactory plan = compiler.compile(sql, owner).getRecordCursorFactory(); RecordCursor active = plan.getCursor(owner)) {
+                        counts.take();
+                        final BatchExplain explain = new BatchExplain(BatchExplain.LEVEL_TYPICAL);
+                        ((BatchRecordCursorFactory) plan.getBaseFactory()).explain(explain, reader);
+                        final StringSink text = new StringSink();
+                        for (int line = 1, n = explain.getLineCount(); line <= n; line++) {
+                            text.put(explain.getLine(line)).put('\n');
+                        }
+                        // the plan's explain tree shows a sub-query for each of the two drivers it was prepared with
+                        Assert.assertEquals(text.toString(), 2, countOccurrences(text, "Subquery #"));
+                        Assert.assertEquals(text.toString(), i == 1 ? 1 : 2, countOccurrences(text, "95 of 100 sampled rows, threshold 1/4"));
+                        assertPlanSplitRows(plan, reader, expected);
+                        TestUtils.assertContains(counts.take(), "generations=0 instantiations=");
+                        assertPlanSplitCursor(plan, active, expected);
+                    }
+                }
+            } finally {
+                Misc.freeObjList(contexts);
+                engine.execute("DROP TABLE priced", context);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitFailedInstantiationOfParallelSegmentsLeaksNothing() throws Exception {
+        // a failure at each descriptor that a later execution of a described plan instantiates, the scan, each driver's
+        // filter and projection, the segment, the LIMIT and the pipeline over four drivers, fails that open only, leaks
+        // nothing, and the plan serves the next open
+        runPlanSplit(4, (engine, compiler, context) -> {
+            final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, 4, 2);
+            try {
+                for (String sql : new String[]{"SELECT id, v * 2 w FROM t WHERE k ~ 'k[12]' AND v > 90 LIMIT -3",
+                        "SELECT id + 1 a, a * 2 b FROM t WHERE k = 'k2' AND v < 3"}) {
+                    final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (InstantiationCounts counts = new InstantiationCounts(engine);
+                         RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory();
+                         RecordCursor first = plan.getCursor(contexts.getQuick(0))) {
+                        counts.take();
+                        int failures = 0;
+                        for (int failAt = 1; ; failAt++) {
+                            counts.failAt(failAt);
+                            try (RecordCursor second = plan.getCursor(contexts.getQuick(1))) {
+                                counts.failAt(0);
+                                assertPlanSplitCursor(plan, second, expected);
+                                break;
+                            } catch (CairoException e) {
+                                TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
+                                Assert.assertNull(contexts.getQuick(1).getMemoryTracker());
+                                failures++;
+                            }
+                        }
+                        // the pipeline, the segment, its scan, the stages of its four drivers and the LIMIT or none
+                        Assert.assertTrue(sql, failures >= 7);
+                        TestUtils.assertContains(sql, counts.take(), "generations=0 ");
+                        assertPlanSplitCursor(plan, first, expected);
+                    } finally {
+                        context.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                }
+            } finally {
+                Misc.freeObjList(contexts);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitScanBuiltOncePlanGeneratesOneExecutionAtATime() throws Exception {
+        // a plan whose scan builds once, as a scan whose runtime intervals keep no template does under the test hook,
+        // see BatchTestHooks#setIntervalTemplatesDeclined, generates each later execution again from the bound plan
+        // and the tables its executions share, so three opens at once beside the plan's own generate one at a time: the
+        // first generation waits at a barrier for another to start, which none does before the barrier times out; each
+        // execution returns the ids in order
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x id, (x % 100)::DOUBLE v, (x * 1_000_000)::TIMESTAMP ts FROM long_sequence(5_000)) TIMESTAMP(ts)");
+            final StringSink rows = new StringSink();
+            rows.put("id\n");
+            for (long id = 98; id < 4_000; id += id % 100 == 98 ? 1 : 99) {
+                rows.put(id).put('\n');
+            }
+            final ObjList<SqlExecutionContextImpl> contexts = new ObjList<>();
+            try {
+                for (int i = 0; i < 4; i++) {
+                    contexts.add(newPlanSplitContext());
+                }
+                final RecordCursorFactory compiled;
+                engine.getBatchTestHooks().setIntervalTemplatesDeclined(true);
+                try {
+                    compiled = select("SELECT id FROM t WHERE ts < dateadd('y', 1, now()) AND v > 97 AND id < 4_000", contexts.getQuick(0));
+                } finally {
+                    engine.getBatchTestHooks().setIntervalTemplatesDeclined(false);
+                }
+                try (RecordCursorFactory plan = compiled) {
+                    final CyclicBarrier pair = new CyclicBarrier(2);
+                    final AtomicInteger generations = new AtomicInteger();
+                    final AtomicInteger overlaps = new AtomicInteger();
+                    engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
+                        @Override
+                        public void onGenerate() {
+                            generations.incrementAndGet();
+                            try {
+                                pair.await(500, TimeUnit.MILLISECONDS);
+                                overlaps.incrementAndGet();
+                            } catch (TimeoutException | BrokenBarrierException e) {
+                                // no other generation started while this one waited, or the wait of an earlier one
+                                // timed out
+                            } catch (InterruptedException e) {
+                                throw new AssertionError(e);
+                            }
+                        }
+
+                        @Override
+                        public void onJitCompile() {
+                        }
+
+                        @Override
+                        public void onJitSerialize() {
+                        }
+                    });
+                    try {
+                        assertPlanSplitRowsConcurrently(plan, contexts, rows.toString());
+                    } finally {
+                        engine.getBatchTestHooks().setCompileObserver(null);
+                    }
+                    Assert.assertEquals(3, generations.get());
+                    Assert.assertEquals(0, overlaps.get());
+                }
+            } finally {
+                Misc.freeObjList(contexts);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitPlanClosedWhileAnExecutionInstantiates() throws Exception {
+        // the plan closes on another thread while a later execution instantiates from its descriptors, and the close
+        // returns at once: the instantiation holds its own reference on the descriptors, so it finishes over
+        // descriptors the close did not free, its filter takes a reference of its own on the plan's native code and
+        // runs it, which its scratch memory shows, and the instantiation frees the descriptors as it ends. The closed
+        // plan opens nothing more, and the code lives until the last execution that runs it closes. An instantiation
+        // that fails after the close frees what it built and the descriptors as well
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t AS (SELECT x id, (x % 100)::DOUBLE v FROM long_sequence(5_000))");
+            try (SqlExecutionContextImpl left = newPlanSplitContext(); SqlExecutionContextImpl right = newPlanSplitContext();
+                 ExecutorService opener = Executors.newSingleThreadExecutor()) {
+                final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT);
+                for (boolean isFailing : new boolean[]{false, true}) {
+                    final RecordCursorFactory plan = select("SELECT id FROM t WHERE v > 97 AND id < 4_000", left);
+                    try (RecordCursor first = plan.getCursor(left)) {
+                        assertNext(first, 98);
+                        final CountDownLatch inside = new CountDownLatch(1);
+                        final CountDownLatch closed = new CountDownLatch(1);
+                        final AtomicInteger instantiations = new AtomicInteger();
+                        engine.getBatchTestHooks().setCompileObserver(new BatchTestHooks.CompileObserver() {
+                            @Override
+                            public void onGenerate() {
+                            }
+
+                            @Override
+                            public void onInstantiate() {
+                                final int instantiation = instantiations.incrementAndGet();
+                                if (instantiation == 1) {
+                                    inside.countDown();
+                                    try {
+                                        Assert.assertTrue(closed.await(30, TimeUnit.SECONDS));
+                                    } catch (InterruptedException e) {
+                                        throw new AssertionError(e);
+                                    }
+                                } else if (isFailing && instantiation == 2) {
+                                    throw CairoException.nonCritical().put("injected instantiation failure");
+                                }
+                            }
+
+                            @Override
+                            public void onJitCompile() {
+                            }
+
+                            @Override
+                            public void onJitSerialize() {
+                            }
+                        });
+                        final long scratch = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT_LONG_LIST);
+                        final Future<RecordCursor> second;
+                        try {
+                            second = opener.submit(() -> plan.getCursor(right));
+                            Assert.assertTrue(inside.await(30, TimeUnit.SECONDS));
+                            final Thread closer = new Thread(plan::close);
+                            closer.start();
+                            closer.join(10_000);
+                            final boolean isClosing = closer.isAlive();
+                            closed.countDown();
+                            closer.join();
+                            Assert.assertFalse("the close waited for the instantiation", isClosing);
+                            if (isFailing) {
+                                try {
+                                    second.get(30, TimeUnit.SECONDS).close();
+                                    Assert.fail("the instantiation succeeded");
+                                } catch (ExecutionException e) {
+                                    TestUtils.assertContains(e.getCause().getMessage(), "injected instantiation failure");
+                                }
+                            }
+                        } finally {
+                            engine.getBatchTestHooks().setCompileObserver(null);
+                        }
+                        if (!isFailing) {
+                            try (RecordCursor cursor = second.get(30, TimeUnit.SECONDS)) {
+                                assertNext(cursor, 98);
+                                Assert.assertTrue(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT_LONG_LIST) > scratch);
+                                Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                                assertRemainingIds(cursor, 99);
+                            }
+                        }
+                        Assert.assertEquals(idle + 1, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                        Assert.assertThrows(IllegalStateException.class, () -> plan.getCursor(right));
+                        assertRemainingIds(first, 99);
+                    }
+                    Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitJoinShapesMatchLegacy() throws Exception {
+        // a plan of the join families instantiates each execution after its first from its descriptors, which
+        // generates nothing, compiles nothing and selects no overload, and each execution returns legacy's rows, with
+        // its own parameter value, after toTop, new data and compiler reuse, at one driver and at four, the count-only
+        // probe's partial aggregates as many as each execution's drivers; a plan whose table changed its structure
+        // fails each open with the out-of-date error, on which the caller compiles again
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                createJoinTables(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (int shape = 0; shape < PLAN_SPLIT_JOIN_SHAPES.length; shape++) {
+                        assertJoinShapeMatchesLegacy(engine, compiler, context, contexts, PLAN_SPLIT_JOIN_SHAPES[shape], shape, drivers);
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    dropJoinTables(engine, context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitFailedJoinInstantiationLeaksNothing() throws Exception {
+        // a failure at each descriptor that the first execution of a plan of the join families instantiates, in the
+        // session that compiles the plan, fails the compilation, and at each descriptor a later execution instantiates
+        // fails that open only: neither leaks, and the plan, compiled again, serves the next open, at one driver and at
+        // four
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                createJoinTables(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 2);
+                try {
+                    for (PlanSplitJoinShape shape : PLAN_SPLIT_JOIN_SHAPES) {
+                        try {
+                            assertInstantiationFailuresLeakNothing(compiler, context, contexts, shape.sql);
+                        } catch (AssertionError e) {
+                            throw new AssertionError(shape.sql + ", workers " + drivers, e);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    dropJoinTables(engine, context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitConcurrentDriverCounts() throws Exception {
+        // on a pool of four workers, each shape's plan, prepared for a context of four workers, opens for contexts of
+        // four, two and one at once, and their cursors read by turns, a barrier between turns: the plan's own execution
+        // serves four, and the open for each other context instantiates an execution whose parallel segments run that
+        // context's drivers, which the exchange evidence of each execution counts, while a plan the description made
+        // serial runs one driver for any context; each returns legacy's rows. An idle execution serves only an open of
+        // its drivers: once the three close, the plan keeps its own execution and the spare of two, which serve their
+        // contexts again, and an open for one instantiates another. A plan prepared for two workers runs four drivers
+        // for a context of four, and one prepared for one worker stays serial
+        runPlanSplit(4, (engine, compiler, context) -> {
+            createJoinTables(engine, context);
+            final ObjList<String> shapes = new ObjList<>();
+            for (PlanSplitShape shape : PLAN_SPLIT_SHAPES) {
+                shapes.add(shape.sql);
+            }
+            for (PlanSplitShape shape : PLAN_SPLIT_AGGREGATE_ORDERED_SHAPES) {
+                shapes.add(shape.sql);
+            }
+            for (PlanSplitJoinShape shape : PLAN_SPLIT_JOIN_SHAPES) {
+                shapes.add(shape.sql);
+            }
+            final int[] workerCounts = {4, 2, 1};
+            final ObjList<SqlExecutionContextImpl> contexts = new ObjList<>(workerCounts.length);
+            try {
+                for (int workerCount : workerCounts) {
+                    contexts.addAll(newPlanSplitContexts(engine, workerCount, 1));
+                }
+                context.getBindVariableService().setLong(0, 50);
+                for (int i = 0; i < contexts.size(); i++) {
+                    contexts.getQuick(i).getBindVariableService().setLong(0, 50);
+                }
+                int parallel = 0;
+                for (int i = 0, n = shapes.size(); i < n; i++) {
+                    final String sql = shapes.getQuick(i);
+                    try {
+                        final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+                        // the hash join over a filtered scan instantiates the pipeline, the probe segment, the first step's
+                        // build, which reads the input that reports fewer rows at open, the pipelines, segments and scans
+                        // of its two inputs, the projection, and of each driver the filter of the first input's scan and
+                        // the probe
+                        final IntList instantiations = new IntList();
+                        if (sql.equals(PLAN_SPLIT_JOIN_SHAPES[0].sql)) {
+                            for (int workerCount : workerCounts) {
+                                instantiations.add(10 + 2 * workerCount);
+                            }
+                        }
+                        final int prepared = assertDriversFollowEachContext(compiler, context, contexts, workerCounts, instantiations, sql, expected);
+                        if (i < 3) {
+                            // a JIT filter, a keyed aggregate and a hash join run their scans in parallel drivers
+                            Assert.assertEquals(4, prepared);
+                        }
+                        if (prepared > 1) {
+                            parallel++;
+                        }
+                        for (int c = 1; c < contexts.size(); c++) {
+                            assertDriversOfFewerPrepared(compiler, contexts.getQuick(c), contexts.getQuick(0), sql, expected);
+                        }
+                    } catch (AssertionError e) {
+                        throw new AssertionError(sql, e);
+                    }
+                }
+                Assert.assertTrue(parallel + " of " + shapes.size() + " shapes ran parallel segments", parallel > shapes.size() / 2);
+            } finally {
+                context.setQueryEngine(QueryEngine.LEGACY);
+                Misc.freeObjList(contexts);
+                dropJoinTables(engine, context);
+            }
+        });
+    }
+
+    @Test
+    public void testPlanSplitOuterCrossGateFollowsEachExecution() throws Exception {
+        // the OUTER CROSS step after a RIGHT join opens the RIGHT join's master behind a gate, which each execution
+        // builds, and sets from the rows of the OUTER CROSS step's build input: three executions at once, whose parameter
+        // empties that input for one of them, instantiate from the plan's descriptors and each returns legacy's rows,
+        // at one driver and at four; legacy returns a RIGHT join's rows in the order of its hash table, so the rows
+        // compare sorted
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                createJoinTables(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    final String sql = "SELECT u.w, y.c, t.id FROM u CROSS JOIN (SELECT * FROM y WHERE c < $1 * 10) y RIGHT JOIN t ON u.k = t.k "
+                            + "WHERE t.id % 1_000 < $1";
+                    final long[] parameters = {10, 20, 30};
+                    final ObjList<String> expected = new ObjList<>();
+                    for (int i = 0; i < contexts.size(); i++) {
+                        context.getBindVariableService().setLong(0, parameters[i]);
+                        contexts.getQuick(i).getBindVariableService().setLong(0, parameters[i]);
+                        expected.add(sortedRows(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY)));
+                    }
+                    context.setQueryEngine(QueryEngine.BATCH);
+                    try (PlanSplitCounts counts = new PlanSplitCounts(engine);
+                         RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                        for (int round = 0; round < 2; round++) {
+                            counts.take();
+                            assertPlanSplitRowsConcurrently(plan, contexts, expected, false);
+                            TestUtils.assertContains("round " + round, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                        }
+                    } finally {
+                        context.setQueryEngine(QueryEngine.LEGACY);
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    dropJoinTables(engine, context);
+                }
+            });
+        }
+    }
+
+    @Test
+    public void testPlanSplitWaitingJoinResidualFollowsEachExecution() throws Exception {
+        // a join whose ON condition waits for WAL, which its probe evaluates on one driver: a later execution of its plan
+        // instantiates without reading its LIMIT bound or registering a wait, and resumes from every pending step of
+        // its open and its pipeline to legacy's rows; and the executions after the first instantiate from the
+        // descriptors and return legacy's rows after toTop, new data, new parameter values and compiler reuse, at one
+        // driver and at four
+        assertMemoryLeak(() -> {
+            createPlanSplitTables(engine, sqlExecutionContext);
+            execute("CREATE TABLE waiting (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            // the pipeline, the join's build, master and slave pipelines, segments and scans, the probe, the projection
+            // and the LIMIT
+            assertInstantiationIsInert("SELECT t.id, u.w FROM t LEFT JOIN u ON t.k = u.k AND (t.id = 1 OR wait_wal_table('waiting')) LIMIT $1", 11);
+            final PlanSplitJoinShape shape = new PlanSplitJoinShape(PLAN_SPLIT_WAITING_JOIN, true);
+            for (int workers : new int[]{1, 4}) {
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, workers, 3);
+                try (SqlCompiler compiler = engine.getSqlCompiler()) {
+                    assertJoinShapeMatchesLegacy(engine, compiler, sqlExecutionContext, contexts, shape, workers, workers);
+                } finally {
+                    Misc.freeObjList(contexts);
+                }
+            }
+        });
+    }
+
+    /**
+     * Binds {@code parameters}, the LONG, STRING and LONG parameters of the UPDATEs of testPlanSplitUpdateExecutedTwice,
+     * in the contexts of the batch engine and in the legacy oracle's.
+     */
+    private static void bindUpdate(Object[] parameters, SqlExecutionContext batch, SqlExecutionContext reader) throws SqlException {
+        for (SqlExecutionContext context : new SqlExecutionContext[]{batch, reader, sqlExecutionContext}) {
+            context.getBindVariableService().setLong(0, (Long) parameters[0]);
+            context.getBindVariableService().setStr(1, (String) parameters[1]);
+            context.getBindVariableService().setLong(2, (Long) parameters[2]);
+        }
+    }
+
+    private static void applyUpdate(UpdateOperation operation, SqlExecutionContext context) {
+        operation.withContext(context);
+        try (TableWriterAPI writer = engine.getTableWriterAPI(operation.getTableToken(), "test")) {
+            writer.apply(operation);
+        }
+    }
+
+    /**
+     * Prints the rows of a new execution of {@code plan} under {@code context} into {@code rows}, polled under a
+     * task-wait sink that arms each wait a poll returns pending with and applies the WAL, which fires it; returns how
+     * many times it waited. A wait that waited in place, which no WAL apply ends, fails the test by its timeout.
+     */
+    private static int suspendedRows(RecordCursorFactory plan, SqlExecutionContext context, StringSink rows) throws Exception {
+        final AtomicReference<TaskWait> registered = new AtomicReference<>();
+        int waits = 0;
+        try (RecordCursor cursor = plan.getCursor(context)) {
+            final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor, registered::set));
+            CursorPrinter.println(plan.getMetadata(), rows);
+            for (ResultBatch.Status status; (status = result.poll()) != ResultBatch.Status.END; ) {
+                if (status == ResultBatch.Status.PENDING) {
+                    final TaskWait wait = registered.getAndSet(null);
+                    Assert.assertNotNull(wait);
+                    final CountDownLatch fired = new CountDownLatch(1);
+                    wait.arm(fired::countDown);
+                    waits++;
+                    drainWalQueue();
+                    Assert.assertTrue("wait did not fire", fired.await(5, TimeUnit.SECONDS));
+                    continue;
+                }
+                if (status == ResultBatch.Status.FAILED) {
+                    throw result.getFailure();
+                }
+                while (result.remaining() > 0) {
+                    CursorPrinter.println(result.nextRow(), plan.getMetadata(), rows);
+                }
+            }
+        }
+        return waits;
+    }
+
+    /**
+     * The message and the position of a failure, as a client reads them.
+     */
+    private static String failure(Throwable th) {
+        return th instanceof FlyweightMessageContainer container ? container.getFlyweightMessage() + " @" + container.getPosition() : th.toString();
+    }
+
+    private static int countOccurrences(CharSequence text, String term) {
+        int count = 0;
+        for (int i = Chars.indexOf(text, 0, text.length(), term); i >= 0; i = Chars.indexOf(text, i + 1, text.length(), term)) {
+            count++;
+        }
+        return count;
+    }
+
+    private static long frameRows(PageFrameCursor frames) {
+        long rows = 0;
+        PageFrame frame;
+        while ((frame = frames.next()) != null) {
+            rows += frame.getPartitionHi() - frame.getPartitionLo();
+        }
+        return rows;
+    }
+
+    /**
+     * Opens one cursor of {@code plan} on each context on threads of its own, asserts that the query registry lists
+     * them all while they are open at once, then reads each to its end; returns the scan each cursor read.
+     */
+    private static ObjList<TableScan> readConcurrently(RecordCursorFactory plan, ObjList<SqlExecutionContextImpl> contexts, String sql) throws Exception {
+        final int n = contexts.size();
+        final CyclicBarrier opened = new CyclicBarrier(n);
+        final CyclicBarrier counted = new CyclicBarrier(n);
+        final ObjList<TableScan> scans = new ObjList<>(n);
+        scans.setPos(n);
+        try (ExecutorService threads = Executors.newFixedThreadPool(n)) {
+            final ObjList<Future<Void>> results = new ObjList<>(n);
+            for (int i = 0; i < n; i++) {
+                final int index = i;
+                results.add(threads.submit(() -> {
+                    try (RecordCursor cursor = plan.getCursor(contexts.getQuick(index))) {
+                        final TableScan scan = Objects.requireNonNull(ResultBatch.of(cursor)).getProjectionScan();
+                        // explicit reads have no frames for the rows to project
+                        Assert.assertEquals(isExplicitRead(), scan == null);
+                        scans.setQuick(index, scan);
+                        opened.await(30, TimeUnit.SECONDS);
+                        for (int other = 0; other < n && scan != null; other++) {
+                            if (other != index) {
+                                Assert.assertNotSame(scans.getQuick(other), scan);
+                            }
+                        }
+                        Assert.assertEquals(n, registeredExecutions(sql));
+                        counted.await(30, TimeUnit.SECONDS);
+                        for (int id = 1; id <= PLAN_SPLIT_T_ROWS; id++) {
+                            assertNext(cursor, id);
+                        }
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                    return null;
+                }));
+            }
+            for (int i = 0; i < n; i++) {
+                results.getQuick(i).get(60, TimeUnit.SECONDS);
+            }
+        }
+        return scans;
+    }
+
+    /**
+     * The executions of {@code sql} the query registry lists.
+     */
+    private static int registeredExecutions(String sql) {
+        final LongList ids = new LongList();
+        engine.getQueryRegistry().getEntryIds(ids);
+        int count = 0;
+        for (int i = 0, n = ids.size(); i < n; i++) {
+            final QueryRegistry.Entry entry = engine.getQueryRegistry().getEntry(ids.getQuick(i));
+            if (entry != null && Chars.equals(sql, entry.getQuery())) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static Void readOnWorker(RecordCursorFactory plan, CyclicBarrier ready) throws Exception {
+        try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext())) {
+            context.setQueryEngine(QueryEngine.BATCH);
+            ready.await(10, TimeUnit.SECONDS);
+            try (RecordCursor cursor = plan.getCursor(context)) {
+                ready.await(10, TimeUnit.SECONDS);
+                for (int i = 1; i <= 4099; i++) {
+                    assertNext(cursor, i);
+                }
+                Assert.assertFalse(cursor.hasNext());
+            }
+            Assert.assertNull(context.getMemoryTracker());
+        }
+        return null;
+    }
+
+    /**
+     * Asserts what testPlanSplitDescribedShapesMatchLegacy states for each of {@code shapes}, plans that read a LONG
+     * parameter over the tables of createPlanSplitTables and createDescribedTables.
+     */
+    private static void assertDescribedShapesMatchLegacy(String[] shapes) throws Exception {
+        for (int workers : new int[]{1, 4}) {
+            final int drivers = workers;
+            runPlanSplit(workers, (engine, compiler, context) -> {
+                createDescribedTables(engine, context);
+                final ObjList<SqlExecutionContextImpl> contexts = newPlanSplitContexts(engine, drivers, 3);
+                try {
+                    for (int shape = 0; shape < shapes.length; shape++) {
+                        final String sql = shapes[shape];
+                        final String table = sql.contains(" FROM ti ") ? "ti" : sql.contains(" FROM tp ") ? "tp" : "t";
+                        try {
+                            assertDescribedShapeMatchesLegacy(engine, compiler, context, contexts, sql, table, shape);
+                        } catch (AssertionError e) {
+                            throw new AssertionError(sql + ", workers " + drivers, e);
+                        }
+                    }
+                } finally {
+                    Misc.freeObjList(contexts);
+                    engine.execute("DROP TABLE ti", context);
+                    engine.execute("DROP TABLE tp", context);
+                }
+            });
+        }
+    }
+
+    /**
+     * Opens {@code sql}, prepared with JIT enabled, under contexts with JIT disabled, forced scalar and enabled, three at
+     * once in each of three rounds, and asserts legacy's rows, the work of the executions each round builds, and per open
+     * whether its execution runs the compiled filter, '+'.
+     */
+    /**
+     * Asserts that a later execution of {@code sql}, which instantiates {@code instantiations} descriptors, reads no
+     * LIMIT bound and registers no wait as it instantiates, and resumes from every pending step to legacy's rows, see
+     * testPlanSplitInstantiationIsInert.
+     */
+    private static void assertInstantiationIsInert(String sql, int instantiations) throws Exception {
+        assertInstantiationIsInert(sql, instantiations, false);
+    }
+
+    /**
+     * {@code isFiredAtArm}: each injected wait fires as it is armed, as a sub-query that a step reads without a task-wait
+     * sink of its own waits for its open in place, rather than when the consumer polls again.
+     */
+    private static void assertInstantiationIsInert(String sql, int instantiations, boolean isFiredAtArm) throws Exception {
+        final AtomicInteger reads = new AtomicInteger();
+        final BindVariableServiceImpl variables = new BindVariableServiceImpl(configuration) {
+            private final Function value = new LongConstant(3) {
+                @Override
+                public long getLong(Record rec) {
+                    reads.incrementAndGet();
+                    return super.getLong(rec);
+                }
+            };
+
+            @Override
+            public Function getFunction(int index) {
+                return index == 0 ? value : super.getFunction(index);
+            }
+        };
+        variables.setLong(0, 3);
+        bindVariableService.setLong(0, 3);
+        final StringSink expected = new StringSink();
+        try (RecordCursorFactory oracle = select(sql); RecordCursor cursor = oracle.getCursor(sqlExecutionContext)) {
+            CursorPrinter.println(cursor, oracle.getMetadata(), expected);
+        }
+        final AllowAllSecurityContext denying = new AllowAllSecurityContext() {
+            @Override
+            public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+                authorizeSelectOnAnyColumn(tableToken);
+            }
+
+            @Override
+            public void authorizeSelectOnAnyColumn(TableToken tableToken) {
+                throw CairoException.nonCritical().put("permission denied");
+            }
+        };
+        final BindVariableServiceImpl ownerVariables = new BindVariableServiceImpl(configuration);
+        ownerVariables.setLong(0, 3);
+        try (SqlExecutionContextImpl owner = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), ownerVariables);
+             SqlExecutionContextImpl denied = new SqlExecutionContextImpl(engine, 1).with(denying, variables);
+             SqlExecutionContextImpl reader = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext(), variables)) {
+            owner.setQueryEngine(QueryEngine.BATCH);
+            denied.setQueryEngine(QueryEngine.BATCH);
+            reader.setQueryEngine(QueryEngine.BATCH);
+            try (InstantiationCounts counts = new InstantiationCounts(engine);
+                 RecordCursorFactory plan = select(sql, owner);
+                 RecordCursor first = plan.getCursor(owner)) {
+                counts.take();
+                // a wait registered outside the steps of an open would reach this sink
+                final TaskWait.Sink previous = TaskWait.enter(wait -> Assert.fail("a wait registered outside the open"));
+                try {
+                    TestUtils.assertContains(Assert.assertThrows(CairoException.class, () -> plan.getCursor(denied)).getFlyweightMessage(),
+                            "permission denied");
+                } finally {
+                    TaskWait.enter(previous);
+                }
+                Assert.assertEquals(instantiations(0, instantiations), counts.take());
+                Assert.assertEquals(0, reads.get());
+                final ConcurrentLinkedQueue<Runnable> wakes = new ConcurrentLinkedQueue<>();
+                final IdentityHashMap<Object, IntHashSet> paused = new IdentityHashMap<>();
+                final AtomicInteger openWaits = new AtomicInteger();
+                final AtomicInteger pipelineWaits = new AtomicInteger();
+                engine.getBatchTestHooks().setPendingInjection((pipeline, sink, stage) -> {
+                    synchronized (paused) {
+                        if (!paused.computeIfAbsent(pipeline != null ? pipeline : sink, key -> new IntHashSet()).add(stage + 1)) {
+                            return;
+                        }
+                    }
+                    (pipeline == null ? openWaits : pipelineWaits).incrementAndGet();
+                    sink.accept(new InjectedWait(wakes, isFiredAtArm));
+                    throw QueryPendingException.INSTANCE;
+                });
+                try (RecordCursor second = plan.getCursor(reader)) {
+                    Assert.assertEquals(instantiations(0, 0), counts.take());
+                    final ResultBatch result = Objects.requireNonNull(ResultBatch.of(second, wait -> {
+                    }));
+                    final StringSink actual = new StringSink();
+                    CursorPrinter.println(plan.getMetadata(), actual);
+                    for (ResultBatch.Status status; (status = result.poll()) != ResultBatch.Status.END; ) {
+                        if (status == ResultBatch.Status.FAILED) {
+                            throw result.getFailure();
+                        }
+                        for (Runnable wake; (wake = wakes.poll()) != null; ) {
+                            wake.run();
+                        }
+                        while (result.remaining() > 0) {
+                            CursorPrinter.println(result.nextRow(), plan.getMetadata(), actual);
+                        }
+                    }
+                    TestUtils.assertEquals(expected, actual);
+                    Assert.assertTrue(openWaits.get() > 0);
+                    Assert.assertTrue(pipelineWaits.get() > 0);
+                    Assert.assertEquals(1, reads.get());
+                } finally {
+                    engine.getBatchTestHooks().setPendingInjection(null);
+                }
+                assertPlanSplitCursor(plan, first, expected);
+            }
+        }
+    }
+
+    /**
+     * Asserts that a failure at each descriptor that the first execution of {@code sql}, which reads a LONG parameter,
+     * instantiates fails the compilation, and that one at each descriptor that a later execution on the second of
+     * {@code contexts} instantiates, while the plan's own execution on the first is open, fails that open only; neither
+     * leaks, and the plan serves the next open with legacy's rows.
+     */
+    private static void assertInstantiationFailuresLeakNothing(SqlCompiler compiler, SqlExecutionContext context,
+                                                              ObjList<SqlExecutionContextImpl> contexts, String sql) throws Exception {
+        context.getBindVariableService().setLong(0, 10);
+        for (int i = 0; i < contexts.size(); i++) {
+            contexts.getQuick(i).getBindVariableService().setLong(0, 10);
+        }
+        final String expected = printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY);
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (InstantiationCounts counts = new InstantiationCounts(context.getCairoEngine())) {
+            int failures = 0;
+            for (int failAt = 1; ; failAt++) {
+                counts.failAt(failAt);
+                try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+                    counts.failAt(0);
+                    assertPlanSplitRows(plan, contexts.getQuick(0), expected);
+                    break;
+                } catch (CairoException e) {
+                    TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
+                    failures++;
+                }
+            }
+            Assert.assertTrue(sql, failures > 0);
+            failures = 0;
+            try (RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory();
+                 RecordCursor first = plan.getCursor(contexts.getQuick(0))) {
+                for (int failAt = 1; ; failAt++) {
+                    counts.failAt(failAt);
+                    try (RecordCursor second = plan.getCursor(contexts.getQuick(1))) {
+                        counts.failAt(0);
+                        assertPlanSplitCursor(plan, second, expected);
+                        break;
+                    } catch (CairoException e) {
+                        TestUtils.assertContains(sql, e.getFlyweightMessage(), "injected instantiation failure");
+                        Assert.assertNull(contexts.getQuick(1).getMemoryTracker());
+                        failures++;
+                    }
+                }
+                Assert.assertTrue(sql, failures > 0);
+                assertPlanSplitCursor(plan, first, expected);
+            }
+            Assert.assertNull(contexts.getQuick(0).getMemoryTracker());
+        } finally {
+            context.setQueryEngine(QueryEngine.LEGACY);
+        }
+    }
+
+    /**
+     * Asserts that the executions of the plan of {@code joinShape} after its first instantiate from its descriptors, or,
+     * for a plan that is not reusable, generate it again, that each returns legacy's rows for its own parameter value,
+     * after toTop, new data and compiler reuse, and that each open fails with the out-of-date error once a table of the
+     * plan changed its structure, see testPlanSplitJoinShapesMatchLegacy; {@code shape} numbers the rows the assertion
+     * inserts and the column it adds, and {@code drivers} names the workers of {@code contexts} in a failure.
+     */
+    private static void assertJoinShapeMatchesLegacy(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context,
+                                                     ObjList<SqlExecutionContextImpl> contexts, PlanSplitJoinShape joinShape, int shape, int drivers)
+            throws Exception {
+        final String sql = joinShape.sql;
+        try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+            context.getBindVariableService().setLong(0, 10);
+            context.setQueryEngine(QueryEngine.BATCH);
+            final RecordCursorFactory plan;
+            try {
+                plan = compiler.compile(sql, context).getRecordCursorFactory();
+            } finally {
+                context.setQueryEngine(QueryEngine.LEGACY);
+            }
+            try (plan) {
+                final long[][] parameters = {{10, 20, 30}, {10, 20, 30}, {40, 60, 80}, {40, 60, 80}};
+                for (int step = 0; step < parameters.length; step++) {
+                    if (step == 1) {
+                        final long first = 20_001 + 1_000L * shape;
+                        engine.execute("INSERT INTO t (id, k, v, ts) SELECT x + " + first + ", ('k' || (x % 7))::SYMBOL, (x % 50)::DOUBLE, "
+                                + "((x + " + first + ") * 1_000_000)::TIMESTAMP FROM long_sequence(1_000)", context);
+                    } else if (step == 3) {
+                        try (RecordCursorFactory other = compiler.compile("SELECT 'str' value, 1.5 d FROM long_sequence(2)", context).getRecordCursorFactory();
+                             RecordCursor cursor = other.getCursor(context)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            TestUtils.assertEquals("str", cursor.getRecord().getStrA(0));
+                        }
+                    }
+                    final ObjList<String> expected = new ObjList<>();
+                    for (int i = 0; i < contexts.size(); i++) {
+                        context.getBindVariableService().setLong(0, parameters[step][i]);
+                        contexts.getQuick(i).getBindVariableService().setLong(0, parameters[step][i]);
+                        expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                    }
+                    counts.take();
+                    assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                    final String executed = counts.take();
+                    if (joinShape.isDescribed) {
+                        TestUtils.assertContains(sql + ", step " + step, executed, counts(0, 0, 0) + " classes=0 sel=0");
+                    } else {
+                        // the first round builds the two executions the plan's own does not serve, a later one the third
+                        TestUtils.assertContains(sql + ", step " + step, executed, "generations=" + (step == 0 ? 2 : 1) + " ");
+                        TestUtils.assertContains(sql + ", step " + step, executed, " jit=0 classes=0");
+                    }
+                }
+                engine.execute("ALTER TABLE t ADD COLUMN extra" + shape + " INT", context);
+                for (int i = 0; i < contexts.size(); i++) {
+                    final SqlExecutionContextImpl reader = contexts.getQuick(i);
+                    Assert.assertThrows(TableReferenceOutOfDateException.class, () -> plan.getCursor(reader));
+                    Assert.assertNull(reader.getMemoryTracker());
+                }
+            }
+            context.getBindVariableService().setLong(0, 40);
+            final String recompiled = printPlanSplitRows(compiler, context, sql, QueryEngine.BATCH);
+            TestUtils.assertEquals(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY), recompiled);
+        } catch (AssertionError e) {
+            throw new AssertionError(sql + ", workers " + drivers, e);
+        }
+    }
+
+    /**
+     * Asserts that each execution of {@code sql}, whose plan {@code deferred} shows, computes the volatile values that
+     * legacy computes with the same seed: the plan's own execution, one that the plan instantiates from its
+     * {@code instantiations} descriptors while its own is open, and the plan's own again.
+     */
+    private static void assertDeferredSetMatchesLegacy(String sql, String deferred, int instantiations) throws Exception {
+        final StringSink expected = new StringSink();
+        sqlExecutionContext.setRandom(new Rnd(42, 7));
+        try (RecordCursorFactory oracle = select(sql); RecordCursor cursor = oracle.getCursor(sqlExecutionContext)) {
+            CursorPrinter.println(cursor, oracle.getMetadata(), expected);
+        }
+        try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
+             InstantiationCounts counts = new InstantiationCounts(engine)) {
+            context.setQueryEngine(QueryEngine.BATCH);
+            final StringSink explained = new StringSink();
+            try (RecordCursorFactory explain = select("EXPLAIN " + sql, context); RecordCursor cursor = explain.getCursor(context)) {
+                CursorPrinter.println(cursor, explain.getMetadata(), explained);
+            }
+            TestUtils.assertContains(explained, deferred);
+            try (RecordCursorFactory plan = select(sql, context)) {
+                counts.take();
+                for (int execution = 0; execution < 3; execution++) {
+                    context.setRandom(new Rnd(42, 7));
+                    try (RecordCursor held = execution == 1 ? plan.getCursor(context) : null) {
+                        context.setRandom(new Rnd(42, 7));
+                        assertPlanSplitRows(plan, context, expected.toString());
+                        Assert.assertNotEquals(execution == 1, held == null);
+                    }
+                }
+                Assert.assertEquals(sql, instantiations(0, instantiations), counts.take());
+            }
+        }
+    }
+
+    /**
+     * Asserts that the plan of {@code sql}, which reads {@code table} and a LONG parameter, instantiates each execution
+     * after its first from its descriptors, generating nothing, compiling nothing and selecting no overload, and that
+     * each execution on {@code contexts} returns legacy's rows for its own parameter value after toTop, rows inserted
+     * into the table and compiler reuse; once a column is added to the table, each open fails with the out-of-date
+     * error, and the plan compiled again returns legacy's rows. {@code shape}: the shape's index, which names the rows
+     * and the column it adds.
+     */
+    private static void assertDescribedShapeMatchesLegacy(CairoEngine engine, SqlCompiler compiler, SqlExecutionContext context,
+                                                         ObjList<SqlExecutionContextImpl> contexts, String sql, String table, int shape) throws Exception {
+        try (PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+            context.getBindVariableService().setLong(0, 10);
+            context.setQueryEngine(QueryEngine.BATCH);
+            final RecordCursorFactory plan;
+            try {
+                plan = compiler.compile(sql, context).getRecordCursorFactory();
+            } finally {
+                context.setQueryEngine(QueryEngine.LEGACY);
+            }
+            try (plan) {
+                final long[][] parameters = {{10, 20, 30}, {10, 20, 30}, {40, 60, 80}, {40, 60, 80}};
+                for (int step = 0; step < parameters.length; step++) {
+                    if (step == 1) {
+                        final long first = 30_001 + 1_000L * shape;
+                        engine.execute("INSERT INTO " + table + " (id, k, v, ts) SELECT x + " + first + ", ('k' || (x % 7))::SYMBOL, (x % 50)::DOUBLE, "
+                                + "((x + " + first + ") * 1_000_000)::TIMESTAMP FROM long_sequence(1_000)", context);
+                    } else if (step == 3) {
+                        try (RecordCursorFactory other = compiler.compile("SELECT 'str' value, 1.5 d FROM long_sequence(2)", context).getRecordCursorFactory();
+                             RecordCursor cursor = other.getCursor(context)) {
+                            Assert.assertTrue(cursor.hasNext());
+                            TestUtils.assertEquals("str", cursor.getRecord().getStrA(0));
+                        }
+                    }
+                    final ObjList<String> expected = new ObjList<>();
+                    for (int i = 0; i < contexts.size(); i++) {
+                        context.getBindVariableService().setLong(0, parameters[step][i]);
+                        contexts.getQuick(i).getBindVariableService().setLong(0, parameters[step][i]);
+                        expected.add(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY));
+                    }
+                    counts.take();
+                    assertPlanSplitRowsConcurrently(plan, contexts, expected);
+                    // the first round builds the two executions the plan's own does not serve
+                    TestUtils.assertContains(sql + ", step " + step, counts.take(), counts(0, 0, 0) + " classes=0 sel=0");
+                }
+                engine.execute("ALTER TABLE " + table + " ADD COLUMN extra" + shape + " INT", context);
+                for (int i = 0; i < contexts.size(); i++) {
+                    final SqlExecutionContextImpl reader = contexts.getQuick(i);
+                    Assert.assertThrows(TableReferenceOutOfDateException.class, () -> plan.getCursor(reader));
+                    Assert.assertNull(reader.getMemoryTracker());
+                }
+            }
+            context.getBindVariableService().setLong(0, 40);
+            final String recompiled = printPlanSplitRows(compiler, context, sql, QueryEngine.BATCH);
+            TestUtils.assertEquals(printPlanSplitRows(compiler, context, sql, QueryEngine.LEGACY), recompiled);
+        }
+    }
+
+    private static void assertJitModesAtOpen(String sql, String[] work, String[] compiledRuns) throws Exception {
+        final StringSink expected = new StringSink();
+        try (RecordCursorFactory oracle = select(sql); RecordCursor cursor = oracle.getCursor(sqlExecutionContext)) {
+            CursorPrinter.println(cursor, oracle.getMetadata(), expected);
+        }
+        try (SqlExecutionContextImpl disabled = newPlanSplitContext();
+             SqlExecutionContextImpl scalar = newPlanSplitContext();
+             SqlExecutionContextImpl enabled = newPlanSplitContext();
+             PlanSplitCounts counts = new PlanSplitCounts(engine)) {
+            disabled.setJitMode(SqlJitMode.JIT_MODE_DISABLED);
+            scalar.setJitMode(SqlJitMode.JIT_MODE_FORCE_SCALAR);
+            try (RecordCursorFactory plan = select(sql, enabled)) {
+                Assert.assertEquals(counts(1, 1, 1) + " classes=0 sel=0", counts.take());
+                // opened in this order: the first takes the plan's execution, the second the spare from the round before
+                final SqlExecutionContextImpl[][] rounds = {{disabled, scalar, enabled}, {enabled, disabled, scalar}, {scalar, enabled, disabled}};
+                for (int round = 0; round < rounds.length; round++) {
+                    final ObjList<RecordCursor> cursors = new ObjList<>();
+                    final StringBuilder generated = new StringBuilder();
+                    final StringBuilder runs = new StringBuilder();
+                    try {
+                        for (SqlExecutionContextImpl context : rounds[round]) {
+                            final long scratch = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT_LONG_LIST);
+                            final RecordCursor cursor = plan.getCursor(context);
+                            cursors.add(cursor);
+                            final String taken = counts.take();
+                            if (!taken.equals(counts(0, 0, 0) + " classes=0 sel=0")) {
+                                generated.append(generated.length() > 0 ? "|" : "").append(taken);
+                            }
+                            final StringSink actual = new StringSink();
+                            CursorPrinter.println(cursor, plan.getMetadata(), actual);
+                            TestUtils.assertEquals(expected, actual);
+                            runs.append(Unsafe.getMemUsedByTag(MemoryTag.NATIVE_JIT_LONG_LIST) > scratch ? '+' : '-');
+                        }
+                    } finally {
+                        Misc.freeObjList(cursors);
+                    }
+                    Assert.assertEquals("round " + round, work[round], generated.toString());
+                    Assert.assertEquals("round " + round, compiledRuns[round], runs.toString());
+                }
+            }
+        }
+    }
+
+    private static void bind(SqlExecutionContext context, boolean isNamed, String key) throws SqlException {
+        context.getBindVariableService().clear();
+        if (isNamed) {
+            context.getBindVariableService().setStr("key", key);
+        } else {
+            context.getBindVariableService().setStr(0, key);
+        }
+    }
+
+    private static void assertCatalogueRow(
+            RecordCursorFactory factory,
+            RecordCursor cursor,
+            String user,
+            String sessionUser,
+            long nanos,
+            StringSink reference,
+            StringSink actual
+    ) {
+        Assert.assertTrue(cursor.hasNext());
+        TestUtils.assertEquals(user, cursor.getRecord().getStrA(0));
+        TestUtils.assertEquals(sessionUser, cursor.getRecord().getStrA(1));
+        Assert.assertEquals(nanos / 1000, cursor.getRecord().getTimestamp(2));
+        Assert.assertEquals(nanos, cursor.getRecord().getTimestamp(3));
+        printCatalogueConstants(factory, cursor, actual);
+        TestUtils.assertEquals(reference, actual);
+    }
+
+    private static void printCatalogueConstants(RecordCursorFactory factory, RecordCursor cursor, StringSink sink) {
+        sink.clear();
+        for (int i = 4; i < factory.getMetadata().getColumnCount(); i++) {
+            CursorPrinter.printColumn(cursor.getRecord(), factory.getMetadata(), i, sink, true);
+            sink.put('\t');
+        }
+    }
+
+    private static void assertPlanSplitCursor(RecordCursorFactory plan, RecordCursor cursor, CharSequence expected) {
+        assertPlanSplitCursor(plan, cursor, expected, true);
+    }
+
+    /**
+     * {@code isOrdered}: the rows come in the order the plan promises, otherwise they compare sorted.
+     */
+    private static void assertPlanSplitCursor(RecordCursorFactory plan, RecordCursor cursor, CharSequence expected, boolean isOrdered) {
+        final StringSink sink = new StringSink();
+        CursorPrinter.println(cursor, plan.getMetadata(), sink);
+        TestUtils.assertEquals(expected, isOrdered ? sink : sortedRows(sink));
+    }
+
+    /**
+     * The printed rows of {@code text} sorted, below their header.
+     */
+    private static String sortedRows(CharSequence text) {
+        final String[] lines = text.toString().split("\n");
+        Arrays.sort(lines, 1, lines.length);
+        return String.join("\n", lines) + "\n";
+    }
+
+    /**
+     * Whether the batch scans of the suite read column files explicitly, run with
+     * {@code -Dquestdb.test.batch.read.mode=io}, rather than mapping them.
+     */
+    private static boolean isExplicitRead() {
+        return configuration.getBatchReadMode() == ColumnReadMode.IO;
+    }
+
+    /**
+     * Compiles {@code sql} for {@code context} as a reader of the page frames of its scan does, as touch() and the HTTP
+     * export of a temp table do: when the suite reads the column files explicitly, which leaves a scan no frames, the
+     * reader asks for the frames, and the scan maps the column files.
+     */
+    private static RecordCursorFactory selectFrames(String sql, SqlExecutionContext context) throws SqlException {
+        context.setPageFrameRead(isExplicitRead());
+        try {
+            return select(sql, context);
+        } finally {
+            context.setPageFrameRead(false);
+        }
+    }
+
+    private static String instantiations(int generations, int instantiations) {
+        return "generations=" + generations + " instantiations=" + instantiations;
+    }
+
+    private static void assertPlanSplitRows(RecordCursorFactory plan, SqlExecutionContext context, String expected) throws SqlException {
+        final StringSink sink = new StringSink();
+        try (RecordCursor cursor = plan.getCursor(context)) {
+            CursorPrinter.println(cursor, plan.getMetadata(), sink);
+        }
+        TestUtils.assertEquals(expected, sink);
+    }
+
+    private static void assertPlanSplitRowsConcurrently(RecordCursorFactory plan, ObjList<SqlExecutionContextImpl> contexts, String expected) throws Exception {
+        final ObjList<String> all = new ObjList<>(contexts.size());
+        for (int i = 0; i < contexts.size(); i++) {
+            all.add(expected);
+        }
+        assertPlanSplitRowsConcurrently(plan, contexts, all);
+    }
+
+    /**
+     * Opens one execution of {@code plan} on each context at once, then reads each one twice, rewinding it in
+     * between, and asserts the rows it returns against those expected for its context.
+     */
+    private static void assertPlanSplitRowsConcurrently(RecordCursorFactory plan, ObjList<SqlExecutionContextImpl> contexts, ObjList<String> expected) throws Exception {
+        assertPlanSplitRowsConcurrently(plan, contexts, expected, true);
+    }
+
+    /**
+     * {@code isOrdered}: the rows come in the order the plan promises, otherwise they compare sorted.
+     */
+    private static void assertPlanSplitRowsConcurrently(RecordCursorFactory plan, ObjList<SqlExecutionContextImpl> contexts, ObjList<String> expected,
+                                                        boolean isOrdered) throws Exception {
+        final int n = contexts.size();
+        final CyclicBarrier opened = new CyclicBarrier(n);
+        try (ExecutorService threads = Executors.newFixedThreadPool(n)) {
+            final ObjList<Future<Void>> results = new ObjList<>(n);
+            for (int i = 0; i < n; i++) {
+                final SqlExecutionContextImpl context = contexts.getQuick(i);
+                final String rows = expected.getQuick(i);
+                results.add(threads.submit(() -> {
+                    final StringSink sink = new StringSink();
+                    try {
+                        try (RecordCursor cursor = plan.getCursor(context)) {
+                            opened.await(30, TimeUnit.SECONDS);
+                            CursorPrinter.println(cursor, plan.getMetadata(), sink);
+                            TestUtils.assertEquals(rows, isOrdered ? sink : sortedRows(sink));
+                            cursor.toTop();
+                            CursorPrinter.println(cursor, plan.getMetadata(), sink);
+                            TestUtils.assertEquals(rows, isOrdered ? sink : sortedRows(sink));
+                        }
+                        Assert.assertNull(context.getMemoryTracker());
+                    } finally {
+                        // a read of an external file takes a path of the thread, which ends with the task
+                        Path.clearThreadLocals();
+                    }
+                    return null;
+                }));
+            }
+            for (int i = 0; i < n; i++) {
+                results.getQuick(i).get(60, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    /**
+     * Prepares {@code sql} for {@code context}, opens one execution of the plan for each of {@code contexts}, whose
+     * worker counts {@code workerCounts} are, the first one of the prepared count, and reads them by turns; asserts that
+     * each returns {@code expected} and that its segments run its context's drivers, or the plan's own when no segment
+     * of the plan runs in parallel, and that afterwards an idle execution serves only an open of its drivers. An
+     * execution instantiated for context {@code i} instantiates {@code instantiations[i]} descriptors, when that list is
+     * not empty. Returns the drivers of the plan's own execution.
+     */
+    private static int assertDriversFollowEachContext(SqlCompiler compiler, SqlExecutionContext context, ObjList<SqlExecutionContextImpl> contexts,
+                                                      int[] workerCounts, IntList instantiations, String sql, String expected) throws Exception {
+        context.setQueryEngine(QueryEngine.BATCH);
+        try (InstantiationCounts counts = new InstantiationCounts(context.getCairoEngine());
+             RecordCursorFactory plan = compiler.compile(sql, context).getRecordCursorFactory()) {
+            counts.take();
+            final RecordCursorFactory batch = plan.getBaseFactory();
+            final ObjList<RecordCursor> cursors = new ObjList<>(contexts.size());
+            final IntList drivers;
+            try {
+                for (int i = 0; i < contexts.size(); i++) {
+                    cursors.add(batch.getCursor(contexts.getQuick(i)));
+                    assertOpenInstantiates("open " + i, counts.take(), i > 0 ? instantiations : null, i);
+                }
+                drivers = readByTurns(batch, cursors, expected);
+            } finally {
+                Misc.freeObjList(cursors);
+            }
+            final int prepared = drivers.getQuick(0);
+            for (int i = 0; i < contexts.size(); i++) {
+                Assert.assertEquals("drivers of context " + i, prepared > 1 ? workerCounts[i] : prepared, drivers.getQuick(i));
+            }
+            // the cursors closed in context order: the plan keeps its own execution and the first one back, of two
+            for (int i = 0; i < contexts.size(); i++) {
+                Assert.assertEquals("reopen " + i, drivers.getQuick(i), readDrivers(batch, contexts.getQuick(i), expected));
+                assertOpenInstantiates("reopen " + i, counts.take(), i == 2 ? instantiations : null, i);
+            }
+            return prepared;
+        } finally {
+            context.setQueryEngine(QueryEngine.LEGACY);
+        }
+    }
+
+    /**
+     * Prepares {@code sql} for {@code preparing}, whose context runs fewer drivers than {@code opening}, and asserts
+     * that the execution for {@code opening} returns {@code expected} and runs the drivers of its context, or the
+     * prepared plan's one when the description made the plan serial.
+     */
+    private static void assertDriversOfFewerPrepared(SqlCompiler compiler, SqlExecutionContextImpl preparing, SqlExecutionContextImpl opening,
+                                                     String sql, String expected) throws Exception {
+        try (RecordCursorFactory plan = compiler.compile(sql, preparing).getRecordCursorFactory()) {
+            final RecordCursorFactory batch = plan.getBaseFactory();
+            final int prepared = readDrivers(batch, preparing, expected);
+            Assert.assertTrue("prepared drivers " + prepared, prepared <= preparing.getSharedQueryWorkerCount());
+            Assert.assertEquals("prepared for " + preparing.getSharedQueryWorkerCount() + " workers", prepared > 1 ? opening.getSharedQueryWorkerCount() : prepared,
+                    readDrivers(batch, opening, expected));
+        }
+    }
+
+    /**
+     * Asserts the counts of an open of a described plan for context {@code context}: it generated nothing, and
+     * instantiated the descriptors only when {@code instantiations} is not null, as many as it names for the context
+     * when it is not empty.
+     */
+    private static void assertOpenInstantiates(String message, String counts, @Nullable IntList instantiations, int context) {
+        if (instantiations == null) {
+            Assert.assertEquals(message, instantiations(0, 0), counts);
+        } else if (instantiations.size() > 0) {
+            Assert.assertEquals(message, instantiations(0, instantiations.getQuick(context)), counts);
+        } else {
+            Assert.assertTrue(message + ": " + counts, counts.startsWith("generations=0 ") && !counts.equals(instantiations(0, 0)));
+        }
+    }
+
+    /**
+     * Reads the open {@code cursors} of {@code plan}, each on a thread of its own, by turns of a hundred rows, asserts
+     * that each returns {@code expected} and returns the drivers of each one's execution, see
+     * {@link ExchangeEvidence#getDrivers()}.
+     */
+    private static IntList readByTurns(RecordCursorFactory plan, ObjList<RecordCursor> cursors, String expected) throws Exception {
+        final CyclicBarrier turns = new CyclicBarrier(cursors.size());
+        final IntList drivers = new IntList(cursors.size());
+        try (ExecutorService threads = Executors.newFixedThreadPool(cursors.size())) {
+            final ObjList<Future<Integer>> reads = new ObjList<>(cursors.size());
+            for (int i = 0; i < cursors.size(); i++) {
+                final RecordCursor cursor = cursors.getQuick(i);
+                reads.add(threads.submit(() -> {
+                    final StringSink sink = new StringSink();
+                    CursorPrinter.println(plan.getMetadata(), sink);
+                    for (int row = 0; cursor.hasNext(); row++) {
+                        if (row % 100 == 0) {
+                            turns.await(30, TimeUnit.SECONDS);
+                        }
+                        CursorPrinter.println(cursor.getRecord(), plan.getMetadata(), sink);
+                    }
+                    TestUtils.assertEquals(expected, sink);
+                    final ExchangeEvidence evidence = new ExchangeEvidence();
+                    BatchExecution.readExchangeEvidence(cursor, evidence);
+                    return evidence.getDrivers();
+                }));
+            }
+            for (int i = 0; i < reads.size(); i++) {
+                drivers.add(reads.getQuick(i).get(60, TimeUnit.SECONDS));
+            }
+        }
+        return drivers;
+    }
+
+    /**
+     * Reads an execution of {@code plan}, a batch plan's factory, for {@code context}, asserts it returns
+     * {@code expected} and returns the drivers its execution ran, see {@link ExchangeEvidence#getDrivers()}.
+     */
+    private static int readDrivers(RecordCursorFactory plan, SqlExecutionContext context, String expected) throws SqlException {
+        final StringSink sink = new StringSink();
+        final ExchangeEvidence evidence = new ExchangeEvidence();
+        try (RecordCursor cursor = plan.getCursor(context)) {
+            CursorPrinter.println(cursor, plan.getMetadata(), sink);
+            BatchExecution.readExchangeEvidence(cursor, evidence);
+        }
+        TestUtils.assertEquals(expected, sink);
+        return evidence.getDrivers();
+    }
+
+    private static void assertRemainingIds(RecordCursor cursor, long first) {
+        for (long id = first; id < 4_000; id += id % 100 == 98 ? 1 : 99) {
+            assertNext(cursor, id);
+        }
+        Assert.assertFalse(cursor.hasNext());
+    }
+
+    private static void assertRemainingUnionIds(RecordCursor cursor) {
+        for (long id = 99; id < 4_000; id += id % 100 == 98 ? 1 : 99) {
+            assertNext(cursor, id);
+        }
+        assertNext(cursor, 100);
+        assertNext(cursor, 200);
+        assertNext(cursor, 1);
+        Assert.assertFalse(cursor.hasNext());
+    }
+
+    /**
+     * The rows of {@code text}, the header first, then the rows in their sorted order.
+     */
+    private static String counts(int generations, int serializations, int compiles) {
+        return "generations=" + generations + " ir=" + serializations + " jit=" + compiles;
+    }
+
+    private static void createPlanSplitTables(CairoEngine engine, SqlExecutionContext context) throws SqlException {
+        engine.execute("""
+                CREATE TABLE t AS (
+                    SELECT x id, ('k' || (x % 5))::SYMBOL k, (x % 100)::DOUBLE v, (x * 1_000_000)::TIMESTAMP ts
+                    FROM long_sequence(20_000)
+                ) TIMESTAMP(ts) PARTITION BY HOUR""", context);
+        engine.execute("CREATE TABLE u AS (SELECT ('k' || x)::SYMBOL k, x * 10 w FROM long_sequence(4))", context);
+    }
+
+    /**
+     * The tables of {@link #PLAN_SPLIT_DESCRIBED_SHAPES} beside those of {@link #createPlanSplitTables}: {@code ti}, whose
+     * SYMBOL column has an index, and {@code tp}, whose partitions but the last are Parquet.
+     */
+    private static void createDescribedTables(CairoEngine engine, SqlExecutionContext context) throws SqlException {
+        engine.execute("""
+                CREATE TABLE ti AS (
+                    SELECT x id, ('k' || (x % 5))::SYMBOL k, (x % 100)::DOUBLE v, (x * 1_000_000)::TIMESTAMP ts
+                    FROM long_sequence(20_000)
+                ), INDEX(k) TIMESTAMP(ts) PARTITION BY HOUR""", context);
+        engine.execute("""
+                CREATE TABLE tp AS (
+                    SELECT x id, ('k' || (x % 5))::SYMBOL k, (x % 100)::DOUBLE v, (x * 1_000_000)::TIMESTAMP ts
+                    FROM long_sequence(20_000)
+                ) TIMESTAMP(ts) PARTITION BY HOUR""", context);
+        engine.execute("ALTER TABLE tp CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-01T05'", context);
+    }
+
+    /**
+     * The tables of {@link #PLAN_SPLIT_JOIN_SHAPES} beside those of {@link #createPlanSplitTables}: {@code q}, a time
+     * series of the keys of {@code t} but {@code k0}, and {@code y}, a small dimension.
+     */
+    private static void createJoinTables(CairoEngine engine, SqlExecutionContext context) throws SqlException {
+        engine.execute("""
+                CREATE TABLE q AS (
+                    SELECT ('k' || (x % 4))::SYMBOL k, x * 1.5 p, (x * 7_000_000)::TIMESTAMP ts FROM long_sequence(3_000)
+                ) TIMESTAMP(ts) PARTITION BY HOUR""", context);
+        engine.execute("CREATE TABLE y AS (SELECT ('k' || x)::SYMBOL k, x * 100 c FROM long_sequence(3))", context);
+    }
+
+    /**
+     * The table of {@link #PLAN_SPLIT_INDEX_SOURCE_SHAPES}: {@code tk}, whose posting index of k covers id and v, and
+     * whose partitions before 03:00 are Parquet.
+     */
+    private static void createIndexSourceTable(CairoEngine engine, SqlExecutionContext context) throws SqlException {
+        engine.execute("CREATE TABLE tk (id LONG, k SYMBOL INDEX TYPE POSTING INCLUDE(id, v), v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR "
+                + "BYPASS WAL", context);
+        engine.execute("INSERT INTO tk SELECT x, ('k' || (x % 5))::SYMBOL, (x % 100)::DOUBLE, (x * 1_000_000)::TIMESTAMP FROM long_sequence(20_000)",
+                context);
+        engine.execute("ALTER TABLE tk CONVERT PARTITION TO PARQUET WHERE ts < '1970-01-01T03'", context);
+    }
+
+    /**
+     * Writes the file of {@link #PLAN_SPLIT_PARQUET_SHAPES}, e.parquet under the input root, in row groups of 2,000 rows
+     * from the table e, which it creates with {@code rows} rows, or adds rows to up to that count.
+     */
+    private static void writeParquet(CairoEngine engine, SqlExecutionContext context, int rows) throws Exception {
+        if (engine.getTableTokenIfExists("e") == null) {
+            engine.execute("CREATE TABLE e (x LONG, d DOUBLE, s VARCHAR, ts TIMESTAMP)", context);
+        }
+        engine.execute("INSERT INTO e SELECT x, x * 0.5, 's' || (x % 17), (x * 1_000_000)::TIMESTAMP FROM long_sequence(" + rows + ") "
+                + "WHERE x > (SELECT count() FROM e)", context);
+        if (inputRoot == null) {
+            inputRoot = temp.newFolder().getAbsolutePath();
+        }
+        try (Path path = new Path(); PartitionDescriptor descriptor = new PartitionDescriptor(); TableReader reader = engine.getReader("e")) {
+            PartitionEncoder.populateFromTableReader(reader, descriptor, 0);
+            PartitionEncoder.encodeWithOptions(descriptor, path.of(inputRoot).concat("e.parquet"), ParquetCompression.COMPRESSION_UNCOMPRESSED, true,
+                    false, 2_000, 0, ParquetVersion.PARQUET_VERSION_V1, 0.0);
+        }
+    }
+
+    private static void dropJoinTables(CairoEngine engine, SqlExecutionContext context) throws SqlException {
+        engine.execute("DROP TABLE q", context);
+        engine.execute("DROP TABLE y", context);
+    }
+
+    private static SqlExecutionContextImpl newPlanSplitContext() {
+        final SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(sqlExecutionContext.getSecurityContext());
+        context.setQueryEngine(QueryEngine.BATCH);
+        context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+        return context;
+    }
+
+    private static ObjList<SqlExecutionContextImpl> newPlanSplitContexts(CairoEngine engine, int workers, int count) {
+        final ObjList<SqlExecutionContextImpl> contexts = new ObjList<>(count);
+        for (int i = 0; i < count; i++) {
+            final SqlExecutionContextImpl context = TestUtils.createSqlExecutionCtx(engine, new BindVariableServiceImpl(engine.getConfiguration()), workers);
+            context.setQueryEngine(QueryEngine.BATCH);
+            context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            contexts.add(context);
+        }
+        return contexts;
+    }
+
+    /**
+     * Reads the rows of an execution of {@code plan} on {@code context} into {@code rows}, applying the WAL each time the
+     * execution waits for it, and returns the count of its waits. A guard applies the WAL to an open that waits in
+     * place, which the count then shows.
+     */
+    private static int planSplitWaitRows(RecordCursorFactory plan, SqlExecutionContext context, StringSink rows) throws Exception {
+        final AtomicReference<TaskWait> registered = new AtomicReference<>();
+        final CountDownLatch done = new CountDownLatch(1);
+        final Thread guard = new Thread(() -> {
+            try {
+                if (!done.await(10, TimeUnit.SECONDS)) {
+                    drainWalQueue();
+                }
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            } finally {
+                Path.clearThreadLocals();
+            }
+        });
+        guard.start();
+        try (RecordCursor cursor = plan.getCursor(context)) {
+            final ResultBatch result = Objects.requireNonNull(ResultBatch.of(cursor, registered::set));
+            CursorPrinter.println(plan.getMetadata(), rows);
+            int waits = 0;
+            for (ResultBatch.Status status; (status = result.poll()) != ResultBatch.Status.END; ) {
+                if (status == ResultBatch.Status.PENDING) {
+                    Assert.assertNotNull(registered.getAndSet(null));
+                    waits++;
+                    drainWalQueue();
+                    continue;
+                }
+                if (status == ResultBatch.Status.FAILED) {
+                    throw result.getFailure();
+                }
+                while (result.remaining() > 0) {
+                    CursorPrinter.println(result.nextRow(), plan.getMetadata(), rows);
+                }
+            }
+            return waits;
+        } finally {
+            done.countDown();
+            guard.join();
+        }
+    }
+
+    private static String printPlanSplitRows(SqlCompiler compiler, SqlExecutionContext context, String sql, QueryEngine queryEngine) throws SqlException {
+        final QueryEngine previous = context.getQueryEngine();
+        context.setQueryEngine(queryEngine);
+        try (RecordCursorFactory factory = compiler.compile(sql, context).getRecordCursorFactory();
+             RecordCursor cursor = factory.getCursor(context)) {
+            final StringSink sink = new StringSink();
+            CursorPrinter.println(cursor, factory.getMetadata(), sink);
+            return sink.toString();
+        } finally {
+            context.setQueryEngine(previous);
+        }
+    }
+
+    private static void runPlanSplit(int workers, CustomisableRunnable runnable) throws Exception {
+        final TestWorkerPool pool = new TestWorkerPool("plan-split", workers, Metrics.DISABLED, WorkerPoolMode.FIBER_HOST);
+        assertMemoryLeak(() -> TestUtils.execute(pool, (engine, compiler, context) -> {
+            context.setJitMode(SqlJitMode.JIT_MODE_ENABLED);
+            createPlanSplitTables(engine, context);
+            try {
+                runnable.run(engine, compiler, context);
+            } finally {
+                engine.execute("DROP TABLE t", context);
+                engine.execute("DROP TABLE u", context);
+            }
+        }, configuration, LOG));
+    }
+
+    private static void assertNext(RecordCursor cursor, long expected) {
+        Assert.assertTrue(cursor.hasNext());
+        Assert.assertEquals(expected, cursor.getRecord().getLong(0));
+    }
+
+    private static final class SessionIdentity extends AllowAllSecurityContext {
+        private final String login;
+
+        private SessionIdentity(CharSequence principal, String login) {
+            super(false, principal);
+            this.login = login;
+        }
+
+        @Override
+        public CharSequence getSessionPrincipal() {
+            return login;
+        }
+
+        @Override
+        protected SecurityContext newPrincipalContext(CharSequence principal) {
+            return new SessionIdentity(principal, login);
+        }
+    }
+
+    /**
+     * {@code isDescribed}: every family of the join shape's plan is converted, so a later execution instantiates its
+     * descriptors and generates nothing.
+     */
+    private record PlanSplitJoinShape(String sql, boolean isDescribed) {
+    }
+
+    /**
+     * {@code hasJitFilter}: a filter of the shape compiles to a JIT filter, whose IR the generation serializes once and
+     * whose native code it compiles once for all drivers. {@code hasDriverSubquery}: each driver's filter instantiates the
+     * same scalar sub-query plan. {@code subqueries}: the sub-queries the compilation generates once each, otherwise.
+     * {@code isDescribed}: every family of the plan is converted, so a later execution instantiates its descriptors,
+     * its sub-queries' included, and generates nothing.
+     */
+    private record PlanSplitShape(String sql, boolean hasJitFilter, boolean hasDriverSubquery, int subqueries, boolean isDescribed) {
+        private PlanSplitShape(String sql, boolean hasJitFilter, boolean hasDriverSubquery, boolean isDescribed) {
+            this(sql, hasJitFilter, hasDriverSubquery, 0, isDescribed);
+        }
+    }
+
+    /**
+     * {@code isOrdered}: the plan promises the order of its rows, which compare sorted otherwise. {@code isDescribed}:
+     * every family of the plan is converted, so a later execution instantiates its descriptors and generates nothing.
+     * {@code readsTable}: an execution reads the table, so the change of its structure fails each open, which a plan
+     * that proves its table read empty never reads.
+     */
+    private record PlanSplitAggregateShape(String sql, boolean isOrdered, boolean isDescribed, boolean readsTable) {
+        /**
+         * The printed rows as the shape compares them.
+         */
+        String rows(String printed) {
+            return isOrdered ? printed : sortedRows(printed);
+        }
+    }
+
+    /**
+     * Counts the plans generated and the SAMPLE BY bucket stages built while it is open: those that compute the bucket
+     * of each row and those that read the buckets of their input.
+     */
+    private static final class BucketCounts implements BatchTestHooks.CompileObserver, QuietCloseable {
+        private final AtomicInteger computed = new AtomicInteger();
+        private final AtomicInteger generations = new AtomicInteger();
+        private final BatchTestHooks hooks;
+        private final AtomicInteger read = new AtomicInteger();
+
+        private BucketCounts(CairoEngine engine) {
+            hooks = engine.getBatchTestHooks();
+            hooks.setCompileObserver(this);
+        }
+
+        @Override
+        public void close() {
+            hooks.setCompileObserver(null);
+        }
+
+        @Override
+        public void onGenerate() {
+            generations.incrementAndGet();
+        }
+
+        @Override
+        public void onJitCompile() {
+        }
+
+        @Override
+        public void onJitSerialize() {
+        }
+
+        @Override
+        public void onSampleByBucket(boolean hasInputBuckets) {
+            (hasInputBuckets ? read : computed).incrementAndGet();
+        }
+
+        /**
+         * The counts since the previous call.
+         */
+        private String take() {
+            return "generations=" + generations.getAndSet(0) + " computed=" + computed.getAndSet(0) + " read=" + read.getAndSet(0);
+        }
+    }
+
+    /**
+     * Counts the plans generated and the descriptors instantiated while it is open; fails each generation while
+     * {@link #failGenerations} says so, and the instantiation of the descriptor {@link #failAt} names, counting from that
+     * call, when that is not zero.
+     */
+    private static final class InstantiationCounts implements BatchTestHooks.CompileObserver, QuietCloseable {
+        private final AtomicInteger generations = new AtomicInteger();
+        private final BatchTestHooks hooks;
+        private final AtomicInteger instantiations = new AtomicInteger();
+        private volatile int failAt;
+        private volatile boolean isGenerationFailing;
+
+        private InstantiationCounts(CairoEngine engine) {
+            hooks = engine.getBatchTestHooks();
+            hooks.setCompileObserver(this);
+        }
+
+        @Override
+        public void close() {
+            hooks.setCompileObserver(null);
+        }
+
+        @Override
+        public void onGenerate() {
+            generations.incrementAndGet();
+            if (isGenerationFailing) {
+                throw CairoException.nonCritical().put("injected generation failure");
+            }
+        }
+
+        @Override
+        public void onInstantiate() {
+            if (instantiations.incrementAndGet() == failAt) {
+                throw CairoException.nonCritical().put("injected instantiation failure");
+            }
+        }
+
+        @Override
+        public void onJitCompile() {
+        }
+
+        @Override
+        public void onJitSerialize() {
+        }
+
+        private void failGenerations(boolean isFailing) {
+            isGenerationFailing = isFailing;
+        }
+
+        private void failAt(int instantiation) {
+            instantiations.set(0);
+            failAt = instantiation;
+        }
+
+        /**
+         * The counts since the previous call.
+         */
+        private String take() {
+            return instantiations(generations.getAndSet(0), instantiations.getAndSet(0));
+        }
+    }
+
+    /**
+     * A wait the pending-injection harness registers, which becomes ready when the test runs its wake.
+     */
+    private static final class InjectedWait extends TaskWait {
+        private final boolean isFiredAtArm;
+        private final ConcurrentLinkedQueue<Runnable> wakes;
+
+        private InjectedWait(ConcurrentLinkedQueue<Runnable> wakes) {
+            this(wakes, false);
+        }
+
+        /**
+         * {@code isFiredAtArm}: the wait fires as it is armed, otherwise when the test runs the wakes it queued.
+         */
+        private InjectedWait(ConcurrentLinkedQueue<Runnable> wakes, boolean isFiredAtArm) {
+            this.wakes = wakes;
+            this.isFiredAtArm = isFiredAtArm;
+        }
+
+        @Override
+        public void arm(Runnable wake) {
+            if (isFiredAtArm) {
+                wake.run();
+            } else {
+                wakes.add(wake);
+            }
+        }
+
+        @Override
+        public void close() {
+        }
+
+        @Override
+        public int getReason() {
+            return FiberWaitCoordinator.REASON_PROGRESS;
+        }
+    }
+
+    /**
+     * Counts the plans generated, the JIT filter IR serialized and compiled and the classes defined while it is open.
+     */
+    private static final class PlanSplitCounts implements BatchTestHooks.CompileObserver, Runnable, QuietCloseable {
+        private final AtomicInteger classes = new AtomicInteger();
+        private final AtomicInteger generations = new AtomicInteger();
+        private final BatchTestHooks hooks;
+        private final AtomicInteger jitCompiles = new AtomicInteger();
+        private final AtomicInteger jitSerializations = new AtomicInteger();
+        private final AtomicInteger overloadSelections = new AtomicInteger();
+        // the threads whose instantiations met at the barrier of overlapInstantiations
+        private final Set<Thread> overlapping = ConcurrentHashMap.newKeySet();
+        private volatile CyclicBarrier overlap;
+
+        private PlanSplitCounts(CairoEngine engine) {
+            hooks = engine.getBatchTestHooks();
+            hooks.setCompileObserver(this);
+            BytecodeAssembler.setClassDefinitionObserver(this);
+        }
+
+        @Override
+        public void close() {
+            hooks.setCompileObserver(null);
+            BytecodeAssembler.setClassDefinitionObserver(null);
+        }
+
+        @Override
+        public void onGenerate() {
+            generations.incrementAndGet();
+        }
+
+        @Override
+        public void onJitCompile() {
+            jitCompiles.incrementAndGet();
+        }
+
+        @Override
+        public void onJitSerialize() {
+            jitSerializations.incrementAndGet();
+        }
+
+        @Override
+        public void onInstantiate() {
+            final CyclicBarrier barrier = overlap;
+            if (barrier != null && overlapping.add(Thread.currentThread())) {
+                try {
+                    barrier.await(30, TimeUnit.SECONDS);
+                } catch (Exception e) {
+                    throw new AssertionError("instantiations did not overlap", e);
+                }
+            }
+        }
+
+        @Override
+        public void onOverloadSelection() {
+            overloadSelections.incrementAndGet();
+        }
+
+        @Override
+        public void run() {
+            classes.incrementAndGet();
+        }
+
+        /**
+         * Makes the instantiations of the next {@code parties} threads wait inside the instantiation until all of them
+         * are, none with zero; returns the threads whose instantiations met since the previous call.
+         */
+        private int overlapInstantiations(int parties) {
+            final int met = overlapping.size();
+            overlapping.clear();
+            overlap = parties > 0 ? new CyclicBarrier(parties) : null;
+            return met;
+        }
+
+        /**
+         * The counts since the previous call.
+         */
+        private String take() {
+            return "generations=" + generations.getAndSet(0) + " ir=" + jitSerializations.getAndSet(0)
+                    + " jit=" + jitCompiles.getAndSet(0) + " classes=" + classes.getAndSet(0) + " sel=" + overloadSelections.getAndSet(0);
+        }
+    }
+}

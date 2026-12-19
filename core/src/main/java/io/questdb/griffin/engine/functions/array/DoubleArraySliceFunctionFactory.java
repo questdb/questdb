@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.array;
 
+
 public class DoubleArraySliceFunctionFactory extends DoubleArrayAccessFunctionFactory {
     @Override
     public String getSignature() {

@@ -228,6 +228,11 @@ public class ModeSymbolGroupByFunction extends SymbolFunction implements UnaryFu
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isSymbolTableStatic() {
         return effectiveArg.isSymbolTableStatic();
     }

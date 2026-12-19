@@ -147,7 +147,7 @@ final class ParquetPushdownPlanning {
         if (!(expression instanceof FunctionExpression call)) {
             return;
         }
-        final String name = call.getName();
+        final String name = call.getIntrinsicName();
         if (call.isAnd()) {
             collect(call.argumentAt(0), input, sourceIndexes, target);
             collect(call.argumentAt(1), input, sourceIndexes, target);
@@ -155,7 +155,7 @@ final class ParquetPushdownPlanning {
             final int valueMark = target.valueMark();
             final int columnId = collectOrValues(call, input, sourceIndexes, -1, target);
             commit(target, columnId, PushdownFilterCondition.OP_EQ, TemporalReading.EXACT, false, valueMark, input);
-        } else if (call.isMembershipTest() && call.getArgumentCount() >= 2) {
+        } else if (call.isMembershipTest() && call.getOverload().isIntrinsic() && call.getArgumentCount() >= 2) {
             final int columnId = columnId(call.argumentAt(0), input, sourceIndexes);
             if (columnId >= 0) {
                 collectIn(call, columnId, input, target);
@@ -183,7 +183,7 @@ final class ParquetPushdownPlanning {
      */
     private static void collectComparison(FunctionExpression call, boolean isNegated, OutputSchema input, @Nullable IntList sourceIndexes,
                                           ParquetPushdown target) {
-        final int operation = operation(call.getName());
+        final int operation = operation(call.getIntrinsicName());
         if (operation == PushdownFilterCondition.OP_UNSUPPORTED || isNegated && complement(operation) == PushdownFilterCondition.OP_UNSUPPORTED) {
             return;
         }
@@ -328,7 +328,7 @@ final class ParquetPushdownPlanning {
             final int left = collectOrValues(call.argumentAt(0), input, sourceIndexes, columnId, target);
             return left < 0 ? -1 : collectOrValues(call.argumentAt(1), input, sourceIndexes, left, target);
         }
-        if (!"=".equals(call.getName())) {
+        if (!"=".equals(call.getIntrinsicName())) {
             return -1;
         }
         int column = columnId(call.argumentAt(0), input, sourceIndexes);

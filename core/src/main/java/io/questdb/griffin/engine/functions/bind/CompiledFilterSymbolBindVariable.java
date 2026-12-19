@@ -52,6 +52,23 @@ public class CompiledFilterSymbolBindVariable extends SymbolFunction {
     }
 
     @Override
+    public void cursorClosed() {
+        symbolTable = null;
+        symbolFunction.cursorClosed();
+    }
+
+    public int getColumnIndex() {
+        return columnIndex;
+    }
+
+    /**
+     * The function of the symbol's text: a bind variable or a constant.
+     */
+    public Function getSymbolFunction() {
+        return symbolFunction;
+    }
+
+    @Override
     public int getInt(Record rec) {
         final CharSequence symbolStr = symbolFunction.getStrA(null);
         return symbolTable.keyOf(symbolStr);

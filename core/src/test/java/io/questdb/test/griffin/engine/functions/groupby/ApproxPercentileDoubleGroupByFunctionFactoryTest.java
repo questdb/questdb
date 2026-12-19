@@ -24,12 +24,63 @@
 
 package io.questdb.test.griffin.engine.functions.groupby;
 
+import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.std.MemoryTag;
+import io.questdb.std.Unsafe;
 import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class ApproxPercentileDoubleGroupByFunctionFactoryTest extends AbstractCairoTest {
+
+    @Test
+    public void testCountsObeyQueryLimitAndReopenAfterDenial() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("create table h as (select (x % 1201)::int k, (1L + (x / 1201) * 11 + x % 7)::double d from long_sequence(96080))");
+            final long previousLimit = configuration.getQueryMemoryLimitBytes();
+            final QueryEngine previousEngine = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try {
+                for (String percentiles : new String[]{"0.5", "array[0.25, 0.75]", "0.5, 3", "array[0.25, 0.75], 3"}) {
+                    try (RecordCursorFactory factory = select("select k, approx_percentile(d, " + percentiles + ") v from h group by k")) {
+                        final long idle = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION);
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024);
+                        final CairoException denied = Assert.assertThrows(CairoException.class, () -> {
+                            try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                                while (cursor.hasNext()) {
+                                    cursor.getRecord().getInt(0);
+                                }
+                            }
+                        });
+                        Assert.assertTrue(denied.isOutOfMemory());
+                        TestUtils.assertContains(denied.getFlyweightMessage(), "memoryTag=" + MemoryTag.NATIVE_GROUP_BY_FUNCTION);
+                        Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
+                        setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 16L << 20);
+                        int groups = 0;
+                        try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                            while (cursor.hasNext()) {
+                                final double result = percentiles.startsWith("array")
+                                        ? cursor.getRecord().getArray(1, factory.getMetadata().getColumnType(1)).getDouble(0)
+                                        : cursor.getRecord().getDouble(1);
+                                Assert.assertTrue(result > 0 && result < 1000);
+                                groups++;
+                            }
+                        }
+                        Assert.assertEquals(1201, groups);
+                        Assert.assertEquals(idle, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_GROUP_BY_FUNCTION));
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(previousEngine);
+                setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, previousLimit);
+            }
+        });
+    }
 
     @Test
     public void testApprox0thPercentileDoubleValues() throws Exception {

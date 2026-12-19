@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions.date;
 
 
+
 /**
  * Floors timestamps with modulo relative to a timestamp from 1970-01-01, as
  * well as an offset from the epoch start.

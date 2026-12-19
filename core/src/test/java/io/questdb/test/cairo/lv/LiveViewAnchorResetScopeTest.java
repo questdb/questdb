@@ -50,7 +50,7 @@ import io.questdb.griffin.engine.functions.columns.LongColumn;
 import io.questdb.griffin.engine.functions.window.BasePartitionedBivariateWindowFunction;
 import io.questdb.griffin.engine.functions.window.BasePartitionedWindowFunction;
 import io.questdb.griffin.engine.window.WindowFunction;
-import io.questdb.griffin.engine.window.WindowRecordCursorFactory;
+import io.questdb.cairo.lv.IncrementalWindowFactory;
 import io.questdb.std.LongHashSet;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
@@ -1006,8 +1006,8 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
                 while (root instanceof QueryProgress) {
                     root = root.getBaseFactory();
                 }
-                Assert.assertTrue(root instanceof WindowRecordCursorFactory);
-                final WindowRecordCursorFactory wf = (WindowRecordCursorFactory) root;
+                Assert.assertTrue(root instanceof IncrementalWindowFactory);
+                final IncrementalWindowFactory wf = (IncrementalWindowFactory) root;
                 final ObjList<WindowFunction> anchorable = wf.getAnchorableWindowFunctions();
                 Assert.assertNotNull("the anchored window must contribute a function", anchorable);
                 // sum() over the anchored window is the only member; the EXCLUDE CURRENT
@@ -1178,6 +1178,8 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
      */
     @Test
     public void testFrontierSweepReclaimsARingShapedAnchoredFunctionsStateAndArena() throws Exception {
+        // This test inspects the per-function legacy ring and scratch arenas.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "legacy");
         // Four accounts in the seed bucket, so three have to fall behind the frontier before
         // the trigger's stale-percent arm - half the map at its default - lets a sweep fire.
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_PARTITION_COMPACT_THRESHOLD, 2);
@@ -1323,6 +1325,8 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
      */
     @Test
     public void testFrontierSweepReclaimsEveryDecimalRingArena() throws Exception {
+        // This test inspects the physical legacy ring arena for each overload.
+        setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "legacy");
         setProperty(PropertyKey.CAIRO_LIVE_VIEW_PARTITION_COMPACT_THRESHOLD, 2);
         assertMemoryLeak(() -> {
             // One column per decimal storage width, since the width picks the implementation
@@ -1944,7 +1948,7 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
     private static ObjList<WindowFunction> anchorableFunctions(LiveViewInstance instance) {
         RecordCursorFactory factory = instance.getCompiledFactory();
         while (factory != null) {
-            if (factory instanceof WindowRecordCursorFactory windowFactory) {
+            if (factory instanceof IncrementalWindowFactory windowFactory) {
                 final ObjList<WindowFunction> anchorable = windowFactory.getAnchorableWindowFunctions();
                 Assert.assertNotNull("the anchored window must contribute a function", anchorable);
                 return anchorable;
@@ -1955,7 +1959,7 @@ public class LiveViewAnchorResetScopeTest extends AbstractLiveViewTest {
             }
             break;
         }
-        throw new IllegalStateException("compiled factory does not contain a WindowRecordCursorFactory");
+        throw new IllegalStateException("compiled factory does not contain a IncrementalWindowFactory");
     }
 
     /**

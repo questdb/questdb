@@ -29,6 +29,8 @@
 
 package io.questdb.std.histogram.org.HdrHistogram;
 
+import io.questdb.griffin.engine.groupby.GroupByAllocator;
+
 import io.questdb.cairo.CairoException;
 import org.jetbrains.annotations.NotNull;
 
@@ -175,6 +177,17 @@ public class DoubleHistogram extends EncodableHistogram implements DoubleValueRe
                             final Class<? extends AbstractHistogram> internalCountsHistogramClass,
                             AbstractHistogram internalCountsHistogram,
                             boolean mimicInternalModel) {
+        this(highestToLowestValueRatio, numberOfSignificantValueDigits, internalCountsHistogramClass, internalCountsHistogram, mimicInternalModel, null);
+    }
+
+    /** Creates the aggregate's ordinary HDR counts in its arena, or on heap for callers without one. */
+    public static DoubleHistogram forGroupBy(long highestToLowestValueRatio, int digits, GroupByAllocator allocator) {
+        return new DoubleHistogram(highestToLowestValueRatio, digits, Histogram.class, null, false, allocator);
+    }
+
+    DoubleHistogram(long highestToLowestValueRatio, int numberOfSignificantValueDigits,
+                    Class<? extends AbstractHistogram> internalCountsHistogramClass, AbstractHistogram internalCountsHistogram,
+                    boolean mimicInternalModel, GroupByAllocator allocator) {
         try {
             if (highestToLowestValueRatio < 2) {
                 throw new IllegalArgumentException("highestToLowestValueRatio must be >= 2");
@@ -192,15 +205,21 @@ public class DoubleHistogram extends EncodableHistogram implements DoubleValueRe
 
             if (internalCountsHistogram == null) {
                 // Create the internal counts histogram:
-                Constructor<? extends AbstractHistogram> histogramConstructor =
-                        internalCountsHistogramClass.getConstructor(long.class, long.class, int.class);
+                if (allocator != null) {
+                    valuesHistogram = internalCountsHistogramClass == PackedHistogram.class
+                            ? new PackedHistogram(1, integerValueRange - 1, numberOfSignificantValueDigits, allocator)
+                            : new GroupByCountsHistogram(integerValueRange - 1, numberOfSignificantValueDigits, allocator);
+                } else {
+                    Constructor<? extends AbstractHistogram> histogramConstructor =
+                            internalCountsHistogramClass.getConstructor(long.class, long.class, int.class);
 
-                valuesHistogram =
-                        histogramConstructor.newInstance(
-                                1L,
-                                (integerValueRange - 1),
-                                numberOfSignificantValueDigits
-                        );
+                    valuesHistogram =
+                            histogramConstructor.newInstance(
+                                    1L,
+                                    (integerValueRange - 1),
+                                    numberOfSignificantValueDigits
+                            );
+                }
 
                 // We want the auto-ranging to tend towards using a value range that will result in using the
                 // lower tracked value ranges and leave the higher end empty unless the range is actually used.
@@ -1268,6 +1287,9 @@ public class DoubleHistogram extends EncodableHistogram implements DoubleValueRe
                 while (value >= currentHighestValueLimitInAutoRange);
             }
         } catch (CairoException ex) {
+            if (ex.isOutOfMemory()) {
+                throw ex;
+            }
             // Build the base error message first
             CairoException err = CairoException.nonCritical().put("The value ").put(value)
                     .put(" is out of bounds for histogram, current covered range [")
@@ -1381,6 +1403,9 @@ public class DoubleHistogram extends EncodableHistogram implements DoubleValueRe
                 integerValuesHistogram.recordConvertedDoubleValueWithCount(value, count);
                 return;
             } catch (CairoException ex) {
+                if (ex.isOutOfMemory()) {
+                    throw ex;
+                }
                 // A race that would pass the auto-range check above and would still take an AIOOB
                 // can only occur due to a value that would have been valid becoming invalid due
                 // to a concurrent adjustment operation. Such adjustment operations can happen no
@@ -1408,6 +1433,9 @@ public class DoubleHistogram extends EncodableHistogram implements DoubleValueRe
                 integerValuesHistogram.recordConvertedDoubleValue(value);
                 return;
             } catch (CairoException ex) {
+                if (ex.isOutOfMemory()) {
+                    throw ex;
+                }
                 // A race that would pass the auto-range check above and would still take an AIOOB
                 // can only occur due to a value that would have been valid becoming invalid due
                 // to a concurrent adjustment operation. Such adjustment operations can happen no
@@ -1486,6 +1514,9 @@ public class DoubleHistogram extends EncodableHistogram implements DoubleValueRe
                     newLowestValueInAutoRange *= shiftMultiplier;
                     newHighestValueLimitInAutoRange *= shiftMultiplier;
                 } catch (CairoException ex) {
+                    if (ex.isOutOfMemory()) {
+                        throw ex;
+                    }
                     // Failed to shift, try to expand size instead:
                     handleShiftValuesException(numberOfBinaryOrdersOfMagnitude, ex);
                     // Successfully expanded histogram range by numberOfBinaryOrdersOfMagnitude, but not
@@ -1547,6 +1578,9 @@ public class DoubleHistogram extends EncodableHistogram implements DoubleValueRe
                     integerValuesHistogram.shiftValuesLeft(numberOfBinaryOrdersOfMagnitude,
                             newIntegerToDoubleValueConversionRatio);
                 } catch (CairoException ex) {
+                    if (ex.isOutOfMemory()) {
+                        throw ex;
+                    }
                     // Failed to shift, try to expand size instead:
                     handleShiftValuesException(numberOfBinaryOrdersOfMagnitude, ex);
                     // First expand the highest limit to reflect successful size expansion:

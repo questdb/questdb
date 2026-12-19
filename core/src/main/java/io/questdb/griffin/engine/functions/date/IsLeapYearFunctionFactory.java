@@ -36,9 +36,7 @@ import io.questdb.griffin.engine.functions.NullRejectingFunctionFactory;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
-import io.questdb.std.datetime.CommonUtils;
 
 public class IsLeapYearFunctionFactory implements NullRejectingFunctionFactory {
 
@@ -80,12 +78,7 @@ public class IsLeapYearFunctionFactory implements NullRejectingFunctionFactory {
 
         @Override
         public boolean getBool(Record rec) {
-            final long value = arg.getTimestamp(rec);
-            if (value == Numbers.LONG_NULL) {
-                return Boolean.FALSE;
-            }
-            final int year = driver.getYear(value);
-            return CommonUtils.isLeapYear(year);
+            return driver.isLeapYear(arg.getTimestamp(rec));
         }
 
         @Override

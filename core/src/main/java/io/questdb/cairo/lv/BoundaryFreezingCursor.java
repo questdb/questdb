@@ -29,6 +29,7 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.engine.window.WindowFunction;
 import io.questdb.std.LongList;
+import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import org.jetbrains.annotations.Nullable;
 
@@ -64,6 +65,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
     // Per-boundary row positions, one per entry in boundaries; null when the
     // caller derives the position from its own running row count instead.
     private LongList positions;
+    private long emitFloor;
     // The merged rows a keyed replay owes below the boundary this cursor is about to
     // freeze, or null when the replay emits every row of the range itself. See RowDrain.
     private RowDrain rowDrain;
@@ -95,6 +97,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
         session = null;
         positions = null;
         instance = null;
+        emitFloor = Numbers.LONG_NULL;
         rowDrain = null;
         freezeBudget = null;
         freezeLimit = 0;
@@ -148,13 +151,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
         if (!base.hasNext()) {
             return false;
         }
-        // Strictly below: a boundary AT this row's timestamp waits for the next
-        // row, which is what admits the boundary's complete timestamp tie.
-        final long timestamp = base.getRecord().getTimestamp(timestampIndex);
-        while (captured < freezeLimit
-                && boundaries.getQuick(captured).maxTimestamp < timestamp) {
-            freezeOne();
-        }
+        beforeRow(base.getRecord());
         return true;
     }
 
@@ -177,7 +174,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
      * @param boundaries     the logical boundaries to re-version, ascending
      * @param positions      per-boundary live-view row positions, or null when the
      *                       caller stamps a running position through
-     *                       {@link #setRowPosition(long)}
+     *                       {@link #setRowPosition(long, long)}
      * @param functions      the live compiled window functions
      * @param anchorWindow   the live anchor window, or null
      * @param session        the repair session recording freeze progress, or null
@@ -244,6 +241,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
         this.captured = captured;
         this.timestampIndex = timestampIndex;
         this.instance = instance;
+        this.emitFloor = Numbers.LONG_NULL;
         this.rowDrain = null;
         this.rowPosition = 0;
         this.freezeBudget = null;
@@ -289,7 +287,7 @@ final class BoundaryFreezingCursor implements RecordCursor {
      * records would count the replayed rows below it and none of the merged ones - and
      * the ladder's cumulative positions would then describe a row set nothing wrote.
      * <p>
-     * The replay still stamps {@link #setRowPosition} after every row it appends itself,
+     * The replay still stamps {@link #setRowPosition(long)} after every row it appends itself,
      * and that stamp already carries whatever this drained before it, so the two compose
      * rather than overwrite each other.
      */
@@ -303,6 +301,15 @@ final class BoundaryFreezingCursor implements RecordCursor {
      * {@code k} carries the position of row {@code k - 1}.
      */
     public void setRowPosition(long rowPosition) {
+        setRowPosition(rowPosition, Long.MAX_VALUE);
+    }
+
+    /**
+     * Stamps the start position; when no {@link RowDrain} is bound, each subsequent
+     * row at or above the emit floor advances it.
+     */
+    public void setRowPosition(long rowPosition, long emitFloor) {
+        this.emitFloor = emitFloor;
         this.rowPosition = rowPosition;
     }
 
@@ -316,6 +323,22 @@ final class BoundaryFreezingCursor implements RecordCursor {
         // The freeze cursor deliberately survives: the wrapping factory rewinds
         // the chain when it opens the incremental cursor, before any row is read.
         base.toTop();
+    }
+
+    void beforeRow(Record record) {
+        beforeTimestamp(record.getTimestamp(timestampIndex));
+    }
+
+    void beforeTimestamp(long timestamp) {
+        // Strictly below: a boundary AT this row's timestamp waits for the next
+        // row, which is what admits the boundary's complete timestamp tie.
+        while (captured < freezeLimit
+                && boundaries.getQuick(captured).maxTimestamp < timestamp) {
+            freezeOne();
+        }
+        if (positions == null && rowDrain == null && timestamp >= emitFloor) {
+            rowPosition++;
+        }
     }
 
     private void freezeOne() {

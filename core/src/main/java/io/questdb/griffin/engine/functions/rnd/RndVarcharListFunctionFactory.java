@@ -46,7 +46,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
 import org.jetbrains.annotations.Nullable;
 
-public class RndVarcharListFunctionFactory implements FunctionFactory {
+public class RndVarcharListFunctionFactory implements RndFunctionFactory {
     @Override
     public @Nullable BoundExpression bindCall(
             int position,
@@ -82,7 +82,7 @@ public class RndVarcharListFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Utf8 newInstance(
             int position,
             @Transient ObjList<Function> args,
             @Transient IntList argPositions,
@@ -123,7 +123,7 @@ public class RndVarcharListFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static final class RndVarcharListFunction extends VarcharFunction implements Function {
+    private static final class RndVarcharListFunction extends VarcharFunction implements Utf8 {
         private final int count;
         private final ObjList<Utf8String> symbols;
         private Rnd rnd;
@@ -135,12 +135,17 @@ public class RndVarcharListFunctionFactory implements FunctionFactory {
 
         @Override
         public Utf8Sequence getVarcharA(Record rec) {
-            return rndSymbol();
+            return nextVarchar(rnd, false);
         }
 
         @Override
         public Utf8Sequence getVarcharB(Record rec) {
-            return rndSymbol();
+            return nextVarchar(rnd, true);
+        }
+
+        @Override
+        public Utf8Sequence nextVarchar(Rnd rnd, boolean secondary) {
+            return symbols.getQuick(rnd.nextPositiveInt() % count);
         }
 
         @Override
@@ -149,22 +154,9 @@ public class RndVarcharListFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val("rnd_varchar(").val((Sinkable) symbols).val(')');
         }
 
-        private Utf8String rndSymbol() {
-            return symbols.getQuick(rnd.nextPositiveInt() % count);
-        }
     }
 }

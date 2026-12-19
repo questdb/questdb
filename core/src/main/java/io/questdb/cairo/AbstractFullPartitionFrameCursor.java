@@ -28,7 +28,6 @@ import io.questdb.cairo.sql.PartitionFrame;
 import io.questdb.cairo.sql.PartitionFrameCursor;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
-import io.questdb.std.Misc;
 import org.jetbrains.annotations.TestOnly;
 
 /**
@@ -50,7 +49,8 @@ public abstract class AbstractFullPartitionFrameCursor implements PartitionFrame
         // avoid double-close in case of cursor not closing the reader, query progress catching the leak
         // and then factory is trying to close the cursor and the reader
         if (reader != null && reader.isActive()) {
-            reader = Misc.free(reader);
+            reader.releaseFrameCursor();
+            reader = null;
         }
     }
 

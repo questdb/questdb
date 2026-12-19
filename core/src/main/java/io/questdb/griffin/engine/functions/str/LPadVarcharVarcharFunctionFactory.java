@@ -74,6 +74,14 @@ public class LPadVarcharVarcharFunctionFactory implements FallibleFunctionFactor
         return new LPadVarcharFunc(strFunc, lenFunc, fillTextFunc, maxLength);
     }
 
+    @Nullable
+    public static Utf8StringSink pad(Utf8Sequence str, int len, Utf8Sequence fillText, Utf8StringSink sink, int maxLength) {
+        if (str != null && len >= 0 && fillText != null && fillText.size() > 0) {
+            return lPadVarchar0(str, Utf8s.validateUtf8(str), len, maxLength, fillText, Utf8s.validateUtf8(fillText), sink);
+        }
+        return null;
+    }
+
     private static Utf8StringSink lPadVarchar0(
             Utf8Sequence str,
             int strLength,
@@ -160,10 +168,7 @@ public class LPadVarcharVarcharFunctionFactory implements FallibleFunctionFactor
 
         @Nullable
         private Utf8StringSink lPadVarchar(Utf8Sequence str, int len, Utf8Sequence fillText, Utf8StringSink sink) {
-            if (str != null && len >= 0 && fillText != null && fillText.size() > 0) {
-                return lPadVarchar0(str, Utf8s.validateUtf8(str), len, maxLength, fillText, Utf8s.validateUtf8(fillText), sink);
-            }
-            return null;
+            return pad(str, len, fillText, sink, maxLength);
         }
     }
 

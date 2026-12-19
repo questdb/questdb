@@ -40,7 +40,7 @@ import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import org.jetbrains.annotations.NotNull;
 
-public class FirstIntGroupByFunction extends IntFunction implements GroupByFunction, UnaryFunction {
+public class FirstIntGroupByFunction extends IntFunction implements GroupByFunction.OrderedBatch, UnaryFunction {
     protected final Function arg;
     protected final int argColumnIndex;
     protected int valueIndex;
@@ -64,8 +64,9 @@ public class FirstIntGroupByFunction extends IntFunction implements GroupByFunct
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
+        final int value = arg.getInt(record);
         mapValue.putLong(valueIndex, rowId);
-        mapValue.putInt(valueIndex + 1, arg.getInt(record));
+        mapValue.putInt(valueIndex + 1, value);
     }
 
     @Override
@@ -162,6 +163,11 @@ public class FirstIntGroupByFunction extends IntFunction implements GroupByFunct
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return UnaryFunction.super.isThreadSafe();
     }
@@ -187,11 +193,6 @@ public class FirstIntGroupByFunction extends IntFunction implements GroupByFunct
     @Override
     public void setNull(MapValue mapValue) {
         setInt(mapValue, Numbers.INT_NULL);
-    }
-
-    @Override
-    public boolean supportsBatchComputation() {
-        return true;
     }
 
     @Override

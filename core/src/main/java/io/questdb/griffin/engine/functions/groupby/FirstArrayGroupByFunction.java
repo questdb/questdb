@@ -63,8 +63,8 @@ public class FirstArrayGroupByFunction extends ArrayFunction implements GroupByF
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         ArrayView array = arg.getArray(record);
+        mapValue.putLong(valueIndex, rowId);
         if (array == null || array.isNull()) {
             mapValue.putLong(valueIndex + 1, 0);
         } else {
@@ -77,8 +77,8 @@ public class FirstArrayGroupByFunction extends ArrayFunction implements GroupByF
     @Override
     public void computeNext(MapValue mapValue, Record record, long rowId) {
         if (rowId < mapValue.getLong(valueIndex)) {
-            mapValue.putLong(valueIndex, rowId);
             ArrayView array = arg.getArray(record);
+            mapValue.putLong(valueIndex, rowId);
             if (array == null || array.isNull()) {
                 mapValue.putLong(valueIndex + 1, 0);
             } else {
@@ -136,6 +136,11 @@ public class FirstArrayGroupByFunction extends ArrayFunction implements GroupByF
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

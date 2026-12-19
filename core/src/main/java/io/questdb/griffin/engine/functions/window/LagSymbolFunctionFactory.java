@@ -35,7 +35,7 @@ import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
-public class LagSymbolFunctionFactory extends AbstractWindowFunctionFactory {
+public class LagSymbolFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments {
 
     private static final String SIGNATURE = LeadLagWindowFunctionFactoryHelper.LAG_NAME + "(KV)";
 

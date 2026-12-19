@@ -34,8 +34,14 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 
-public class ShowServerVersionNumCursorFactory extends AbstractRecordCursorFactory {
+public class ShowServerVersionNumCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     private static final GenericRecordMetadata METADATA = new GenericRecordMetadata();
     private static final int SIZE = 1;
     private final ShowServerVersionNumRecordCursor cursor = new ShowServerVersionNumRecordCursor();
@@ -45,9 +51,19 @@ public class ShowServerVersionNumCursorFactory extends AbstractRecordCursorFacto
     }
 
     @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("show").detail("parameter", "server_version_num");
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) {
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         return cursor;
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override

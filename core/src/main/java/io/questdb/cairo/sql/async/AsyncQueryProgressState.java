@@ -46,7 +46,17 @@ public final class AsyncQueryProgressState {
         return waitQueue;
     }
 
-    void signalProgress() {
+    public boolean register(FiberWaitCoordinator coordinator, long token, long observedVersion) {
+        if (!coordinator.armEvent(token, waitQueue)) {
+            return false;
+        }
+        if (version.get() != observedVersion) {
+            coordinator.fire(token, FiberWaitCoordinator.REASON_PROGRESS);
+        }
+        return true;
+    }
+
+    public void signalProgress() {
         version.incrementAndGet();
         waitQueue.fireAll();
     }

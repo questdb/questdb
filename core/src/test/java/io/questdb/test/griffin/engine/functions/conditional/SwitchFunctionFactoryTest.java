@@ -2956,6 +2956,38 @@ public class SwitchFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testIntegerKeysIncludeSentinelsOfTheKeyMap() throws Exception {
+        // The branch index used -1 as its empty key, so WHEN -1 never matched. A simple CASE picks the branch
+        // that the searched CASE with = picks, for -1 and the other edge values of each integer key type.
+        assertMemoryLeak(() -> {
+            final String[][] types = {
+                    {"INT", "-1", "0", "-2_147_483_647", "2_147_483_647"},
+                    {"LONG", "-1", "0", "-9_223_372_036_854_775_807", "9_223_372_036_854_775_807"},
+                    {"SHORT", "-1", "0", "-32_768", "32_767"},
+                    {"BYTE", "-1", "0", "-128", "127"},
+                    {"CHAR", "'z'", "'a'", "' '", "'~'"},
+                    {"TIMESTAMP", "-1", "0", "-9_223_372_036_854_775_807", "9_223_372_036_854_775_807"}
+            };
+            for (String[] t : types) {
+                final String type = t[0];
+                execute("DROP TABLE IF EXISTS k");
+                execute("CREATE TABLE k (x " + type + ")");
+                execute("INSERT INTO k VALUES (" + t[1] + "::" + type + "), (" + t[2] + "::" + type + "), (" + t[3] + "::" + type + "), ("
+                        + t[4] + "::" + type + "), (NULL)");
+                final String simple = "SELECT x, CASE x WHEN " + t[1] + "::" + type + " THEN 'a' WHEN " + t[2] + "::" + type + " THEN 'b' WHEN "
+                        + t[3] + "::" + type + " THEN 'c' ELSE 'd' END r FROM k";
+                final String searched = "SELECT x, CASE WHEN x = " + t[1] + "::" + type + " THEN 'a' WHEN x = " + t[2] + "::" + type + " THEN 'b' WHEN x = "
+                        + t[3] + "::" + type + " THEN 'c' ELSE 'd' END r FROM k";
+                assertSqlCursors(searched, simple);
+                final StringSink result = new StringSink();
+                printSql(simple, result);
+                TestUtils.assertContains(type, result, "\ta\n");
+            }
+        });
+    }
+
+    @Test
+
     public void testIntervalKeyMatchesAsEquals() throws Exception {
         // The second key shares its start with the first and its end with the third. An interval of
         // another timestamp type equals no value, as with '=', and a NULL interval matches NULL.

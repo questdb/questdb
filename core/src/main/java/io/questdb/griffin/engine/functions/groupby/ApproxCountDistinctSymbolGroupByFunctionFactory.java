@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.groupby;
 
+
 /**
  * Counts the distinct keys of a symbol, each of which stands for one value of its symbol table, so a symbol does
  * not take the implicit conversion to INT that would count the numbers its values spell.

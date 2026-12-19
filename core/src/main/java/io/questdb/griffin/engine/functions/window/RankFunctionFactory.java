@@ -390,7 +390,7 @@ public class RankFunctionFactory extends AbstractWindowFunctionFactory {
         }
     }
 
-    protected static class RankOverPartitionFunction extends LongFunction implements Function, WindowFunction, Reopenable {
+    protected static class RankOverPartitionFunction extends LongFunction implements Function, LiveViewWindowFunctionPlan.Binding, Reopenable {
 
         private final CairoConfiguration configuration;
         private final boolean isDense;
@@ -876,13 +876,13 @@ public class RankFunctionFactory extends AbstractWindowFunctionFactory {
         }
 
         @Override
+        public LiveViewWindowFunctionPlan takeWindowPlan(ObjList<? extends Function> nativeKeys) {
+            return new LiveViewWindowFunctionPlan(LiveViewWindowFunctionPlan.partitioned(name), null, partitionByRecord.getFunctions(), nativeKeys);
+        }
+
+        @Override
         public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val("()");
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(')');
+            LiveViewWindowFunctionPlan.partitioned(name).toPlan(sink, null, null, partitionByRecord.getFunctions());
         }
 
         @Override

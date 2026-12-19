@@ -27,16 +27,29 @@ package io.questdb.test.griffin;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.AggregateLowering;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryCacheBuilder;
 import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.ScalarLowering;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TemporalReading;
+import io.questdb.griffin.WindowLowering;
+import io.questdb.griffin.engine.functions.ArgSwappingFunctionFactory;
+import io.questdb.griffin.engine.functions.NegatingFunctionFactory;
 import io.questdb.griffin.engine.functions.PolicyTextFunctionFactory;
 import io.questdb.griffin.engine.functions.TemporalTextFunctionFactory;
+import io.questdb.griffin.engine.functions.catalogue.GlobFilesFunctionFactory;
+import io.questdb.griffin.engine.functions.constants.IntConstant;
+import io.questdb.griffin.engine.functions.eq.EqIntFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.CountGroupByFunctionFactory;
 import io.questdb.griffin.engine.functions.groupby.ModeBooleanGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.groupby.SumIntGroupByFunctionFactory;
+import io.questdb.griffin.engine.functions.str.LengthStrFunctionFactory;
+import io.questdb.griffin.engine.functions.test.TestCountWindowFunctionFactory;
+import io.questdb.griffin.engine.functions.window.RowNumberFunctionFactory;
 import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
@@ -80,6 +93,156 @@ public class FunctionFactoryDescriptorTest {
                 + "stddev_pop, stddev_samp, sum, sum_t, sumx, var_pop, var_samp, variance, vwap, weighted_avg, weighted_stddev, "
                 + "weighted_stddev_freq, weighted_stddev_rel]", independent.toString());
         Assert.assertEquals(FunctionFactory.OrderDependence.NONE, new FunctionFactoryDescriptor(new ModeBooleanGroupByFunctionFactory()).getOrderDependence());
+    }
+
+    @Test
+    public void testArgumentReadForEveryRowBelongsToTheDeclaringClass() throws SqlException {
+        final TreeSet<String> undeclared = new TreeSet<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            if (factory.isGroupBy() && !new FunctionFactoryDescriptor(factory).isArgumentReadForEveryRow()) {
+                undeclared.add(factory.getSignature());
+            }
+        }
+        // GroupByTest#testAggregatesDeclareHowTheyReadTheirArguments checks the declarations against the reads: every
+        // aggregate reads its computed arguments in every update whatever the state of its group, except these, which
+        // read them only for some rows, such as first() and bool_and(), or read no argument
+        Assert.assertEquals("[arg_max(AD), arg_max(AL), arg_max(AN), arg_max(DD), arg_max(DL), arg_max(DN), arg_max(LD), arg_max(LN), "
+                + "arg_max(ND), arg_max(NL), arg_max(NZ), arg_max(ZN), arg_max(ØD), arg_max(ØI), arg_max(ØL), arg_max(ØN), "
+                + "arg_min(AD), arg_min(AL), arg_min(AN), arg_min(DD), arg_min(DL), arg_min(DN), arg_min(LD), arg_min(LN), "
+                + "arg_min(ND), arg_min(NL), arg_min(NZ), arg_min(ZN), arg_min(ØD), arg_min(ØI), arg_min(ØL), arg_min(ØN), "
+                + "bool_and(T), bool_or(T), count(), first(A), first(B), first(D), first(D[]), first(E), first(F), first(G), first(H), "
+                + "first(I), first(K), first(L), first(M), first(N), first(S), first(T), first(X), first(Z), first(Ø), first(Ξ), "
+                + "grouping(V), grouping_id(V), isOrdered(L), isOrdered(X), last(A), last(B), last(D), last(D[]), last(E), last(F), "
+                + "last(G), last(H), last(I), last(K), last(L), last(M), last(N), last(S), last(T), last(X), last(Z), last(Ø), "
+                + "last(Ξ)]", undeclared.toString());
+        // a subclass may change how the aggregate reads its argument, so it does not inherit what its parent declares
+        Assert.assertFalse(new FunctionFactoryDescriptor(new SumIntGroupByFunctionFactory() { }).isArgumentReadForEveryRow());
+    }
+
+    @Test
+    public void testEmptyInputResultBelongsToTheDeclaringClass() throws SqlException {
+        // a subclass may change what the aggregate computes, so it does not inherit what its parent declares
+        Assert.assertEquals(FunctionFactory.EmptyInputResult.NULL, new FunctionFactoryDescriptor(new SumIntGroupByFunctionFactory()).getEmptyInputResult());
+        Assert.assertEquals(FunctionFactory.EmptyInputResult.ZERO, new FunctionFactoryDescriptor(new CountGroupByFunctionFactory()).getEmptyInputResult());
+        Assert.assertEquals(FunctionFactory.EmptyInputResult.UNKNOWN, new FunctionFactoryDescriptor(new SumIntGroupByFunctionFactory() { }).getEmptyInputResult());
+        Assert.assertEquals(FunctionFactory.EmptyInputResult.UNKNOWN, new FunctionFactoryDescriptor(new LengthStrFunctionFactory()).getEmptyInputResult());
+    }
+
+    @Test
+    public void testIntrinsicNamesHaveOnlyIntrinsicOverloads() throws SqlException {
+        // A rule that reads FunctionExpression.getIntrinsicName() or FunctionFactoryCache.hasOnlyIntrinsicOverloads()
+        // skips a call whose implementation carries no intrinsic annotation, so a built-in overload added without
+        // one would silently drop the rule for its arguments. Among the scalars and among the aggregates, a name
+        // is intrinsic in every built-in overload or in none; window and table functions, such as glob(s), which
+        // lists files, are separate functions.
+        final TreeMap<String, TreeSet<String>> intrinsic = new TreeMap<>();
+        final TreeMap<String, TreeSet<String>> opaque = new TreeMap<>();
+        for (FunctionFactory factory : new FunctionFactoryCacheBuilder().scan(null).build()) {
+            if (factory.isWindow() || factory.isCursor() || factory instanceof GlobFilesFunctionFactory
+                    || factory.getClass().getName().contains(".functions.test.")) {
+                continue;
+            }
+            final FunctionFactoryDescriptor descriptor = new FunctionFactoryDescriptor(factory);
+            final String key = (factory.isGroupBy() ? "aggregate " : "scalar ") + descriptor.getName();
+            (descriptor.isIntrinsic() ? intrinsic : opaque).computeIfAbsent(key, k -> new TreeSet<>()).add(factory.getSignature());
+        }
+        final StringSink mixed = new StringSink();
+        for (var entry : intrinsic.entrySet()) {
+            final TreeSet<String> signatures = opaque.get(entry.getKey());
+            if (signatures != null) {
+                mixed.put(entry.getKey()).put(": ").put(signatures.toString()).put('\n');
+            }
+        }
+        TestUtils.assertEquals("", mixed);
+        // the names the rules match; FunctionFactoryCache derives !=, <>, <= and >= from these and keeps their
+        // implementations, and with them the annotations
+        for (String name : new String[]{
+                "=", "<", ">", "in", "between", "within", "not", "and", "or", "like", "ilike",
+                "~", "!~", "+", "-", "*", "/", "%", "cast", "dateadd", "hour"
+        }) {
+            Assert.assertTrue(name, intrinsic.containsKey("scalar " + name));
+        }
+        for (String name : new String[]{
+                "count", "sum", "avg", "min", "max", "first", "last", "ksum", "nsum", "grouping", "grouping_id"
+        }) {
+            Assert.assertTrue(name, intrinsic.containsKey("aggregate " + name));
+        }
+    }
+
+    @Test
+    public void testNestedAliasesPreserveTheBoundImplementation() throws SqlException {
+        final var base = new EqIntFunctionFactory();
+        final var swapped = new ArgSwappingFunctionFactory("=", base);
+        final var negated = new NegatingFunctionFactory("!=", swapped);
+        final var alias = new FunctionFactoryDescriptor(negated);
+        Assert.assertSame(negated, alias.getFactory());
+        Assert.assertSame(base, alias.getImplementation());
+        Assert.assertTrue(alias.isSwapped());
+        Assert.assertTrue(alias.isNegated());
+        Assert.assertEquals(ScalarLowering.Operation.EQ_INT, alias.getScalarLowering());
+        Assert.assertEquals(new FunctionFactoryDescriptor(base).isIntrinsic(), alias.isIntrinsic());
+        final var original = new FunctionFactoryDescriptor(new NegatingFunctionFactory("=", new ArgSwappingFunctionFactory("!=", negated)));
+        Assert.assertSame(base, original.getImplementation());
+        Assert.assertFalse(original.isSwapped());
+        Assert.assertFalse(original.isNegated());
+        Assert.assertTrue(original.isEquality());
+        final ObjList<Function> args = new ObjList<>(2);
+        args.add(IntConstant.ZERO);
+        args.add(IntConstant.ZERO);
+        final IntList positions = new IntList(2);
+        positions.add(0);
+        positions.add(1);
+        try (Function equal = original.getFactory().newInstance(0, args, positions, null, null)) {
+            Assert.assertTrue(equal.getBool(null));
+        }
+        final var custom = new NegatingFunctionFactory("!=", base) { };
+        final var customAlias = new FunctionFactoryDescriptor(new ArgSwappingFunctionFactory("!=", custom));
+        Assert.assertSame(custom, customAlias.getImplementation());
+        Assert.assertNull(customAlias.getScalarLowering());
+        Assert.assertFalse(customAlias.isIntrinsic());
+        Assert.assertFalse(customAlias.isNegated());
+        Assert.assertTrue(customAlias.isSwapped());
+    }
+
+    @Test
+    public void testScalarLoweringBelongsToTheConcreteFactory() throws SqlException {
+        final var builtin = new LengthStrFunctionFactory();
+        Assert.assertEquals(ScalarLowering.Operation.LENGTH_STR, new FunctionFactoryDescriptor(builtin).getScalarLowering());
+        Assert.assertNull(descriptorOf(builtin.getSignature()).getScalarLowering());
+        Assert.assertNull(new FunctionFactoryDescriptor(new LengthStrFunctionFactory() { }).getScalarLowering());
+
+        final var sumBuiltin = new SumIntGroupByFunctionFactory();
+        final var sumDescriptor = new FunctionFactoryDescriptor(sumBuiltin);
+        Assert.assertEquals(AggregateLowering.Family.SUM, sumDescriptor.getAggregateLowering());
+        Assert.assertTrue(sumDescriptor.isIntrinsic());
+        final var sumSubDescriptor = new FunctionFactoryDescriptor(new SumIntGroupByFunctionFactory() { });
+        Assert.assertNull(sumSubDescriptor.getAggregateLowering());
+        Assert.assertFalse(sumSubDescriptor.isIntrinsic());
+
+        final var sumCustomDescriptor = new FunctionFactoryDescriptor(new SumIntGroupByFunctionFactory() {
+            @Override
+            public AggregateLowering.Family getAggregateLowering() {
+                return AggregateLowering.Family.SUM;
+            }
+
+            @Override
+            public boolean isAggregateIntrinsic() {
+                return true;
+            }
+        });
+        Assert.assertEquals(AggregateLowering.Family.SUM, sumCustomDescriptor.getAggregateLowering());
+        Assert.assertTrue(sumCustomDescriptor.isIntrinsic());
+
+        final var winBuiltin = new RowNumberFunctionFactory();
+        Assert.assertEquals(WindowLowering.Family.ROW_NUMBER, new FunctionFactoryDescriptor(winBuiltin).getWindowLowering());
+        Assert.assertNull(new FunctionFactoryDescriptor(new RowNumberFunctionFactory() { }).getWindowLowering());
+        final var winCustomDescriptor = new FunctionFactoryDescriptor(new RowNumberFunctionFactory() {
+            @Override
+            public WindowLowering.Family getWindowLowering() {
+                return WindowLowering.Family.ROW_NUMBER;
+            }
+        });
+        Assert.assertEquals(WindowLowering.Family.ROW_NUMBER, winCustomDescriptor.getWindowLowering());
     }
 
     @Test
@@ -204,14 +367,14 @@ public class FunctionFactoryDescriptorTest {
             if (!factory.isWindow()) {
                 Assert.assertFalse(factory.getSignature(), factory.isFrameAggregate());
             } else if (factory.isFrameAggregate()) {
-                Assert.assertTrue(factory.getSignature(), groupByNames.contains(name));
+                Assert.assertTrue(factory.getSignature(), groupByNames.contains(name) || factory instanceof TestCountWindowFunctionFactory);
                 frameAggregates.add(name);
             } else if (groupByNames.contains(name)) {
                 orderReadingNamesakes.add(factory.getSignature());
             }
         }
         Assert.assertEquals("[avg, corr, count, covar_pop, covar_samp, ksum, max, min, percentile_cont, percentile_disc, quantile_cont, "
-                + "quantile_disc, stddev, stddev_pop, stddev_samp, sum, var_pop, var_samp, variance]", frameAggregates.toString());
+                + "quantile_disc, stddev, stddev_pop, stddev_samp, sum, test_count, var_pop, var_samp, variance]", frameAggregates.toString());
         // EMA and VWEMA, which require ORDER BY
         Assert.assertEquals("[avg(DSD), avg(DSDD)]", orderReadingNamesakes.toString());
     }

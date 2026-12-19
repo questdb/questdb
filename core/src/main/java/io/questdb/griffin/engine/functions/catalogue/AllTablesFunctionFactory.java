@@ -31,15 +31,18 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.GenericRecordMetadata;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -86,22 +89,28 @@ public class AllTablesFunctionFactory implements FunctionFactory {
         };
     }
 
-    public static class AllTablesCursorFactory extends AbstractRecordCursorFactory {
+    public static class AllTablesCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         public static final Log LOG = LogFactory.getLog(AllTablesCursorFactory.class);
-        private final AllTablesRecordCursor cursor;
-        private final VisibleTablesSnapshot tables;
+        private final CatalogueRecordCursor cursor;
 
         public AllTablesCursorFactory(CairoConfiguration configuration) {
             super(METADATA);
-            tables = new VisibleTablesSnapshot(configuration);
-            cursor = new AllTablesRecordCursor(tables);
+            cursor = new CatalogueRecordCursor(new AllTablesRows(configuration));
         }
 
         @Override
-        public RecordCursor getCursor(SqlExecutionContext executionContext) {
-            tables.refresh(executionContext);
-            cursor.of(executionContext.getCircuitBreaker());
-            return cursor;
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("all_tables");
+        }
+
+        @Override
+        public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+            return cursor.of(executionContext);
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override
@@ -116,53 +125,43 @@ public class AllTablesFunctionFactory implements FunctionFactory {
 
         @Override
         protected void _close() {
-            cursor.close();
+            cursor.free();
         }
 
-        private static class AllTablesRecordCursor implements NoRandomAccessRecordCursor {
+        /**
+         * The names of the tables the caller may see.
+         */
+        private static class AllTablesRows implements CatalogueRows {
             private final AllTablesRecord record = new AllTablesRecord();
             private final VisibleTablesSnapshot tables;
-            private SqlExecutionCircuitBreaker circuitBreaker;
             private int iteratorIdx = -1;
 
-            public AllTablesRecordCursor(VisibleTablesSnapshot tables) {
-                this.tables = tables;
-            }
-
-            public void of(SqlExecutionCircuitBreaker circuitBreaker) {
-                this.circuitBreaker = circuitBreaker;
-                toTop();
+            private AllTablesRows(CairoConfiguration configuration) {
+                tables = new VisibleTablesSnapshot(configuration);
             }
 
             @Override
-            public void close() {
-            }
-
-            @Override
-            public Record getRecord() {
+            public Record getRow() {
                 return record;
             }
 
             @Override
-            public boolean hasNext() {
-                circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+            public boolean next() {
                 if (iteratorIdx < tables.size() - 1) {
                     record.of(tables.getQuick(++iteratorIdx));
                     return true;
                 }
-
                 return false;
             }
 
             @Override
-            public long size() {
-                return -1;
+            public void open(SqlExecutionContext executionContext) {
+                tables.refresh(executionContext);
+                toTop();
             }
 
             @Override
-            public long preComputedStateSize() {
-                // no state
-                return 0;
+            public void release() {
             }
 
             @Override

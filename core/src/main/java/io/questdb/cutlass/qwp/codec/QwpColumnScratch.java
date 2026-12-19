@@ -74,6 +74,8 @@ final class QwpColumnScratch implements QuietCloseable {
     // {@link #resetConnSymbolMap} when a new query begins so that native keys from
     // a different cursor/table don't reuse stale mappings.
     final IntIntHashMap connKeyToConnId = new IntIntHashMap();
+    // the dictionary the keys of connKeyToConnId belong to
+    private SymbolTable keyDictionary;
     final Decimal128 decimal128Sink = new Decimal128();
     final Decimal256 decimal256Sink = new Decimal256();
     long arrayHeapAddr;
@@ -1104,8 +1106,17 @@ final class QwpColumnScratch implements QuietCloseable {
         }
     }
 
+    /** Binds the dictionary of the keys this column appends: the keys of another dictionary mean other values. */
+    void bindKeyDictionary(SymbolTable dictionary) {
+        if (keyDictionary != dictionary) {
+            connKeyToConnId.clear();
+            keyDictionary = dictionary;
+        }
+    }
+
     void clearConnKeyMap() {
         connKeyToConnId.clear();
+        keyDictionary = null;
     }
 
     void ensureArrayHeapCapacity(int required) {

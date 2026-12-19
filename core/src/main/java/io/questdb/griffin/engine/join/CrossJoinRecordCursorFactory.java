@@ -56,6 +56,13 @@ public class CrossJoinRecordCursorFactory extends AbstractJoinRecordCursorFactor
         }
     }
 
+    public static long reportedSize(long left, long right) {
+        if (left < 0 || right < 0) {
+            return -1;
+        }
+        return CrossJoinRecordCursor.multiplySaturating(left, right);
+    }
+
     @Override
     public boolean followedOrderByAdvice() {
         return masterFactory.followedOrderByAdvice();

@@ -35,6 +35,9 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
 import io.questdb.std.Numbers;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8s;
 
 /**
  * Helpers shared by the cursor-comparison factories (for example {@code col > (select ...)}),
@@ -185,26 +188,25 @@ public final class ScalarSubQueryUtils {
     }
 
     /**
-     * Opens the scalar sub-query cursor and reads its single value as a timestamp of {@code timestampType},
-     * converting the column the way a constant of the column's type converts to that timestamp type. The row-count
-     * contract matches {@link #readTimestamp(RecordCursorFactory, SqlExecutionContext, int)}.
+     * Reads the single value of the open scalar sub-query cursor as a timestamp of {@code timestampType}, converting
+     * the column the way a constant of the column's type converts to that timestamp type, and closes the cursor on
+     * every path. The row-count contract matches {@link #readTimestamp(RecordCursorFactory, SqlExecutionContext, int)}.
      *
-     * @param factory          the scalar sub-query cursor factory with exactly one column
-     * @param executionContext the execution context used to open the cursor
-     * @param position         the parse position of the sub-query, used for the error marker
-     * @param timestampType    the timestamp type of the returned value
+     * @param cursor        the open cursor of the scalar sub-query, which has exactly one column
+     * @param columnType    the type of that column
+     * @param position      the parse position of the sub-query, used for the error marker
+     * @param timestampType the timestamp type of the returned value
      * @return the converted value, or {@link Numbers#LONG_NULL} for a zero-row or null result
      * @throws SqlException if the sub-query yields more than one row
      */
     public static long readTimestamp(
-            RecordCursorFactory factory,
-            SqlExecutionContext executionContext,
+            RecordCursor cursor,
+            int columnType,
             int position,
             int timestampType
     ) throws SqlException {
-        final int columnType = factory.getMetadata().getColumnType(0);
         final TimestampDriver driver = ColumnType.getTimestampDriver(timestampType);
-        try (RecordCursor cursor = factory.getCursor(executionContext)) {
+        try (cursor) {
             if (!cursor.hasNext()) {
                 return Numbers.LONG_NULL;
             }
@@ -214,12 +216,40 @@ public final class ScalarSubQueryUtils {
         }
     }
 
+    public static CharSequence readTextValue(Record record, int tag, StringSink sink) {
+        sink.clear();
+        switch (tag) {
+            case ColumnType.VARCHAR -> {
+                final Utf8Sequence value = record.getVarcharA(0);
+                return value != null && Utf8s.utf8ToUtf16(value, sink) ? sink : null;
+            }
+            case ColumnType.CHAR -> {
+                final char value = record.getChar(0);
+                if (value == 0) {
+                    return null;
+                }
+                sink.put(value);
+            }
+            case ColumnType.BYTE, ColumnType.SHORT, ColumnType.INT, ColumnType.LONG -> {
+                final long value = readLongValue(record, tag);
+                if (value == Numbers.LONG_NULL) {
+                    return null;
+                }
+                sink.put(value);
+            }
+            default -> {
+                final CharSequence value = tag == ColumnType.STRING ? record.getStrA(0) : tag == ColumnType.SYMBOL ? record.getSymA(0) : null;
+                if (value == null) {
+                    return null;
+                }
+                sink.put(value);
+            }
+        }
+        return sink;
+    }
+
     /**
      * Builds the error for a comparison operand whose type no scalar sub-query comparison supports.
-     *
-     * @param position the parse position of the operand
-     * @param type     the {@link ColumnType} of the operand
-     * @return the error to throw
      */
     public static SqlException unsupportedOperand(int position, int type) {
         return SqlException.$(position, "cannot compare ").put(ColumnType.nameOf(type)).put(" with a scalar sub-query");

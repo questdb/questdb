@@ -74,7 +74,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
     private final MillisecondClock clock;
     private final SOUnboundedCountDownLatch doneLatch = new SOUnboundedCountDownLatch();
     private final AsyncQueryErrorState errorState = new AsyncQueryErrorState("unexpected reduce error");
-    private final LongList frameRowCounts = new LongList();
+    private final LongList frameRowEnds = new LongList();
     private final MessageBus messageBus;
     private final MPSequence reducePubSeq;
     private final RingQueue<UnorderedPageFrameReduceTask> reduceQueue;
@@ -430,7 +430,11 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
      */
     public long getFrameRowCount(int frameIndex) {
         final LongList roundTaskRowCounts = this.roundTaskRowCounts;
-        return roundTaskRowCounts != null ? roundTaskRowCounts.getQuick(frameIndex) : frameRowCounts.getQuick(frameIndex);
+        return roundTaskRowCounts != null ? roundTaskRowCounts.getQuick(frameIndex) : frameRowEnds.getQuick(frameIndex) - getFrameRowOffset(frameIndex);
+    }
+
+    public long getFrameRowOffset(int frameIndex) {
+        return frameIndex > 0 ? frameRowEnds.getQuick(frameIndex - 1) : 0;
     }
 
     /**
@@ -557,7 +561,7 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
         isReadyToDispatch = false;
         // Drop the borrowed tracker reference; the provider owns the native block.
         memoryTracker = null;
-        frameRowCounts.clear();
+        frameRowEnds.clear();
         // Drop the retained Throwable so a pooled sequence does not pin it while idle.
         errorState.clear();
 
@@ -638,8 +642,10 @@ public class UnorderedPageFrameSequence<T extends StatefulAtom> extends Abstract
 
     private void buildAddressCache() {
         PageFrame frame;
+        long rowEnd = getFrameRowOffset(frameCount);
         while ((frame = frameCursor.next()) != null) {
-            frameRowCounts.add(frame.getPartitionHi() - frame.getPartitionLo());
+            rowEnd += frame.getPartitionHi() - frame.getPartitionLo();
+            frameRowEnds.add(rowEnd);
             frameAddressCache.add(frameCount++, frame);
         }
 

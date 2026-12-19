@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.groupby;
 
+
 public class CountDistinctBooleanGroupByFunctionFactory extends CountDistinctIntGroupByFunctionFactory {
     @Override
     public String getSignature() {

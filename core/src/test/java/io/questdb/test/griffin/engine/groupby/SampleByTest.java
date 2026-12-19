@@ -48,6 +48,7 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SingleSymbolFilter;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlCompilerImpl;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
@@ -233,6 +234,125 @@ public class SampleByTest extends AbstractCairoTest {
             ") timestamp(created) " +
             "PARTITION BY MONTH BYPASS WAL " +
             "WITH maxUncommittedRows=500000, o3MaxLag=600000000us;";
+
+    @Test
+    public void testFillLinearKeyMissingAtTheEdges() throws Exception {
+        // A key's buckets before its first row and after its last one lie on the line through its two nearest rows:
+        // b has rows at 02:00 and 04:00. c has a single row, so no line passes through it, and its other buckets
+        // read NULL; they used to read the gap entries the cursor had never written.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k SYMBOL, v DOUBLE, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                    ('a', 0.0, '2024-01-01T00:00:00.000000Z'),
+                    ('b', 10.0, '2024-01-01T02:00:00.000000Z'),
+                    ('c', 7.0, '2024-01-01T03:00:00.000000Z'),
+                    ('b', 30.0, '2024-01-01T04:00:00.000000Z'),
+                    ('a', 60.0, '2024-01-01T06:00:00.000000Z')
+                    """);
+            assertQuery("SELECT ts, k, avg(v) a FROM x SAMPLE BY 1h FILL(LINEAR) ALIGN TO FIRST OBSERVATION ORDER BY ts, k")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .expectSize()
+                    .withPlanContaining("Sample By\n")
+                    .returns("""
+                            ts\tk\ta
+                            2024-01-01T00:00:00.000000Z\ta\t0.0
+                            2024-01-01T00:00:00.000000Z\tb\t-10.0
+                            2024-01-01T00:00:00.000000Z\tc\tnull
+                            2024-01-01T01:00:00.000000Z\ta\t10.0
+                            2024-01-01T01:00:00.000000Z\tb\t0.0
+                            2024-01-01T01:00:00.000000Z\tc\tnull
+                            2024-01-01T02:00:00.000000Z\ta\t20.0
+                            2024-01-01T02:00:00.000000Z\tb\t10.0
+                            2024-01-01T02:00:00.000000Z\tc\tnull
+                            2024-01-01T03:00:00.000000Z\ta\t30.0
+                            2024-01-01T03:00:00.000000Z\tb\t20.0
+                            2024-01-01T03:00:00.000000Z\tc\t7.0
+                            2024-01-01T04:00:00.000000Z\ta\t40.0
+                            2024-01-01T04:00:00.000000Z\tb\t30.0
+                            2024-01-01T04:00:00.000000Z\tc\tnull
+                            2024-01-01T05:00:00.000000Z\ta\t50.0
+                            2024-01-01T05:00:00.000000Z\tb\t40.0
+                            2024-01-01T05:00:00.000000Z\tc\tnull
+                            2024-01-01T06:00:00.000000Z\ta\t60.0
+                            2024-01-01T06:00:00.000000Z\tb\t50.0
+                            2024-01-01T06:00:00.000000Z\tc\tnull
+                            """);
+        });
+    }
+
+    @Test
+    public void testFillLinearKeyedEdgesAndSingleRowKeys() throws Exception {
+        // FILL(LINEAR) draws each key's line through its rows: between two rows it interpolates, before the first and
+        // after the last row it extends the line through the two nearest rows, and a key with one row has no line, so
+        // its other buckets read NULL. b has rows 10 at 02:00, 40 at 03:00 and 20 at 05:00: the leading edge follows
+        // the slope 30 of its first two rows, the trailing edge the slope -10 of its last two. c has its only row in
+        // the first bucket and d in the last.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE x (k SYMBOL, v DOUBLE, n LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO x VALUES
+                    ('a', 0.0, 0, '2024-01-01T00:00:00.000000Z'),
+                    ('c', 7.0, 7, '2024-01-01T00:30:00.000000Z'),
+                    ('b', 10.0, 1, '2024-01-01T02:00:00.000000Z'),
+                    ('b', 40.0, 4, '2024-01-01T03:00:00.000000Z'),
+                    ('b', 20.0, 2, '2024-01-01T05:00:00.000000Z'),
+                    ('a', 60.0, 6, '2024-01-01T06:00:00.000000Z'),
+                    ('d', 9.0, 9, '2024-01-01T06:10:00.000000Z')
+                    """);
+            final String expected = """
+                    ts\tk\ta\ts
+                    2024-01-01T00:00:00.000000Z\ta\t0.0\t0
+                    2024-01-01T00:00:00.000000Z\tb\t-50.0\t-5
+                    2024-01-01T00:00:00.000000Z\tc\t7.0\t7
+                    2024-01-01T00:00:00.000000Z\td\tnull\tnull
+                    2024-01-01T01:00:00.000000Z\ta\t10.0\t1
+                    2024-01-01T01:00:00.000000Z\tb\t-20.0\t-2
+                    2024-01-01T01:00:00.000000Z\tc\tnull\tnull
+                    2024-01-01T01:00:00.000000Z\td\tnull\tnull
+                    2024-01-01T02:00:00.000000Z\ta\t20.0\t2
+                    2024-01-01T02:00:00.000000Z\tb\t10.0\t1
+                    2024-01-01T02:00:00.000000Z\tc\tnull\tnull
+                    2024-01-01T02:00:00.000000Z\td\tnull\tnull
+                    2024-01-01T03:00:00.000000Z\ta\t30.0\t3
+                    2024-01-01T03:00:00.000000Z\tb\t40.0\t4
+                    2024-01-01T03:00:00.000000Z\tc\tnull\tnull
+                    2024-01-01T03:00:00.000000Z\td\tnull\tnull
+                    2024-01-01T04:00:00.000000Z\ta\t40.0\t4
+                    2024-01-01T04:00:00.000000Z\tb\t30.0\t3
+                    2024-01-01T04:00:00.000000Z\tc\tnull\tnull
+                    2024-01-01T04:00:00.000000Z\td\tnull\tnull
+                    2024-01-01T05:00:00.000000Z\ta\t50.0\t5
+                    2024-01-01T05:00:00.000000Z\tb\t20.0\t2
+                    2024-01-01T05:00:00.000000Z\tc\tnull\tnull
+                    2024-01-01T05:00:00.000000Z\td\tnull\tnull
+                    2024-01-01T06:00:00.000000Z\ta\t60.0\t6
+                    2024-01-01T06:00:00.000000Z\tb\t10.0\t1
+                    2024-01-01T06:00:00.000000Z\tc\tnull\tnull
+                    2024-01-01T06:00:00.000000Z\td\t9.0\t9
+                    """;
+            for (QueryEngine queryEngine : QueryEngine.values()) {
+                sqlExecutionContext.setQueryEngine(queryEngine);
+                try {
+                    assertQuery("SELECT ts, k, avg(v) a, sum(n) s FROM x SAMPLE BY 1h FILL(LINEAR) ALIGN TO FIRST OBSERVATION ORDER BY ts, k")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns(expected);
+                    assertQuery("SELECT ts, k, avg(v) a, sum(n) s FROM (SELECT * FROM x WHERE n >= 0) SAMPLE BY 1h FILL(LINEAR) ALIGN TO FIRST OBSERVATION ORDER BY ts, k")
+                            .noLeakCheck()
+                            .timestamp("ts")
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns(expected);
+                } finally {
+                    sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                }
+            }
+        });
+    }
 
     @Test
     public void testSampleByInterpolateNestedSampleBySubquery() throws Exception {

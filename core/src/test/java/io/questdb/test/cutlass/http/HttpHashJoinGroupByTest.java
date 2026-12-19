@@ -26,6 +26,7 @@ package io.questdb.test.cutlass.http;
 
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
 import io.questdb.std.CharSequenceObjHashMap;
@@ -51,6 +52,52 @@ public class HttpHashJoinGroupByTest extends AbstractTest {
     private static final String SQL = """
             SELECT d.g, count(*) n, sum(f.v) v FROM f JOIN (SELECT * FROM d WHERE test_latched_counter()) d
             ON f.k = d.k ORDER BY d.g""";
+
+    @Test
+    public void testRequestEngineAndCachedFactoryOnKeepAliveConnection() throws Exception {
+        getSimpleTester().withQueryEngine(QueryEngine.BATCH).run((engine, _) -> {
+            engine.execute("create table choices (i int)");
+            engine.execute("insert into choices values (1),(2)");
+            String sql = "select i from choices where test_latched_counter()";
+            CharSequenceObjHashMap<String> params = new CharSequenceObjHashMap<>();
+            Utf8StringSink sink = new Utf8StringSink();
+            try (TestHttpClient client = new TestHttpClient()) {
+                client.setKeepConnection(true);
+                FunctionCalls legacy = FunctionCalls.install();
+                params.put("query_engine", "legacy");
+                client.toSink0("/query", sql, sink, null, null, null, params, "200");
+                int legacyGets = legacy.gets.get();
+                Assert.assertTrue(legacyGets > 0);
+
+                FunctionCalls batch = FunctionCalls.install();
+                params.clear();
+                sink.clear();
+                client.toSink0("/exp", sql, sink, null, null, null, params, "200");
+                int batchGets = batch.gets.get();
+                Assert.assertTrue(batchGets > 0);
+                Assert.assertEquals(legacyGets, legacy.gets.get());
+
+                FunctionCalls uncached = FunctionCalls.install();
+                for (String name : new String[]{"legacy", "batch", ""}) {
+                    params.put("query_engine", name);
+                    sink.clear();
+                    client.toSink0("/query", sql, sink, null, null, null, params, "200");
+                }
+                Assert.assertTrue(legacy.gets.get() > legacyGets);
+                Assert.assertTrue(batch.gets.get() > batchGets);
+                Assert.assertEquals(0, uncached.gets.get());
+
+                params.put("query_engine", "typo");
+                for (String url : new String[]{"/query", "/exp", "/api/v1/sql/validate"}) {
+                    sink.clear();
+                    client.toSink0(url, sql, sink, null, null, null, params, null);
+                    TestUtils.assertContains(sink.toString(), "invalid query_engine");
+                }
+            } finally {
+                TestLatchedCounterFunctionFactory.reset(null);
+            }
+        });
+    }
 
     @Test
     public void testExportRecompilesCachedFusedQueryOnceBuildOutgrowsProbe() throws Exception {

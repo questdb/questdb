@@ -36,7 +36,6 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.CursorFunction;
-import io.questdb.griffin.engine.functions.GenericRecordCursorFactory;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
@@ -61,7 +60,7 @@ public class PgGetKeywordsFunctionFactory implements FunctionFactory {
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         return new CursorFunction(
-                new GenericRecordCursorFactory(METADATA, new KeywordsCatalogueCursor(), false)
+                new CatalogueCursorFactory("pg_get_keywords", METADATA, new KeywordsCatalogueCursor())
         ) {
             @Override
             public boolean isRuntimeConstant() {

@@ -53,6 +53,9 @@ public abstract class FiberTask {
     private static final long MAX_INCARNATION = Long.MAX_VALUE >>> STATE_SHIFT;
     private static final long SCHEDULE_STATE_OFFSET = Unsafe.getFieldOffset(FiberTask.class, "scheduleState");
     private static final long STATE_MASK = 7;
+    @Nullable FiberTask nextQueued;
+    @Nullable FiberDispatchContext retryDispatchContext;
+    private @Nullable FiberDispatchRequest dispatchRequest;
     private FiberCancellationSignal cancellationSignal;
     private long cancellationSignalGeneration = CancellationBinding.NO_GENERATION;
     private long cancellationSignalIncarnation;
@@ -293,6 +296,14 @@ public abstract class FiberTask {
         }
     }
 
+    final FiberDispatchRequest dispatchRequest(FiberRuntime runtime) {
+        if (dispatchRequest == null || dispatchRequest.getRuntime() != runtime) {
+            dispatchRequest = runtime.newDispatchRequest(null);
+        }
+        assert dispatchRequest != null;
+        return dispatchRequest;
+    }
+
     final int claim(long expectedIncarnation) {
         while (true) {
             final long current = scheduleState;
@@ -362,6 +373,10 @@ public abstract class FiberTask {
         onAbandoned();
     }
 
+    final void notifyCapacityWait() {
+        onCapacityWait();
+    }
+
     final void notifyDone() {
         onDone();
     }
@@ -373,10 +388,29 @@ public abstract class FiberTask {
     protected void onAbandoned() {
     }
 
+    /**
+     * The task is claimed and waits for a fiber slot, which a later release of capacity grants. Only makes work
+     * ready: it runs on the thread that found the runtime saturated.
+     */
+    protected void onCapacityWait() {
+    }
+
     protected void onDone() {
     }
 
     protected void onError(Throwable th) {
+    }
+
+    protected @Nullable FiberRuntime.HandoffGrant takeHandoffGrant() {
+        return null;
+    }
+
+    protected @Nullable Fiber takeHandoffReservation() {
+        return null;
+    }
+
+    protected @Nullable FiberRuntime takeHandoffTarget() {
+        return null;
     }
 
     protected void onParkPrepare() {

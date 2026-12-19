@@ -54,6 +54,7 @@ import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.cairo.sql.async.PageFrameReduceJob;
 import io.questdb.cairo.sql.async.PageFrameReduceTask;
 import io.questdb.cairo.sql.async.PageFrameSequence;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryFutureUpdateListener;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -2674,6 +2675,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         }
 
         @Override
+        public QueryEngine getQueryEngine() {
+            return sqlExecutionContext.getQueryEngine();
+        }
+
+        @Override
         public @Nullable MemoryTracker getMemoryTracker() {
             return sqlExecutionContext.getMemoryTracker();
         }
@@ -2902,6 +2908,11 @@ public class AsyncFilteredRecordCursorFactoryTest extends AbstractCairoTest {
         @Override
         public void setJitMode(int jitMode) {
             sqlExecutionContext.setJitMode(jitMode);
+        }
+
+        @Override
+        public void setQueryEngine(QueryEngine queryEngine) {
+            sqlExecutionContext.setQueryEngine(queryEngine);
         }
 
         @Override

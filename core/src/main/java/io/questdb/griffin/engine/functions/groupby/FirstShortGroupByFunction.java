@@ -63,8 +63,8 @@ public class FirstShortGroupByFunction extends ShortFunction implements GroupByF
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         mapValue.putShort(valueIndex + 1, arg.getShort(record));
+        mapValue.putLong(valueIndex, rowId);
     }
 
     @Override
@@ -158,6 +158,11 @@ public class FirstShortGroupByFunction extends ShortFunction implements GroupByF
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

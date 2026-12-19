@@ -111,6 +111,20 @@ stages:
           expectedArch: aarch64
           condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
 
+  - stage: SelfHostedRunBatchExplicitReads
+    displayName: "SelfHosted batch engine tests, explicit reads"
+    # succeeded(): the leg needs the Rust library BuildRustLibrary published.
+    condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'true'), ne(variables['Build.SourceBranch'], 'refs/heads/master'))
+    dependsOn:
+      - CheckChanges
+      - BuildRustLibrary
+    jobs:
+      - template: templates/self-hosted-batch-read-job.yml
+    variables:
+      # the suites that branch on how the batch engine's scans read column files, and the query fuzzer, which
+      # otherwise draws the mode from its seed
+      includeTests: "**/griffin/batch/**,**/griffin/fuzz/QueryFuzzTest*,**/griffin/fuzz/IoScanShapeCoverageTest*,**/cutlass/pgwire/PGBatchPlanCacheTest*,**/cutlass/http/ExpParquetExportTest*,**/cutlass/parquet/HTTPSerialParquetExporterTest*,**/ServerMainTest*"
+
   - stage: SelfHostedRunTestsCoverageBranches
     displayName: "SelfHosted Running tests with cover"
     condition: and(succeeded(), ne(variables['Build.SourceBranch'], 'refs/heads/master'))

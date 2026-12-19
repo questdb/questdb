@@ -28,12 +28,28 @@ import io.questdb.PropertyKey;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.griffin.batch.BatchRuntime;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.mp.continuation.TaskWait;
 import io.questdb.std.Unsafe;
 import io.questdb.test.TestServerMain;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Coverage for credit-based flow control on QWP egress.
@@ -72,6 +88,192 @@ public class QwpEgressCreditFlowTest extends AbstractQwpBootstrapTest {
         // cycling tracks the credit budget not chunk size, so no coverage is lost.
         sendChunk = Math.max(sendChunk, 64);
         recvChunk = Math.max(recvChunk, 64);
+    }
+
+    @Test
+    public void testBatchCreditParksProducersUntilReplenished() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            sendChunk = 1_000_000;
+            try (TestServerMain server = startFragmented(
+                    PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), "batch",
+                    PropertyKey.SHARED_QUERY_WORKER_COUNT.getEnvVarName(), "3",
+                    PropertyKey.DEBUG_ENABLE_TEST_FACTORIES.getEnvVarName(), "true",
+                    PropertyKey.METRICS_ENABLED.getEnvVarName(), "true"
+            )) {
+                server.execute("CREATE TABLE trades AS (SELECT x, timestamp_sequence(0, 1000000) ts FROM long_sequence(90000)) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL");
+                final var queryHost = server.getWorkerPoolManager().getSharedPoolQuery().getFiberRuntime();
+                final AtomicBoolean parked = new AtomicBoolean();
+                final CountDownLatch readWhileParked = new CountDownLatch(1);
+                // The head morsel starts only once a driver that runs on its own fiber is inside the batch of the
+                // first row of a later partition, so that driver is mid-batch when the stream parks after the first
+                // wire batch. The consumer, which runs drivers itself while the head is not ready, never holds: the
+                // stream parks only once it has sent that batch. It waits for the hold instead, so that it cannot
+                // claim every later morsel before a driver of its own fiber does.
+                final CountDownLatch heldInBatch = new CountDownLatch(1);
+                final CountDownLatch finishHeldBatch = new CountDownLatch(1);
+                final AtomicLong heldRow = new AtomicLong();
+                final AtomicReference<Thread> heldDriver = new AtomicReference<>();
+                final AtomicBoolean isPauseObserved = new AtomicBoolean();
+                final AtomicBoolean hasCrossedBatchWhilePaused = new AtomicBoolean();
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(io.questdb.cairo.sql.Record rec, int count) {
+                        if (parked.get()) {
+                            readWhileParked.countDown();
+                        }
+                        final long x = rec.getLong(0);
+                        if (x == 1) {
+                            awaitHook(heldInBatch);
+                        } else if (x % 3600 == 1) {
+                            // only a driver's own fiber runs the task that takes the waits of its rows
+                            if (TaskWait.current() == TaskWait.currentTaskSink() && heldRow.compareAndSet(0, x)) {
+                                heldDriver.set(Thread.currentThread());
+                                heldInBatch.countDown();
+                                awaitHook(finishHeldBatch);
+                            } else {
+                                awaitHook(heldInBatch);
+                            }
+                        } else if (x == heldRow.get() + BatchRuntime.BATCH_ROW_COUNT && isPauseObserved.get()
+                                && heldDriver.get() == Thread.currentThread()) {
+                            // no batch holds more rows, so the held driver passed a batch boundary
+                            hasCrossedBatchWhilePaused.set(true);
+                        }
+                        return x <= 1000 || x == 90000;
+                    }
+                });
+                try (QwpQueryClient client = QwpQueryClient.fromConfig(
+                        "ws::addr=127.0.0.1:" + HTTP_PORT + ";max_batch_rows=256;"
+                ).withInitialCredit(1)) {
+                    client.connect();
+                    final int[] rows = {0};
+                    client.execute("SELECT x FROM trades WHERE test_latched_counter()", new QwpColumnBatchHandler() {
+                        @Override
+                        public void onBatch(QwpColumnBatch batch) {
+                            if (rows[0] == 0) {
+                                try {
+                                    TestUtils.assertEventually(() -> Assert.assertTrue(server.getEngine().getMetrics().qwpEgressMetrics().creditSuspensionsCount() > 0));
+                                    // A pause stops production at each driver's next batch boundary: the driver
+                                    // held mid-batch finishes that batch and no other, and once every producer
+                                    // has left, none reads a row while the stream stays parked.
+                                    isPauseObserved.set(true);
+                                    finishHeldBatch.countDown();
+                                    TestUtils.assertEventually(() -> Assert.assertEquals(0, queryHost.getOutstandingTaskCount()));
+                                    Assert.assertFalse(hasCrossedBatchWhilePaused.get());
+                                    parked.set(true);
+                                    Assert.assertFalse(readWhileParked.await(150, TimeUnit.MILLISECONDS));
+                                } catch (Exception e) {
+                                    throw new AssertionError(e);
+                                } finally {
+                                    parked.set(false);
+                                    isPauseObserved.set(false);
+                                    finishHeldBatch.countDown();
+                                }
+                            }
+                            final long address = batch.valuesAddr(0);
+                            for (int i = 0; i < batch.getRowCount(); i++) {
+                                rows[0]++;
+                                Assert.assertEquals(rows[0] <= 1000 ? rows[0] : 90000, Unsafe.getLong(address + i * Long.BYTES));
+                            }
+                        }
+
+                        @Override
+                        public void onEnd(long totalRows) {
+                            Assert.assertEquals(1001, totalRows);
+                        }
+
+                        @Override
+                        public void onError(byte status, String message) {
+                            Assert.fail(message);
+                        }
+                    });
+                    Assert.assertEquals(1001, rows[0]);
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testHttpSharesPlanWhileQwpWaitsForCredit() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            sendChunk = 1_000_000;
+            try (TestServerMain server = startFragmented(
+                    PropertyKey.CAIRO_SQL_QUERY_ENGINE.getEnvVarName(), "batch",
+                    PropertyKey.HTTP_WORKER_COUNT.getEnvVarName(), "2",
+                    PropertyKey.HTTP_QUERY_CACHE_ENABLED.getEnvVarName(), "true",
+                    PropertyKey.METRICS_ENABLED.getEnvVarName(), "true"
+            ); QwpQueryClient client = QwpQueryClient.fromConfig(
+                    "ws::addr=127.0.0.1:" + HTTP_PORT + ";max_batch_rows=128;"
+            ).withInitialCredit(1);
+                 HttpClient http = HttpClient.newHttpClient()) {
+                final String query = "select x from long_sequence(1025)";
+                final String params = "?query=" + URLEncoder.encode(query, StandardCharsets.UTF_8) + "&limit=2";
+                final var metrics = server.getEngine().getMetrics().jsonQueryMetrics();
+                final int[] rows = {0};
+                client.connect();
+                // a plan serves other requests once an execution of it has completed, as legacy's does
+                client.execute(query, new QwpColumnBatchHandler() {
+                    @Override
+                    public void onBatch(QwpColumnBatch batch) {
+                        rows[0] += batch.getRowCount();
+                    }
+
+                    @Override
+                    public void onEnd(long totalRows) {
+                        Assert.assertEquals(1025, totalRows);
+                    }
+
+                    @Override
+                    public void onError(byte status, String message) {
+                        Assert.fail(message);
+                    }
+                });
+                Assert.assertEquals(1025, rows[0]);
+                rows[0] = 0;
+                client.execute(query, new QwpColumnBatchHandler() {
+                    @Override
+                    public void onBatch(QwpColumnBatch batch) {
+                        if (rows[0] == 0) {
+                            try {
+                                TestUtils.assertEventually(() -> Assert.assertTrue(server.getEngine().getMetrics().qwpEgressMetrics().creditSuspensionsCount() > 0));
+                                final long hits = metrics.cacheHitCounter().getValue();
+                                for (String endpoint : new String[]{"exec", "exp"}) {
+                                    final URI uri = URI.create("http://127.0.0.1:" + HTTP_PORT + "/" + endpoint + params);
+                                    final HttpResponse<String> response = http.send(
+                                            HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10)).GET().build(),
+                                            HttpResponse.BodyHandlers.ofString()
+                                    );
+                                    Assert.assertEquals(response.body(), 200, response.statusCode());
+                                    if (endpoint.equals("exec")) {
+                                        Assert.assertTrue(response.body(), response.body().contains("\"dataset\":[[1],[2]]"));
+                                    } else {
+                                        Assert.assertTrue(response.body(), response.body().replace("\r", "").contains("1\n2\n"));
+                                    }
+                                }
+                                Assert.assertEquals(hits + 2, metrics.cacheHitCounter().getValue());
+                            } catch (Exception e) {
+                                throw new AssertionError(e);
+                            }
+                        }
+                        for (int i = 0; i < batch.getRowCount(); i++) {
+                            Assert.assertEquals(++rows[0], Unsafe.getLong(batch.valuesAddr(0) + (long) i * Long.BYTES));
+                        }
+                    }
+
+                    @Override
+                    public void onEnd(long totalRows) {
+                        Assert.assertEquals(1025, totalRows);
+                    }
+
+                    @Override
+                    public void onError(byte status, String message) {
+                        Assert.fail(message);
+                    }
+                });
+                Assert.assertEquals(1025, rows[0]);
+            }
+        });
     }
 
     @Test
@@ -298,4 +500,11 @@ public class QwpEgressCreditFlowTest extends AbstractQwpBootstrapTest {
         });
     }
 
+    private static void awaitHook(CountDownLatch latch) {
+        try {
+            Assert.assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        }
+    }
 }

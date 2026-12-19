@@ -151,11 +151,11 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         this.sqlExecutionContext = executionContext;
         try {
             if (node != null) {
-                node.reassociateConstants(configuration.getCairoSqlLegacyOperatorPrecedence());
+                node.reassociateConstants(configuration.getCairoSqlLegacyOperatorPrecedence(), resolver.getFunctionFactoryCache());
             }
             try {
                 traverseAlgo.traverse(node, this);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 // Release parsed functions best-effort: keep closing the rest even if one close()
                 // throws, and fold close failures into e as suppressed instead of masking it.
                 for (int i = functionStack.size(); i > functionBase; i--) {
@@ -224,7 +224,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                 mutableArgPositions.setQuick(n, pos);
                 FunctionResolver.rejectAggregateArgument(mutableArgs, n, pos);
             }
-            FunctionResolver.wrapRuntimeConstants(mutableArgs);
+            resolver.wrapRuntimeConstants(mutableArgs);
             functionStack.push(createFunction(node, mutableArgs, mutableArgPositions));
         }
         positionStack.push(node.position);

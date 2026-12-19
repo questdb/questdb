@@ -59,6 +59,11 @@ public final class JoinKey implements Mutable {
         return count;
     }
 
+    void ownNames() {
+        masterName = Chars.toString(masterName);
+        slaveName = Chars.toString(slaveName);
+    }
+
     @Override
     public void clear() {
         isSymbolKeyTranslated = false;

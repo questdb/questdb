@@ -31,6 +31,11 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.model.WindowExpression;
 
 public interface WindowContext {
+    /**
+     * The most rows a ROWS frame bound counts: with the current row, a frame holds at most {@code Integer.MAX_VALUE}
+     * rows, which the int indexes of the functions' rings address.
+     */
+    long MAX_ROWS_FRAME_BOUND = Integer.MAX_VALUE - 1;
 
     int getExclusionKind();
 
@@ -120,5 +125,16 @@ public interface WindowContext {
                 || getFramingMode() == WindowExpression.FRAMING_RANGE && getRowsHi() == 0 && !isOrdered());
     }
 
+    /**
+     * Restores the frame and the partition {@link #shiftFrame(long)} replaced.
+     */
+    void restoreFrame();
+
+    /**
+     * Presents {@code ROWS BETWEEN -rowsLo PRECEDING AND CURRENT ROW}, {@code Long.MIN_VALUE} for UNBOUNDED
+     * PRECEDING, without PARTITION BY until {@link #restoreFrame()}: the frame through which
+     * {@code FollowingRowsFrame} evaluates a ROWS frame that ends at a bounded FOLLOWING offset.
+     */
+    void shiftFrame(long rowsLo);
     void validate(int position, boolean supportTNullsDesc) throws SqlException;
 }

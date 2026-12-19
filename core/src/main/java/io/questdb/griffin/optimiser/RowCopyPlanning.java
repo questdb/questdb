@@ -255,9 +255,8 @@ final class RowCopyPlanning {
      * {@link #copyRows}, which a light hash join takes in batches, of its master as of its slave, and a light temporal
      * join copies a slave without random access within the join budget, as a SPLICE join copies an input a join gives,
      * see {@link #isJoinCopied}. It reads them once more from copies that
-     * replay them, see {@link #copyRowsForReread}, falling back to computing them once more at the memory limit, unless
-     * it passes their row ids on to its own consumer, see {@link PlanToFactoryRules#isInputRowIdPassedOn}; a LIMIT
-     * reads a copy of its input itself, see {@link #copyRows}. It reads
+     * replay them, see {@link #copyRowsForReread}, falling back to computing them once more at the memory limit; a
+     * LIMIT reads a copy of its input itself, see {@link #copyRows}. It reads
      * them again for each row of another input from strict copies, which fail at the memory limit, as the map of a hash
      * GROUP BY would, instead of computing them again for each row, and a nested loop also caches, within the join
      * budget, a slave whose rewind computes its rows again, such as a join or a filtered scan, see
@@ -279,13 +278,12 @@ final class RowCopyPlanning {
                 }
             }
             case REREAD -> {
-                final RowCopy copy = PlanToFactoryRules.isInputRowIdPassedOn(consumer) ? RowCopy.RANDOM_ACCESS : RowCopy.REPLAY;
                 if (consumer instanceof LimitPlan) {
                     // The LIMIT counts the rows and reads them again, which a copy of its input replays, as the legacy
                     // planner does; copies of the inputs of a join would run the join and its filters again.
-                    copyRows(input, copy, PlanToFactoryRules.InputAccess.REREAD);
+                    copyRows(input, RowCopy.REPLAY, PlanToFactoryRules.InputAccess.REREAD);
                 } else {
-                    copyRowsForReread(input, copy, PlanToFactoryRules.InputAccess.REREAD);
+                    copyRowsForReread(input, RowCopy.REPLAY, PlanToFactoryRules.InputAccess.REREAD);
                 }
             }
             case REWOUND -> {

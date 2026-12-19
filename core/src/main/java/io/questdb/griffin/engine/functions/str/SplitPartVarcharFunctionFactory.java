@@ -113,7 +113,7 @@ public class SplitPartVarcharFunctionFactory implements FunctionFactory {
         return new SplitPartVarcharFunction(varcharFunc, delimiterFunc, indexFunc, indexPosition);
     }
 
-    private static void splitToSink(Utf8Sink sink, int index, Utf8Sequence utf8Str, Utf8Sequence delimiter) {
+    public static void splitToSink(Utf8Sink sink, int index, Utf8Sequence utf8Str, Utf8Sequence delimiter) {
         if (index == 0) {
             return;
         }

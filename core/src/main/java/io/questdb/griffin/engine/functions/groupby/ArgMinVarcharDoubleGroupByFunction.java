@@ -66,8 +66,8 @@ public class ArgMinVarcharDoubleGroupByFunction extends VarcharFunction implemen
             mapValue.putLong(valueIndex + 1, 0);
             mapValue.putBool(valueIndex + 2, true);
         } else {
-            mapValue.putDouble(valueIndex, key);
             final Utf8Sequence val = valueArg.getVarcharA(record);
+            mapValue.putDouble(valueIndex, key);
             if (val == null) {
                 mapValue.putLong(valueIndex + 1, 0);
                 mapValue.putBool(valueIndex + 2, true);
@@ -87,8 +87,8 @@ public class ArgMinVarcharDoubleGroupByFunction extends VarcharFunction implemen
         }
         double minKey = mapValue.getDouble(valueIndex);
         if (nextKey < minKey || Numbers.isNull(minKey)) {
-            mapValue.putDouble(valueIndex, nextKey);
             final Utf8Sequence val = valueArg.getVarcharA(record);
+            mapValue.putDouble(valueIndex, nextKey);
             if (val == null) {
                 mapValue.putLong(valueIndex + 1, 0);
                 mapValue.putBool(valueIndex + 2, true);
@@ -151,6 +151,11 @@ public class ArgMinVarcharDoubleGroupByFunction extends VarcharFunction implemen
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

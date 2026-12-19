@@ -47,7 +47,7 @@ import io.questdb.std.str.Utf8Sink;
 import io.questdb.std.str.Utf8StringSink;
 import org.jetbrains.annotations.Nullable;
 
-public class RndVarcharFunctionFactory implements FunctionFactory {
+public class RndVarcharFunctionFactory implements RndFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -90,7 +90,7 @@ public class RndVarcharFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Utf8 newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -116,7 +116,7 @@ public class RndVarcharFunctionFactory implements FunctionFactory {
         throw SqlException.position(position).put("invalid range");
     }
 
-    private static class RndFixedVarcharFunction extends VarcharFunction implements Function {
+    private static class RndFixedVarcharFunction extends VarcharFunction implements Utf8 {
         private final int len;
         private final int nullRate;
 
@@ -132,22 +132,23 @@ public class RndVarcharFunctionFactory implements FunctionFactory {
 
         @Override
         public Utf8Sequence getVarcharA(Record rec) {
-            if ((rnd.nextInt() % nullRate) == 1) {
-                return null;
-            }
-            utf8SinkA.clear();
-            sinkRnd(utf8SinkA);
-            return utf8SinkA;
+            return nextVarchar(rnd, false);
         }
 
         @Override
         public Utf8Sequence getVarcharB(Record rec) {
+            return nextVarchar(rnd, true);
+        }
+
+        @Override
+        public Utf8Sequence nextVarchar(Rnd rnd, boolean secondary) {
             if ((rnd.nextInt() % nullRate) == 1) {
                 return null;
             }
-            utf8SinkB.clear();
-            sinkRnd(utf8SinkB);
-            return utf8SinkB;
+            final Utf8StringSink sink = secondary ? utf8SinkB : utf8SinkA;
+            sink.clear();
+            sinkRnd(rnd, sink);
+            return sink;
         }
 
         @Override
@@ -156,21 +157,11 @@ public class RndVarcharFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
-        }
-
-        @Override
         public void toPlan(PlanSink sink) {
             sink.val("rnd_str(").val(len).val(',').val(len).val(',').val(nullRate - 1).val(')');
         }
 
-        private void sinkRnd(Utf8Sink utf8Sink) {
+        private void sinkRnd(Rnd rnd, Utf8Sink utf8Sink) {
             rnd.nextUtf8Str(len, utf8Sink);
         }
     }

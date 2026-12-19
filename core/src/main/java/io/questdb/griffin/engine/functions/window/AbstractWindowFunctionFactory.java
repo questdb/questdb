@@ -28,6 +28,7 @@ import io.questdb.cairo.ArrayColumnTypes;
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.ColumnTypes;
+import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
@@ -54,7 +55,20 @@ import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
 import org.jetbrains.annotations.Nullable;
 
+/** Built-in windows read each partition key before committing the corresponding row update. */
 public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
+
+    /**
+     * A factory whose functions evaluate every ROWS frame that ends at the current row, from UNBOUNDED PRECEDING, a
+     * number of rows PRECEDING or the current row, with and without PARTITION BY. {@link FollowingRowsFrame}
+     * evaluates a frame of theirs that ends at a bounded FOLLOWING offset through one of those.
+     */
+    public interface RowsFrames {
+    }
+
+    /** Re-reading a suspended argument on its current row does not repeat a window update. */
+    public abstract static class ResumableArguments extends AbstractWindowFunctionFactory {
+    }
 
     // Branchless per-row ring advance for 0 <= idx < capacity <= MAX_VALUE.
     // Avoids C2 compiling a mispredicting branch on small interleaved partitioned rings
@@ -75,10 +89,17 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         final long wrapped = idx - capacity;
         return wrapped + (capacity & (wrapped >> 63));
     }
-
     @Override
     public boolean isWindow() {
         return true;
+    }
+
+    static MapValue newPartitionValue(MapKey key, int tombstoneIndex) {
+        final MapValue value = key.createValue();
+        if (tombstoneIndex >= 0) {
+            value.putByte(tombstoneIndex, (byte) 0);
+        }
+        return value;
     }
 
     // Validates the standard frame-based window shapes (count/avg/sum/ksum/stddev/var/corr/covar/min/max)
@@ -134,7 +155,6 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
                     .put("` with the argument type: ").put(ColumnType.nameOf(argType));
         }
     }
-
     // Reject SYMBOL arguments that the parser routes to these TIMESTAMP factories via implicit casting.
     // These functions preserve the argument's type for timestamp precision, so a SYMBOL argument
     // would produce a column that advertises SYMBOL but stores a long without a symbol table.
@@ -246,7 +266,7 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         return ColumnType.sizeOfTag(accumulatorTag) + trailerBytes;
     }
 
-    static long validateStride(long stride, int position) throws SqlException {
+    public static long validateStride(long stride, int position) throws SqlException {
         if (stride == Numbers.LONG_NULL) {
             throw SqlException.$(position, "stride must be set");
         }
@@ -259,7 +279,7 @@ public abstract class AbstractWindowFunctionFactory implements FunctionFactory {
         return stride;
     }
 
-    static long validateTarget(long target, int position) throws SqlException {
+    public static long validateTarget(long target, int position) throws SqlException {
         if (target == Numbers.LONG_NULL) {
             throw SqlException.$(position, "target point count must be set");
         }

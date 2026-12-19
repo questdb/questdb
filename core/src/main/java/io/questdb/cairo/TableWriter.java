@@ -5614,6 +5614,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 o3InError = false;
                 // when we rolled transaction back, hasO3() has to be false
                 o3MasterRef = -1;
+                committedMasterRef = masterRef;
                 LOG.info().$("tx rollback complete [table=").$(tableToken).I$();
                 processCommandQueue(false, Long.MAX_VALUE);
                 tableWriterMetrics().incrementRollbacks();

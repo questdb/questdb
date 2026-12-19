@@ -473,6 +473,17 @@ JNIEXPORT jlong JNICALL Java_io_questdb_std_Files_getLastModified
     return r == 0 ? ((1000 * st.st_mtim.tv_sec) + (st.st_mtim.tv_nsec / 1000000)) : r;
 }
 
+JNIEXPORT jint JNICALL Java_io_questdb_std_Files_openRODirect
+        (JNIEnv *e, jclass cl, jlong lpszName) {
+    const char *name = (const char *) lpszName;
+    int fd = open(name, O_RDONLY | O_DIRECT);
+    if (fd == -1 && errno == EINVAL) {
+        // The file system does not support O_DIRECT, e.g. tmpfs before Linux 6.6.
+        fd = open(name, O_RDONLY);
+    }
+    return fd;
+}
+
 JNIEXPORT jlong JNICALL Java_io_questdb_std_Files_getFileLimit
         (JNIEnv *e, jclass cl) {
     struct rlimit limit;

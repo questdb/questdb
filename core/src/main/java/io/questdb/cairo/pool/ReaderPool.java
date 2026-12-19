@@ -226,12 +226,7 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
         public void close() {
             if (isOpen()) {
                 if (!detached) {
-                    // report reader closure to the supervisor
-                    // so that we do not freak out about reader leaks
-                    if (supervisor != null) {
-                        supervisor.onResourceReturned(this);
-                        supervisor = null;
-                    }
+                    releaseSupervisor();
                     final AbstractMultiTenantPool<R> pool = this.pool;
                     try {
                         goPassive();
@@ -289,6 +284,14 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
             }
         }
 
+        public void releaseSupervisor() {
+            final ResourcePoolSupervisor<R> owner = supervisor;
+            if (owner != null) {
+                supervisor = null;
+                owner.onResourceReturned(this);
+            }
+        }
+
         public void detach() {
             detached = true;
             detachedRefCount = 0;
@@ -332,11 +335,11 @@ public class ReaderPool extends AbstractMultiTenantPool<ReaderPool.R> {
         }
 
         @Override
-        public long openPartition(int partitionIndex) {
+        protected long openPartitionIfNeeded(int partitionIndex) {
             if (readerListener != null) {
                 readerListener.onOpenPartition(this, partitionIndex);
             }
-            return super.openPartition(partitionIndex);
+            return super.openPartitionIfNeeded(partitionIndex);
         }
 
         @Override

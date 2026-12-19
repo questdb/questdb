@@ -1,0 +1,82 @@
+# name: test/sql/aggregate/test_decimal_aggregates.test
+# description: count, sum, avg, min and max over DECIMAL of each storage width with NULLs, keyless, keyed and over no
+# rows, and count over UUID, LONG256, SYMBOL, STRING and VARCHAR.
+# Expected results follow PostgreSQL 15, except where noted: QuestDB's avg of a DECIMAL keeps the argument's scale,
+# rounding half to even, where PostgreSQL returns a numeric of more decimal places, and avg(value, scale) rounds at the
+# given scale; DuckDB's avg of a DECIMAL is a DOUBLE. QuestDB reads a DECIMAL literal with the m suffix: a plain
+# literal such as 1.5 is a DOUBLE, which INSERT does not convert to a DECIMAL column. The values keep within the 28
+# digits that the runner's PostgreSQL client decodes.
+# group: [aggregate]
+
+statement ok
+CREATE TABLE da (k VARCHAR, d8 DECIMAL(2, 1), d16 DECIMAL(4, 2), d32 DECIMAL(9, 3), d64 DECIMAL(18, 4), d128 DECIMAL(38, 2), d256 DECIMAL(76, 3))
+
+statement ok
+INSERT INTO da VALUES ('a', 1.5m, 10.25m, -1.125m, 99999999999999.9999m, 9999999999999999999999.99m, 1.001m), ('a', -0.5m, NULL, 2.500m, 99999999999999.9999m, 9999999999999999999999.99m, NULL), ('a', NULL, 0.75m, NULL, -0.0001m, -0.01m, -3.004m), ('b', 9.9m, -99.99m, 0.001m, NULL, NULL, 0.000m), ('b', NULL, NULL, NULL, NULL, NULL, NULL), ('c', NULL, NULL, NULL, NULL, NULL, NULL)
+
+statement ok
+CREATE TABLE da_empty (k VARCHAR, d64 DECIMAL(18, 4))
+
+# NULLs are skipped and a sum is exact
+query IIIIIIIIII
+SELECT count(d8), count(d16), count(d32), count(d64), count(d128), count(d256), sum(d8), sum(d16), sum(d64), sum(d128) FROM da
+----
+3	3	3	3	3	3	10.9	-88.99	199999999999999.9997	19999999999999999999999.97
+
+query IIII
+SELECT min(d8), max(d16), min(d32), max(d256) FROM da
+----
+-0.5	10.25	-1.125	1.001
+
+# avg rounds half to even at the argument's scale: (1.5 - 0.5 + 9.9) / 3 = 3.6333..., (10.25 + 0.75 - 99.99) / 3 =
+# -29.6633..., (-1.125 + 2.5 + 0.001) / 3 = 0.4586..., (1.001 - 3.004 + 0) / 3 = -0.66766...; PostgreSQL returns
+# 3.6333333333333333, -29.6633333333333333, 0.45866666666666666667 and -0.66766666666666666667
+query IIII
+SELECT avg(d8), avg(d16), avg(d32), avg(d256) FROM da
+----
+3.6	-29.66	0.459	-0.668
+
+# avg(value, scale) rounds at the given scale, half to even: 1.0 / 2 at 3 places, and 11.00 / 2 = 5.5 at none, to 6
+query II
+SELECT avg(d8, 3), avg(d16, 0) FROM da WHERE k = 'a'
+----
+0.500	6
+
+# a group of only NULLs counts zero and sums, averages and finds extremes to NULL
+query TIIIII
+SELECT k, count(d64), sum(d64), avg(d32), min(d128), max(d8) FROM da GROUP BY k ORDER BY k
+----
+a	3	199999999999999.9997	0.688	-0.01	1.5
+b	0	NULL	0.001	NULL	9.9
+c	0	NULL	NULL	NULL	NULL
+
+# a sum of DECIMAL64 values past 64 bits carries on exactly in 128 bits
+statement ok
+CREATE TABLE dw (d64 DECIMAL(18, 4))
+
+statement ok
+INSERT INTO dw VALUES (99999999999999.9999m), (99999999999999.9999m), (99999999999999.9999m), (99999999999999.9999m), (99999999999999.9999m), (99999999999999.9999m), (99999999999999.9999m), (99999999999999.9999m), (99999999999999.9999m), (99999999999999.9999m), (-0.0002m)
+
+query III
+SELECT count(d64), sum(d64), avg(d64) FROM dw
+----
+11	999999999999999.9988	90909090909090.9090
+
+# over no rows: count is zero, the others are NULL
+query IIII
+SELECT count(d64), sum(d64), avg(d64), min(d64) FROM da_empty
+----
+0	NULL	NULL	NULL
+
+statement ok
+CREATE TABLE ct (k VARCHAR, u UUID, h LONG256, y SYMBOL, s STRING, v VARCHAR)
+
+statement ok
+INSERT INTO ct VALUES ('a', '11111111-1111-1111-1111-111111111111', '0x01', 'p', '', ''), ('a', NULL, NULL, NULL, NULL, NULL), ('b', '22222222-2222-2222-2222-222222222222', '0x02', 'q', 'x', 'y')
+
+# an empty STRING or VARCHAR is a value, not NULL
+query TIIIII
+SELECT k, count(u), count(h), count(y), count(s), count(v) FROM ct GROUP BY k ORDER BY k
+----
+a	1	1	1	1	1
+b	1	1	1	1	1

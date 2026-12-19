@@ -1,0 +1,502 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.griffin.batch;
+
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.VarcharTypeDriver;
+import io.questdb.cairo.arr.ArrayTypeDriver;
+import io.questdb.cairo.arr.BorrowedArray;
+import io.questdb.cairo.sql.SymbolTable;
+import io.questdb.std.DirectIntList;
+import io.questdb.std.IntObjHashMap;
+import io.questdb.std.LongList;
+import io.questdb.std.QuietCloseable;
+import io.questdb.std.Unsafe;
+import io.questdb.std.str.Utf8Sequence;
+import io.questdb.std.str.Utf8SplitString;
+import org.jetbrains.annotations.Nullable;
+
+public final class ColumnView {
+    public static final int LAYOUT_ABSENT = 0;
+    public static final int LAYOUT_ARRAY = 1;
+    public static final int LAYOUT_BINARY = 2;
+    public static final int LAYOUT_FIXED = 3;
+    public static final int LAYOUT_STRING = 4;
+    public static final int LAYOUT_VARCHAR = 5;
+    public static final int LAYOUT_VARCHAR_SLICE = 6;
+    // the key of a descending identity mapping among the mappings a selection composes, see #selectMapping
+    private static final long DESCENDING_KEY = 1L << 32;
+    // the reserved word of an array aux entry, after its offset and size
+    private static final int ROW_ARRAY_TYPE_OFFSET = Long.BYTES + Integer.BYTES;
+    boolean jitIneligible;
+    boolean isNativePage;
+    private long auxAddress;
+    private long auxSize;
+    private long dataAddress;
+    // the owners of the value buffers and of the mapping, null for storage that outlives the execution's batches
+    private @Nullable BufferOwner dataOwner;
+    private long dataSize;
+    private IntObjHashMap<RuntimeException> errors;
+    private int identityStart;
+    private boolean hasRowArrayTypes;
+    private int identityStep = 1;
+    private long indexAddress;
+    private int layout;
+    private @Nullable BufferOwner mappingOwner;
+    private BatchView recordFields;
+    private BatchCopier recordCopier;
+    private SymbolTable symbolTable;
+    // the owner whose storage keeps the dictionary of a SYMBOL column valid beyond the execution, null for a dictionary
+    // that lives only as long as the execution
+    private @Nullable BufferOwner symbolOwner;
+
+    public static int layoutOf(int type, boolean isDecoded) {
+        return switch (ColumnType.tagOf(type)) {
+            case ColumnType.VARCHAR -> isDecoded ? LAYOUT_VARCHAR_SLICE : LAYOUT_VARCHAR;
+            case ColumnType.STRING, ColumnType.ARRAY_STRING -> LAYOUT_STRING;
+            case ColumnType.BINARY -> LAYOUT_BINARY;
+            case ColumnType.ARRAY -> LAYOUT_ARRAY;
+            // a regclass or a regprocedure names a type a cast reads, whose values no writer of a row writes
+            case ColumnType.NULL, ColumnType.REGCLASS, ColumnType.REGPROCEDURE -> LAYOUT_ABSENT;
+            default -> LAYOUT_FIXED;
+        };
+    }
+
+    public void copyFrom(ColumnView that) {
+        dataOwner = that.dataOwner;
+        mappingOwner = that.mappingOwner;
+        errors = that.errors;
+        jitIneligible = that.jitIneligible;
+        isNativePage = that.isNativePage;
+        hasRowArrayTypes = that.hasRowArrayTypes;
+        layout = that.layout;
+        recordFields = that.recordFields;
+        recordCopier = that.recordCopier;
+        dataAddress = that.dataAddress;
+        dataSize = that.dataSize;
+        auxAddress = that.auxAddress;
+        auxSize = that.auxSize;
+        identityStart = that.identityStart;
+        identityStep = that.identityStep;
+        indexAddress = that.indexAddress;
+        symbolTable = that.symbolTable;
+        symbolOwner = that.symbolOwner;
+    }
+
+    /**
+     * Copies {@code that} from its row {@code rowLo} on.
+     */
+    public void copyFrom(ColumnView that, int rowLo) {
+        copyFrom(that);
+        skipRows(rowLo);
+    }
+
+    /** Moves the first row of the current mapping forward by the given number of rows. */
+    void skipRows(int rowLo) {
+        if (indexAddress == 0) {
+            identityStart += identityStep * rowLo;
+        } else {
+            indexAddress += (long) rowLo << 2;
+        }
+    }
+
+    long contiguousAddress(int shift) {
+        return layout == LAYOUT_FIXED && dataAddress != 0 && isIdentity() && identityStart >= 0 && identityStep == 1 && errors == null
+                ? dataAddress + ((long) identityStart << shift) : 0;
+    }
+
+    public long getAuxAddress() {
+        return auxAddress;
+    }
+
+    public long getAuxSize() {
+        return auxSize;
+    }
+
+    public long getDataAddress() {
+        return dataAddress;
+    }
+
+    /**
+     * The owner of the value buffers, or null when they outlive the execution's batches.
+     */
+    public @Nullable BufferOwner getDataOwner() {
+        return dataOwner;
+    }
+
+    public long getDataSize() {
+        return dataSize;
+    }
+
+    public int getIdentityStart() {
+        return identityStart;
+    }
+
+    /**
+     * The physical stride of an unindexed column: 1 forward, -1 backward, or 0 for a repeated value.
+     */
+    public int getIdentityStep() {
+        return identityStep;
+    }
+
+    public long getIndexAddress() {
+        return indexAddress;
+    }
+
+    public int getLayout() {
+        return layout;
+    }
+
+    /**
+     * The owner of the row mapping, or null for an unmapped column or a mapping that outlives the execution's batches.
+     */
+    public @Nullable BufferOwner getMappingOwner() {
+        return mappingOwner;
+    }
+
+    public SymbolTable getSymbolTable() {
+        return symbolTable;
+    }
+
+    /**
+     * Whether the reserved word of each array aux entry holds the type of its value, as {@link ColumnBuffer} stores
+     * it for a computed column whose declared type leaves the dimensions open, as an array bind variable's does
+     * until it is bound. The type is 0 for a NULL value.
+     */
+    public boolean hasRowArrayTypes() {
+        return hasRowArrayTypes;
+    }
+
+    boolean hasRowErrors() {
+        return errors != null;
+    }
+
+    boolean isJitIneligible() {
+        return jitIneligible || errors != null;
+    }
+
+    public boolean isNativePage() {
+        return isNativePage;
+    }
+
+    /**
+     * Returns a pin on the value buffers of a column that reads them in place, or null when the column maps its rows,
+     * since the pin does not keep the mapping, or when the lifetime of the buffers cannot be extended.
+     */
+    public @Nullable QuietCloseable retainData() {
+        return indexAddress == 0 && dataOwner != null ? dataOwner.pin() : null;
+    }
+
+    /**
+     * Returns a pin that keeps the dictionary of a SYMBOL column valid for a reader outside the execution, or null when
+     * the dictionary lives only as long as the execution.
+     */
+    @Nullable QuietCloseable retainSymbols() {
+        return symbolOwner != null ? symbolOwner.pin() : null;
+    }
+
+    public boolean isConstant() {
+        return indexAddress == 0 && identityStep == 0;
+    }
+
+    public boolean isIdentity() {
+        return indexAddress == 0;
+    }
+
+    public void mapConstant() {
+        mapIdentity(0, 0);
+    }
+
+    public void mapIdentity(int start) {
+        mapIdentity(start, 1);
+    }
+
+    public void mapIdentity(int start, int step) {
+        assert step >= -1 && step <= 1;
+        identityStart = start;
+        identityStep = step;
+        mappingOwner = null;
+        indexAddress = 0;
+    }
+
+    /**
+     * Binds a physical mapping that a producer outside the batch operators supplies and owns: a batch that reads it
+     * cannot outlive the producer's next write of it.
+     */
+    public void mapIndexed(DirectIntList mapping, int rowCount, int physicalRowCount) {
+        checkIndexes(mapping, rowCount, physicalRowCount);
+        if (rowCount == 0) {
+            mapIdentity(0);
+        } else {
+            mapIndexed(mapping.getAddress());
+        }
+    }
+
+    static void checkIndexes(DirectIntList mapping, int rowCount, int physicalRowCount) {
+        if (rowCount != mapping.size() || physicalRowCount < 0) {
+            throw CairoException.nonCritical().put("invalid batch mapping length [rows=").put(rowCount)
+                    .put(", indexes=").put(mapping.size()).put(", physicalRows=").put(physicalRowCount).put(']');
+        }
+        for (int i = 0; i < rowCount; i++) {
+            checkIndex(mapping.get(i), physicalRowCount);
+        }
+    }
+
+    static void checkIndex(int index, int physicalRowCount) {
+        if (index < 0 || index >= physicalRowCount) {
+            throw CairoException.nonCritical().put("batch row index out of bounds [index=").put(index)
+                    .put(", physicalRows=").put(physicalRowCount).put(']');
+        }
+    }
+
+    /**
+     * Attaches a row mapping of a view, whose producer has already bounded its rows, with its owner when the view
+     * publishes.
+     */
+    void mapIndexed(BatchMapping mapping) {
+        mapIndexed(mapping.getAddress(), mapping.allocation);
+    }
+
+    /** Attaches a slice of an index vector whose producer has already bounded its rows. */
+    void mapIndexed(long indexAddress) {
+        mapIndexed(indexAddress, null);
+    }
+
+    /** Attaches a slice of an index vector that {@code owner} holds, whose producer has already bounded its rows. */
+    void mapIndexed(long indexAddress, @Nullable BufferOwner owner) {
+        assert indexAddress != 0;
+        this.indexAddress = indexAddress;
+        mappingOwner = owner;
+        identityStart = 0;
+        identityStep = 1;
+    }
+
+    public void of(int layout, long dataAddress, long dataSize, long auxAddress, long auxSize, SymbolTable symbolTable) {
+        this.dataOwner = null;
+        this.errors = null;
+        this.jitIneligible = false;
+        this.isNativePage = false;
+        this.hasRowArrayTypes = false;
+        this.layout = layout;
+        recordFields = null;
+        recordCopier = null;
+        this.dataAddress = dataAddress;
+        this.dataSize = dataSize;
+        this.auxAddress = auxAddress;
+        this.auxSize = auxSize;
+        this.symbolTable = symbolTable;
+        this.symbolOwner = null;
+    }
+
+    BatchCopier getRecordCopier() {
+        return recordCopier;
+    }
+
+    BatchView getRecordFields() {
+        return recordFields;
+    }
+
+    void ofRecords(BatchView fields, BatchCopier copier, long rowIndexes) {
+        of(LAYOUT_FIXED, rowIndexes, 0, 0, 0, null);
+        recordFields = fields;
+        recordCopier = copier;
+        mapIdentity(0);
+    }
+
+    /** Retains the errors of selected source rows whose values the payload stores separately. */
+    void appendCopiedErrors(ColumnView source, int first, int count) {
+        assert layout == LAYOUT_ABSENT && indexAddress == 0 && identityStart == 0 && identityStep == 1;
+        if (source.hasRowErrors()) {
+            for (int i = 0; i < count; i++) {
+                final RuntimeException error = source.rowError(i);
+                if (error != null) {
+                    if (errors == null) {
+                        errors = new IntObjHashMap<>();
+                    }
+                    errors.put(first + i, error);
+                }
+            }
+        }
+    }
+
+    public void ofAbsent() {
+        of(LAYOUT_ABSENT, 0, 0, 0, 0, null);
+        mapIdentity(0);
+    }
+
+    int recordIndex(int row) {
+        final long physical = physicalRow(row);
+        if (recordFields == null) {
+            return -1;
+        }
+        return dataAddress == 0 ? (int) physical : Unsafe.getInt(dataAddress + (physical << 2));
+    }
+
+    public long physicalRow(int row) {
+        final long physicalRow = mappedRow(row);
+        if (errors != null) {
+            final RuntimeException error = errors.get((int) physicalRow);
+            if (error != null) {
+                throw error;
+            }
+        }
+        return physicalRow;
+    }
+
+    /**
+     * The physical row of {@code row}, without raising its row error: for a reader that keeps the row and leaves the
+     * error to whoever reads its value.
+     */
+    long mappedRow(int row) {
+        return indexAddress == 0 ? identityStart + (long) identityStep * row : Unsafe.getInt(indexAddress + ((long) row << 2));
+    }
+
+    /**
+     * The error that reading the value of {@code row} raises, or null.
+     */
+    @Nullable RuntimeException rowError(int row) {
+        return errors != null ? errors.get((int) mappedRow(row)) : null;
+    }
+
+    int physicalRunLength(int row, int hi, long first) {
+        if (isIdentity() && !hasRowErrors()) {
+            return identityStep == 1 ? hi - row : 1;
+        }
+        int length = 1;
+        while (row + length < hi && physicalRow(row + length) == first + length) {
+            length++;
+        }
+        return length;
+    }
+
+    BorrowedArray arrayAt(int row, int columnType, BorrowedArray array) {
+        if (layout == LAYOUT_ABSENT) {
+            array.ofNull();
+            return array;
+        }
+        final long physicalRow = physicalRow(row);
+        final int rowType = hasRowArrayTypes
+                ? Unsafe.getInt(auxAddress + ArrayTypeDriver.getAuxVectorOffsetStatic(physicalRow) + ROW_ARRAY_TYPE_OFFSET)
+                : 0;
+        return array.of(
+                rowType != 0 ? rowType : columnType,
+                auxAddress,
+                auxAddress + auxSize,
+                dataAddress,
+                dataAddress + dataSize,
+                physicalRow
+        );
+    }
+
+    long variableAddress(int row) {
+        return dataAddress + Unsafe.getLong(auxAddress + (physicalRow(row) << 3));
+    }
+
+    Utf8Sequence varchar(int row, Utf8SplitString view) {
+        return layout == LAYOUT_VARCHAR_SLICE
+                ? VarcharTypeDriver.getSliceValue(auxAddress, physicalRow(row), view)
+                : VarcharTypeDriver.getSplitValue(auxAddress, auxAddress + auxSize, dataAddress, dataAddress + dataSize, physicalRow(row), view);
+    }
+
+    boolean canRetain() {
+        return errors == null && recordFields == null && (indexAddress == 0 || mappingOwner != null)
+                && (dataOwner != null || (auxAddress | dataAddress) == 0);
+    }
+
+    void retain(BatchLease lease) {
+        // a batch that outlives its call reads a mapping only through its owner: an operator's own list changes under it
+        assert indexAddress == 0 || mappingOwner != null : "published mapping without an owner";
+        lease.retain(dataOwner);
+        lease.retain(mappingOwner);
+    }
+
+    /**
+     * Maps the rows of the column to its rows that {@code selection} names, in order: the selection itself for an
+     * identity column, otherwise a composed mapping in the index list of {@code output} from {@code firstSlot} on that
+     * the columns of one mapping share, which {@code mappingKeys}, cleared by the caller for each selection, tells apart.
+     */
+    void selectMapping(BatchMapping selection, BatchView output, LongList mappingKeys, int firstSlot) {
+        if (isConstant()) {
+            return;
+        }
+        final long key = !isIdentity() ? -indexAddress : identityStep == 1 ? identityStart : DESCENDING_KEY + identityStart;
+        if (key == 0) {
+            mapIndexed(selection);
+            return;
+        }
+        int slot = mappingKeys.indexOf(key);
+        if (slot >= 0) {
+            mapIndexed(output.getIntList(slot + firstSlot));
+            return;
+        }
+        slot = mappingKeys.size();
+        mappingKeys.add(key);
+        final BatchMapping mapping = output.getIntList(slot + firstSlot);
+        mapping.clear();
+        final long selectionAddress = selection.getAddress();
+        final int selected = (int) selection.size();
+        if (mapping.getCapacity() < selected) {
+            mapping.setCapacity(selected);
+        }
+        if (isIdentity()) {
+            for (int i = 0; i < selected; i++) {
+                mapping.add(identityStart + identityStep * Unsafe.getInt(selectionAddress + ((long) i << 2)));
+            }
+        } else {
+            for (int i = 0; i < selected; i++) {
+                mapping.add(Unsafe.getInt(indexAddress + ((long) Unsafe.getInt(selectionAddress + ((long) i << 2)) << 2)));
+            }
+        }
+        mapIndexed(mapping);
+    }
+
+    void setDataOwner(@Nullable BufferOwner owner) {
+        dataOwner = owner;
+    }
+
+    void setErrors(IntObjHashMap<RuntimeException> errors) {
+        this.errors = errors;
+    }
+
+    public void setHasRowArrayTypes(boolean hasRowArrayTypes) {
+        this.hasRowArrayTypes = hasRowArrayTypes;
+    }
+
+    /**
+     * Binds another view of the dictionary of the column, such as the view of its consumer.
+     */
+    public void setSymbolTable(SymbolTable symbolTable) {
+        this.symbolTable = symbolTable;
+    }
+
+    void setSymbolOwner(@Nullable BufferOwner owner) {
+        symbolOwner = owner;
+    }
+
+    @Nullable BufferOwner getSymbolOwner() {
+        return symbolOwner;
+    }
+}

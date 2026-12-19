@@ -106,6 +106,11 @@ public abstract class AbstractKurtosisGroupByFunction extends DoubleFunction imp
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public void merge(MapValue destValue, MapValue srcValue) {
         long nB = srcValue.getLong(valueIndex + 4);
         if (nB == 0) {

@@ -34,8 +34,52 @@ import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.ArrayList;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
 public class DirectBitSetTest {
     private static final Log LOG = LogFactory.getLog(DirectBitSetTest.class);
+
+    @Test
+    public void testConcurrentUnionCountsOnlyWinningBits() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final CyclicBarrier start = new CyclicBarrier(4);
+            try (DirectBitSet shared = new DirectBitSet(128)) {
+                final ExecutorService pool = Executors.newFixedThreadPool(4);
+                try {
+                    final ArrayList<Future<Integer>> counts = new ArrayList<>();
+                    for (int i = 0; i < 4; i++) {
+                        final int key = i + 1;
+                        counts.add(pool.submit(() -> {
+                            try (DirectBitSet local = new DirectBitSet(128)) {
+                                local.set(0);
+                                local.set(key);
+                                local.set(64);
+                                local.set(64 + key);
+                                TestUtils.await(start);
+                                return shared.atomicOr(local);
+                            }
+                        }));
+                    }
+                    int winning = 0;
+                    for (Future<Integer> count : counts) {
+                        winning += count.get(10, TimeUnit.SECONDS);
+                    }
+                    Assert.assertEquals(10, winning);
+                    for (int i = 0; i < 128; i++) {
+                        Assert.assertEquals(i % 64 <= 4, shared.get(i));
+                    }
+                } finally {
+                    pool.shutdownNow();
+                    Assert.assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+                }
+            }
+        });
+    }
 
     @Test
     public void testCloseIsIdempotent() throws Exception {

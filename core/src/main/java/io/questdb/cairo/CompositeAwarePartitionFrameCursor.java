@@ -138,7 +138,7 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
             pendingPartitionIndex = partitionIndex;
             pendingCumLo = delegateFrame.getRowLo();
             pendingCumHi = delegateFrame.getRowHi();
-            final PartitionGeometry geometry = getTableReader().getGeometry();
+            final PartitionGeometry geometry = getTableReader().getGeometry(partitionIndex);
             pendingPieceOrdinal = geometry.findPieceByRow(partitionIndex, descending ? pendingCumHi - 1 : pendingCumLo);
             final PartitionFrame piece = nextPiece();
             if (piece != null) {
@@ -227,7 +227,7 @@ public class CompositeAwarePartitionFrameCursor implements PartitionFrameCursor 
      */
     private @Nullable PartitionFrame nextPiece() {
         final TableReader reader = getTableReader();
-        final PartitionGeometry geometry = reader.getGeometry();
+        final PartitionGeometry geometry = reader.getGeometry(pendingPartitionIndex);
         while (pendingCumLo < pendingCumHi) {
             final long pieceCumLo = geometry.getPieceCumulativeLo(pendingPartitionIndex, pendingPieceOrdinal);
             final long pieceCumHi = pieceCumLo + geometry.getPieceRowCount(pendingPartitionIndex, pendingPieceOrdinal);

@@ -51,10 +51,15 @@ import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlUtil;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.model.ExecutionModel;
 import io.questdb.griffin.model.QueryModel;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
+import io.questdb.std.IntList;
 import io.questdb.std.Interval;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjHashSet;
@@ -90,7 +95,7 @@ import java.util.Comparator;
  * object simply does not appear, and a later object that depended on it may then not
  * replay cleanly. Cancellation, timeouts and genuine errors still abort the dump.
  */
-public class ShowCreateDatabaseRecordCursorFactory extends AbstractRecordCursorFactory {
+public class ShowCreateDatabaseRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     public static final int N_DDL_COL = 0;
     // category bits selected by the INCLUDE/EXCLUDE clause
     public static final int INCLUDE_TABLES = 1;
@@ -118,8 +123,18 @@ public class ShowCreateDatabaseRecordCursorFactory extends AbstractRecordCursorF
     }
 
     @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("show_create_database");
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         return cursor.of(executionContext);
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override
@@ -364,21 +379,15 @@ public class ShowCreateDatabaseRecordCursorFactory extends AbstractRecordCursorF
         if (definition == null) {
             return;
         }
-        // The compile below builds the plan of the mat view's SQL only to walk it, and opens none of its
-        // cursors. When a view's PIVOT IN subquery reads this dump, the context rejects administrative
-        // functions, see SqlExecutionContext.isViewMetadataSubquery(): one that a view the mat view reads
-        // calls would fail the compile, and the fallback would order the mat view by its base table only.
-        // A PIVOT IN subquery of the mat view's own SQL does run here, so the view compile flag stays set
-        // and that subquery raises the flag again for itself.
+        // PIVOT IN subqueries may run while binding the definition and apply their own view metadata restrictions.
         final boolean wasViewMetadataSubquery = executionContext.isViewMetadataSubquery();
         executionContext.setViewMetadataSubquery(false);
         try (SqlCompiler compiler = engine.getSqlCompiler()) {
             // Under the new planner, compile the mat view SQL once: build the execution model, then
-            // derive the factory from that same model. The two walks below need different artifacts but
-            // share one parse+optimise instead of paying for it twice. generateExecutionModel() plans
-            // with the new planner whatever the legacy switch says, so under the switch the model comes
-            // from a parse, which expands the views and plans nothing, and the legacy planner compiles
-            // the factory from the text.
+            // collect its table dependencies directly from the planned model without building a
+            // separate factory. generateExecutionModel() plans with the new planner whatever the
+            // legacy switch says, so under the switch the model comes from a parse, which expands
+            // the views and plans nothing, and the legacy planner compiles the factory from the text.
             final String matViewSql = definition.getMatViewSql();
             final boolean isLegacyPlanner = engine.getConfiguration().isSqlLegacyPlannerEnabled();
             final ExecutionModel model = isLegacyPlanner
@@ -399,25 +408,23 @@ public class ShowCreateDatabaseRecordCursorFactory extends AbstractRecordCursorF
                         out.add(dependency);
                     }
                 }
-                // generate the factory from the already-compiled model (no second parse+optimise)
-                // and walk its plan to collect the physical base tables the mat view reads.
                 // NB: both walks are needed and neither subsumes the other. The model walk above is the
                 // only one that sees referenced views, which the plan never shows as they are inlined;
-                // the plan walk is the only one that sees a table reached through a table function or a
-                // model the optimiser rewrote away. So do not collapse this into a single
+                // the plan/factory walk is the only one that sees a table reached through a table function
+                // or a model the optimiser rewrote away. So do not collapse this into a single
                 // collectAllTableAndViewNames(.., false).
-                try (
-                        RecordCursorFactory factory = isLegacyPlanner
-                                ? compiler.generateViewFactory(matViewSql, executionContext)
-                                : SqlUtil.generateFactory(compiler, model, executionContext)
-                ) {
-                    if (factory != null) {
-                        tableTokenCollector.collect(factory, executionContext);
-                        final ObjList<TableToken> collected = tableTokenCollector.tables.getList();
-                        for (int i = 0, n = collected.size(); i < n; i++) {
-                            out.add(collected.getQuick(i));
+                if (isLegacyPlanner) {
+                    try (RecordCursorFactory factory = compiler.generateViewFactory(matViewSql, executionContext)) {
+                        if (factory != null) {
+                            tableTokenCollector.collect(factory, executionContext);
+                            out.addAll(tableTokenCollector.tables.getList());
                         }
                     }
+                } else {
+                    compiler.collectTableDependencies(out, source -> {
+                        tableTokenCollector.collect(source, executionContext);
+                        out.addAll(tableTokenCollector.tables.getList());
+                    });
                 }
             }
         } catch (CairoException e) {

@@ -92,6 +92,30 @@ public class DispatcherInstallationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOwnerClosingItsQueryDispatcherEndsTheHostRequirement() throws Exception {
+        // The pool that owns the installed dispatcher ends the installation when it halts, so the engine runs queries
+        // without a query host again; a host lost without closing stays required.
+        assertMemoryLeak(() -> {
+            final MessageBus messageBus = engine.getMessageBus();
+            Assert.assertFalse(messageBus.isQueryHostRequired());
+            final TestWorkerPool pool = new TestWorkerPool(1, WorkerPoolMode.FIBER_HOST);
+            try {
+                WorkerPoolUtils.setupQueryJobs(pool, engine, true);
+                pool.start(LOG);
+                final QueryParallelFiberDispatcher dispatcher = messageBus.getQueryParallelFiberDispatcher();
+                Assert.assertNotNull(dispatcher);
+                messageBus.setQueryParallelFiberDispatcher(null);
+                Assert.assertTrue(messageBus.isQueryHostRequired());
+                messageBus.setQueryParallelFiberDispatcher(dispatcher);
+            } finally {
+                pool.halt();
+            }
+            Assert.assertNull(messageBus.getQueryParallelFiberDispatcher());
+            Assert.assertFalse(messageBus.isQueryHostRequired());
+        });
+    }
+
+    @Test
     public void testPageFrameDispatcherRejectsDistinctSecondInstallation() throws Exception {
         assertMemoryLeak(() -> {
             Assert.assertTrue(

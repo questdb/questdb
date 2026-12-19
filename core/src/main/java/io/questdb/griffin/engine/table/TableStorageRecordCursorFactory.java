@@ -47,6 +47,11 @@ import io.questdb.cairo.sql.TableMetadata;
 import io.questdb.cairo.sql.TableReferenceOutOfDateException;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.std.IntList;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjHashSet;
@@ -61,7 +66,7 @@ import org.jetbrains.annotations.Nullable;
  * its projection and filter need. A table dropped or renamed after the cursor listed it keeps its row, with NULL in
  * the values it had not loaded yet.
  */
-public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory {
+public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     private static final int DISK_SIZE = 5;
     private static final int LOADED_COUNTS = 8;
     private static final int LOADED_DISK_SIZE = 4;
@@ -107,8 +112,18 @@ public class TableStorageRecordCursorFactory extends AbstractRecordCursorFactory
     }
 
     @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("table_storage");
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) {
         return cursor.of(executionContext);
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override

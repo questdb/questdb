@@ -185,8 +185,9 @@ public class InsertAsSelectOperationImpl implements InsertOperation {
             // The flag is restored even when getCursor() throws, as it does for a plan whose view
             // was redefined since it compiled. The caller recompiles and retries on this context,
             // and every statement after it would otherwise run against the simple circuit breaker.
-            try (RecordCursor cursor = factory.getCursor(executionContext)) {
-                try {
+            try {
+                final RecordCursor cursor = factory.getCursor(executionContext);
+                try (cursor) {
                     if (timestampIndex == -1) {
                         rowCount = SqlCompilerImpl.copyUnordered(executionContext, cursor, writer, copier);
                     } else {

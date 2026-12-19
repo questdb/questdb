@@ -70,7 +70,7 @@ import org.jetbrains.annotations.Nullable;
  * Returns the value of {@code expr} evaluated at the n-th row (1-based) of the window frame,
  * or NULL when {@code n} exceeds the current frame size.
  */
-public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     public static final String NAME = "nth_value";
     private static final ArrayColumnTypes NTH_VALUE_COLUMN_TYPES;
@@ -190,7 +190,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            liveView ? NTH_VALUE_COLUMN_TYPES_LV : NTH_VALUE_COLUMN_TYPES
+                            liveView ? NTH_VALUE_COLUMN_TYPES_LV : NTH_VALUE_COLUMN_TYPES, false, !liveView
                     );
                     try {
                         return new NthValueOverUnboundedPartitionFrameFunction(
@@ -222,7 +222,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
                             partitionByKeyTypes,
                             liveView
                                     ? NTH_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES_LV
-                                    : NTH_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES
+                                    : NTH_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES, false, !liveView
                     );
 
                     final int initialBufferSize = configuration.getSqlWindowInitialRangeBufferSize();
@@ -267,7 +267,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
                     Map map = MapFactory.createUnorderedMap(
                             configuration,
                             partitionByKeyTypes,
-                            liveView ? NTH_VALUE_COLUMN_TYPES_LV : NTH_VALUE_COLUMN_TYPES
+                            liveView ? NTH_VALUE_COLUMN_TYPES_LV : NTH_VALUE_COLUMN_TYPES, false, !liveView
                     );
                     try {
                         return new NthValueOverUnboundedPartitionFrameFunction(
@@ -340,7 +340,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
                             partitionByKeyTypes,
                             liveView
                                     ? NTH_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES_LV
-                                    : NTH_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES
+                                    : NTH_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES, false, !liveView
                     );
 
                     MemoryARW mem;
@@ -515,19 +515,14 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
             MapValue value = key.createValue();
 
             if (value.isNew()) {
-                if (n == 1) {
-                    value.putLong(0, arg.getLong(record));
-                } else {
-                    value.putLong(0, Numbers.LONG_NULL);
-                }
-                value.putLong(1, 1);
-            } else {
-                long count = value.getLong(1) + 1;
-                value.putLong(1, count);
-                if (count == n) {
-                    value.putLong(0, arg.getLong(record));
-                }
+                value.putLong(0, Numbers.LONG_NULL);
+                value.putLong(1, 0);
             }
+            final long count = value.getLong(1) + 1;
+            if (count == n) {
+                value.putLong(0, arg.getLong(record));
+            }
+            value.putLong(1, count);
         }
 
         @Override
@@ -553,7 +548,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
 
     // Handles nth_value() over (partition by x order by ts range between y preceding and [z preceding | current row])
     // Removable cumulative aggregation with timestamp & value stored in resizable ring buffers
-    public static class NthValueOverPartitionRangeFrameFunction extends BasePartitionedWindowFunction implements WindowLongFunction {
+    public static class NthValueOverPartitionRangeFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowLongFunction {
 
         protected static final int RECORD_SIZE = 2 * Long.BYTES;
         // Retained for the live-view frontier sweep, which sizes both of its scratch
@@ -572,9 +567,6 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
         protected final int initialBufferSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        // Full value layout (including tombstone slot) for the newCompactionScratch
-        // Map and the snapshot codec. Null outside live-view mode.
-        protected final ArrayColumnTypes mapValueTypes;
         protected final long maxDiff;
         protected final MemoryARW memory;
         protected final RingBufferDesc memoryDesc = new RingBufferDesc();
@@ -610,23 +602,8 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
             this.configuration = configuration;
             frameIncludesCurrentValue = rangeHi == 0;
             this.liveView = liveView;
-            if (liveView) {
-                ArrayColumnTypes keyTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                    keyTypesCopy.add(partitionByKeyTypes.getColumnType(i));
-                }
-                this.keyColumnTypes = keyTypesCopy;
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 5;
-            } else {
-                this.keyColumnTypes = null;
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = liveView ? AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes) : null;
+            tombstoneValueIndex = liveView ? 5 : -1;
         }
 
         @Override
@@ -670,7 +647,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
         protected Map newCompactionScratch() {
             // Outside live-view mode the layout copies were never taken, and nothing calls the
             // sweep either; keep the opt-out rather than dereference a null layout.
-            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes) : null;
+            return liveView ? MapFactory.createUnorderedMap(configuration, keyColumnTypes, NTH_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES_LV) : null;
         }
 
         @Override
@@ -678,7 +655,6 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             long frameSize;
             long startOffset;
@@ -688,6 +664,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
 
             long timestamp = record.getTimestamp(timestampIndex);
             long d = arg.getLong(record);
+            MapValue mapValue = key.createValue();
 
             if (mapValue.isNew()) {
                 if (tombstoneValueIndex >= 0) {
@@ -827,9 +804,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES_LV : NTH_VALUE_OVER_PARTITION_RANGE_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -1004,25 +979,8 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" range between ");
-            if (frameLoBounded) {
-                sink.val(maxDiff).val(" preceding");
-            } else {
-                sink.val("unbounded preceding");
-            }
-            sink.val(" and ");
-            if (minDiff == 0) {
-                sink.val("current row");
-            } else {
-                sink.val(minDiff).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), true, frameLoBounded ? maxDiff : Long.MIN_VALUE, minDiff == 0, minDiff, "," + n);
         }
 
         @Override
@@ -1062,7 +1020,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
     // simpler state-machine class (NthValueOverPartitionRowsFrameUnboundedFunction) that
     // does not allocate a per-partition buffer.
     // removable cumulative aggregation
-    public static class NthValueOverPartitionRowsFrameFunction extends BasePartitionedWindowFunction implements WindowLongFunction {
+    public static class NthValueOverPartitionRowsFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowLongFunction {
 
         protected final int bufferSize;
         protected final int excludeCount;
@@ -1070,9 +1028,6 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
         protected final int frameSize;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        // Full value layout (including tombstone slot) for the newCompactionScratch
-        // Map and the snapshot codec. Null outside live-view mode.
-        protected final ArrayColumnTypes mapValueTypes;
         protected final MemoryARW memory;
         protected final int n;
         protected long nthValue;
@@ -1098,21 +1053,8 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
             this.memory = memory;
             this.n = n;
             this.liveView = liveView;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 3;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 3 : -1;
         }
 
         @Override
@@ -1126,9 +1068,9 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             long d = arg.getLong(record);
+            MapValue mapValue = key.createValue();
 
             long loIdx;
             long startOffset;
@@ -1216,9 +1158,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES_LV : NTH_VALUE_OVER_PARTITION_ROWS_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -1327,21 +1267,8 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(" rows between ");
-            sink.val(bufferSize);
-            sink.val(" preceding and ");
-            if (frameIncludesCurrentValue) {
-                sink.val("current row");
-            } else {
-                sink.val(excludeCount).val(" preceding");
-            }
-            sink.val(')');
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), false, bufferSize, frameIncludesCurrentValue, excludeCount, "," + n);
         }
 
         @Override
@@ -1381,9 +1308,9 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
 
             long d = arg.getLong(record);
+            MapValue mapValue = key.createValue();
             long count;
             if (mapValue.isNew()) {
                 count = 0;
@@ -1885,15 +1812,12 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
     // same ORDER BY value. The isRange flag only affects EXPLAIN output. This diverges from the
     // SQL standard (Postgres) on tied ORDER BY values; revisiting peer semantics is tracked as a
     // project-wide follow-up that should cover all 20+ RANGE-supporting window factories together.
-    static class NthValueOverUnboundedPartitionFrameFunction extends BasePartitionedWindowFunction implements WindowLongFunction {
+    static class NthValueOverUnboundedPartitionFrameFunction extends LiveViewWindowFunctionPlan.Partitioned implements WindowLongFunction {
 
         protected final CairoConfiguration configuration;
         protected final boolean isRange;
         protected final ArrayColumnTypes keyColumnTypes;
         protected final boolean liveView;
-        // Full value layout (including tombstone slot) for the newCompactionScratch
-        // Map and the snapshot codec. Null outside live-view mode.
-        protected final ArrayColumnTypes mapValueTypes;
         protected final int n;
         protected long value;
 
@@ -1913,26 +1837,13 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
             this.isRange = isRange;
             this.liveView = liveView;
             this.configuration = configuration;
-            this.keyColumnTypes = new ArrayColumnTypes();
-            for (int i = 0, len = partitionByKeyTypes.getColumnCount(); i < len; i++) {
-                this.keyColumnTypes.add(partitionByKeyTypes.getColumnType(i));
-            }
-            if (liveView) {
-                ArrayColumnTypes valueTypesCopy = new ArrayColumnTypes();
-                for (int i = 0, len = NTH_VALUE_COLUMN_TYPES_LV.getColumnCount(); i < len; i++) {
-                    valueTypesCopy.add(NTH_VALUE_COLUMN_TYPES_LV.getColumnType(i));
-                }
-                this.mapValueTypes = valueTypesCopy;
-                this.tombstoneValueIndex = 2;
-            } else {
-                this.mapValueTypes = null;
-                this.tombstoneValueIndex = -1;
-            }
+            this.keyColumnTypes = AbstractWindowFunctionFactory.copyKeyTypes(partitionByKeyTypes);
+            tombstoneValueIndex = liveView ? 2 : -1;
         }
 
         @Override
         protected Map newCompactionScratch() {
-            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, mapValueTypes);
+            return MapFactory.createUnorderedMap(configuration, keyColumnTypes, liveView ? NTH_VALUE_COLUMN_TYPES_LV : null);
         }
 
         @Override
@@ -1940,40 +1851,22 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
             partitionByRecord.of(record);
             MapKey key = map.withKey();
             key.put(partitionByRecord, partitionBySink);
-            MapValue mapValue = key.createValue();
-
-            if (mapValue.isNew() && tombstoneValueIndex >= 0) {
-                mapValue.putByte(tombstoneValueIndex, (byte) 0);
-            }
-
-            // count == 0 marks a partition slot that has either just been
-            // resetPartition'd or has never seen a row. The non-LV code path
-            // never writes count == 0 once a row arrives, so this sentinel is
-            // safe in both modes.
-            final long count = mapValue.isNew() ? 0L : mapValue.getLong(1);
-            if (count == 0L) {
-                if (n == 1) {
-                    long d = arg.getLong(record);
-                    mapValue.putLong(0, d);
-                    value = d;
-                } else {
-                    mapValue.putLong(0, Numbers.LONG_NULL);
-                    value = Numbers.LONG_NULL;
-                }
-                mapValue.putLong(1, 1);
-            } else if (count >= n) {
-                // nth value already locked in
+            MapValue mapValue = key.findValue();
+            final long count = mapValue == null ? 0 : mapValue.getLong(1);
+            if (count >= n) {
                 value = mapValue.getLong(0);
             } else {
                 final long next = count + 1;
-                mapValue.putLong(1, next);
                 if (next == n) {
-                    long d = arg.getLong(record);
-                    mapValue.putLong(0, d);
-                    value = d;
+                    value = arg.getLong(record);
                 } else {
                     value = Numbers.LONG_NULL;
                 }
+                if (mapValue == null) {
+                    mapValue = AbstractWindowFunctionFactory.newPartitionValue(key, tombstoneValueIndex);
+                }
+                mapValue.putLong(0, value);
+                mapValue.putLong(1, next);
             }
         }
 
@@ -2004,9 +1897,7 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
 
         @Override
         public int getCheckpointKeyStartIndex() {
-            return mapValueTypes != null
-                    ? mapValueTypes.getColumnCount()
-                    : NTH_VALUE_COLUMN_TYPES.getColumnCount();
+            return (liveView ? NTH_VALUE_COLUMN_TYPES_LV : NTH_VALUE_COLUMN_TYPES).getColumnCount();
         }
 
         @Override
@@ -2076,14 +1967,8 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
         }
 
         @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(getName());
-            sink.val('(').val(arg).val(',').val(n).val(')');
-            sink.val(" over (");
-            sink.val("partition by ");
-            sink.val(partitionByRecord.getFunctions());
-            sink.val(isRange ? " range" : " rows");
-            sink.val(" between unbounded preceding and current row)");
+        protected LiveViewWindowFunctionPlan.Renderer planRenderer() {
+            return LiveViewWindowFunctionPlan.ring(getName(), isRange, Long.MIN_VALUE, true, 0, "," + n);
         }
 
         @Override
@@ -2109,11 +1994,11 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
         @Override
         public void computeNext(Record record) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     value = arg.getLong(record);
                     isFound = true;
                 }
+                count++;
             }
         }
 
@@ -2188,11 +2073,11 @@ public class NthValueLongWindowFunctionFactory extends AbstractWindowFunctionFac
         @Override
         public void pass1(Record record, long recordOffset, WindowSPI spi) {
             if (!isFound) {
-                count++;
-                if (count == n) {
+                if (count == n - 1) {
                     value = arg.getLong(record);
                     isFound = true;
                 }
+                count++;
             }
         }
 

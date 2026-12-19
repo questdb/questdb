@@ -85,6 +85,13 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
         return cursorClosedBestEffort(failure, functions);
     }
 
+    static Throwable cursorClosed(@Nullable Throwable failure, ObjList<? extends Function> functions, int count) {
+        for (int i = 0; i < count; i++) {
+            failure = cursorClosedBestEffort(failure, functions.getQuick(i));
+        }
+        return failure;
+    }
+
     /**
      * Best-effort variant of {@link #cursorClosed()} for cleanup paths that keep going past a
      * failure: it folds a failure of {@code function} into {@code failure} and returns the result.
@@ -166,6 +173,17 @@ public interface Function extends Closeable, StatefulAtom, Plannable {
         for (int i = 0, n = clones.size(); i < n; i++) {
             clones.getQuick(i).init(symbolTableSource, executionContext);
         }
+    }
+
+    /**
+     * Records a function before init, which may fail after acquiring cursor state, once: an open that runs again after
+     * a wait initializes it again.
+     */
+    static void initTracked(@Nullable ObjList<Function> started, Function function, SymbolTableSource source, SqlExecutionContext context) throws SqlException {
+        if (started != null && started.indexOf(function) < 0) {
+            started.add(function);
+        }
+        function.init(source, context);
     }
 
     static void initNc(

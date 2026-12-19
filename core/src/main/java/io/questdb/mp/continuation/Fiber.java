@@ -71,7 +71,8 @@ public final class Fiber implements FiberWaitCoordinator.Target {
     private static final long WAIT_ADMISSION_OFFSET = Unsafe.getFieldOffset(Fiber.class, "waitAdmission");
     private final CancellationBinding cancellationBindingScratch = new CancellationBinding();
     private final PinnableContinuation continuation;
-    private final @Nullable FiberDispatchRequest dispatchRequest;
+    private final @Nullable FiberDispatchRequest poolDispatchRequest;
+    private @Nullable FiberDispatchRequest dispatchRequest;
     private final Rnd fiberAsyncRandom;
     private final ObjList<Object> fiberLocalSlots = new ObjList<>();
     private final Rnd fiberRandom;
@@ -112,7 +113,8 @@ public final class Fiber implements FiberWaitCoordinator.Target {
 
     Fiber(FiberPool pool, @Nullable Runnable beforeWaitFireForTesting) {
         this.continuation = new PinnableContinuation(this::taskRunnerLoop);
-        this.dispatchRequest = pool.getRuntime().newDispatchRequest(this);
+        this.poolDispatchRequest = pool.getRuntime().newDispatchRequest(this);
+        this.dispatchRequest = poolDispatchRequest;
         this.fiberAsyncRandom = new Rnd();
         this.fiberRandom = new Rnd();
         this.pool = pool;
@@ -142,6 +144,11 @@ public final class Fiber implements FiberWaitCoordinator.Target {
     public static @Nullable FiberDispatchContext captureParallelDispatchContext() {
         final FiberDispatchContext context = captureDispatchContext();
         return context != null ? context.getParallelDispatchContext() : null;
+    }
+
+    public static @Nullable FiberRuntime currentRuntime() {
+        final Fiber fiber = current();
+        return fiber != null ? fiber.pool.getRuntime() : null;
     }
 
     @Nullable
@@ -776,6 +783,11 @@ public final class Fiber implements FiberWaitCoordinator.Target {
         fiberLocalSlots.clear();
     }
 
+    static @Nullable FiberEventWaitQueue currentShutdownWaitQueue() {
+        final Fiber fiber = mountedOrNull();
+        return fiber == null ? null : fiber.pool.getRuntime().shutdownWaitQueue;
+    }
+
     FiberTask getAssignedTask() {
         return assignedTask;
     }
@@ -1105,6 +1117,18 @@ public final class Fiber implements FiberWaitCoordinator.Target {
 
     void setLastMountWorkerId(int workerId) {
         lastMountWorkerId = workerId;
+    }
+
+    void attachDispatchRequest(FiberDispatchRequest request) {
+        dispatchRequest = request;
+        request.attach(this);
+    }
+
+    void detachDispatchRequest() {
+        if (dispatchRequest != poolDispatchRequest) {
+            dispatchRequest.attach(null);
+            dispatchRequest = poolDispatchRequest;
+        }
     }
 
     void setPendingDispatchTicket(FiberDispatchTicket ticket, long epoch) {

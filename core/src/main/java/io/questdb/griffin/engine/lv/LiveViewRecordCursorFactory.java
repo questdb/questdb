@@ -27,25 +27,18 @@ package io.questdb.griffin.engine.lv;
 import io.questdb.cairo.AbstractRecordCursorFactory;
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
-import io.questdb.cairo.lv.LiveViewInMemoryBuffer;
-import io.questdb.cairo.lv.LiveViewInMemoryTier;
 import io.questdb.cairo.lv.LiveViewInstance;
-import io.questdb.cairo.lv.LiveViewSymbolCache;
 import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.ConcurrentTimeFrameCursor;
 import io.questdb.griffin.engine.table.ConcurrentTimeFrameState;
-import io.questdb.griffin.engine.table.TablePageFrameCursor;
 import io.questdb.griffin.engine.table.TimeFrameCursorImpl;
-import io.questdb.std.IntList;
 import io.questdb.std.Misc;
-import io.questdb.std.Numbers;
 import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ANY;
@@ -92,11 +85,6 @@ import static io.questdb.cairo.sql.PartitionFrameCursorFactory.ORDER_ASC;
  * is negligible.
  */
 public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
-    // Bound on the disk-open / slot-pin staleness retry (see getCursor). One
-    // retry suffices in practice - a re-opened reader observes the already-applied
-    // flush - so this is a wide safety margin against a pathological flush storm,
-    // not an expected iteration count.
-    private static final int MAX_STALE_DISK_RETRIES = 8;
     // Test-only, single-shot hook run right after the disk cursor is opened but
     // before the tier slot is pinned - on either read path. Lets a test
     // deterministically inject a flush into that exact window - the disk-open /
@@ -126,15 +114,6 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
     // LiveViewRecordCursor.
     private final boolean inMemRoutable;
     private final TableToken liveViewToken;
-    // Scratch the frame path builds its output-to-tier mapping into before a cursor
-    // exists to hold it. LiveViewPageFrameCursor.of() copies it into the cursor's own
-    // list (the parameter is @Transient), so it lives only for the bindFrameCursor call
-    // and two cursors with overlapping lifetimes never share it - unlike the cursor
-    // itself, which is why that one is still allocated per query. A factory serves one
-    // getCursor at a time, the same assumption every factory that reuses a cursor field
-    // makes. The record path needs no equivalent: LiveViewRecordCursor owns its list and
-    // fills it in place.
-    private final IntList tierColumnsScratch = new IntList();
     private final int timestampColumnIndex;
 
     public LiveViewRecordCursorFactory(CairoEngine engine, TableToken liveViewToken, RecordCursorFactory base) {
@@ -189,21 +168,9 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
         // storm still returns (at worst disk-only, one flush stale) instead of spinning.
         for (int attempt = 0; ; attempt++) {
             LiveViewRecordCursor cursor = openBoundCursor(executionContext, instance, diskScanAscending);
-            final boolean slotNewer = cursor.isSlotNewerThanDisk();
-            if (attempt >= MAX_STALE_DISK_RETRIES || !slotNewer) {
-                // A fence-miss disk-only cursor whose slot is NOT newer than the disk snapshot
-                // (slot older / empty / unstamped) can never trip this staleness retry, so it
-                // holds its tier slot pin for nothing. Release it now (mirrors the frame path's
-                // non-routing release) so sustained concurrent such reads straddling a tier swap
-                // do not pin both slots and starve the refresh worker's publishToInMemoryTier.
-                //
-                // A slot-NEWER fence miss that merely ran out of retries keeps its pin:
-                // isSlotNewerThanDisk() stays the retry's signal (of()'s comment spells this out),
-                // and testVersionFenceMissKeepsTierPin pins that contract. A routing cursor also
-                // keeps its pin - releaseSlotPinIfDiskOnly() no-ops unless the mode is disk-only.
-                if (!slotNewer) {
-                    cursor.releaseSlotPinIfDiskOnly();
-                }
+            if (attempt >= LiveViewRouting.MAX_STALE_DISK_RETRIES || !cursor.isSlotNewerThanDisk()) {
+                // The retry decision is final. Only a cursor serving rows from the slot needs its pin.
+                cursor.releaseSlotPinIfDiskOnly();
                 return cursor;
             }
             // Fully closes this attempt: releases the slot pin and closes the disk
@@ -236,20 +203,10 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
     }
 
     /**
-     * One attempt at the frame path: pins a tier slot and evaluates the routing fence over
-     * it and the (already opened) disk scan. Returns a {@link LiveViewPageFrameCursor} when
-     * the read routes, {@code diskCursor} itself when it does not, or {@code null} to ask
-     * {@link #getPageFrameCursor} for another attempt against a fresh disk snapshot - having
-     * already released the pin and closed {@code diskCursor}. Takes ownership of
-     * {@code diskCursor}: every exit either hands it back or frees it.
-     * <p>
-     * Unlike {@link LiveViewRecordCursor#of}, every non-routing outcome releases the pin
-     * before returning, including a version-fence miss. The record path holds that one so
-     * {@link #getCursor}'s {@code isSlotNewerThanDisk()} retry can still read the slot; here
-     * the retry decision is made in this method, against the slot it still holds, so once it
-     * returns nothing downstream needs the pin. Sustained concurrent readers straddling a
-     * tier swap can otherwise pin both slots, which fails the refresh worker's
-     * publishToInMemoryTier and emergency-flushes the lead every cycle.
+     * One attempt at the frame path; see {@link LiveViewRouting#routeFrames}. Unlike
+     * {@link LiveViewRecordCursor#of}, every non-routing outcome releases the pin before
+     * returning, including a version-fence miss: the record path holds that one so
+     * {@link #getCursor}'s {@code isSlotNewerThanDisk()} retry can still read the slot.
      */
     private PageFrameCursor bindFrameCursor(
             SqlExecutionContext executionContext,
@@ -258,70 +215,7 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
             LiveViewInstance instance,
             boolean isLastAttempt
     ) {
-        // Held here only until of() below adopts them; the catch releases whatever this
-        // method still owns at the point of failure.
-        LiveViewInMemoryTier tier = null;
-        int slotIdx = -1;
-        LiveViewPageFrameCursor cursor = null;
-        try {
-            runDiskCursorOpenedHook();
-            // A non-table frame source carries no LV-table seqTxn to fence against, so it
-            // can never route. Checked before the pin so the tier is left alone entirely.
-            if (!(diskCursor instanceof TablePageFrameCursor tableDiskCursor)) {
-                return diskCursor;
-            }
-            final LiveViewInMemoryTier candidate = instance.getInMemoryTier();
-            if (candidate == null) {
-                return diskCursor;
-            }
-            // A return of -1 means the tier was concurrently closed (LV dropped); we then
-            // hold neither the global pin lease nor a per-slot rc and must not touch it again.
-            final int pin = candidate.acquireRead();
-            if (pin < 0) {
-                return diskCursor;
-            }
-            tier = candidate;
-            slotIdx = pin;
-            runSlotPinnedHook();
-            final LiveViewInMemoryBuffer slot = tier.getSlot(pin);
-            final long diskSeqTxn = LiveViewRouting.diskReaderSeqTxn(tableDiskCursor);
-            final IntList tierColumns = tierColumnsScratch;
-            tierColumns.clear();
-            if (diskSeqTxn != Numbers.LONG_NULL
-                    && LiveViewRouting.buildTierColumnMapping(tableDiskCursor, base.getMetadata(), slot, tierColumns)) {
-                if (!isLastAttempt && LiveViewRouting.isSlotNewerThanDisk(slot, diskSeqTxn)) {
-                    tier.releaseRead(pin);
-                    tier = null;
-                    slotIdx = -1;
-                    Misc.free(diskCursor);
-                    return null;
-                }
-                if (LiveViewRouting.isFenced(slot, diskSeqTxn)) {
-                    // Read the cache before the cursor exists: once `cursor` is assigned the
-                    // catch below frees through it, and it can only free what of() adopted.
-                    final LiveViewSymbolCache symbolCache = tier.getSymbolCache();
-                    cursor = new LiveViewPageFrameCursor();
-                    // of() adopts diskCursor and the pin before anything that can throw, so
-                    // from here close() is what releases them - hence the catch's fork.
-                    cursor.of(executionContext, tableDiskCursor, isDescending, tier, pin, slot, symbolCache, tierColumns);
-                    return cursor;
-                }
-            }
-            tier.releaseRead(pin);
-            tier = null;
-            slotIdx = -1;
-            return diskCursor;
-        } catch (Throwable th) {
-            if (cursor != null) {
-                Misc.free(cursor);
-            } else {
-                if (tier != null && slotIdx >= 0) {
-                    tier.releaseRead(slotIdx);
-                }
-                Misc.free(diskCursor);
-            }
-            throw th;
-        }
+        return LiveViewRouting.routeFrames(executionContext, diskCursor, isDescending, instance, base.getMetadata(), isLastAttempt);
     }
 
     private LiveViewRecordCursor openBoundCursor(
@@ -438,7 +332,7 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
                 // opposite - see below.
                 return null;
             }
-            final PageFrameCursor cursor = bindFrameCursor(executionContext, diskCursor, isDescending, instance, attempt >= MAX_STALE_DISK_RETRIES);
+            final PageFrameCursor cursor = bindFrameCursor(executionContext, diskCursor, isDescending, instance, attempt >= LiveViewRouting.MAX_STALE_DISK_RETRIES);
             if (cursor != null) {
                 return cursor;
             }
@@ -504,7 +398,7 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
                 // may still have time frames of its own.
                 return base.getTimeFrameCursor(executionContext);
             }
-            final PageFrameCursor cursor = bindFrameCursor(executionContext, diskCursor, false, instance, attempt >= MAX_STALE_DISK_RETRIES);
+            final PageFrameCursor cursor = bindFrameCursor(executionContext, diskCursor, false, instance, attempt >= LiveViewRouting.MAX_STALE_DISK_RETRIES);
             if (cursor instanceof LiveViewPageFrameCursor routedCursor) {
                 return openTimeFrameCursor(executionContext, routedCursor);
             }
@@ -653,19 +547,13 @@ public class LiveViewRecordCursorFactory extends AbstractRecordCursorFactory {
      * since an unsupported column type is a hard disqualifier on both paths.
      */
     private static boolean isInMemRoutable(RecordCursorFactory base) {
-        final RecordMetadata metadata = base.getMetadata();
-        for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
-            if (!LiveViewInMemoryBuffer.isColumnTypeSupported(metadata.getColumnType(i))) {
-                return false;
-            }
-        }
-        return true;
+        return LiveViewRouting.isInMemRoutable(base.getMetadata());
     }
 
     // Single-shot: clears the hook before running it, so the staleness retry's second
     // disk open does not re-fire it. Production never arms one; the null check is a
     // single per-query read.
-    private static void runDiskCursorOpenedHook() {
+    static void runDiskCursorOpenedHook() {
         final Runnable hook = onDiskCursorOpenedHook;
         if (hook != null) {
             onDiskCursorOpenedHook = null;

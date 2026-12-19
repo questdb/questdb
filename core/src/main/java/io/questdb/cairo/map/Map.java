@@ -135,6 +135,15 @@ public interface Map extends Mutable, Closeable, Reopenable {
      */
     int getKeyCapacity();
 
+    /**
+     * Returns the bytes the map holds for its keys and values apart from its slots, which closing it frees: the key
+     * memory of a map that keeps its entries apart from the slots, or the arena of the keys a map copies. 0 when the
+     * slots hold the entries.
+     */
+    default long getKeyMemorySize() {
+        return 0;
+    }
+
     MapRecord getRecord();
 
     /**

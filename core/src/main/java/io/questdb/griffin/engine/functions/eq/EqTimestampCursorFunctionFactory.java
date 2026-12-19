@@ -39,6 +39,7 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BinaryFunction;
+import io.questdb.griffin.engine.functions.DeferredScalarBooleanFunction;
 import io.questdb.griffin.engine.functions.NegatableBooleanFunction;
 import io.questdb.griffin.engine.functions.ScalarSubQueryUtils;
 import io.questdb.griffin.model.ComparedInstant;
@@ -140,9 +141,9 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
                     return new TimestampCursorFunc(factory, arg0, args.getQuick(1), driver, argPositions.getQuick(1));
                 }
             case ColumnType.STRING:
-                return new StrCursorFunc(factory, arg0, args.getQuick(1), ColumnType.getTimestampDriver(arg0Type), argPositions.getQuick(1));
             case ColumnType.VARCHAR:
-                return new VarcharCursorFunc(factory, arg0, args.getQuick(1), ColumnType.getTimestampDriver(arg0Type), argPositions.getQuick(1));
+                return new TextCursorFunc(factory, arg0, args.getQuick(1), ColumnType.getTimestampDriver(arg0Type),
+                        argPositions.getQuick(1), ColumnType.isVarchar(metadataType));
             default:
                 throw SqlException.$(argPositions.getQuick(1), "cannot compare TIMESTAMP and ").put(ColumnType.nameOf(metadataType));
         }
@@ -162,96 +163,7 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class StrCursorFunc extends NegatableBooleanFunction implements BinaryFunction {
-        private final TimestampDriver driver;
-        private final ComparedInstant instant = new ComparedInstant();
-        private final RecordCursorFactory factory;
-        private final Function leftFunc;
-        private final Function rightFunc;
-        private final int rightPos;
-        private long epoch;
-        private boolean isEpochExact = true;
-        private boolean stateInherited = false;
-        private boolean stateShared = false;
-
-        public StrCursorFunc(RecordCursorFactory factory, Function leftFunc, Function rightFunc, TimestampDriver driver, int rightPos) {
-            this.factory = factory;
-            this.leftFunc = leftFunc;
-            this.rightFunc = rightFunc;
-            this.rightPos = rightPos;
-            this.driver = driver;
-            rightFunc.markShareableWithWorkers();
-        }
-
-        @Override
-        public boolean getBool(Record rec) {
-            return negated != (isEpochExact && leftFunc.getTimestamp(rec) == epoch);
-        }
-
-        @Override
-        public Function getLeft() {
-            return leftFunc;
-        }
-
-        @Override
-        public Function getRight() {
-            return rightFunc;
-        }
-
-        @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            BinaryFunction.super.init(symbolTableSource, executionContext);
-            if (stateInherited) {
-                return;
-            }
-            this.stateShared = false;
-            try (RecordCursor cursor = factory.getCursor(executionContext)) {
-                if (cursor.hasNext()) {
-                    final CharSequence value = cursor.getRecord().getStrA(0);
-                    try {
-                        instant.ofText(driver, value);
-                        epoch = instant.getCeil(driver);
-                        isEpochExact = epoch == instant.getFloor(driver);
-                    } catch (NumericException e) {
-                        throw SqlException.$(rightPos, "the cursor selected invalid timestamp value: ").put(value);
-                    }
-                    ScalarSubQueryUtils.assertNoMoreRows(cursor, rightPos);
-                } else {
-                    epoch = Numbers.LONG_NULL;
-                    isEpochExact = true;
-                }
-            }
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return leftFunc.isThreadSafe();
-        }
-
-        @Override
-        public void offerStateTo(Function that) {
-            if (that instanceof StrCursorFunc thatF) {
-                thatF.epoch = epoch;
-                thatF.isEpochExact = isEpochExact;
-                thatF.stateInherited = this.stateShared = true;
-            }
-            BinaryFunction.super.offerStateTo(that);
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(leftFunc);
-            if (negated) {
-                sink.val('!');
-            }
-            sink.val('=').val(rightFunc);
-            if (stateShared) {
-                sink.val(" [state-shared]");
-            }
-        }
-    }
-
-    private static class TimestampCursorFunc extends NegatableBooleanFunction implements BinaryFunction {
+    private static class TimestampCursorFunc extends NegatableBooleanFunction implements BinaryFunction, DeferredScalarBooleanFunction.Scalar {
         protected final TimestampDriver driver;
         protected final Function leftFunc;
         private final RecordCursorFactory factory;
@@ -287,19 +199,28 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            DeferredScalarBooleanFunction.Scalar.super.init(symbolTableSource, executionContext);
+        }
+
+        @Override
+        public int getScalarPosition() {
+            return rightPos;
+        }
+
+        @Override
+        public @Nullable RecordCursor openScalar(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
             BinaryFunction.super.init(symbolTableSource, executionContext);
             if (stateInherited) {
-                return;
+                return null;
             }
-            this.stateShared = false;
-            try (RecordCursor cursor = factory.getCursor(executionContext)) {
-                if (cursor.hasNext()) {
-                    epoch = driver.from(cursor.getRecord().getTimestamp(0), ColumnType.getTimestampType(factory.getMetadata().getColumnType(0)));
-                    ScalarSubQueryUtils.assertNoMoreRows(cursor, rightPos);
-                } else {
-                    epoch = Numbers.LONG_NULL;
-                }
-            }
+            stateShared = false;
+            return factory.getCursor(executionContext);
+        }
+
+        @Override
+        public void readScalarValue(@Nullable Record record) throws SqlException {
+            epoch = record == null ? Numbers.LONG_NULL
+                    : driver.from(record.getTimestamp(0), ColumnType.getTimestampType(factory.getMetadata().getColumnType(0)));
         }
 
         @Override
@@ -309,7 +230,7 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
 
         @Override
         public void offerStateTo(Function that) {
-            if (that instanceof TimestampCursorFunc thatF) {
+            if (that instanceof TimestampCursorFunc thatF && getClass() == thatF.getClass()) {
                 thatF.epoch = epoch;
                 thatF.stateInherited = this.stateShared = true;
             }
@@ -329,25 +250,14 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class VarcharCursorFunc extends NegatableBooleanFunction implements BinaryFunction {
-        private final TimestampDriver driver;
+    private static class TextCursorFunc extends TimestampCursorFunc {
         private final ComparedInstant instant = new ComparedInstant();
-        private final RecordCursorFactory factory;
-        private final Function leftFunc;
-        private final Function rightFunc;
-        private final int rightPos;
-        private long epoch;
+        private final boolean varchar;
         private boolean isEpochExact = true;
-        private boolean stateInherited = false;
-        private boolean stateShared = false;
 
-        public VarcharCursorFunc(RecordCursorFactory factory, Function leftFunc, Function rightFunc, TimestampDriver driver, int rightPos) {
-            this.factory = factory;
-            this.leftFunc = leftFunc;
-            this.rightFunc = rightFunc;
-            this.rightPos = rightPos;
-            this.driver = driver;
-            rightFunc.markShareableWithWorkers();
+        TextCursorFunc(RecordCursorFactory factory, Function leftFunc, Function rightFunc, TimestampDriver driver, int rightPos, boolean varchar) {
+            super(factory, leftFunc, rightFunc, driver, rightPos);
+            this.varchar = varchar;
         }
 
         @Override
@@ -356,64 +266,38 @@ public class EqTimestampCursorFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public Function getLeft() {
-            return leftFunc;
+        public void offerStateTo(Function that) {
+            if (that instanceof TextCursorFunc thatF) {
+                thatF.isEpochExact = isEpochExact;
+            }
+            super.offerStateTo(that);
         }
 
         @Override
-        public Function getRight() {
-            return rightFunc;
-        }
-
-        @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
-            BinaryFunction.super.init(symbolTableSource, executionContext);
-            if (stateInherited) {
+        public void readScalarValue(@Nullable Record record) throws SqlException {
+            if (record == null) {
+                epoch = Numbers.LONG_NULL;
+                isEpochExact = true;
                 return;
             }
-            this.stateShared = false;
-            try (RecordCursor cursor = factory.getCursor(executionContext)) {
-                if (cursor.hasNext()) {
-                    final Utf8Sequence value = cursor.getRecord().getVarcharA(0);
-                    try {
-                        instant.ofText(driver, value);
-                        epoch = instant.getCeil(driver);
-                        isEpochExact = epoch == instant.getFloor(driver);
-                    } catch (NumericException e) {
-                        throw SqlException.$(rightPos, "the cursor selected invalid timestamp value: ").put(value);
-                    }
-                    ScalarSubQueryUtils.assertNoMoreRows(cursor, rightPos);
-                } else {
-                    epoch = Numbers.LONG_NULL;
-                    isEpochExact = true;
+            if (varchar) {
+                final Utf8Sequence value = record.getVarcharA(0);
+                try {
+                    instant.ofText(driver, value);
+                    epoch = instant.getCeil(driver);
+                    isEpochExact = epoch == instant.getFloor(driver);
+                } catch (NumericException e) {
+                    throw SqlException.$(getScalarPosition(), "the cursor selected invalid timestamp value: ").put(value);
                 }
-            }
-        }
-
-        @Override
-        public boolean isThreadSafe() {
-            return leftFunc.isThreadSafe();
-        }
-
-        @Override
-        public void offerStateTo(Function that) {
-            if (that instanceof VarcharCursorFunc thatF) {
-                thatF.epoch = epoch;
-                thatF.isEpochExact = isEpochExact;
-                thatF.stateInherited = this.stateShared = true;
-            }
-            BinaryFunction.super.offerStateTo(that);
-        }
-
-        @Override
-        public void toPlan(PlanSink sink) {
-            sink.val(leftFunc);
-            if (negated) {
-                sink.val('!');
-            }
-            sink.val('=').val(rightFunc);
-            if (stateShared) {
-                sink.val(" [state-shared]");
+            } else {
+                final CharSequence value = record.getStrA(0);
+                try {
+                    instant.ofText(driver, value);
+                    epoch = instant.getCeil(driver);
+                    isEpochExact = epoch == instant.getFloor(driver);
+                } catch (NumericException e) {
+                    throw SqlException.$(getScalarPosition(), "the cursor selected invalid timestamp value: ").put(value);
+                }
             }
         }
     }

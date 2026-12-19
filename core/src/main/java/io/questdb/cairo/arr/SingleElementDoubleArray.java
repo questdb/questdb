@@ -42,6 +42,8 @@ public final class SingleElementDoubleArray extends ArrayView {
     }
 
     public void of(double value) {
+        // a NULL double, NaN or +/-Infinity, casts to a NULL array, so the reductions of this view see no NULL
+        assert !Numbers.isNull(value);
         this.value = value;
     }
 

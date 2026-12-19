@@ -273,6 +273,8 @@ public abstract class AbstractBootstrapTest extends AbstractTest {
             // A caller that wants a different mode passes it in `extra`, which is written after this and
             // wins on a repeated key.
             writer.println(PropertyKey.CAIRO_COMMIT_MODE.getPropertyPath() + "=" + Overrides.getTestCommitMode());
+            // For the same reason, the suite's batch read mode, so -Dquestdb.test.batch.read.mode=io reaches these suites.
+            writer.println(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath() + "=" + Overrides.TEST_BATCH_READ_MODE);
             writer.println(TELEMETRY_ENABLED + "=" + telemetryEnable);
             writer.println(TELEMETRY_DISABLE_COMPLETELY + "=" + !telemetryEnable);
 

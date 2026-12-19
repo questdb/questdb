@@ -54,6 +54,9 @@ import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 import io.questdb.std.Unsafe;
+import io.questdb.std.datetime.microtime.Micros;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
@@ -112,6 +115,103 @@ public class GroupByAllocatorMemoryTrackerTest extends AbstractCairoTest {
         // and the breach tests can grow the set by doubling. The default
         // (128 KiB) would round small initial allocations up to a coarse chunk.
         setProperty(PropertyKey.CAIRO_SQL_GROUPBY_ALLOCATOR_DEFAULT_CHUNK_SIZE, 4 * 1024L);
+    }
+
+    @Test
+    public void testApproxPercentileSampleByReusesHistograms() throws Exception {
+        // ALIGN TO FIRST OBSERVATION streams the buckets: every bucket reads its histograms only until the
+        // next bucket starts, so the histograms of 1,500 buckets must fit the memory of one. Keyed GROUP BY
+        // over the bucket keeps a fresh histogram per group: run without the limit, it is the reference for
+        // the values, and the reference rows give the FILL(PREV) rows; every fourth second has no row.
+        assertMemoryLeak(() -> {
+            sqlExecutionContext.setParallelGroupByEnabled(false);
+            execute("""
+                    CREATE TABLE tab AS (
+                        SELECT (x * 7_919 % 1_000)::DOUBLE / (x % 13 + 1) d, x * 104_729 % 100_000 l,
+                            dateadd('T', 200 * (x - 1)::INT, '2024-01-01')::TIMESTAMP ts
+                        FROM long_sequence(10_000)
+                        WHERE ((x - 1) / 5) % 4 != 3
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            drainWalQueue();
+            final String aggregates = """
+                    approx_percentile(d, 0.5) a1, approx_percentile(d, 0.9, 3) a3,
+                    approx_percentile(d, ARRAY[0.25, 0.75]) am, approx_percentile(d, ARRAY[0.5], 4) amp,
+                    approx_percentile(l, 0.5, 3) l3, approx_percentile(l, ARRAY[0.5]) lm, approx_percentile(l, ARRAY[0.5], 4) lmp
+                    """;
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            execute("CREATE TABLE ref AS (SELECT timestamp_floor('1s', ts) ts, " + aggregates + " FROM tab GROUP BY 1 ORDER BY 1)");
+            final StringSink refRows = new StringSink();
+            printSql("ref", refRows);
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+            assertSqlCursors("ref", "SELECT ts, " + aggregates + " FROM tab SAMPLE BY 1s ALIGN TO FIRST OBSERVATION");
+
+            final String[] lines = refRows.toString().split("\n");
+            final StringSink expected = new StringSink();
+            expected.put(lines[0]).put('\n');
+            long nextTs = Long.MIN_VALUE;
+            String previous = null;
+            for (int i = 1; i < lines.length; i++) {
+                final int tab = lines[i].indexOf('\t');
+                final long ts = MicrosFormatUtils.parseUTCTimestamp(lines[i].substring(0, tab));
+                for (; previous != null && nextTs < ts; nextTs += Micros.SECOND_MICROS) {
+                    expected.putISODate(nextTs).put(previous).put('\n');
+                }
+                expected.put(lines[i]).put('\n');
+                previous = lines[i].substring(tab);
+                nextTs = ts + Micros.SECOND_MICROS;
+            }
+            assertQuery("SELECT ts, " + aggregates + " FROM tab SAMPLE BY 1s FILL(PREV) ALIGN TO FIRST OBSERVATION")
+                    .noLeakCheck()
+                    .timestamp("ts")
+                    .noRandomAccess()
+                    .withPlanContaining("Sample By\n")
+                    .returns(expected);
+        });
+    }
+
+    @Test
+    public void testApproxPercentileWindowJoinReusesHistograms() throws Exception {
+        // A WINDOW JOIN reads the histograms of a master row only until it moves to the next row, so the
+        // histograms of 2,000 master rows must fit the memory of one. Keyed GROUP BY over a filtered cross
+        // join keeps a fresh histogram per group: run without the limit, it is the reference.
+        assertMemoryLeak(() -> {
+            sqlExecutionContext.setParallelGroupByEnabled(false);
+            execute("CREATE TABLE m AS (SELECT x, dateadd('s', 3 * x::INT, '2024-01-01')::TIMESTAMP ts FROM long_sequence(2_000)) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    CREATE TABLE p AS (
+                        SELECT (x * 7_919 % 1_000)::DOUBLE / (x % 13 + 1) d, x * 104_729 % 100_000 l,
+                            dateadd('s', x::INT, '2024-01-01')::TIMESTAMP ts
+                        FROM long_sequence(6_000)
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            drainWalQueue();
+            final String aggregates = """
+                    approx_percentile(p.d, 0.5) a1, approx_percentile(p.d, 0.9, 3) a3,
+                    approx_percentile(p.d, ARRAY[0.25, 0.75]) am, approx_percentile(p.d, ARRAY[0.5], 4) amp,
+                    approx_percentile(p.l, 0.5, 3) l3, approx_percentile(p.l, ARRAY[0.5]) lm, approx_percentile(p.l, ARRAY[0.5], 4) lmp
+                    """;
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 0);
+            execute("""
+                    CREATE TABLE ref AS (
+                        SELECT m.x, %s
+                        FROM m CROSS JOIN p
+                        WHERE p.ts >= dateadd('s', -20, m.ts) AND p.ts <= m.ts
+                        GROUP BY m.x
+                        ORDER BY m.x
+                    )
+                    """.formatted(aggregates));
+            setProperty(PropertyKey.CAIRO_QUERY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+            assertSqlCursors(
+                    "ref",
+                    """
+                            SELECT m.x, %s
+                            FROM m WINDOW JOIN p
+                            RANGE BETWEEN 20 SECONDS PRECEDING AND CURRENT ROW
+                            EXCLUDE PREVAILING
+                            """.formatted(aggregates)
+            );
+        });
     }
 
     @Test

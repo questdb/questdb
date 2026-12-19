@@ -118,6 +118,11 @@ public class ArgMinUuidTimestampGroupByFunction extends UuidFunction implements 
     }
 
     @Override
+    public boolean isRestartable() {
+        return true;
+    }
+
+    @Override
     public boolean isThreadSafe() {
         return BinaryFunction.super.isThreadSafe();
     }

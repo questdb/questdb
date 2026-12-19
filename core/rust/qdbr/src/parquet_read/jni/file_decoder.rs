@@ -346,6 +346,61 @@ pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileD
     )
 }
 
+/// The bytes of the decompressed pages that `decodeRowGroup` of rows `[row_group_lo,
+/// row_group_hi)` would hold, through the progress the decode context holds when it has one, see
+/// `ParquetDecoder::window_page_bytes`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_windowPageBytes(
+    mut env: JNIEnv,
+    _class: JClass,
+    decoder: *const ParquetDecoder,
+    ctx: *mut DecodeContext,
+    allocator: *const QdbAllocator,
+    columns: *const (ParquetColumnIndex, ColumnType),
+    column_count: u32,
+    row_group_index: u32,
+    row_group_lo: u32,
+    row_group_hi: u32,
+) -> i64 {
+    let res = (|| -> ParquetResult<usize> {
+        if decoder.is_null() {
+            return Err(fmt_err!(InvalidLayout, "decoder pointer is null"));
+        }
+        if ctx.is_null() {
+            return Err(fmt_err!(InvalidLayout, "decode context pointer is null"));
+        }
+        let allocator = unsafe { allocator.as_ref() }
+            .ok_or_else(|| fmt_err!(InvalidLayout, "allocator pointer is null"))?;
+        if columns.is_null() && column_count > 0 {
+            return Err(fmt_err!(InvalidLayout, "columns pointer is null"));
+        }
+        let columns = if columns.is_null() {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(columns, column_count as usize) }
+        };
+        validate_jni_column_types(columns)?;
+        unsafe { &*decoder }.window_page_bytes(
+            unsafe { &mut *ctx },
+            allocator,
+            columns,
+            row_group_index,
+            row_group_lo,
+            row_group_hi,
+        )
+    })();
+    match res {
+        Ok(bytes) => i64::try_from(bytes).unwrap_or(i64::MAX),
+        Err(mut err) => {
+            err.add_context(format!(
+                "could not measure the pages of row group {row_group_index}"
+            ));
+            err.add_context("error in ParquetFileDecoder.windowPageBytes");
+            err.into_cairo_exception().throw(&mut env)
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetFileDecoder_decodeRowGroupWithRowFilter(
     mut env: JNIEnv,

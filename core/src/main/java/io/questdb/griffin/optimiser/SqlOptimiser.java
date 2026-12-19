@@ -30,6 +30,7 @@ import io.questdb.griffin.CallBinder;
 import io.questdb.griffin.CharacterStore;
 import io.questdb.griffin.CompilerTemporaries;
 import io.questdb.griffin.FunctionFactoryCache;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.TableFunctionSources;
@@ -252,6 +253,7 @@ public final class SqlOptimiser implements Mutable {
         context.of(executionContext, isTimestampRequired);
         final PlanVerifier activeVerifier = verifier();
         if (activeVerifier != null) {
+            activeVerifier.setBatchEngine(executionContext.getQueryEngine() == QueryEngine.BATCH);
             activeVerifier.requireStage(root, PlanStage.REWRITTEN, ACCESS_PATH_PLANNING);
         }
         accessPathPlanning.plan(root, depth, isTimestampRequired);

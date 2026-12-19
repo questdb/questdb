@@ -40,7 +40,6 @@ import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
-import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.FunctionFactoryDescriptor.replaceSignatureName;
 
@@ -105,7 +104,6 @@ public class NegatingFunctionFactory implements FunctionFactory {
         return delegate.getComparedTimestampIndex(index);
     }
 
-    @TestOnly
     public FunctionFactory getDelegate() {
         return delegate;
     }
@@ -216,7 +214,7 @@ public class NegatingFunctionFactory implements FunctionFactory {
         Function function = delegate.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
         if (function instanceof NegatableBooleanFunction) {
             NegatableBooleanFunction negatableFunction = (NegatableBooleanFunction) function;
-            negatableFunction.setNegated();
+            negatableFunction.negated = !negatableFunction.negated;
             return negatableFunction;
         }
         if (function instanceof BooleanConstant) {

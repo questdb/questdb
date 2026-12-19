@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.cast;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
@@ -32,24 +33,44 @@ import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
+import io.questdb.std.Numbers;
 import io.questdb.std.str.DirectString;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Abstract base class for functions that cast an int-sized value to symbol. The subclass decodes
- * the row's value in {@link #getInt(Record)} and mints its key with {@link #getInt0(int)}; text
- * reads resolve that key, so a row's text always matches its key.
+ * Abstract base class for functions that cast a scalar value to symbol. Subclasses decode the
+ * row's value to a 64-bit scalar in {@link #keyOf(Record)} (returning {@code nullKey} for NULL)
+ * and format it in {@link #formatKey(long, StringSink)}. Text reads format directly without
+ * minting dictionary keys; key reads mint keys in a native {@link CastToSymbolDictionary}.
  */
 public abstract class AbstractCastToSymbolFunction extends SymbolFunction implements CastFunction {
     protected final Function arg;
     private final CastToSymbolDictionary dictionary = new CastToSymbolDictionary(true);
+    private final long nullKey;
+    private final int position;
     private final StringSink sink = new StringSink();
+    private final StringSink sinkA = new StringSink();
+    private final StringSink sinkB = new StringSink();
     private final DirectString symbolA = new DirectString();
     private final DirectString symbolB = new DirectString();
 
     public AbstractCastToSymbolFunction(Function arg) {
+        this(arg, Numbers.LONG_NULL, 0);
+    }
+
+    /**
+     * {@code position} is the position of the cast in the SQL text, where the errors of its dictionary point.
+     */
+    public AbstractCastToSymbolFunction(Function arg, int position) {
+        this(arg, Numbers.LONG_NULL, position);
+    }
+
+    // keyOf() returns nullKey for a NULL value, which the dictionary therefore never holds.
+    protected AbstractCastToSymbolFunction(Function arg, long nullKey, int position) {
         this.arg = arg;
+        this.nullKey = nullKey;
+        this.position = position;
     }
 
     @Override
@@ -67,13 +88,20 @@ public abstract class AbstractCastToSymbolFunction extends SymbolFunction implem
     }
 
     @Override
-    public CharSequence getSymbol(Record rec) {
-        return valueOf(getInt(rec));
+    public final int getInt(Record rec) {
+        return internKey(keyOf(rec));
+    }
+
+    // Text reads mint no key: only a consumer of keys needs the dictionary, so one that reads text
+    // alone, such as the table writer, makes the cast hold none.
+    @Override
+    public final CharSequence getSymbol(Record rec) {
+        return textOf(keyOf(rec), sinkA);
     }
 
     @Override
-    public CharSequence getSymbolB(Record rec) {
-        return valueBOf(getInt(rec));
+    public final CharSequence getSymbolB(Record rec) {
+        return textOf(keyOf(rec), sinkB);
     }
 
     @Override
@@ -100,11 +128,11 @@ public abstract class AbstractCastToSymbolFunction extends SymbolFunction implem
 
     @Override
     public boolean supportsKeyValueAccess() {
-        // getInt() mints a key with one probe on the already-decoded scalar (see getInt0), never by
-        // hashing the row's text, and valueOf() resolves it with one descriptor read. A key consumer
-        // such as QWP egress should therefore take the key path and encode each distinct value once
-        // rather than re-encoding it per row. Contrast CastStrToSymbolFunctionFactory.Func, whose
-        // getInt() has to hash the row's text to produce a key at all: there the key buys nothing.
+        // getInt() mints a key with one probe on the already-decoded scalar, never by hashing the
+        // row's text, and valueOf() resolves it with one descriptor read. A key consumer such as
+        // QWP egress should therefore take the key path and encode each distinct value once rather
+        // than re-encoding it per row. Contrast CastStrToSymbolFunctionFactory.Func, whose getInt()
+        // has to hash the row's text to produce a key at all: there the key buys nothing.
         return true;
     }
 
@@ -123,32 +151,49 @@ public abstract class AbstractCastToSymbolFunction extends SymbolFunction implem
         return dictionary.valueOf(symbolKey, symbolA);
     }
 
-    /**
-     * Returns the symbol key for the given non-null value. A repeated value is found by the value
-     * itself; only a new one is rendered, once, through {@link #symbolOf(int, StringSink)}.
-     */
-    protected int getInt0(int value) {
+    protected void formatKey(long key, StringSink sink) {
+        sink.put(key);
+    }
+
+    protected int internKey(long value) {
+        if (value == nullKey) {
+            return SymbolTable.VALUE_IS_NULL;
+        }
         final int key = dictionary.keyOf(value);
         if (key > -1) {
             return key;
         }
         sink.clear();
-        symbolOf(value, sink);
-        return dictionary.put(value, sink);
+        formatKey(value, sink);
+        try {
+            return dictionary.put(value, sink);
+        } catch (CairoException e) {
+            throw e.position(position);
+        }
     }
 
+    protected abstract long keyOf(Record rec);
+
     /**
-     * Renders the dictionary text for a value. The value is the cast's input itself only for the
-     * integral casts; CHAR passes the code point and FLOAT the raw bits, so a subclass whose value
-     * is an encoding must decode it here.
+     * The text of {@code key}, as {@link #getSymbol} and {@link #getSymbolB} return it, which adds no key to the
+     * dictionary.
      */
-    protected void symbolOf(int value, StringSink sink) {
-        sink.put(value);
+    protected final CharSequence keyText(long key, boolean secondary) {
+        return textOf(key, secondary ? sinkB : sinkA);
     }
 
     private void releaseDictionary() {
         dictionary.clear();
         symbolA.clear();
         symbolB.clear();
+    }
+
+    private CharSequence textOf(long key, StringSink sink) {
+        if (key == nullKey) {
+            return null;
+        }
+        sink.clear();
+        formatKey(key, sink);
+        return sink;
     }
 }

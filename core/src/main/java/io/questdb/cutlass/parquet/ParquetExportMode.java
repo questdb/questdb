@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PriorityMetadata;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.engine.QueryProgress;
 import io.questdb.griffin.engine.functions.columns.ColumnFunction;
 import io.questdb.griffin.engine.table.VirtualRecordCursorFactory;
@@ -39,6 +40,7 @@ import io.questdb.std.ObjList;
  * Determines how a query's result set is fed into the Parquet writer.
  */
 public enum ParquetExportMode {
+    BATCH_COLUMNS,
     /**
      * All columns materialized row-by-row from a RecordCursor (e.g. CROSS JOIN).
      */
@@ -90,6 +92,15 @@ public enum ParquetExportMode {
             return !hasBinaryColumn(factory.getMetadata()) && hasStreamableTimestamp(factory) ? CURSOR_BASED : TEMP_TABLE;
         }
         RecordCursorFactory unwrapped = unwrapFactory(factory);
+        if (unwrapped instanceof BatchRecordCursorFactory batch) {
+            final RecordMetadata metadata = batch.getMetadata();
+            for (int i = 0, n = metadata.getColumnCount(); i < n; i++) {
+                if (ColumnType.tagOf(metadata.getColumnType(i)) == ColumnType.BINARY && (isDescending || batch.getScanDirection() == RecordCursorFactory.SCAN_DIRECTION_BACKWARD || batch.getProjectionColumn(i) < 0)) {
+                    return TEMP_TABLE;
+                }
+            }
+            return BATCH_COLUMNS;
+        }
         // A metadata-only page-frame producer (the covering-index single-key scan) emits
         // placeholder covered-column addresses that only the async covered-decode framework
         // fills; a DIRECT_PAGE_FRAME reader would ship all-null covered columns. Fall through

@@ -48,6 +48,10 @@ public class TxIDCurrentFunctionFactory implements FunctionFactory {
         return PG_TX_ID.get();
     }
 
+    public static long nextTxID() {
+        return PG_TX_ID.incrementAndGet();
+    }
+
     @Override
     public int getResultType(IntList argTypes) {
         return ColumnType.LONG;
@@ -59,22 +63,34 @@ public class TxIDCurrentFunctionFactory implements FunctionFactory {
     }
 
     @Override
+    public boolean isNonDeterministic() {
+        return true;
+    }
+
+    @Override
     public String getSignature() {
         return SIGNATURE;
     }
 
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
-        return new LongFunction() {
-            @Override
-            public long getLong(Record rec) {
-                return PG_TX_ID.incrementAndGet();
-            }
+        return new TxIDCurrentFunction();
+    }
 
-            @Override
-            public void toPlan(PlanSink sink) {
-                sink.val(SIGNATURE);
-            }
-        };
+    private static final class TxIDCurrentFunction extends LongFunction {
+        @Override
+        public long getLong(Record rec) {
+            return nextTxID();
+        }
+
+        @Override
+        public boolean isNonDeterministic() {
+            return true;
+        }
+
+        @Override
+        public void toPlan(PlanSink sink) {
+            sink.val(SIGNATURE);
+        }
     }
 }

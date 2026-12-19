@@ -72,14 +72,42 @@ public class QuoteIdentVarcharFunctionFactory implements FunctionFactory {
                 Misc.freeObjList(args);
                 return VarcharConstant.NULL;
             } else {
-                Utf8StringSink quotedVal = QuoteIdentVarcharFunctionFactory
-                        .QuoteIdentVarcharFunction
-                        .quote(Misc.getThreadLocalUtf8Sink(), val);
+                Utf8StringSink quotedVal = quote(Misc.getThreadLocalUtf8Sink(), val);
+                final Function result = new VarcharConstant(quotedVal);
                 Misc.freeObjList(args);
-                return new VarcharConstant(quotedVal);
+                return result;
             }
         }
         return new QuoteIdentVarcharFunctionFactory.QuoteIdentVarcharFunction(arg);
+    }
+
+    public static Utf8StringSink quote(Utf8StringSink sink, Utf8Sequence value) {
+        if (value == null) {
+            return null;
+        }
+        sink.clear();
+        final int size = value.size();
+        for (int i = 0; i < size; ) {
+            final int tuple = Utf8s.utf8CharDecode(value, i);
+            final char c = (char) Numbers.decodeHighShort(tuple);
+            if (tuple == 0 || !(Character.isLetterOrDigit(c) || c == '_' || c == '$')) {
+                sink.putAscii('"');
+                int start = 0;
+                for (int j = 0; j < size; j++) {
+                    if (value.byteAt(j) == '"') {
+                        sink.put(value, start, j + 1);
+                        sink.putAscii('"');
+                        start = j + 1;
+                    }
+                }
+                sink.put(value, start, size);
+                sink.putAscii('"');
+                return sink;
+            }
+            i += Numbers.decodeLowShort(tuple);
+        }
+        sink.put(value);
+        return sink;
     }
 
     static class QuoteIdentVarcharFunction extends VarcharFunction implements UnaryFunction {
@@ -114,58 +142,6 @@ public class QuoteIdentVarcharFunctionFactory implements FunctionFactory {
         @Override
         public boolean isThreadSafe() {
             return false;
-        }
-
-        /**
-         * Quotes the varchar.
-         * Surrogate pairs are NOT handled. Surrogate pairs will be converted to `0` ie `NUL`.
-         *
-         * @param sink    output varchar sink
-         * @param utf8Str input varchar
-         * @return a possibly quoted varchar
-         */
-        private static Utf8StringSink quote(Utf8StringSink sink, Utf8Sequence utf8Str) {
-            if (utf8Str == null) {
-                return null;
-            }
-
-            sink.clear();
-
-            boolean needsQuoting = false;
-            int len = Utf8s.length(utf8Str);
-
-            for (int i = 0, n; i < len; i += n) {
-                final int pc = Utf8s.utf8CharDecode(utf8Str, i); // current tuple packed char
-                n = Numbers.decodeLowShort(pc); // number of decoded bytes
-                final char c = (char) Numbers.decodeHighShort(pc); // utf16 char
-
-                if (!(Character.isLetter(c) ||
-                        Character.isDigit(c) ||
-                        c == '_' ||
-                        c == '$')) {
-                    needsQuoting = true;
-                    break;
-                }
-            }
-
-            if (!needsQuoting) {
-                sink.put(utf8Str);
-            } else {
-                sink.put('"');
-                for (int i = 0, n; i < len; i += n) {
-                    final int pc = Utf8s.utf8CharDecode(utf8Str, i); // current tuple packed char
-                    n = Numbers.decodeLowShort(pc); // number of decoded bytes
-                    final char c = (char) Numbers.decodeHighShort(pc); // utf16 char
-                    if (c != '"') {
-                        sink.put(c);
-                    } else {
-                        sink.put('"').put('"');
-                    }
-                }
-                sink.put('"');
-            }
-
-            return sink;
         }
     }
 }

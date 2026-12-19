@@ -85,6 +85,28 @@ public class GroupByLongLongHashMapTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testFree() {
+        // a map whose buffer takes a chunk of its own gives the chunk back, its 16-byte header and buckets, and the
+        // flyweight points at no map, which it frees no more
+        try (GroupByAllocator allocator = new FastGroupByAllocator(16 * 1024, Numbers.SIZE_1GB)) {
+            GroupByLongLongHashMap map = new GroupByLongLongHashMap(16, 0.5, 0, 0);
+            map.setAllocator(allocator);
+            map.of(0);
+            for (int i = 1; i <= 10_000; i++) {
+                map.inc(i);
+            }
+            Assert.assertEquals(10_000, map.size());
+            final long allocated = allocator.allocated();
+            final long bytes = 16 + 16L * map.capacity();
+            map.free();
+            Assert.assertEquals(0, map.ptr());
+            Assert.assertEquals(allocated - bytes, allocator.allocated());
+            map.free();
+            Assert.assertEquals(allocated - bytes, allocator.allocated());
+        }
+    }
+
+    @Test
     public void testGetNonExistentKey() {
         try (GroupByAllocator allocator = new FastGroupByAllocator(16 * 1024, Numbers.SIZE_1GB)) {
             GroupByLongLongHashMap map = new GroupByLongLongHashMap(16, 0.7, Numbers.LONG_NULL, Numbers.LONG_NULL);

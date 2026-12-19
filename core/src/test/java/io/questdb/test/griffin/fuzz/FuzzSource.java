@@ -76,17 +76,26 @@ public final class FuzzSource {
     // The fuzz tables step their rows 30 minutes apart, so hour windows hold earlier rows and second windows hardly any.
     private static final String[] WINDOW_JOIN_UNITS = {" SECOND", " MINUTE", " HOUR"};
     private final String fromSql;
+    private final IndexOrder indexOrder;
     private final boolean isBareIdentifier;
     private final boolean orderStable;
     private final String prefixSql;
     private final FuzzTable table;
 
-    private FuzzSource(String prefixSql, String fromSql, FuzzTable table, boolean isBareIdentifier, boolean orderStable) {
+    private FuzzSource(
+            String prefixSql,
+            String fromSql,
+            FuzzTable table,
+            boolean isBareIdentifier,
+            boolean orderStable,
+            IndexOrder indexOrder
+    ) {
         this.prefixSql = prefixSql;
         this.fromSql = fromSql;
         this.table = table;
         this.isBareIdentifier = isBareIdentifier;
         this.orderStable = orderStable;
+        this.indexOrder = indexOrder;
     }
 
     /**
@@ -99,7 +108,7 @@ public final class FuzzSource {
         String cteName = "cte" + cteIndex;
         String prefix = "WITH " + cteName + " AS (" + inner.sql + ") ";
         FuzzTable cteTable = new FuzzTable(cteName, inner.table.getColumns(), inner.table.getTsColumnName());
-        return new FuzzSource(prefix, cteName, cteTable, true, inner.orderStable);
+        return new FuzzSource(prefix, cteName, cteTable, true, inner.orderStable, inner.indexOrder);
     }
 
     /**
@@ -107,7 +116,14 @@ public final class FuzzSource {
      * clause to exercise "table does not exist" paths.
      */
     public static FuzzSource direct(FuzzTable table) {
-        return new FuzzSource("", table.getName(), table, true, true);
+        IndexOrder indexOrder = IndexOrder.NONE;
+        for (int i = 0; i < table.getColumnCount(); i++) {
+            if (isIndexed(table, i)) {
+                indexOrder = IndexOrder.FILTERABLE;
+                break;
+            }
+        }
+        return new FuzzSource("", table.getName(), table, true, true, indexOrder);
     }
 
     /**
@@ -121,7 +137,7 @@ public final class FuzzSource {
         ObjList<FuzzColumn> cols = new ObjList<>();
         cols.add(new FuzzColumn("x", LongType.INSTANCE));
         FuzzTable virt = new FuzzTable("ls", cols, null);
-        return new FuzzSource("", "long_sequence(" + len + ")", virt, false, true);
+        return new FuzzSource("", "long_sequence(" + len + ")", virt, false, true, IndexOrder.NONE);
     }
 
     /**
@@ -141,7 +157,15 @@ public final class FuzzSource {
      */
     public static FuzzSource subquery(Rnd rnd, FuzzSource base) {
         InnerQuery inner = buildInnerQuery(rnd, base);
-        return new FuzzSource("", "(" + inner.sql + ")", inner.table, false, inner.orderStable);
+        return new FuzzSource("", "(" + inner.sql + ")", inner.table, false, inner.orderStable, inner.indexOrder);
+    }
+
+    /**
+     * Whether a filter on either physical table can deliver rows grouped by index key
+     * to an aggregate that consumes the source as a single group.
+     */
+    public boolean canFilterByIndex(boolean hasOuterFilter) {
+        return indexOrder == IndexOrder.FILTERED || (hasOuterFilter && indexOrder == IndexOrder.FILTERABLE);
     }
 
     public String getFromSql() {
@@ -210,7 +234,7 @@ public final class FuzzSource {
         // No ts: aggregated output doesn't carry the bucket timestamp.
         FuzzTable newTable = new FuzzTable(base.getTable().getName(), cols, null);
         // GROUP BY iterates a hash map, so the row order is implementation-defined.
-        return new InnerQuery(sql, newTable, false);
+        return new InnerQuery(sql, newTable, false, IndexOrder.NONE);
     }
 
     // Draw an inner-query shape. Distribution is tuned so the simple
@@ -237,14 +261,27 @@ public final class FuzzSource {
         // Use a cheap built-in predicate; going through PredicateGenerator
         // from here would introduce a circular dependency on the clauses.
         ObjList<FuzzColumn> cols = base.getTable().getColumns();
-        FuzzColumn col = cols.getQuick(rnd.nextInt(cols.size()));
+        int colIndex = rnd.nextInt(cols.size());
+        FuzzColumn col = cols.getQuick(colIndex);
         StringSink sb = new StringSink();
         sb.put("SELECT * FROM ").put(base.getFromSql());
-        sb.put(" WHERE ").put(col.getName()).put(rnd.nextBoolean() ? " IS NULL" : " IS NOT NULL");
+        boolean isNull = rnd.nextBoolean();
+        sb.put(" WHERE ").put(col.getName()).put(isNull ? " IS NULL" : " IS NOT NULL");
+        IndexOrder indexOrder = base.indexOrder;
         if (rnd.nextBoolean()) {
+            // LIMIT takes input in table order and prevents pushing the outer filter below it.
+            indexOrder = IndexOrder.NONE;
             sb.put(" LIMIT ").put(10 + rnd.nextInt(91));
+        } else if (!isNull && isIndexed(base.getTable(), colIndex)) {
+            // IS NULL selects one key. IS NOT NULL can read several index keys in turn.
+            indexOrder = IndexOrder.FILTERED;
         }
-        return new InnerQuery(sb.toString(), base.getTable(), base.isOrderStable());
+        return new InnerQuery(sb.toString(), base.getTable(), base.isOrderStable(), indexOrder);
+    }
+
+    private static boolean isIndexed(FuzzTable table, int columnIndex) {
+        FuzzTable shadow = table.getShadow();
+        return table.getColumn(columnIndex).isIndexed() || (shadow != null && shadow.getColumn(columnIndex).isIndexed());
     }
 
     private static InnerQuery projected(Rnd rnd, FuzzSource base) {
@@ -252,6 +289,7 @@ public final class FuzzSource {
         String origTsColName = base.getTable().getTsColumnName();
 
         ObjList<FuzzColumn> renamedCols = new ObjList<>();
+        IndexOrder indexOrder = IndexOrder.NONE;
         StringSink sb = new StringSink();
         sb.put("SELECT ");
         String newTsColName = null;
@@ -278,6 +316,9 @@ public final class FuzzSource {
             }
             sb.put(c.getName()).put(" AS ").put(alias);
             renamedCols.add(new FuzzColumn(alias, c.getType()));
+            if (isIndexed(base.getTable(), i)) {
+                indexOrder = IndexOrder.FILTERABLE;
+            }
             if (isTs) {
                 newTsColName = alias;
             }
@@ -288,7 +329,7 @@ public final class FuzzSource {
         }
         sb.put(" FROM ").put(base.getFromSql());
         FuzzTable newTable = new FuzzTable(base.getTable().getName(), renamedCols, newTsColName);
-        return new InnerQuery(sb.toString(), newTable, base.isOrderStable());
+        return new InnerQuery(sb.toString(), newTable, base.isOrderStable(), indexOrder);
     }
 
     private static InnerQuery sampled(Rnd rnd, FuzzSource base) {
@@ -333,11 +374,15 @@ public final class FuzzSource {
             cols.add(new FuzzColumn("k", key.getType()));
         }
         cols.add(new FuzzColumn("cnt", LongType.INSTANCE));
-        return new InnerQuery(sql, new FuzzTable(baseTable.getName(), cols, isKeyed ? null : "ts"), true);
+        return new InnerQuery(sql, new FuzzTable(baseTable.getName(), cols, isKeyed ? null : "ts"), true, IndexOrder.NONE);
     }
 
     private static InnerQuery star(FuzzSource base) {
-        return new InnerQuery("SELECT * FROM " + base.getFromSql(), base.getTable(), base.isOrderStable());
+        return new InnerQuery("SELECT * FROM " + base.getFromSql(), base.getTable(), base.isOrderStable(), base.indexOrder);
+    }
+
+    private enum IndexOrder {
+        NONE, FILTERABLE, FILTERED
     }
 
     /**
@@ -360,9 +405,9 @@ public final class FuzzSource {
         cols.addAll(master.getColumns());
         cols.add(new FuzzColumn("wc", LongType.INSTANCE));
         cols.add(new FuzzColumn("ws", LongType.INSTANCE));
-        return new FuzzSource("", sql.toString(), new FuzzTable(master.getName(), cols, master.getTsColumnName()), false, true);
+        return new FuzzSource("", sql.toString(), new FuzzTable(master.getName(), cols, master.getTsColumnName()), false, true, IndexOrder.NONE);
     }
 
-    private record InnerQuery(String sql, FuzzTable table, boolean orderStable) {
+    private record InnerQuery(String sql, FuzzTable table, boolean orderStable, IndexOrder indexOrder) {
     }
 }

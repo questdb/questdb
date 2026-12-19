@@ -33,7 +33,6 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.DoubleFunction;
 import io.questdb.griffin.engine.functions.QuaternaryFunction;
 import io.questdb.std.IntList;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 
 public class WeightedMidPriceFunctionFactory implements FunctionFactory {
@@ -74,13 +73,7 @@ public class WeightedMidPriceFunctionFactory implements FunctionFactory {
             final double ap = askPrice.getDouble(rec);
             final double as = askSize.getDouble(rec);
 
-            if (Numbers.isNull(bp) || Numbers.isNull(bs) || Numbers.isNull(ap) || Numbers.isNull(as)) {
-                return Double.NaN;
-            }
-
-            double imbalance = bs / (bs + as);
-
-            return ap * imbalance + bp * (1 - imbalance);
+            return FinanceUtils.weightedMid(bs, bp, ap, as);
         }
 
         @Override

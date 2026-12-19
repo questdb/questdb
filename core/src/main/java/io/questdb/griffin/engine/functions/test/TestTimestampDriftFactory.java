@@ -31,13 +31,20 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchExpressionCompiler;
+import io.questdb.griffin.batch.BatchKernel;
+import io.questdb.griffin.batch.BatchKernelFactory;
+import io.questdb.griffin.batch.FixedWidthKernel;
 import io.questdb.griffin.engine.functions.TimestampFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.IntList;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
+import io.questdb.std.ReadOnlyObjList;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -63,7 +70,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * reset after compilation, since a JIT serialization attempt can evaluate the bound once outside
  * any execution. Outside dev mode the function folds to its argument, so it is inert in production.
  */
-public class TestTimestampDriftFactory implements FunctionFactory {
+public class TestTimestampDriftFactory implements BatchKernelFactory<BatchKernel> {
     /**
      * Number of evaluations since the last reset. For a scalar sub-query (exactly one row per open)
      * this equals the number of times the sub-query was opened.
@@ -75,6 +82,26 @@ public class TestTimestampDriftFactory implements FunctionFactory {
      */
     public static final AtomicLong STEP = new AtomicLong();
     private static final String NAME = "test_timestamp_drift";
+
+    public static long drift(long base) {
+        return base == Numbers.LONG_NULL ? base : base + STEP.get() * OPENS.getAndIncrement();
+    }
+
+    @Override
+    public boolean canReadAhead() {
+        return true;
+    }
+
+    @Override
+    public BatchKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments,
+                                    boolean negated) throws SqlException {
+        if (!compiler.getConfiguration().isDevModeEnabled()) {
+            // newInstance returns the argument
+            return compiler.argumentValue(arguments.getQuick(0), input);
+        }
+        final FixedWidthKernel timestamp = compiler.timestamp(arguments.getQuick(0), input);
+        return (FixedWidthKernel) row -> drift(timestamp.get(row));
+    }
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -128,12 +155,7 @@ public class TestTimestampDriftFactory implements FunctionFactory {
         @Override
         public long getTimestamp(Record rec) {
             final long base = tsFunc.getTimestamp(rec);
-            // NULL is the "no bound" sentinel; drifting it would change the predicate's shape
-            // rather than its value, which is not what this fixture is for.
-            if (base == Numbers.LONG_NULL) {
-                return base;
-            }
-            return base + STEP.get() * OPENS.getAndIncrement();
+            return drift(base);
         }
 
         @Override

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.model;
 
+import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.OperatorExpression;
 import io.questdb.griffin.OperatorRegistry;
 import io.questdb.griffin.SqlExecutionContext;
@@ -40,6 +41,7 @@ import io.questdb.std.ObjectPool;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Sinkable;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import java.util.Objects;
@@ -81,8 +83,10 @@ public class ExpressionNode implements Mutable, Sinkable {
     public final ObjList<ExpressionNode> args = new ObjList<>(0);
     public boolean implemented;
     public boolean innerPredicate = false;
+    public boolean hasAggregateFilter;
     public boolean isConstantExpression;
     public boolean isQuoted;
+    public boolean isImplicitConjunction;
     // A synthetic timestamp reference keeps the column live without declaring output order.
     // Code generation inherits the input factory's designation, including no designation.
     public boolean isTimestampOrderInherited;
@@ -124,7 +128,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         if (a == b) {
             return true;
         }
-        if (a == null || b == null || a.type != b.type) {
+        if (a == null || b == null || a.type != b.type || a.hasAggregateFilter != b.hasAggregateFilter || a.isImplicitConjunction != b.isImplicitConjunction) {
             return false;
         }
         if (a.type == QUERY) {
@@ -225,6 +229,7 @@ public class ExpressionNode implements Mutable, Sinkable {
         int hash = node.token == null ? 0
                 : node.type == FUNCTION || node.type == LITERAL ? Chars.lowerCaseHashCode(node.token) : Chars.hashCode(node.token);
         hash = 31 * hash + node.type;
+        hash = 31 * hash + (node.hasAggregateFilter ? 1 : 0) + (node.isImplicitConjunction ? 2 : 0);
         final int argCount = node.args.size();
         hash = 31 * hash + argCount;
         if (argCount < 3 && node.type != VALUE_LIST) {
@@ -247,8 +252,10 @@ public class ExpressionNode implements Mutable, Sinkable {
         rhs = null;
         type = UNKNOWN;
         paramCount = 0;
+        hasAggregateFilter = false;
         isConstantExpression = false;
         isQuoted = false;
+        isImplicitConjunction = false;
         isTimestampOrderInherited = false;
         queryModel = null;
         innerPredicate = false;
@@ -274,8 +281,10 @@ public class ExpressionNode implements Mutable, Sinkable {
         this.type = other.type;
         this.paramCount = other.paramCount;
         this.tableFunctionView = other.tableFunctionView;
+        this.hasAggregateFilter = other.hasAggregateFilter;
         this.isConstantExpression = other.isConstantExpression;
         this.isQuoted = other.isQuoted;
+        this.isImplicitConjunction = other.isImplicitConjunction;
         this.isTimestampOrderInherited = other.isTimestampOrderInherited;
         this.innerPredicate = other.innerPredicate;
         this.windowExpression = other.windowExpression;
@@ -399,8 +408,13 @@ public class ExpressionNode implements Mutable, Sinkable {
      * constant and every interior node is a binary operation on constants),
      * {@code false} otherwise
      */
+    @TestOnly
     public boolean reassociateConstants(boolean cairoSqlLegacyOperatorPrecedence) {
-        return reassociateConstants(cairoSqlLegacyOperatorPrecedence, 0);
+        return reassociateConstants(cairoSqlLegacyOperatorPrecedence, null, 0);
+    }
+
+    public boolean reassociateConstants(boolean cairoSqlLegacyOperatorPrecedence, @Nullable FunctionFactoryCache factories) {
+        return reassociateConstants(cairoSqlLegacyOperatorPrecedence, factories, 0);
     }
 
     /**
@@ -537,8 +551,10 @@ public class ExpressionNode implements Mutable, Sinkable {
         copy.type = node.type;
         copy.paramCount = node.paramCount;
         copy.tableFunctionView = node.tableFunctionView;
+        copy.hasAggregateFilter = node.hasAggregateFilter;
         copy.isConstantExpression = node.isConstantExpression;
         copy.isQuoted = node.isQuoted;
+        copy.isImplicitConjunction = node.isImplicitConjunction;
         copy.isTimestampOrderInherited = node.isTimestampOrderInherited;
         copy.innerPredicate = node.innerPredicate;
         copy.implemented = node.implemented;
@@ -777,13 +793,13 @@ public class ExpressionNode implements Mutable, Sinkable {
         SqlUtil.putQuotedName(sink, token, dot + 1, n);
     }
 
-    private boolean reassociateConstants(boolean cairoSqlLegacyOperatorPrecedence, int depth) {
+    private boolean reassociateConstants(boolean cairoSqlLegacyOperatorPrecedence, @Nullable FunctionFactoryCache factories, int depth) {
         if (type == CONSTANT) {
             markOperandConstant();
             return true;
         }
         if (depth == MAX_RECURSION_DEPTH) {
-            return reassociateDeepConstants(cairoSqlLegacyOperatorPrecedence);
+            return reassociateDeepConstants(cairoSqlLegacyOperatorPrecedence, factories);
         }
 
         if (paramCount > 2) {
@@ -795,7 +811,7 @@ public class ExpressionNode implements Mutable, Sinkable {
                 if (arg.type == CONSTANT) {
                     arg.markArgumentConstant();
                 } else {
-                    arg.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
+                    arg.reassociateConstants(cairoSqlLegacyOperatorPrecedence, factories, depth + 1);
                 }
             }
             return false;
@@ -804,16 +820,16 @@ public class ExpressionNode implements Mutable, Sinkable {
         // Recurse bottom-up. Each child caches its result in isConstantExpression (and its
         // fold triple via cacheConstantFold), so grandchild constancy checks and the
         // reassociation-safety guard below are O(1) field reads.
-        final boolean isLhsConst = lhs != null && lhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
-        final boolean isRhsConst = rhs != null && rhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence, depth + 1);
-        return reassociateOperands(isLhsConst, isRhsConst, cairoSqlLegacyOperatorPrecedence);
+        final boolean isLhsConst = lhs != null && lhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence, factories, depth + 1);
+        final boolean isRhsConst = rhs != null && rhs.reassociateConstants(cairoSqlLegacyOperatorPrecedence, factories, depth + 1);
+        return reassociateOperands(isLhsConst, isRhsConst, cairoSqlLegacyOperatorPrecedence, factories);
     }
 
     /**
-     * Does what {@link #reassociateConstants(boolean, int)} does without recursing, so that the depth of a generated
+     * Does what {@link #reassociateConstants(boolean, FunctionFactoryCache, int)} does without recursing, so that the depth of a generated
      * tree, such as a chain of thousands of ORs, does not matter.
      */
-    private boolean reassociateDeepConstants(boolean cairoSqlLegacyOperatorPrecedence) {
+    private boolean reassociateDeepConstants(boolean cairoSqlLegacyOperatorPrecedence, @Nullable FunctionFactoryCache factories) {
         // the list holds a node before its operands, so its reverse order visits the operands first
         final ObjList<ExpressionNode> nodes = new ObjList<>();
         nodes.add(this);
@@ -838,13 +854,14 @@ public class ExpressionNode implements Mutable, Sinkable {
             node.reassociateOperands(
                     node.lhs != null && node.lhs.isConstantExpression,
                     node.rhs != null && node.rhs.isConstantExpression,
-                    cairoSqlLegacyOperatorPrecedence
+                    cairoSqlLegacyOperatorPrecedence,
+                    factories
             );
         }
         return isConstantExpression;
     }
 
-    private boolean reassociateOperands(boolean isLhsConst, boolean isRhsConst, boolean cairoSqlLegacyOperatorPrecedence) {
+    private boolean reassociateOperands(boolean isLhsConst, boolean isRhsConst, boolean cairoSqlLegacyOperatorPrecedence, @Nullable FunctionFactoryCache factories) {
         if (type != OPERATION || paramCount != 2) {
             return false;
         }
@@ -870,7 +887,8 @@ public class ExpressionNode implements Mutable, Sinkable {
 
         if (isRhsConst && lhs.type == OPERATION
                 && lhs.paramCount == 2
-                && lhs.token.equals(token)) {
+                && lhs.token.equals(token)
+                && (factories == null || factories.hasOnlyIntrinsicOverloads(token))) {
             if (lhs.rhs.isConstantExpression) {
                 // Pattern A: (A op C1) op C2 → A op (C1 op C2)
                 if (isReassociationSafe(lhs.rhs, rhs)) {
@@ -906,7 +924,8 @@ public class ExpressionNode implements Mutable, Sinkable {
 
         if (isLhsConst && rhs.type == OPERATION
                 && rhs.paramCount == 2
-                && rhs.token.equals(token)) {
+                && rhs.token.equals(token)
+                && (factories == null || factories.hasOnlyIntrinsicOverloads(token))) {
             if (op.isCommutative() && rhs.rhs.isConstantExpression) {
                 // Mirror A: C2 op (A op C1) → A op (C2 op C1)
                 if (isReassociationSafe(lhs, rhs.rhs)) {
@@ -937,6 +956,19 @@ public class ExpressionNode implements Mutable, Sinkable {
     }
 
     private void toSink(@NotNull CharSink<?> sink, boolean isSql) {
+        if (hasAggregateFilter) {
+            sink.put(token).putAscii('(');
+            for (int i = 0; i < paramCount - 1; i++) {
+                if (i > 0) {
+                    sink.putAscii(',');
+                }
+                toSink(sink, paramCount == 2 ? lhs : args.getQuick(paramCount - 1 - i), isSql);
+            }
+            sink.putAscii(") filter (where ");
+            toSink(sink, paramCount <= 2 ? rhs : args.getQuick(0), isSql);
+            sink.putAscii(')');
+            return;
+        }
         // note: it's safe to take any registry (new or old) because we don't use precedence here
         OperatorRegistry registry = OperatorExpression.getRegistry();
         char openBracket = '(';

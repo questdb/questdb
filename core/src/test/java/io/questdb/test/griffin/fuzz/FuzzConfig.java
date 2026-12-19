@@ -34,9 +34,11 @@ import io.questdb.test.griffin.HashJoinPayloadLayout;
  * test itself, so a developer can crank it up when hunting issues.
  */
 public final class FuzzConfig {
+    public static final String DIFF_ENGINE_PROP = "questdb.fuzz.diff.engine";
     public static final String DIFF_FUSED_PROP = "questdb.fuzz.diff.fused";
     public static final String DIFF_JIT_PROP = "questdb.fuzz.diff.jit";
     public static final String DIFF_MAP_PAGE_PROP = "questdb.fuzz.diff.mappage";
+    public static final String DIFF_REUSE_PROP = "questdb.fuzz.diff.reuse";
     public static final String DIFF_SHADOW_PROP = "questdb.fuzz.diff.shadow";
     public static final String DIFF_STREAM_PROP = "questdb.fuzz.diff.stream";
     public static final String DUMP_PROP = "questdb.fuzz.dump";
@@ -52,6 +54,8 @@ public final class FuzzConfig {
     public static final String OUTER_JOIN_PROP = "questdb.fuzz.outerjoin";
     public static final String QUERIES_PROP = "questdb.fuzz.queries";
     public static final String SET_OPERATION_PROP = "questdb.fuzz.setop";
+    // The day the rows of every fuzz table start at.
+    public static final String TS_START = "2024-01-01";
     public static final String VERIFY_CURSOR_PROP = "questdb.fuzz.verify.cursor";
     public static final String WINDOW_JOIN_PROP = "questdb.fuzz.windowjoin";
     public static final String WINDOW_PROP = "questdb.fuzz.window";
@@ -87,8 +91,10 @@ public final class FuzzConfig {
     static final long MAX_JOIN_ROWS = 3_000_000;
 
     private final boolean isDiffFusedEnabled;
+    private final boolean isDiffEngineEnabled;
     private final boolean isDiffJitEnabled;
     private final boolean isDiffMapPageEnabled;
+    private final boolean isDiffReuseEnabled;
     private final boolean isDiffShadowEnabled;
     private final boolean isDiffStreamEnabled;
     private final boolean isFaultInjectionEnabled;
@@ -141,9 +147,10 @@ public final class FuzzConfig {
         this.minColumnsPerTable = 5;
         this.maxColumnsPerTable = 12;
         this.stepMicros = stepMicros;
-        this.tsStart = "2024-01-01";
+        this.tsStart = TS_START;
         this.numQueries = Integer.getInteger(QUERIES_PROP, defaultNumQueries);
         this.dumpPath = System.getProperty(DUMP_PROP);
+        this.isDiffEngineEnabled = Boolean.parseBoolean(System.getProperty(DIFF_ENGINE_PROP, "true"));
         this.isDiffJitEnabled = Boolean.parseBoolean(System.getProperty(DIFF_JIT_PROP, "true"));
         this.isDiffShadowEnabled = Boolean.parseBoolean(System.getProperty(DIFF_SHADOW_PROP, "true"));
         // Runs every equi-join GROUP BY query with the fused hash join GROUP BY on and off and
@@ -156,6 +163,10 @@ public final class FuzzConfig {
         // compares the results (see QueryRunner). Pass -Dquestdb.fuzz.diff.mappage=false
         // to drop the comparison.
         this.isDiffMapPageEnabled = Boolean.parseBoolean(System.getProperty(DIFF_MAP_PAGE_PROP, "true"));
+        // Runs every query twice from one batch plan, the second execution beside the first and for a context of
+        // another worker count, and compares the rows (see QueryRunner). Pass -Dquestdb.fuzz.diff.reuse=false to drop
+        // the comparison.
+        this.isDiffReuseEnabled = Boolean.parseBoolean(System.getProperty(DIFF_REUSE_PROP, "true"));
         this.isVerifyCursorEnabled = Boolean.parseBoolean(System.getProperty(VERIFY_CURSOR_PROP, "true"));
         this.isFaultInjectionEnabled = Boolean.parseBoolean(System.getProperty(FAULTS_PROP, "true"));
         this.faultProbabilityPct = Integer.getInteger(FAULT_PCT_PROP, 15);
@@ -168,7 +179,7 @@ public final class FuzzConfig {
         // process-global RSS ceiling can only be tripped by the query's own
         // allocations; see the runFuzz fault branch). Pass
         // -Dquestdb.fuzz.fault.parallel=false to run every fault serially.
-        this.isParallelFaultEnabled = Boolean.parseBoolean(System.getProperty(FAULT_PARALLEL_PROP, "true"));
+        this.isParallelFaultEnabled = isParallelFaultConfigured();
         // On by default, like fault injection: window-function shapes still
         // surface unfixed window-function defects, so the run goes red on the
         // seeds that hit them until those are fixed. Pass
@@ -220,6 +231,13 @@ public final class FuzzConfig {
 
     public static FuzzConfig forConcurrency(Rnd rnd) {
         return new FuzzConfig(rnd, 600, 1_200, 3L * 60L * 1_000_000L, CONCURRENT_NUM_QUERIES);
+    }
+
+    /**
+     * {@link #isParallelFaultEnabled()} before a run draws its configuration.
+     */
+    public static boolean isParallelFaultConfigured() {
+        return Boolean.parseBoolean(System.getProperty(FAULT_PARALLEL_PROP, "true"));
     }
 
     public String getDumpPath() {
@@ -274,12 +292,20 @@ public final class FuzzConfig {
         return isDiffFusedEnabled;
     }
 
+    public boolean isDiffEngineEnabled() {
+        return isDiffEngineEnabled;
+    }
+
     public boolean isDiffJitEnabled() {
         return isDiffJitEnabled;
     }
 
     public boolean isDiffMapPageEnabled() {
         return isDiffMapPageEnabled;
+    }
+
+    public boolean isDiffReuseEnabled() {
+        return isDiffReuseEnabled;
     }
 
     public boolean isDiffShadowEnabled() {

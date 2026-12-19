@@ -6,7 +6,7 @@ use crate::parquet_metadata::jni::reader::JniParquetMetaReader;
 use crate::parquet_metadata::reader::ParquetMetaReader;
 use crate::parquet_read::jni::validate_jni_column_types;
 use crate::parquet_read::parquet_meta_decode::{
-    decode_row_group, decode_row_group_filtered, ColumnChunkSource,
+    decode_row_group, decode_row_group_filtered, window_page_bytes, ColumnChunkSource,
 };
 use crate::parquet_read::row_groups::ParquetColumnIndex;
 use crate::parquet_read::{DecodeContext, RowGroupBuffers};
@@ -534,52 +534,130 @@ fn parquet_meta_decode_row_group_impl(
     row_group_lo: u32,
     row_group_hi: u32,
 ) -> ParquetResult<usize> {
-    if ctx.is_null() {
-        return Err(fmt_err!(InvalidType, "decode context pointer is null"));
-    }
     if row_group_bufs.is_null() {
         return Err(fmt_err!(InvalidType, "row group buffers pointer is null"));
     }
-    if columns.is_null() && column_count > 0 {
-        return Err(fmt_err!(InvalidType, "columns pointer is null"));
-    }
-    if column_count > 0 {
-        let col_pairs = unsafe { slice::from_raw_parts(columns, column_count as usize) };
-        validate_jni_column_types(col_pairs)?;
-    }
-    if parquet_meta_reader_ptr.is_null() {
-        return Err(fmt_err!(
-            InvalidType,
-            "JniParquetMetaReader pointer is null"
-        ));
-    }
-    if parquet_file_ptr.is_null() || parquet_file_size == 0 {
-        return Err(fmt_err!(
-            InvalidType,
-            "parquet file pointer is null or size is zero"
-        ));
-    }
-
-    let parquet_meta_reader: &ParquetMetaReader = unsafe { &*parquet_meta_reader_ptr }.reader();
-    let file_data = unsafe { slice::from_raw_parts(parquet_file_ptr, parquet_file_size as usize) };
-    let ctx = unsafe { &mut *ctx };
-    let row_group_bufs = unsafe { &mut *row_group_bufs };
-    let col_pairs = if columns.is_null() {
-        &[]
-    } else {
-        unsafe { slice::from_raw_parts(columns, column_count as usize) }
-    };
-
-    decode_row_group(
+    let call = PmCall::of(
         ctx,
-        row_group_bufs,
-        ColumnChunkSource::File(file_data),
-        parquet_meta_reader,
-        col_pairs,
+        parquet_file_ptr,
+        parquet_file_size,
+        parquet_meta_reader_ptr,
+        columns,
+        column_count,
+    )?;
+    decode_row_group(
+        call.ctx,
+        unsafe { &mut *row_group_bufs },
+        ColumnChunkSource::File(call.file_data),
+        call.parquet_meta_reader,
+        call.col_pairs,
         row_group_index as usize,
         row_group_lo as usize,
         row_group_hi as usize,
     )
+}
+
+/// The bytes of the decompressed pages that `decodeRowGroup` of rows `[row_group_lo,
+/// row_group_hi)` would hold, through the progress the decode context holds when it has one, see
+/// `parquet_meta_decode::window_page_bytes`.
+#[no_mangle]
+pub extern "system" fn Java_io_questdb_griffin_engine_table_parquet_ParquetPartitionDecoder_windowPageBytes(
+    mut env: JNIEnv,
+    _class: JClass,
+    ctx: *mut DecodeContext,
+    parquet_file_ptr: *const u8,
+    parquet_file_size: u64,
+    parquet_meta_reader_ptr: *const JniParquetMetaReader,
+    allocator: *const QdbAllocator,
+    columns: *const (ParquetColumnIndex, ColumnType),
+    column_count: u32,
+    row_group_index: u32,
+    row_group_lo: u32,
+    row_group_hi: u32,
+) -> i64 {
+    let res = PmCall::of(
+        ctx,
+        parquet_file_ptr,
+        parquet_file_size,
+        parquet_meta_reader_ptr,
+        columns,
+        column_count,
+    )
+    .and_then(|call| {
+        let allocator = unsafe { allocator.as_ref() }
+            .ok_or_else(|| fmt_err!(InvalidType, "allocator pointer is null"))?;
+        window_page_bytes(
+            call.ctx,
+            allocator,
+            ColumnChunkSource::File(call.file_data),
+            call.parquet_meta_reader,
+            call.col_pairs,
+            row_group_index as usize,
+            row_group_lo as usize,
+            row_group_hi as usize,
+        )
+    });
+    match res {
+        Ok(bytes) => i64::try_from(bytes).unwrap_or(i64::MAX),
+        Err(mut err) => {
+            err.add_context("error in ParquetPartitionDecoder.windowPageBytes");
+            err.into_cairo_exception().throw(&mut env)
+        }
+    }
+}
+
+/// The parts of a row-group call of the `_pm` decoder, read from their JNI pointers.
+struct PmCall<'a> {
+    ctx: &'a mut DecodeContext,
+    file_data: &'a [u8],
+    parquet_meta_reader: &'a ParquetMetaReader<'a>,
+    col_pairs: &'a [(ParquetColumnIndex, ColumnType)],
+}
+
+impl<'a> PmCall<'a> {
+    fn of(
+        ctx: *mut DecodeContext,
+        parquet_file_ptr: *const u8,
+        parquet_file_size: u64,
+        parquet_meta_reader_ptr: *const JniParquetMetaReader,
+        columns: *const (ParquetColumnIndex, ColumnType),
+        column_count: u32,
+    ) -> ParquetResult<PmCall<'a>> {
+        if ctx.is_null() {
+            return Err(fmt_err!(InvalidType, "decode context pointer is null"));
+        }
+        if columns.is_null() && column_count > 0 {
+            return Err(fmt_err!(InvalidType, "columns pointer is null"));
+        }
+        if column_count > 0 {
+            let col_pairs = unsafe { slice::from_raw_parts(columns, column_count as usize) };
+            validate_jni_column_types(col_pairs)?;
+        }
+        if parquet_meta_reader_ptr.is_null() {
+            return Err(fmt_err!(
+                InvalidType,
+                "JniParquetMetaReader pointer is null"
+            ));
+        }
+        if parquet_file_ptr.is_null() || parquet_file_size == 0 {
+            return Err(fmt_err!(
+                InvalidType,
+                "parquet file pointer is null or size is zero"
+            ));
+        }
+        Ok(PmCall {
+            ctx: unsafe { &mut *ctx },
+            file_data: unsafe {
+                slice::from_raw_parts(parquet_file_ptr, parquet_file_size as usize)
+            },
+            parquet_meta_reader: unsafe { &*parquet_meta_reader_ptr }.reader(),
+            col_pairs: if columns.is_null() {
+                &[]
+            } else {
+                unsafe { slice::from_raw_parts(columns, column_count as usize) }
+            },
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

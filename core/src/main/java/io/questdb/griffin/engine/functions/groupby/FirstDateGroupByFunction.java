@@ -63,8 +63,8 @@ public class FirstDateGroupByFunction extends DateFunction implements GroupByFun
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
-        mapValue.putLong(valueIndex, rowId);
         mapValue.putDate(valueIndex + 1, arg.getDate(record));
+        mapValue.putLong(valueIndex, rowId);
     }
 
     @Override
@@ -153,6 +153,11 @@ public class FirstDateGroupByFunction extends DateFunction implements GroupByFun
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

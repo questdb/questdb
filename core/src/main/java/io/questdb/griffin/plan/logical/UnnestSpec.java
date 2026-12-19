@@ -41,6 +41,19 @@ public final class UnnestSpec implements PlanFactSource {
     private boolean hasOrdinality;
     private boolean isStandalone;
 
+    void ownNames() {
+        output.ownNames();
+        OutputSchema.ownNames(columnAliases);
+        for (int i = 0, n = jsonColumnNames.size(); i < n; i++) {
+            final ObjList<CharSequence> names = jsonColumnNames.getQuick(i);
+            if (names != null) {
+                final ObjList<CharSequence> owned = new ObjList<>(names);
+                OutputSchema.ownNames(owned);
+                jsonColumnNames.setQuick(i, owned);
+            }
+        }
+    }
+
     @Override
     public void clear() {
         columnAliases.clear();

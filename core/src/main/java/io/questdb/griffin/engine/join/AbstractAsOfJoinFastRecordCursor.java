@@ -143,6 +143,14 @@ public abstract class AbstractAsOfJoinFastRecordCursor implements NoRandomAccess
         }
     }
 
+    /**
+     * The factor that brings timestamps of {@code type} to the unit in which they compare with timestamps of
+     * {@code otherType}: 1 when the types are the same, the nanosecond factor of {@code type} otherwise.
+     */
+    public static long timestampScale(int type, int otherType) {
+        return type == otherType ? 1 : ColumnType.getTimestampDriver(type).toNanosScale();
+    }
+
     @Override
     public void calculateSize(SqlExecutionCircuitBreaker circuitBreaker, Counter counter) {
         masterCursor.calculateSize(circuitBreaker, counter);

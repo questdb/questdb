@@ -29,10 +29,10 @@ import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.DirectArray;
-import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
+import io.questdb.cairo.sql.WeakDimsArrayFunction;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.ResultTypes;
 import io.questdb.griffin.SqlException;
@@ -42,6 +42,7 @@ import io.questdb.griffin.engine.functions.constants.ArrayConstant;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.DoubleList;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -63,7 +64,7 @@ import io.questdb.std.ObjList;
  * Otherwise falls back to a coordinate-based nD path that handles arbitrary
  * strides (transpose, slicing, broadcasting) and mismatched shapes.
  */
-public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction implements MultiArgFunction {
+public abstract class AbstractDoubleArrayElemFunction extends WeakDimsArrayFunction implements MultiArgFunction {
 
     /**
      * The variadic DOUBLE[] arguments.
@@ -78,7 +79,6 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
      * Null entries represent NULL inputs.
      */
     private final ObjList<ArrayView> cachedViews = new ObjList<>();
-    private final int position;
     /**
      * Scratch: coordinate vector for nD iteration (size nDims).
      */
@@ -105,9 +105,13 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
     protected int[] outStrides;
 
     protected AbstractDoubleArrayElemFunction(CairoConfiguration configuration, int position, ObjList<Function> args, int type) {
+        this(configuration, position, args, type, null);
+    }
+
+    protected AbstractDoubleArrayElemFunction(CairoConfiguration configuration, int position, ObjList<Function> args, int type, MemoryTracker tracker) {
         this.args = args;
         this.position = position;
-        this.arrayOut = new DirectArray(configuration);
+        this.arrayOut = new DirectArray(configuration, tracker);
         resolveType(ColumnType.decodeKnownArrayDimensionality(type));
     }
 
@@ -124,7 +128,15 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
 
     @Override
     public ArrayView getArray(Record rec) {
-        final int rowDims = scanInputs(rec);
+        return compute(rec, null);
+    }
+
+    public ArrayView compute(ObjList<ArrayView> inputs) {
+        return compute(null, inputs);
+    }
+
+    private ArrayView compute(Record rec, ObjList<ArrayView> inputs) {
+        final int rowDims = scanInputs(rec, inputs);
         if (rowDims < 0) {
             return ArrayConstant.NULL;
         }
@@ -164,11 +176,16 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
         for (int i = 0, n = args.size(); i < n; i++) {
             int d = ColumnType.decodeKnownArrayDimensionality(args.getQuick(i).getType());
             if (d > 0) {
+                if (resolvedDims > 0 && resolvedDims != d) {
+                    throw SqlException.$(position, "dimension mismatch");
+                }
                 resolvedDims = d;
-                break;
             }
         }
         resolveType(resolvedDims);
+        if (resolvedDims > 0) {
+            validateAssignedType();
+        }
     }
 
     @Override
@@ -286,15 +303,15 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
      *
      * @return the dimensionality of the row's output, or -1 if every input is NULL
      */
-    private int scanInputs(Record rec) {
+    private int scanInputs(Record rec, ObjList<ArrayView> inputs) {
         int rowDims = knownDims;
         boolean hasValue = false;
-        int n = args.size();
+        int n = inputs == null ? args.size() : inputs.size();
         cachedViews.clear();
         cachedViews.setPos(n);
         for (int i = 0; i < n; i++) {
-            ArrayView a = args.getQuick(i).getArray(rec);
-            if (a.isNull()) {
+            ArrayView a = inputs == null ? args.getQuick(i).getArray(rec) : inputs.getQuick(i);
+            if (a == null || a.isNull()) {
                 cachedViews.setQuick(i, null);
                 continue;
             }
@@ -316,7 +333,7 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
             coords = new int[dims];
             inputShape = new int[dims];
             outStrides = new int[dims];
-            arrayOut.setType(ColumnType.encodeArrayType(ColumnType.DOUBLE, dims));
+            arrayOut.setType(rowType(dims));
         }
     }
 
@@ -417,5 +434,8 @@ public abstract class AbstractDoubleArrayElemFunction extends ArrayFunction impl
      * @param totalFlatLen total number of flat positions in the output
      */
     protected void postProcess(int totalFlatLen) {
+    }
+    public interface Factory {
+        AbstractDoubleArrayElemFunction newKernel(CairoConfiguration configuration, int position, int type, MemoryTracker tracker);
     }
 }

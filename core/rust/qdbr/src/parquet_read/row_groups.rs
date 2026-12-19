@@ -3,10 +3,13 @@ use crate::parquet::error::{fmt_err, ParquetErrorExt, ParquetResult};
 use crate::parquet::qdb_metadata::{QdbMeta, QdbMetaCol};
 use crate::parquet_read::column_sink::var::fixup_varchar_slice_spill_pointers;
 use crate::parquet_read::decode::{
-    decode_page, decode_page_filtered, decompress_sliced_data, decompress_sliced_data_into,
+    decode_page_filtered, decompress_sliced_data, decompress_sliced_data_into,
     decompress_sliced_dict, page_row_count, resize_decompress_buffer,
     sliced_data_requires_decompression, sliced_page_row_count,
 };
+use crate::parquet_read::decode_column;
+use crate::parquet_read::decode_column::decode_column_chunk_with_params;
+use crate::parquet_read::decode_progress::{WindowDecode, WindowPages};
 use crate::parquet_read::page::{DataPage, DictPage};
 use crate::parquet_read::{
     ColumnChunkBuffers, ColumnFilterPacked, ColumnFilterValues, ColumnMeta, DecodeContext,
@@ -57,6 +60,10 @@ pub type ParquetColumnIndex = i32;
 pub struct RowGroupBuffers {
     pub(super) column_bufs_ptr: *const ColumnChunkBuffers,
     pub(super) column_bufs: AcVec<ColumnChunkBuffers>,
+    /// The pages that the chunk of each slot, decoded through a progress, shares with the
+    /// progress, see [`Self::decode_slot`]: only a decode through a progress grows it to its slot.
+    /// Not read from Java.
+    pub(super) window_pages: AcVec<WindowPages>,
 }
 
 /// Primitive cross-library ABI for a non-owning decoded column. The allocation
@@ -75,7 +82,8 @@ impl RowGroupBuffers {
     pub fn new(allocator: QdbAllocator) -> Self {
         Self {
             column_bufs_ptr: ptr::null_mut(),
-            column_bufs: AcVec::new_in(allocator),
+            column_bufs: AcVec::new_in(allocator.clone()),
+            window_pages: AcVec::new_in(allocator),
         }
     }
 
@@ -87,6 +95,84 @@ impl RowGroupBuffers {
             self.column_bufs_ptr = self.column_bufs.as_mut_ptr();
         }
         Ok(())
+    }
+
+    /// The buffers of slot `slot`, which [`Self::ensure_n_columns`] sized, for a decode that
+    /// resets them, and for a decode through a progress, `is_window`, the pages the window shares
+    /// with the progress. The pages of the slot's previous decode go, since the decode leaves no
+    /// value pointing into them: a decode that fails leaves the buffers half-initialized, which
+    /// their owner never reads again.
+    pub(super) fn decode_slot(
+        &mut self,
+        slot: usize,
+        is_window: bool,
+    ) -> ParquetResult<(&mut ColumnChunkBuffers, Option<&mut WindowPages>)> {
+        if is_window && self.window_pages.len() <= slot {
+            self.window_pages
+                .resize_with(slot + 1, WindowPages::default)?;
+        }
+        let mut pages = self.window_pages.get_mut(slot);
+        if let Some(pages) = pages.as_deref_mut() {
+            pages.release();
+        }
+        Ok((&mut self.column_bufs[slot], pages.filter(|_| is_window)))
+    }
+
+    pub(super) fn retained_capacity(&self, include_descriptors: bool) -> usize {
+        let mut bytes = if include_descriptors {
+            self.column_bufs.capacity() * size_of::<ColumnChunkBuffers>()
+                + self.window_pages.capacity() * size_of::<WindowPages>()
+        } else {
+            0
+        };
+        for col in self.column_bufs.iter() {
+            bytes += col.data_vec.capacity()
+                + col.aux_vec.capacity()
+                + col.top_rows.capacity() * size_of::<[u64; 2]>()
+                + col.page_buffers_capacity;
+            if include_descriptors {
+                bytes += col.page_buffers.capacity() * size_of::<Vec<u8>>();
+            }
+        }
+        bytes
+            + self
+                .window_pages
+                .iter()
+                .map(WindowPages::created_capacity)
+                .sum::<usize>()
+    }
+
+    /// The bytes the rows of the last decode take: the decoded values and offsets, and the pages
+    /// VarcharSlice values point into. A window decoded through a progress counts the pages it
+    /// shares in proportion to the rows of each page it holds, so a page shared by windows or
+    /// holding more rows than a window counts its share; another decode holds its pages whole.
+    /// Capacity an earlier, larger decode left in the buffers does not count.
+    pub(super) fn row_bytes(&self) -> usize {
+        self.column_bufs
+            .iter()
+            .map(|col| {
+                col.data_vec.len()
+                    + col.aux_vec.len()
+                    + col.top_rows.len() * size_of::<[u64; 2]>()
+                    + col.page_buffers_size
+            })
+            .sum::<usize>()
+            + self
+                .window_pages
+                .iter()
+                .map(WindowPages::row_bytes)
+                .sum::<usize>()
+    }
+
+    /// Forgets the decoded chunks and lets go of the pages their values point into, keeping the
+    /// capacity of their values and offsets for the next decode.
+    pub(super) fn reset(&mut self) {
+        for col in self.column_bufs.iter_mut() {
+            col.reset();
+        }
+        for pages in self.window_pages.iter_mut() {
+            pages.release();
+        }
     }
 
     pub fn column_buffers(&self) -> &AcVec<ColumnChunkBuffers> {
@@ -199,30 +285,67 @@ pub(crate) fn decompress_varchar_slice_data<'a>(
     buf_pool: &mut PageBufferPool,
     owner: &mut ColumnChunkBuffers,
 ) -> ParquetResult<DataPage<'a>> {
-    match page.encoding() {
-        Encoding::RleDictionary | Encoding::PlainDictionary | Encoding::DeltaByteArray => {
-            decompress_sliced_data(page, reusable_buf)
-        }
-        _ if sliced_data_requires_decompression(page) => {
-            let pooled = buf_pool.pooled_capacity();
-            let reserved = page.uncompressed_size.saturating_sub(pooled);
-            owner.reserve_page_buffer(reserved)?;
-            let mut buf = buf_pool.take(owner);
-            buf.clear();
-            if let Err(error) = decompress_sliced_data_into(page, &mut buf, true) {
-                drop(buf);
-                owner.cancel_page_buffer_reservation(reserved + pooled);
-                return Err(error);
-            }
-            persistent_bufs.push(buf);
-            Ok(DataPage {
-                buffer: persistent_bufs.last().unwrap(),
-                header: &page.header,
-                descriptor: &page.descriptor,
-            })
-        }
-        _ => decompress_sliced_data(page, reusable_buf),
+    if varchar_slice_page_persists(page) {
+        let buffer = fill_persistent_buffer(
+            page.uncompressed_size,
+            persistent_bufs,
+            buf_pool,
+            owner,
+            |buf| decompress_sliced_data_into(page, buf, true),
+        )?;
+        Ok(DataPage {
+            buffer,
+            header: &page.header,
+            descriptor: &page.descriptor,
+        })
+    } else {
+        decompress_sliced_data(page, reusable_buf)
     }
+}
+
+/// Whether the VarcharSlice values of `page` point into its decompressed bytes, which must then
+/// outlive the column-chunk decode: a dictionary or DeltaByteArray page decodes into the
+/// dictionary or into `data_vec`, and an uncompressed page into the chunk itself.
+pub(crate) fn varchar_slice_page_persists(page: &SlicedDataPage<'_>) -> bool {
+    !matches!(
+        page.encoding(),
+        Encoding::RleDictionary | Encoding::PlainDictionary | Encoding::DeltaByteArray
+    ) && sliced_data_requires_decompression(page)
+}
+
+/// Fills a page buffer of `size` bytes drawn from `buf_pool` with `fill` and moves it into
+/// `persistent_bufs`, which keep it for the column-chunk decode. The buffer is reserved against
+/// the query before it may grow, and a failed fill cancels the reservation.
+///
+/// # Safety
+/// Pushing a `Vec<u8>` into the outer `persistent_bufs` only moves the `(ptr, len, cap)`
+/// triple; the heap allocation that the inner pointer references stays at the same address.
+/// `persistent_bufs` is moved into `column_chunk_bufs.page_buffers` at the end of the
+/// column-chunk loop, so the returned slice is valid for the full column-chunk decode.
+fn fill_persistent_buffer<'bufs>(
+    size: usize,
+    persistent_bufs: &'bufs mut Vec<Vec<u8>>,
+    buf_pool: &mut PageBufferPool,
+    owner: &mut ColumnChunkBuffers,
+    fill: impl FnOnce(&mut Vec<u8>) -> ParquetResult<()>,
+) -> ParquetResult<&'bufs [u8]> {
+    let pooled = buf_pool.pooled_capacity();
+    let reserved = size.saturating_sub(pooled);
+    owner.reserve_page_buffer(reserved)?;
+    let mut buf = buf_pool.take(owner);
+    // The grow-only resize_decompress_buffer won't zero a reused pool buffer; clear so a
+    // malformed under-filling page can't expose stale tail bytes.
+    buf.clear();
+    if let Err(error) = fill(&mut buf) {
+        drop(buf);
+        owner.cancel_page_buffer_reservation(reserved + pooled);
+        return Err(error);
+    }
+    let ptr = buf.as_ptr();
+    let len = buf.len();
+    persistent_bufs.push(buf);
+    // SAFETY: see function-level doc comment.
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
 /// Apply post-decode conversions that cannot be handled by the per-page decode dispatch,
@@ -1840,34 +1963,23 @@ pub(super) fn decompress_varchar_slice_dict<'bufs>(
 ) -> ParquetResult<DictPage<'bufs>> {
     let num_values = dict_page.num_values;
     let is_sorted = dict_page.is_sorted;
-    let (ptr, len) = if dict_page.compression == parquet2::compression::Compression::Uncompressed {
-        (dict_page.buffer.as_ptr(), dict_page.buffer.len())
-    } else {
-        let pooled = buf_pool.pooled_capacity();
-        let reserved = dict_page.uncompressed_size.saturating_sub(pooled);
-        owner.reserve_page_buffer(reserved)?;
-        let mut buf = buf_pool.take(owner);
-        // The grow-only resize_decompress_buffer won't zero a reused pool buffer;
-        // clear so a malformed under-filling dict page can't expose stale tail bytes
-        // (aux entries retain pointers into this dict for the whole column-chunk decode).
-        buf.clear();
-        if let Err(error) = resize_decompress_buffer(&mut buf, dict_page.uncompressed_size, true)
-            .and_then(|_| {
-                parquet2::compression::decompress(dict_page.compression, dict_page.buffer, &mut buf)
-                    .map_err(Into::into)
-            })
-        {
-            drop(buf);
-            owner.cancel_page_buffer_reservation(reserved + pooled);
-            return Err(error);
-        }
-        let ptr = buf.as_ptr();
-        let len = buf.len();
-        persistent_bufs.push(buf);
-        (ptr, len)
-    };
-    // SAFETY: see function-level doc comment.
-    let buffer: &'bufs [u8] = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let buffer: &'bufs [u8] =
+        if dict_page.compression == parquet2::compression::Compression::Uncompressed {
+            // SAFETY: see function-level doc comment.
+            unsafe { slice::from_raw_parts(dict_page.buffer.as_ptr(), dict_page.buffer.len()) }
+        } else {
+            fill_persistent_buffer(
+                dict_page.uncompressed_size,
+                persistent_bufs,
+                buf_pool,
+                owner,
+                |buf| {
+                    resize_decompress_buffer(buf, dict_page.uncompressed_size, true)?;
+                    parquet2::compression::decompress(dict_page.compression, dict_page.buffer, buf)
+                        .map_err(Into::into)
+                },
+            )?
+        };
     Ok(DictPage { buffer, num_values, is_sorted })
 }
 
@@ -1929,6 +2041,152 @@ impl ParquetDecoder {
             .filter(|&c| c >= 0)
     }
 
+    /// How [`Self::decode_row_group`] decodes column `column_idx` of row group `row_group_index`
+    /// as `to_column_type`: the column as it decodes it and the type the file stores, before a
+    /// conversion after the decode; None when rows up to `row_group_hi` lie in the column top.
+    fn decode_column_info(
+        &self,
+        column_idx: usize,
+        to_column_type: ColumnType,
+        row_group_index: u32,
+        row_group_hi: u32,
+    ) -> ParquetResult<Option<(QdbMetaCol, ColumnType)>> {
+        if column_idx >= self.col_count as usize {
+            return Err(fmt_err!(
+                InvalidType,
+                "column index {} out of range [0,{})",
+                column_idx,
+                self.col_count
+            ));
+        }
+        let mut column_type = self.columns[column_idx].column_type.ok_or_else(|| {
+            fmt_err!(
+                InvalidType,
+                "unknown column type, column index: {}",
+                column_idx
+            )
+        })?;
+
+        // Special case for handling symbol columns in QuestDB-created Parquet files.
+        // The `read_parquet` function does not support symbol columns,
+        // so this workaround allows them to be read as varchar columns.
+        if column_type.tag() == ColumnTypeTag::Symbol
+            && (to_column_type.tag() == ColumnTypeTag::Varchar
+                || to_column_type.tag() == ColumnTypeTag::VarcharSlice
+                || to_column_type.tag() == ColumnTypeTag::String)
+        {
+            column_type = to_column_type;
+        }
+
+        // Allow requesting VarcharSlice when the file stores Varchar or String.
+        // VarcharSlice is a zero-copy decode format; parquet stores both as UTF-8.
+        if (column_type.tag() == ColumnTypeTag::Varchar
+            || column_type.tag() == ColumnTypeTag::String)
+            && to_column_type.tag() == ColumnTypeTag::VarcharSlice
+        {
+            column_type = to_column_type;
+        }
+
+        let original_column_type = column_type;
+        let src_tag = column_type.tag();
+        if column_type != to_column_type {
+            // Fixed-to-fixed type conversion (ALTER COLUMN TYPE). The output
+            // buffer is sized for the target type; the decode dispatch reads the
+            // source physical type from parquet and either produces the target
+            // width directly or relies on post_convert afterwards.
+            match plan_decode_conversion(src_tag, to_column_type.tag()) {
+                Some(DecodeAs::Target) => column_type = to_column_type,
+                Some(DecodeAs::Source) => {} // post_convert handles the conversion
+                None => {
+                    return Err(fmt_err!(
+                        InvalidType,
+                        "requested column type {} does not match file column type {}, column index: {}",
+                        to_column_type,
+                        column_type,
+                        column_idx
+                    ));
+                }
+            }
+        }
+
+        // Get the column's format from the "questdb" key-value metadata stored in the file.
+        let (column_top, format, ascii) = self
+            .qdb_meta
+            .as_ref()
+            .and_then(|m| m.schema.get(column_idx))
+            .map(|c| (c.column_top, c.format, c.ascii))
+            .unwrap_or((0, None, None));
+
+        let accumulated_size = self.row_group_sizes_acc[row_group_index as usize];
+        if column_top >= row_group_hi as usize + accumulated_size {
+            return Ok(None);
+        }
+        Ok(Some((
+            QdbMetaCol { column_type, column_top, format, ascii, id: None },
+            original_column_type,
+        )))
+    }
+
+    /// The bytes of the decompressed pages that [`Self::decode_row_group`] of rows
+    /// `[row_group_lo, row_group_hi)` of `columns` would hold through the progress of `ctx`, see
+    /// [`decode_column::window_page_bytes`]; `allocator` charges the directory and the dictionary
+    /// the measure reads into the progress.
+    pub fn window_page_bytes(
+        &self,
+        ctx: &mut DecodeContext,
+        allocator: &QdbAllocator,
+        columns: &[(ParquetColumnIndex, ColumnType)],
+        row_group_index: u32,
+        row_group_lo: u32,
+        row_group_hi: u32,
+    ) -> ParquetResult<usize> {
+        // SAFETY: as in `decode_row_group`, the owner of the progress keeps it alive for this call.
+        let progress = unsafe { ctx.progress.as_mut() }.ok_or_else(|| {
+            fmt_err!(
+                InvalidLayout,
+                "measure of window pages without a decode progress"
+            )
+        })?;
+        if row_group_index >= self.row_group_count {
+            return Err(fmt_err!(
+                InvalidLayout,
+                "row group index {} out of range [0,{})",
+                row_group_index,
+                self.row_group_count
+            ));
+        }
+        let mut bytes = 0usize;
+        for (dest_col_idx, &(column_idx, to_column_type)) in columns.iter().enumerate() {
+            let column_idx = column_idx as usize;
+            let Some((col_info, _)) =
+                self.decode_column_info(column_idx, to_column_type, row_group_index, row_group_hi)?
+            else {
+                continue;
+            };
+            let column_metadata =
+                &self.metadata.row_groups[row_group_index as usize].columns()[column_idx];
+            let col_data = self.column_chunk_data(ctx, column_metadata)?;
+            let column_bytes = decode_column::window_page_bytes(
+                ctx,
+                allocator,
+                col_data,
+                column_metadata.compression(),
+                column_metadata.descriptor().descriptor.clone(),
+                column_metadata.num_values(),
+                col_info.column_type,
+                row_group_index as usize,
+                row_group_lo as usize,
+                row_group_hi as usize,
+                progress.chunk(dest_col_idx),
+            );
+            if column_bytes.is_err() {
+                progress.chunk(dest_col_idx).discard();
+            }
+            bytes = bytes.saturating_add(column_bytes?);
+        }
+        Ok(bytes)
+    }
+
     pub fn decode_row_group(
         &self,
         ctx: &mut DecodeContext,
@@ -1943,6 +2201,10 @@ impl ParquetDecoder {
         // context after a failed decode are invisible to the Java cache budget.
         let mut ctx_guard = VarcharSliceBufGuard::new(ctx);
         let ctx = ctx_guard.ctx();
+        // SAFETY: the owner of the progress sets the pointer for the duration of this call and keeps
+        // the progress alive meanwhile; the progress is an allocation of its own, which nothing else
+        // the call reaches aliases.
+        let mut progress = unsafe { ctx.progress.as_mut() };
         if row_group_index >= self.row_group_count {
             return Err(fmt_err!(
                 InvalidLayout,
@@ -1958,87 +2220,22 @@ impl ParquetDecoder {
         let mut decoded = 0usize;
         for (dest_col_idx, &(column_idx, to_column_type)) in columns.iter().enumerate() {
             let column_idx = column_idx as usize;
-            if column_idx >= self.col_count as usize {
-                return Err(fmt_err!(
-                    InvalidType,
-                    "column index {} out of range [0,{})",
-                    column_idx,
-                    self.col_count
-                ));
-            }
-            let mut column_type = self.columns[column_idx].column_type.ok_or_else(|| {
-                fmt_err!(
-                    InvalidType,
-                    "unknown column type, column index: {}",
-                    column_idx
-                )
-            })?;
-
-            // Special case for handling symbol columns in QuestDB-created Parquet files.
-            // The `read_parquet` function does not support symbol columns,
-            // so this workaround allows them to be read as varchar columns.
-            if column_type.tag() == ColumnTypeTag::Symbol
-                && (to_column_type.tag() == ColumnTypeTag::Varchar
-                    || to_column_type.tag() == ColumnTypeTag::VarcharSlice
-                    || to_column_type.tag() == ColumnTypeTag::String)
-            {
-                column_type = to_column_type;
-            }
-
-            // Allow requesting VarcharSlice when the file stores Varchar or String.
-            // VarcharSlice is a zero-copy decode format; parquet stores both as UTF-8.
-            if (column_type.tag() == ColumnTypeTag::Varchar
-                || column_type.tag() == ColumnTypeTag::String)
-                && to_column_type.tag() == ColumnTypeTag::VarcharSlice
-            {
-                column_type = to_column_type;
-            }
-
-            let original_column_type = column_type;
-            let src_tag = column_type.tag();
-            if column_type != to_column_type {
-                // Fixed-to-fixed type conversion (ALTER COLUMN TYPE). The output
-                // buffer is sized for the target type; the decode dispatch reads the
-                // source physical type from parquet and either produces the target
-                // width directly or relies on post_convert afterwards.
-                match plan_decode_conversion(src_tag, to_column_type.tag()) {
-                    Some(DecodeAs::Target) => column_type = to_column_type,
-                    Some(DecodeAs::Source) => {} // post_convert handles the conversion
-                    None => {
-                        return Err(fmt_err!(
-                            InvalidType,
-                            "requested column type {} does not match file column type {}, column index: {}",
-                            to_column_type,
-                            column_type,
-                            column_idx
-                        ));
-                    }
-                }
-            }
-
-            let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_idx];
-
-            // Get the column's format from the "questdb" key-value metadata stored in the file.
-            let (column_top, format, ascii) = self
-                .qdb_meta
-                .as_ref()
-                .and_then(|m| m.schema.get(column_idx))
-                .map(|c| (c.column_top, c.format, c.ascii))
-                .unwrap_or((0, None, None));
-
-            if column_top >= row_group_hi as usize + accumulated_size {
+            let (column_chunk_bufs, pages) =
+                row_group_bufs.decode_slot(dest_col_idx, progress.is_some())?;
+            let Some((col_info, original_column_type)) =
+                self.decode_column_info(column_idx, to_column_type, row_group_index, row_group_hi)?
+            else {
                 column_chunk_bufs.reset();
                 continue;
-            }
-
-            let col_info = QdbMetaCol { column_type, column_top, format, ascii, id: None };
+            };
+            let (column_type, column_top) = (col_info.column_type, col_info.column_top);
             let records_top_rows = self.records_top_rows(
                 column_idx,
                 original_column_type,
                 column_type,
                 to_column_type,
             );
-            match self.decode_column_chunk(
+            let chunk_decoded = self.decode_column_chunk(
                 ctx,
                 column_chunk_bufs,
                 row_group_index as usize,
@@ -2047,7 +2244,18 @@ impl ParquetDecoder {
                 column_idx,
                 col_info,
                 records_top_rows,
-            ) {
+                progress
+                    .as_deref_mut()
+                    .zip(pages)
+                    .map(|(p, pages)| WindowDecode { progress: p.chunk(dest_col_idx), pages }),
+            );
+            if chunk_decoded.is_err() {
+                // a failed decode may have read past what the progress records: the next one starts over
+                if let Some(progress) = progress.as_deref_mut() {
+                    progress.chunk(dest_col_idx).discard();
+                }
+            }
+            match chunk_decoded {
                 Ok(column_chunk_decoded) => {
                     if decoded > 0 && decoded != column_chunk_decoded {
                         return Err(fmt_err!(
@@ -2130,7 +2338,8 @@ impl ParquetDecoder {
             // No rows to decode
             row_group_bufs.ensure_n_columns(dest_col_offset + columns.len())?;
             for i in 0..columns.len() {
-                let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_offset + i];
+                let (column_chunk_bufs, _) =
+                    row_group_bufs.decode_slot(dest_col_offset + i, false)?;
                 column_chunk_bufs.reset();
             }
             return Ok(0);
@@ -2196,7 +2405,7 @@ impl ParquetDecoder {
                 }
             }
 
-            let column_chunk_bufs = &mut row_group_bufs.column_bufs[dest_col_idx];
+            let (column_chunk_bufs, _) = row_group_bufs.decode_slot(dest_col_idx, false)?;
 
             // Get the column's format from the "questdb" key-value metadata stored in the file.
             let (column_top, format, ascii) = self
@@ -2683,6 +2892,8 @@ impl ParquetDecoder {
         }
     }
 
+    /// Decodes rows `[row_group_lo, row_group_hi)` of column `column_index` of a row group into
+    /// `column_chunk_bufs`, as a `window` when given, see [`decode_column_chunk_with_params`].
     #[allow(clippy::too_many_arguments)]
     pub fn decode_column_chunk(
         &self,
@@ -2696,164 +2907,59 @@ impl ParquetDecoder {
         // Whether the decode records the column-top rows of the chunk from its definition levels, see
         // footer_records_top_rows().
         records_top_rows: bool,
+        window: Option<WindowDecode<'_>>,
     ) -> ParquetResult<usize> {
-        let columns = self.metadata.row_groups[row_group_index].columns();
-        let column_metadata = &columns[column_index];
-
-        let chunk_size = column_metadata.compressed_size();
-        let chunk_size = chunk_size
-            .try_into()
-            .map_err(|_| fmt_err!(Layout, "column chunk size overflow, size: {chunk_size}"))?;
-
-        // SAFETY: `DecodeContext` is created from a caller-owned mmap region and guarantees
-        // `file_ptr` is valid for `file_size` bytes for the lifetime of this decode call.
-        let buf = unsafe { slice::from_raw_parts(ctx.file_ptr, ctx.file_size as usize) };
-        let page_reader = SlicePageReader::new(buf, column_metadata, chunk_size)?;
-
         match self.metadata.version {
             1 | 2 => Ok(()),
             ver => Err(fmt_err!(Unsupported, "unsupported parquet version: {ver}")),
         }?;
+        let column_metadata = &self.metadata.row_groups[row_group_index].columns()[column_index];
+        let col_data = self.column_chunk_data(ctx, column_metadata)?;
+        decode_column_chunk_with_params(
+            ctx,
+            column_chunk_bufs,
+            col_data,
+            column_metadata.compression(),
+            column_metadata.descriptor().descriptor.clone(),
+            column_metadata.num_values(),
+            col_info,
+            row_group_lo,
+            row_group_hi,
+            &self.metadata.schema_descr.columns()[column_index]
+                .descriptor
+                .primitive_type
+                .field_info
+                .name,
+            row_group_index,
+            true,
+            records_top_rows,
+            window,
+        )
+    }
 
-        let mut dict = None;
-        let mut row_count = 0usize;
-
-        let is_varchar_slice = col_info.column_type.tag() == ColumnTypeTag::VarcharSlice;
-
-        let DecodeContext {
-            decompress_buffer,
-            dict_decompress_buffer,
-            varchar_slice_buf_pool,
-            varchar_slice_page_bufs_scratch: varchar_slice_page_bufs,
-            varchar_slice_dict_bufs_scratch: varchar_slice_dict_bufs,
-            ..
-        } = ctx;
-
-        column_chunk_bufs.reset_for_decode(varchar_slice_buf_pool);
-        let mut top_rows = records_top_rows.then(|| column_chunk_bufs.take_top_rows());
-
-        // Reuse the hoisted scratch outer-vecs across calls so we don't pay an outer
-        // allocation per column chunk. Defensive clear: the end-of-chunk append and the
-        // row-group-level VarcharSliceBufGuard normally leave both empty already.
-        varchar_slice_page_bufs.clear();
-        varchar_slice_dict_bufs.clear();
-
-        for maybe_page in page_reader {
-            let sliced_page = maybe_page?;
-
-            match sliced_page {
-                SlicedPage::Dict(dict_page) => {
-                    let page = if is_varchar_slice {
-                        decompress_varchar_slice_dict(
-                            dict_page,
-                            varchar_slice_dict_bufs,
-                            varchar_slice_buf_pool,
-                            column_chunk_bufs,
-                        )?
-                    } else {
-                        decompress_sliced_dict(dict_page, dict_decompress_buffer)?
-                    };
-                    dict = Some(page);
-                }
-                SlicedPage::Data(page) => {
-                    let page_row_count_opt = sliced_page_row_count(&page, col_info.column_type);
-
-                    if let Some(page_row_count) = page_row_count_opt {
-                        if row_group_lo < row_count + page_row_count && row_group_hi > row_count {
-                            let page = if is_varchar_slice {
-                                decompress_varchar_slice_data(
-                                    &page,
-                                    decompress_buffer,
-                                    varchar_slice_page_bufs,
-                                    varchar_slice_buf_pool,
-                                    column_chunk_bufs,
-                                )?
-                            } else {
-                                decompress_sliced_data(&page, decompress_buffer)?
-                            };
-                            decode_page(
-                                &page,
-                                dict.as_ref(),
-                                column_chunk_bufs,
-                                col_info,
-                                row_group_lo.saturating_sub(row_count),
-                                cmp::min(page_row_count, row_group_hi - row_count),
-                                top_rows.as_mut(),
-                            )
-                            .with_context(|_| {
-                                format!(
-                                    "could not decode page for column {:?} in row group {}",
-                                    self.metadata.schema_descr.columns()[column_index]
-                                        .descriptor
-                                        .primitive_type
-                                        .field_info
-                                        .name,
-                                    row_group_index,
-                                )
-                            })?;
-                        }
-                        row_count += page_row_count;
-                    } else {
-                        let page = if is_varchar_slice {
-                            decompress_varchar_slice_data(
-                                &page,
-                                decompress_buffer,
-                                varchar_slice_page_bufs,
-                                varchar_slice_buf_pool,
-                                column_chunk_bufs,
-                            )?
-                        } else {
-                            decompress_sliced_data(&page, decompress_buffer)?
-                        };
-                        let page_row_count = page_row_count(&page, col_info.column_type)?;
-
-                        if row_group_lo < row_count + page_row_count && row_group_hi > row_count {
-                            decode_page(
-                                &page,
-                                dict.as_ref(),
-                                column_chunk_bufs,
-                                col_info,
-                                row_group_lo.saturating_sub(row_count),
-                                cmp::min(page_row_count, row_group_hi - row_count),
-                                top_rows.as_mut(),
-                            )
-                            .with_context(|_| {
-                                format!(
-                                    "could not decode page for column {:?} in row group {}",
-                                    self.metadata.schema_descr.columns()[column_index]
-                                        .descriptor
-                                        .primitive_type
-                                        .field_info
-                                        .name,
-                                    row_group_index,
-                                )
-                            })?;
-                        }
-                        row_count += page_row_count;
-                    }
-                }
-            };
-        }
-
-        if is_varchar_slice {
-            if !column_chunk_bufs.data_vec.is_empty() {
-                fixup_varchar_slice_spill_pointers(column_chunk_bufs);
-            }
-            // Move dict buffers in too — aux entries from RleDictVarcharSliceDecoder hold raw
-            // pointers into them and require them to outlive the column chunk decode.
-            varchar_slice_page_bufs.append(varchar_slice_dict_bufs);
-            // Drain into the destination instead of replacing it: this preserves the hoisted
-            // outer-vec capacity in the scratch field for the next column chunk.
-            column_chunk_bufs
-                .page_buffers
-                .append(varchar_slice_page_bufs);
-        }
-
-        if let Some(top_rows) = top_rows {
-            column_chunk_bufs.restore_top_rows(top_rows);
-        }
-        column_chunk_bufs.refresh_ptrs()?;
-        Ok(row_count)
+    /// The bytes of the chunk of `column_metadata` in the file of `ctx`.
+    fn column_chunk_data<'f>(
+        &self,
+        ctx: &DecodeContext,
+        column_metadata: &parquet2::metadata::ColumnChunkMetaData,
+    ) -> ParquetResult<&'f [u8]> {
+        let (col_start, col_len) = column_metadata.byte_range();
+        // SAFETY: `DecodeContext` is created from a caller-owned mmap region and guarantees
+        // `file_ptr` is valid for `file_size` bytes for the lifetime of this decode call.
+        let file = unsafe { slice::from_raw_parts(ctx.file_ptr, ctx.file_size as usize) };
+        usize::try_from(col_start)
+            .ok()
+            .zip(usize::try_from(col_len).ok())
+            .and_then(|(start, len)| file.get(start..start.checked_add(len)?))
+            .ok_or_else(|| {
+                fmt_err!(
+                    Layout,
+                    "column chunk range {}..+{} exceeds the file of {} bytes",
+                    col_start,
+                    col_len,
+                    file.len()
+                )
+            })
     }
 
     pub fn can_skip_row_group(
@@ -4376,6 +4482,7 @@ impl ParquetDecoder {
             timestamp_column_index,
             col_info,
             false,
+            None,
         )?;
         let data = &bufs.data_vec;
         if data.len() < std::mem::size_of::<i64>() {
@@ -6184,6 +6291,28 @@ mod copy_columns_tests {
     use super::*;
     use crate::allocator::TestAllocatorState;
     use crate::parquet::error::ParquetErrorReason;
+
+    #[test]
+    fn retained_capacity_counts_spare_storage_and_varchar_pages() {
+        let state = TestAllocatorState::new();
+        let mut buffers = RowGroupBuffers::new(state.allocator());
+        buffers.ensure_n_columns(1).unwrap();
+        let descriptors = buffers.retained_capacity(true);
+        assert_eq!(0, buffers.retained_capacity(false));
+        let col = &mut buffers.column_bufs[0];
+        col.data_vec.reserve(321).unwrap();
+        col.aux_vec.reserve(160).unwrap();
+        col.top_rows.reserve(8).unwrap();
+        col.page_buffers.push(Vec::with_capacity(1000));
+        col.refresh_ptrs().unwrap();
+        let page_descriptors = col.page_buffers.capacity() * size_of::<Vec<u8>>();
+        let payload = 321 + 160 + 8 * size_of::<[u64; 2]>() + 1000;
+        assert_eq!(payload, buffers.retained_capacity(false));
+        assert_eq!(
+            payload + descriptors + page_descriptors,
+            buffers.retained_capacity(true)
+        );
+    }
 
     /// `copy_first_n_columns` does not carry a VarcharSlice column's retained `page_buffers`,
     /// so a source column still holding them must be rejected. Silently dropping them would

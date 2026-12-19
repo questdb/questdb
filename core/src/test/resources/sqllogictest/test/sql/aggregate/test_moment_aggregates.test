@@ -1,0 +1,36 @@
+# name: test/sql/aggregate/test_moment_aggregates.test
+# description: skewness and kurtosis of a sample and of a population, keyless, keyed, over NULLs, over a group too
+# small for the sample forms, over a group of equal values and over no rows.
+# Expected results follow DuckDB's skewness (of a sample), kurtosis (excess, of a sample, bias corrected) and
+# kurtosis_pop (excess, of a population); PostgreSQL has none of them. QuestDB differs where noted: skewness_pop has no
+# DuckDB counterpart and computes sqrt(n) * m3 / m2^1.5, and a group of equal values has no skewness or kurtosis and
+# reads NULL.
+# group: [aggregate]
+
+statement ok
+CREATE TABLE mo (grp INT, v DOUBLE)
+
+statement ok
+INSERT INTO mo VALUES (1, 1.0), (1, 2.0), (1, 3.0), (1, 10.0), (1, NULL), (2, 5.0), (2, 5.0), (2, 5.0), (2, 5.0), (3, 1.0), (3, 2.0), (4, NULL)
+
+statement ok
+CREATE TABLE mo_empty (grp INT, v DOUBLE)
+
+query RRRR
+SELECT skewness(v), skewness_pop(v), kurtosis(v), kurtosis_pop(v) FROM mo
+----
+1.158736	0.977132	1.817221	0.482468
+
+# the sample forms need three and four values, and a group of equal values reads NULL (QuestDB)
+query IRRRRRR
+SELECT grp, skewness(v), skewness_samp(v), skewness_pop(v), kurtosis(v), kurtosis_samp(v), kurtosis_pop(v) FROM mo ORDER BY grp
+----
+1	1.763633	1.763633	1.018234	3.228000	3.228000	-0.769600
+2	NULL	NULL	NULL	NULL	NULL	NULL
+3	NULL	NULL	0.000000	NULL	NULL	-2.000000
+4	NULL	NULL	NULL	NULL	NULL	NULL
+
+query RRRR
+SELECT skewness(v), skewness_pop(v), kurtosis(v), kurtosis_pop(v) FROM mo_empty
+----
+NULL	NULL	NULL	NULL

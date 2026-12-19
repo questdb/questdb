@@ -30,6 +30,7 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.std.Misc;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -38,10 +39,11 @@ import io.questdb.std.Long256;
 import io.questdb.std.str.CharSink;
 import io.questdb.std.str.Utf8Sequence;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 public class CursorFunction implements Function {
-    private final RecordCursorFactory factory;
     private final boolean isRuntimeConstant;
+    private RecordCursorFactory factory;
 
     public CursorFunction(RecordCursorFactory factory) {
         this(factory, false);
@@ -59,7 +61,7 @@ public class CursorFunction implements Function {
 
     @Override
     public void close() {
-        factory.close();
+        Misc.free(swapRecordCursorFactory(null));
     }
 
     @Override
@@ -210,6 +212,12 @@ public class CursorFunction implements Function {
     @Override
     public RecordCursorFactory getRecordCursorFactory() {
         return factory;
+    }
+
+    public @Nullable RecordCursorFactory swapRecordCursorFactory(@Nullable RecordCursorFactory next) {
+        final RecordCursorFactory owned = factory;
+        factory = next;
+        return owned;
     }
 
     // Deliberately does NOT override isNonDeterministic(). RecordCursorFactory#isNonDeterministic()

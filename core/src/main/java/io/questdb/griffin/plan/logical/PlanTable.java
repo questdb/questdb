@@ -58,7 +58,9 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     private boolean hasParquetConvertedColumns;
     private boolean hasParquetPartitions;
     private boolean isReadByPlan;
+    private long maxTimestamp;
     private long metadataVersion;
+    private long minTimestamp;
     private int partitionBy;
     private long partitionTableVersion;
     private int peakColumnCount;
@@ -115,8 +117,23 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         return columns.getQuick(columnIndex).indexType;
     }
 
+    /**
+     * The highest designated timestamp of the table at the transaction of the access facts; below
+     * {@link #getMinTimestamp()} for an empty table.
+     */
+    public long getMaxTimestamp() {
+        return maxTimestamp;
+    }
+
     public long getMetadataVersion() {
         return metadataVersion;
+    }
+
+    /**
+     * The lowest designated timestamp of the table at the transaction of the access facts, see {@link #getMaxTimestamp()}.
+     */
+    public long getMinTimestamp() {
+        return minTimestamp;
     }
 
     /**
@@ -217,10 +234,6 @@ public final class PlanTable implements Mutable, TableAccessInfo {
     }
 
     /**
-     * Records that a scan of the statement's plan reads the table, so the plan is out of date when the table changes
-     * before it is generated, see {@link PlanTables#refresh}.
-     */
-    /**
      * Releases the table's metadata and access facts without ending the statement's retention window.
      */
     public void reset() {
@@ -239,7 +252,9 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         hasParquetConvertedColumns = false;
         hasParquetPartitions = false;
         isReadByPlan = false;
+        maxTimestamp = 0;
         metadataVersion = 0;
+        minTimestamp = 0;
         partitionBy = 0;
         partitionTableVersion = 0;
         position = 0;
@@ -250,6 +265,10 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         timestampUpperBound = Long.MAX_VALUE;
     }
 
+    /**
+     * Records that a scan of the statement's plan reads the table, so the plan is out of date when the table changes
+     * before it is generated, see {@link PlanTables#refresh}.
+     */
     public void markReadByPlan() {
         isReadByPlan = true;
     }
@@ -303,6 +322,8 @@ public final class PlanTable implements Mutable, TableAccessInfo {
         partitionTableVersion = reader.getTxFile().getPartitionTableVersion();
         rowCount = reader.size();
         hasDelta = reader.hasAnyDelta();
+        minTimestamp = reader.getMinTimestamp();
+        maxTimestamp = reader.getMaxTimestamp();
         hasParquetPartitions = reader.hasParquetPartitions();
         hasParquetConvertedColumns = hasParquetPartitions && hasConvertedColumns;
         for (int i = 0, n = symbolColumnIndexes.size(); i < n; i++) {

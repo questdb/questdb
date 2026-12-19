@@ -43,12 +43,14 @@ import io.questdb.griffin.engine.join.SymbolToSymbolJoinKeyMapping;
 import io.questdb.griffin.engine.join.VarcharToSymbolJoinKeyMapping;
 import io.questdb.griffin.plan.logical.JoinKey;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.std.BitSet;
 import io.questdb.std.BoolList;
 import io.questdb.std.BytecodeAssembler;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.cairo.ColumnType.*;
 
@@ -56,7 +58,7 @@ import static io.questdb.cairo.ColumnType.*;
  * The equality keys of a join: the key columns of both sides, how the join compares each pair, the map key types, and
  * the per-column conversions the key sinks apply so that both sides write every key with its map key type.
  */
-final class JoinKeyLayout implements Mutable {
+public final class JoinKeyLayout implements Mutable {
     /**
      * Whether the join compares each key by translated symbol key, see {@link JoinKey#isSymbolKeyTranslated}, at the
      * position of its columns in {@link #masterIndexes} and {@link #slaveIndexes}.
@@ -115,6 +117,35 @@ final class JoinKeyLayout implements Mutable {
         this.slaveSymbolColumns = slaveSymbolColumns;
     }
 
+    /**
+     * Lays out the keys of a join step that the join looks up, see {@link JoinKey#getLookupKeyIndex}, without converting
+     * SYMBOL keys to INT.
+     */
+    public static JoinKeyLayout of(OutputSchema masterOutput, OutputSchema slaveOutput, ObjList<JoinKey> keys, RecordMetadata masterMetadata,
+                                   RecordMetadata slaveMetadata, boolean isSelfJoin) {
+        return of(masterOutput, slaveOutput, keys, masterMetadata, slaveMetadata, isSelfJoin, null);
+    }
+
+    public static JoinKeyLayout of(OutputSchema masterOutput, OutputSchema slaveOutput, ObjList<JoinKey> keys, RecordMetadata masterMetadata,
+                                   RecordMetadata slaveMetadata, boolean isSelfJoin, @Nullable IntList slaveMapping) {
+        final JoinKeyLayout layout = new JoinKeyLayout(new IntList(), new IntList());
+        JoinFactoryGenerator.resolveKeys(masterOutput, slaveOutput, keys, layout);
+        if (!isSelfJoin) {
+            for (int i = 0, n = layout.mappings.size(); i < n; i++) {
+                if (layout.mappings.getQuick(i) == JoinKey.Mapping.SHARED_SYMBOL_TABLE) {
+                    layout.mappings.setQuick(i, JoinKey.Mapping.VALUE);
+                }
+            }
+        }
+        if (slaveMapping != null) {
+            for (int i = 0, n = layout.slaveIndexes.size(); i < n; i++) {
+                layout.slaveIndexes.setQuick(i, slaveMapping.getQuick(layout.slaveIndexes.getQuick(i)));
+            }
+        }
+        layout.of(masterMetadata, slaveMetadata);
+        return layout;
+    }
+
     @Override
     public void clear() {
         keyTypes.clear();
@@ -132,6 +163,20 @@ final class JoinKeyLayout implements Mutable {
         clearSinks();
     }
 
+    public int getSingleLongKeyColumn(RecordMetadata metadata, boolean master) {
+        if (keyTypes.getColumnCount() == 1 && keyTypes.getColumnType(0) == ColumnType.LONG) {
+            final int column = (master ? masterColumns : slaveColumns).getColumnIndexFactored(0);
+            if (metadata.getColumnType(column) == ColumnType.LONG) {
+                return column;
+            }
+        }
+        return -1;
+    }
+
+    public ArrayColumnTypes getKeyTypes() {
+        return keyTypes;
+    }
+
     private static JoinKey.Mapping slaveSymbolKeyMapping(int masterType) {
         return switch (masterType) {
             case ColumnType.SYMBOL -> JoinKey.Mapping.SYMBOL_TO_SYMBOL;
@@ -141,7 +186,6 @@ final class JoinKeyLayout implements Mutable {
                     throw new IllegalStateException("join key pairs a SYMBOL with a " + ColumnType.nameOf(masterType));
         };
     }
-
     private void alignSharedKeyTypes(RecordMetadata masterMetadata, RecordMetadata slaveMetadata) {
         boolean isChanged = true;
         while (isChanged) {
@@ -346,12 +390,12 @@ final class JoinKeyLayout implements Mutable {
         }
     }
 
-    RecordSink createMasterSink(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata masterMetadata) {
+    public RecordSink createMasterSink(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata masterMetadata) {
         return RecordSinkFactory.getInstance(configuration, asm, masterMetadata, masterColumns, masterSymbolAsString,
                 masterStringAsVarchar, masterTimestampAsMixedKey);
     }
 
-    RecordSink createSlaveSink(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata slaveMetadata) {
+    public RecordSink createSlaveSink(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata slaveMetadata) {
         return RecordSinkFactory.getInstance(configuration, asm, slaveMetadata, slaveColumns, slaveSymbolAsString,
                 slaveStringAsVarchar, slaveTimestampAsMixedKey);
     }
@@ -363,12 +407,11 @@ final class JoinKeyLayout implements Mutable {
     boolean isSingleSymbolKey() {
         return mappings.size() == 1 && mappings.getQuick(0).isSlaveSymbolKey();
     }
-
     /**
      * The template of master key sinks, which keeps this layout's filter and bit sets, so the layout must not be
      * reused while the template is live.
      */
-    RecordSinkTemplate masterSinkTemplate(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata masterMetadata) {
+    public RecordSinkTemplate masterSinkTemplate(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata masterMetadata) {
         return new RecordSinkTemplate(configuration, asm, masterMetadata, masterColumns, masterSymbolAsString,
                 masterStringAsVarchar, masterTimestampAsMixedKey);
     }
@@ -479,7 +522,7 @@ final class JoinKeyLayout implements Mutable {
      * The template of slave key sinks, which keeps this layout's filter and bit sets, so the layout must not be
      * reused while the template is live.
      */
-    RecordSinkTemplate slaveSinkTemplate(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata slaveMetadata) {
+    public RecordSinkTemplate slaveSinkTemplate(CairoConfiguration configuration, BytecodeAssembler asm, RecordMetadata slaveMetadata) {
         return new RecordSinkTemplate(configuration, asm, slaveMetadata, slaveColumns, slaveSymbolAsString,
                 slaveStringAsVarchar, slaveTimestampAsMixedKey);
     }

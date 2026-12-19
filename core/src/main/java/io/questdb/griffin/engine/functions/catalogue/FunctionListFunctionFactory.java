@@ -40,6 +40,10 @@ import io.questdb.griffin.FunctionFactoryCache;
 import io.questdb.griffin.FunctionFactoryDescriptor;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
@@ -115,7 +119,7 @@ public class FunctionListFunctionFactory implements FunctionFactory {
         }
     }
 
-    private static class FunctionsCursorFactory extends AbstractRecordCursorFactory {
+    private static class FunctionsCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         private final FunctionsRecordCursor cursor = new FunctionsRecordCursor();
         private final LowerCaseCharSequenceObjHashMap<ObjList<FunctionFactoryDescriptor>> factories;
         private final ObjList<CharSequence> funcNames;
@@ -128,11 +132,21 @@ public class FunctionListFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table("functions");
+        }
+
+        @Override
         public RecordCursor getCursor(SqlExecutionContext executionContext) {
             executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
             circuitBreaker = executionContext.getCircuitBreaker();
             cursor.toTop();
             return cursor;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

@@ -496,6 +496,8 @@ final class ProjectionMerge implements OptimiserPass {
             sort.getColumnIds().setQuick(i, project.getOutput().getColumnId(LogicalPlans.projectedUncastColumnIndex(project, sort.getColumnIds().getQuick(i))));
         }
         project.replaceInput(0, sort.getChild());
+        // The projection designated the sort's first key; it now passes on the order of the sort's input.
+        project.getOutput().setTimestampIndex(LogicalPlans.projectedColumnIndex(project, project.getChild().getOutput().getTimestampColumnId()));
         sort.replaceInput(0, collapseColumnProject(project));
         return sort;
     }

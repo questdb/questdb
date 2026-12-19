@@ -24,7 +24,6 @@
 
 package io.questdb.griffin.engine.functions.rnd;
 
-import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.PlanSink;
@@ -35,7 +34,7 @@ import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8Sink;
 import io.questdb.std.str.Utf8StringSink;
 
-class RndVarcharFunction extends VarcharFunction implements Function {
+class RndVarcharFunction extends VarcharFunction implements RndFunctionFactory.Utf8 {
     private final int lo;
     private final int nullRate;
     private final int range;
@@ -51,37 +50,28 @@ class RndVarcharFunction extends VarcharFunction implements Function {
 
     @Override
     public Utf8Sequence getVarcharA(Record rec) {
-        if ((rnd.nextInt() % nullRate) == 1) {
-            return null;
-        }
-        utf8sinkA.clear();
-        sinkRnd(utf8sinkA);
-        return utf8sinkA;
+        return nextVarchar(rnd, false);
     }
 
     @Override
     public Utf8Sequence getVarcharB(Record rec) {
+        return nextVarchar(rnd, true);
+    }
+
+    @Override
+    public Utf8Sequence nextVarchar(Rnd rnd, boolean secondary) {
         if ((rnd.nextInt() % nullRate) == 1) {
             return null;
         }
-        utf8sinkB.clear();
-        sinkRnd(utf8sinkB);
-        return utf8sinkB;
+        final Utf8StringSink sink = secondary ? utf8sinkB : utf8sinkA;
+        sink.clear();
+        sinkRnd(rnd, sink);
+        return sink;
     }
 
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
         this.rnd = executionContext.getRandom();
-    }
-
-    @Override
-    public boolean isNonDeterministic() {
-        return true;
-    }
-
-    @Override
-    public boolean isRandom() {
-        return true;
     }
 
     @Override
@@ -94,7 +84,7 @@ class RndVarcharFunction extends VarcharFunction implements Function {
         sink.val("rnd_varchar(").val(lo).val(',').val(range + lo - 1).val(',').val(nullRate - 1).val(')');
     }
 
-    private void sinkRnd(Utf8Sink utf8Sink) {
+    private void sinkRnd(Rnd rnd, Utf8Sink utf8Sink) {
         int len = lo + rnd.nextPositiveInt() % range;
         if (rnd.nextBoolean()) {
             rnd.nextUtf8AsciiStr(len, utf8Sink);

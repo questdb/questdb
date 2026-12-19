@@ -24,6 +24,8 @@
 
 package io.questdb.jit;
 
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.SqlException;
 import io.questdb.std.MemoryTag;
@@ -52,6 +54,37 @@ public class CompiledFilter implements Closeable {
     private static final CarrierLocal<FiltersCompiler.JitError> tlJitError = new CarrierLocal<>(FiltersCompiler.JitError::new);
     private long fnAddress;
     private boolean isPartial;
+
+    /** Each initialized binding occupies one 16-byte slot in the native filter ABI. */
+    public static void appendBindVariable(MemoryCARW memory, Function function) throws SqlException {
+        final int type = ColumnType.tagOf(function.getType());
+        switch (type) {
+            case ColumnType.BOOLEAN -> memory.putLong(function.getBool(null) ? 1 : 0);
+            case ColumnType.BYTE -> memory.putLong(function.getByte(null));
+            case ColumnType.GEOBYTE -> memory.putLong(function.getGeoByte(null));
+            case ColumnType.SHORT -> memory.putLong(function.getShort(null));
+            case ColumnType.GEOSHORT -> memory.putLong(function.getGeoShort(null));
+            case ColumnType.CHAR -> memory.putLong(function.getChar(null));
+            case ColumnType.INT, ColumnType.SYMBOL -> memory.putLong(function.getInt(null));
+            case ColumnType.IPv4 -> memory.putLong(function.getIPv4(null));
+            case ColumnType.GEOINT -> memory.putLong(function.getGeoInt(null));
+            case ColumnType.FLOAT -> {
+                memory.putFloat(function.getFloat(null));
+                memory.putFloat(Float.NaN);
+            }
+            case ColumnType.LONG -> memory.putLong(function.getLong(null));
+            case ColumnType.GEOLONG -> memory.putLong(function.getGeoLong(null));
+            case ColumnType.DATE -> memory.putLong(function.getDate(null));
+            case ColumnType.TIMESTAMP -> memory.putLong(function.getTimestamp(null));
+            case ColumnType.DOUBLE -> memory.putDouble(function.getDouble(null));
+            case ColumnType.UUID -> {
+                memory.putLong128(function.getLong128Lo(null), function.getLong128Hi(null));
+                return;
+            }
+            default -> throw SqlException.position(0).put("unsupported bind variable type: ").put(ColumnType.nameOf(type));
+        }
+        memory.putLong(0);
+    }
 
     /**
      * Executes the compiled filter function on the given data.

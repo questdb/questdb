@@ -254,7 +254,7 @@ public class InLongFunctionFactory implements MembershipFunctionFactory {
         }
     }
 
-    private static long parseValue(IntList argPositions, Function func, int i) throws SqlException {
+    public static long parseValue(IntList argPositions, Function func, int i) throws SqlException {
         long val;
         switch (ColumnType.tagOf(func.getType())) {
             case ColumnType.INT:

@@ -40,13 +40,19 @@ import io.questdb.cairo.TableReaderMetadata;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.TxReader;
-import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.PartitionFrameSource;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.engine.functions.catalogue.CatalogueRecordCursor;
+import io.questdb.griffin.engine.functions.catalogue.CatalogueRows;
 import io.questdb.griffin.engine.functions.str.SizePrettyFunctionFactory;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
@@ -54,6 +60,7 @@ import io.questdb.std.Chars;
 import io.questdb.std.Files;
 import io.questdb.std.FilesFacade;
 import io.questdb.std.FilesFacadeImpl;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
 import io.questdb.std.Numbers;
@@ -62,23 +69,18 @@ import io.questdb.std.str.Path;
 import io.questdb.std.str.StringSink;
 import io.questdb.std.str.Utf8s;
 
-import java.io.Closeable;
 import java.util.Comparator;
 
-public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFactory {
+public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
 
     private static final Comparator<String> CHAR_COMPARATOR = Chars::compare;
-    private static final Log LOG = LogFactory.getLog(ShowPartitionsRecordCursor.class);
+    private static final Log LOG = LogFactory.getLog(ShowPartitionsRecordCursorFactory.class);
     private static final RecordMetadata METADATA_TIMESTAMP;
     private static final RecordMetadata METADATA_TIMESTAMP_NS;
     private final TableToken tableToken;
     private final int tokenPosition;
     private final SqlExecutionContext.TableFunctionView view;
-    private CairoConfiguration cairoConfig;
-    private ShowPartitionsRecordCursor cursor = new ShowPartitionsRecordCursor();
-    private SqlExecutionContext executionContext;
-    private FilesFacade ff;
-    private Path path = new Path();
+    private CatalogueRecordCursor cursor;
 
     public ShowPartitionsRecordCursorFactory(TableToken tableToken, int timestampType, int tokenPosition, SqlExecutionContext.TableFunctionView view) {
         super(ColumnType.isTimestampMicro(timestampType) ? METADATA_TIMESTAMP : METADATA_TIMESTAMP_NS);
@@ -88,15 +90,21 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
     }
 
     @Override
-    public RecordCursor getCursor(SqlExecutionContext executionContext) {
-        // Recheck the table or enclosing view: a compiled factory can outlive a grant or view definition.
-        if (!executionContext.isTableFunctionVisible(tableToken, view)) {
-            throw CairoException.tableDoesNotExist(tableToken.getTableName()).position(tokenPosition);
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("table_partitions").detail("of", tableToken.getTableName());
+    }
+
+    @Override
+    public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
+        if (cursor == null) {
+            cursor = new CatalogueRecordCursor(new PartitionRows());
         }
-        this.executionContext = executionContext;
-        this.cairoConfig = executionContext.getCairoEngine().getConfiguration();
-        this.ff = cairoConfig.getFilesFacade();
-        return cursor.initialize();
+        return cursor.of(executionContext);
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override
@@ -111,16 +119,10 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
 
     @Override
     protected void _close() {
-        final ShowPartitionsRecordCursor cursor = this.cursor;
-        this.cursor = null;
-        final Path path = this.path;
-        this.path = null;
-        executionContext = null;
-        cairoConfig = null;
-        ff = null;
-        Throwable failure = Misc.freeBestEffort(null, path);
-        failure = Misc.freeBestEffort(failure, cursor);
-        CairoException.rethrowCleanupFailure(failure);
+        if (cursor != null) {
+            cursor.free();
+            cursor = null;
+        }
     }
 
     private enum Column {
@@ -168,16 +170,22 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
         }
     }
 
-    private class ShowPartitionsRecordCursor implements NoRandomAccessRecordCursor {
+    /**
+     * The partitions of the table, then its detached and attachable partitions, each row read from the table's
+     * transaction file, partition directories and metadata.
+     */
+    private class PartitionRows implements CatalogueRows {
         private final ObjList<String> attachablePartitions = new ObjList<>(4);
         private final PartitionDeltaStats deltaStats = new PartitionDeltaStats();
         private final ObjList<String> detachedPartitions = new ObjList<>(8);
         private final StringSink partitionName = new StringSink();
         private final PartitionsRecord partitionRecord = new PartitionsRecord();
         private final StringSink partitionSizeSink = new StringSink();
+        private CairoConfiguration cairoConfig;
         private TableReaderMetadata detachedMetaReader;
         private TxReader detachedTxReader;
         private int dynamicPartitionIndex = -1;
+        private FilesFacade ff;
         private long deadRows = Numbers.LONG_NULL;
         private boolean hasParquetGenerated;
         private boolean isActive;
@@ -197,6 +205,7 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
         private int partitionBy = -1;
         private int partitionIndex = -1;
         private long partitionSize = -1L;
+        private Path path;
         private int pieceCount = Numbers.INT_NULL;
         private int rootLen;
         private long seqTxn;
@@ -206,25 +215,20 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
 
         @Override
         public void close() {
-            closeParquetMeta();
-            detachedMetaReader = Misc.free(detachedMetaReader);
-            detachedTxReader = Misc.free(detachedTxReader);
-            attachablePartitions.clear();
-            detachedPartitions.clear();
-            partitionName.clear();
-            partitionRecord.close();
-            tableReader = Misc.free(tableReader);
-            partitionSizeSink.clear();
+            try {
+                release();
+            } finally {
+                path = Misc.free(path);
+            }
         }
 
         @Override
-        public Record getRecord() {
+        public Record getRow() {
             return partitionRecord;
         }
 
         @Override
-        public boolean hasNext() {
-            executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedOrYield();
+        public boolean next() {
             if (++partitionIndex < limit) {
                 loadNextPartition();
                 return true;
@@ -234,8 +238,45 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
         }
 
         @Override
-        public long preComputedStateSize() {
-            return 0;
+        public void open(SqlExecutionContext executionContext) {
+            // Recheck the table or enclosing view: a compiled factory can outlive a grant or view definition.
+            if (!executionContext.isTableFunctionVisible(tableToken, view)) {
+                throw CairoException.tableDoesNotExist(tableToken.getTableName()).position(tokenPosition);
+            }
+            release();
+            cairoConfig = executionContext.getCairoEngine().getConfiguration();
+            ff = cairoConfig.getFilesFacade();
+            if (path == null) {
+                path = new Path();
+            }
+            tsColName = null;
+            tableReader = executionContext.getReader(tableToken);
+            timestampType = tableReader.getMetadata().getTimestampType();
+            partitionBy = tableReader.getPartitionedBy();
+            if (PartitionBy.isPartitioned(partitionBy)) {
+                TableReaderMetadata meta = tableReader.getMetadata();
+                tsColName = meta.getColumnName(meta.getTimestampIndex());
+            }
+            path.of(cairoConfig.getDbRoot()).concat(tableToken).$();
+            rootLen = path.size();
+            scanDetachedAndAttachablePartitions();
+            limit = tableReader.getTxFile().getPartitionCount() +
+                    attachablePartitions.size() +
+                    detachedPartitions.size();
+            toTop();
+        }
+
+        @Override
+        public void release() {
+            closeParquetMeta();
+            detachedMetaReader = Misc.free(detachedMetaReader);
+            detachedTxReader = Misc.free(detachedTxReader);
+            attachablePartitions.clear();
+            detachedPartitions.clear();
+            partitionName.clear();
+            tableReader = Misc.free(tableReader);
+            partitionSizeSink.clear();
+            limit = 0;
         }
 
         @Override
@@ -258,29 +299,6 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
                     ff.munmap(parquetMetaAddr, parquetMetaSize, MemoryTag.MMAP_PARQUET_METADATA_READER);
                 }
             }
-        }
-
-        private ShowPartitionsRecordCursor initialize() {
-            if (tableReader != null) {//
-                // this call is idempotent
-                return this;
-            }
-            tsColName = null;
-            tableReader = executionContext.getReader(tableToken);
-            timestampType = tableReader.getMetadata().getTimestampType();
-            partitionBy = tableReader.getPartitionedBy();
-            if (PartitionBy.isPartitioned(partitionBy)) {
-                TableReaderMetadata meta = tableReader.getMetadata();
-                tsColName = meta.getColumnName(meta.getTimestampIndex());
-            }
-            path.of(cairoConfig.getDbRoot()).concat(tableToken).$();
-            rootLen = path.size();
-            scanDetachedAndAttachablePartitions();
-            limit = tableReader.getTxFile().getPartitionCount() +
-                    attachablePartitions.size() +
-                    detachedPartitions.size();
-            toTop();
-            return this;
         }
 
         /**
@@ -606,12 +624,7 @@ public class ShowPartitionsRecordCursorFactory extends AbstractRecordCursorFacto
             }
         }
 
-        private class PartitionsRecord implements Record, Closeable {
-            @Override
-            public void close() {
-                // no-op
-            }
-
+        private class PartitionsRecord implements Record {
             @Override
             public boolean getBool(int col) {
                 return switch (col) {

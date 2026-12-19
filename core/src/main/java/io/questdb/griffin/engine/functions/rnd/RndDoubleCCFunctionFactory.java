@@ -44,7 +44,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndDoubleCCFunctionFactory implements FunctionFactory {
+public class RndDoubleCCFunctionFactory implements RndFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -82,7 +82,7 @@ public class RndDoubleCCFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Primitive newInstance(
             int position,
             @Transient ObjList<Function> args,
             @Transient IntList argPositions,
@@ -97,7 +97,7 @@ public class RndDoubleCCFunctionFactory implements FunctionFactory {
         return new RndFunction(nanRate);
     }
 
-    private static class RndFunction extends DoubleFunction implements Function {
+    private static class RndFunction extends DoubleFunction implements Primitive {
         private final int nanRate;
         private Rnd rnd;
 
@@ -107,25 +107,20 @@ public class RndDoubleCCFunctionFactory implements FunctionFactory {
 
         @Override
         public double getDouble(Record rec) {
+            return Double.longBitsToDouble(nextBits(rnd));
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             if ((rnd.nextInt() % nanRate) == 1) {
-                return Double.NaN;
+                return Double.doubleToRawLongBits(Double.NaN);
             }
-            return rnd.nextDouble();
+            return Double.doubleToRawLongBits(rnd.nextDouble());
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

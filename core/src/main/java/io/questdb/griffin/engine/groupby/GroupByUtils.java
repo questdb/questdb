@@ -26,8 +26,8 @@ package io.questdb.griffin.engine.groupby;
 
 import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
-import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.RecordSink;
+import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.map.Map;
 import io.questdb.cairo.map.MapValue;
 import io.questdb.cairo.sql.Function;
@@ -122,6 +122,43 @@ public class GroupByUtils {
     }
 
     /**
+     * Frees the memory of every group the functions computed over the allocator. The functions forget their groups
+     * first, so that none of them reaches the freed memory again.
+     */
+    public static void clear(ObjList<GroupByFunction> functions, GroupByAllocator allocator) {
+        Misc.clearObjList(functions);
+        allocator.clear();
+    }
+
+    /**
+     * Releases cursor-scoped state and clears per-execution buffers for every function of a shared
+     * GROUP BY consumer in a single pass, folding any cleanup failure onto {@code cleanupFailure}
+     * so the remaining functions still clean up.
+     */
+    public static @Nullable Throwable closeSharedFunctions(
+            @Nullable Throwable cleanupFailure,
+            ObjList<Function> sharedFunctions
+    ) {
+        for (int i = 0, n = sharedFunctions.size(); i < n; i++) {
+            final Function function = sharedFunctions.getQuick(i);
+            if (function == null) {
+                continue;
+            }
+            try {
+                if (function instanceof GroupByFunction gbf) {
+                    gbf.cursorClosedShared();
+                } else {
+                    function.cursorClosed();
+                }
+            } catch (Throwable th) {
+                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
+            }
+            cleanupFailure = Misc.clearBestEffort(cleanupFailure, function);
+        }
+        return cleanupFailure;
+    }
+
+    /**
      * Computes the value each function reports over an empty group, for functions whose
      * {@link GroupByFunction#hasNonNullEmptyValue()} is true. The result and
      * {@code emptyValueTypes} are parallel to {@code functions}. For a function with a non-NULL
@@ -190,36 +227,6 @@ public class GroupByUtils {
         }
         return values;
     }
-
-
-    /**
-     * Releases cursor-scoped state and clears per-execution buffers for every function of a shared
-     * GROUP BY consumer in a single pass, folding any cleanup failure onto {@code cleanupFailure}
-     * so the remaining functions still clean up.
-     */
-    public static @Nullable Throwable closeSharedFunctions(
-            @Nullable Throwable cleanupFailure,
-            ObjList<Function> sharedFunctions
-    ) {
-        for (int i = 0, n = sharedFunctions.size(); i < n; i++) {
-            final Function function = sharedFunctions.getQuick(i);
-            if (function == null) {
-                continue;
-            }
-            try {
-                if (function instanceof GroupByFunction gbf) {
-                    gbf.cursorClosedShared();
-                } else {
-                    function.cursorClosed();
-                }
-            } catch (Throwable th) {
-                cleanupFailure = Misc.foldCleanupFailure(cleanupFailure, th);
-            }
-            cleanupFailure = Misc.clearBestEffort(cleanupFailure, function);
-        }
-        return cleanupFailure;
-    }
-
     public static Function createColumnFunction(
             @Nullable RecordMetadata metadata,
             int keyColumnIndex,
@@ -575,6 +582,38 @@ public class GroupByUtils {
     }
 
     /**
+     * The larger of a max() accumulator and a value. NaN and +/-Infinity are NULL, as {@link Numbers#isNull(double)}
+     * tests, and leave the accumulator as it is; 0.0 is larger than -0.0, as {@link Math#max(double, double)} has it,
+     * so the result does not depend on the order of the values.
+     */
+    public static double maxDouble(double accumulator, double value) {
+        return Numbers.isNull(value) ? accumulator : Numbers.isNull(accumulator) ? value : Math.max(accumulator, value);
+    }
+
+    /**
+     * {@link #maxDouble(double, double)} for FLOAT.
+     */
+    public static float maxFloat(float accumulator, float value) {
+        return Numbers.isNull(value) ? accumulator : Numbers.isNull(accumulator) ? value : Math.max(accumulator, value);
+    }
+
+    /**
+     * The smaller of a min() accumulator and a value. NaN and +/-Infinity are NULL, as {@link Numbers#isNull(double)}
+     * tests, and leave the accumulator as it is; -0.0 is smaller than 0.0, as {@link Math#min(double, double)} has it,
+     * so the result does not depend on the order of the values.
+     */
+    public static double minDouble(double accumulator, double value) {
+        return Numbers.isNull(value) ? accumulator : Numbers.isNull(accumulator) ? value : Math.min(accumulator, value);
+    }
+
+    /**
+     * {@link #minDouble(double, double)} for FLOAT.
+     */
+    public static float minFloat(float accumulator, float value) {
+        return Numbers.isNull(value) ? accumulator : Numbers.isNull(accumulator) ? value : Math.min(accumulator, value);
+    }
+
+    /**
      * The constant a FILL(NULL) gap row reads for a column of {@code type}, or null when no NULL constant exists.
      */
     public static @Nullable Function nullFillConstant(int type) {
@@ -612,6 +651,12 @@ public class GroupByUtils {
         };
     }
 
+    public static void reusePoolFrom(ObjList<GroupByFunction> functions, int slot) {
+        for (int i = 0, n = functions.size(); i < n; i++) {
+            functions.getQuick(i).reusePoolFrom(slot);
+        }
+    }
+
     public static void setAllocator(ObjList<GroupByFunction> functions, GroupByAllocator allocator) {
         if (functions instanceof PerWorkerFunctionList<?> perWorkerFunctions) {
             // The list tracks worker-owned clones positionally, so iterate the owned bits
@@ -638,7 +683,6 @@ public class GroupByUtils {
     public static void toTop(ObjList<? extends Function> args) {
         PerWorkerFunctionList.toTop(args);
     }
-
     /**
      * Rewinds every function of a shared GROUP BY consumer, dispatching {@link GroupByFunction}
      * clones to {@link GroupByFunction#toTopShared()} without touching uninitialized input

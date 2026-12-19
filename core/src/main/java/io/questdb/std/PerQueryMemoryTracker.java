@@ -35,20 +35,23 @@ package io.questdb.std;
 public final class PerQueryMemoryTracker extends MemoryTracker {
 
     private final PerQueryMemoryTrackerProvider provider;
+    private boolean isOwnerReleased;
     private long queryId;
+    // the owner's reference, until close(), and those tryRetain() acquired
+    private int references;
     private MemoryTrackerWorkload workload;
 
     PerQueryMemoryTracker(PerQueryMemoryTrackerProvider provider) {
         this.provider = provider;
     }
 
+    /** Releases the owner's reference. A second close is a no-op, as it has always been. */
     @Override
-    public void close() {
-        // Drop any outstanding covered-index decode charge before the block returns
-        // to the pool, so it recycles with used == 0. The covered buffers themselves
-        // are freed later on global-only accounting by a subsequent query.
-        reconcileCovered();
-        provider.release(this);
+    public synchronized void close() {
+        if (!isOwnerReleased) {
+            isOwnerReleased = true;
+            release();
+        }
     }
 
     @Override
@@ -59,6 +62,23 @@ public final class PerQueryMemoryTracker extends MemoryTracker {
     @Override
     public MemoryTrackerWorkload getWorkload() {
         return workload;
+    }
+
+    @Override
+    public synchronized void releaseRetained() {
+        if (references <= (isOwnerReleased ? 0 : 1)) {
+            throw new IllegalStateException("memory tracker has no retained reference");
+        }
+        release();
+    }
+
+    @Override
+    public synchronized boolean tryRetain() {
+        if (references == 0) {
+            return false;
+        }
+        references = Math.incrementExact(references);
+        return true;
     }
 
     /**
@@ -73,7 +93,9 @@ public final class PerQueryMemoryTracker extends MemoryTracker {
      * Initializes the tracker for a new workload invocation: resets the
      * native counter to {@code 0} and stores the workload-appropriate limit.
      */
-    void init(long queryId, MemoryTrackerWorkload workload, long limit) {
+    synchronized void init(long queryId, MemoryTrackerWorkload workload, long limit) {
+        isOwnerReleased = false;
+        references = 1;
         // Backstop the covered-decode reconcile in case a prior owner bypassed close()
         // (e.g. an error path that abandoned the tracker). Idempotent after close().
         reconcileCovered();
@@ -85,5 +107,21 @@ public final class PerQueryMemoryTracker extends MemoryTracker {
         this.workload = workload;
         Unsafe.putLongVolatile(nativeAddress() + Unsafe.MEMORY_TRACKER_USED_OFFSET, 0L);
         Unsafe.putLongVolatile(nativeAddress() + Unsafe.MEMORY_TRACKER_LIMIT_OFFSET, limit);
+    }
+
+    private void release() {
+        if (--references != 0) {
+            return;
+        }
+        // Drop any outstanding covered-index decode charge before the block returns
+        // to the pool, so it recycles with used == 0. The covered buffers themselves
+        // are freed later on global-only accounting by a subsequent query.
+        reconcileCovered();
+        try {
+            // every batch consumer of the query unregistered as its execution released, so the next query starts over
+            getBudget().reset();
+        } finally {
+            provider.release(this);
+        }
     }
 }

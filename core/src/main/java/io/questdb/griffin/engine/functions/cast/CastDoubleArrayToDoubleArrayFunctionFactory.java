@@ -25,12 +25,14 @@
 package io.questdb.griffin.engine.functions.cast;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.arr.ArrayView;
 import io.questdb.cairo.arr.DerivedArrayView;
 import io.questdb.cairo.sql.ArrayFunction;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.ResultTypes;
@@ -45,6 +47,34 @@ import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
 public final class CastDoubleArrayToDoubleArrayFunctionFactory implements FunctionFactory {
+
+    public static ArrayView cast(ArrayView array, DerivedArrayView result, int targetType, int position) {
+        if (array.isNull()) {
+            return array;
+        }
+        final int extra = ColumnType.decodeArrayDimensionality(targetType) - array.getDimCount();
+        if (extra < 0) {
+            throw CairoException.nonCritical().position(position).put(lowerDimension(array.getType(), targetType, position).getFlyweightMessage());
+        }
+        if (extra == 0) {
+            return array;
+        }
+        result.of(array);
+        result.prependDimensions(extra);
+        return result;
+    }
+
+    public static void validateDimensions(int fromType, int toType, int position) throws SqlException {
+        if (ColumnType.isArray(fromType) && ColumnType.decodeWeakArrayDimensionality(fromType) > ColumnType.decodeArrayDimensionality(toType)) {
+            throw lowerDimension(fromType, toType, position);
+        }
+    }
+
+    private static SqlException lowerDimension(int fromType, int toType, int position) {
+        return SqlException.$(position, "cannot cast array to lower dimension [from=").put(ColumnType.nameOf(fromType))
+                .put(" (").put(ColumnType.decodeArrayDimensionality(fromType)).put("D), to=").put(ColumnType.nameOf(toType))
+                .put(" (").put(ColumnType.decodeArrayDimensionality(toType)).put("D)]. Use array flattening operation (e.g. 'flatten(arr)') instead");
+    }
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -62,7 +92,9 @@ public final class CastDoubleArrayToDoubleArrayFunctionFactory implements Functi
         if (dimsTo == -1) {
             throw SqlException.$(position, "cannot cast array to array with unknown number of dimensions");
         }
-        assert dimsFrom != -1 : "FunctionParser assigns the cast type to an array of unknown dimensionality instead of casting it";
+        if (dimsFrom == -1) {
+            return null;
+        }
         final int dimsToAdd = dimsTo - dimsFrom;
         if (dimsToAdd < 0) {
             throw SqlException.$(position, "cannot cast array to lower dimension [from=").put(ColumnType.nameOf(fromType))
@@ -104,14 +136,13 @@ public final class CastDoubleArrayToDoubleArrayFunctionFactory implements Functi
         if (dimsTo == -1) {
             throw SqlException.$(position, "cannot cast array to array with unknown number of dimensions");
         }
-        assert dimsFrom != -1 : "FunctionParser assigns the cast type to an array of unknown dimensionality instead of casting it";
+        if (dimsFrom == -1) {
+            Misc.free(args.getQuick(1));
+            return new WeakDimsFunc(fromFunc, toType, argPositions.getQuick(0));
+        }
         final int dimsToAdd = dimsTo - dimsFrom;
         if (dimsToAdd < 0) {
-            throw SqlException.$(position, "cannot cast array to lower dimension [from=").put(ColumnType.nameOf(fromType))
-                    .put(" (").put(ColumnType.decodeWeakArrayDimensionality(fromType)).put("D)")
-                    .put(", to=").put(ColumnType.nameOf(toType))
-                    .put(" (").put(ColumnType.decodeWeakArrayDimensionality(toType)).put("D)")
-                    .put("]. Use array flattening operation (e.g. 'flatten(arr)') instead");
+            throw lowerDimension(fromType, toType, position);
         }
         if (dimsToAdd == 0) {
             // nothing to do
@@ -155,6 +186,45 @@ public final class CastDoubleArrayToDoubleArrayFunctionFactory implements Functi
             derivedArray.of(array);
             derivedArray.prependDimensions(dimsToAdd);
             return derivedArray;
+        }
+
+        @Override
+        public boolean isThreadSafe() {
+            return false;
+        }
+    }
+
+    public static final class WeakDimsFunc extends ArrayFunction implements UnaryFunction {
+        private final Function arg;
+        private final DerivedArrayView derivedArray = new DerivedArrayView();
+        private final int position;
+
+        public WeakDimsFunc(Function arg, int toType, int position) {
+            this.type = toType;
+            this.arg = arg;
+            this.position = position;
+        }
+
+        @Override
+        public void close() {
+            Misc.free(derivedArray);
+            UnaryFunction.super.close();
+        }
+
+        @Override
+        public Function getArg() {
+            return arg;
+        }
+
+        @Override
+        public ArrayView getArray(Record rec) {
+            return cast(arg.getArray(rec), derivedArray, type, position);
+        }
+
+        @Override
+        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
+            UnaryFunction.super.init(symbolTableSource, executionContext);
+            validateDimensions(arg.getType(), type, position);
         }
 
         @Override

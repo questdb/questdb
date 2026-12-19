@@ -51,6 +51,7 @@ import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
 import io.questdb.griffin.plan.logical.ReadPlan;
+import io.questdb.griffin.plan.logical.RowOrder;
 import io.questdb.griffin.plan.logical.SampleByPlan;
 import io.questdb.griffin.plan.logical.ScanPlan;
 import io.questdb.griffin.plan.logical.SetOperationKind;
@@ -497,19 +498,23 @@ final class OrderPlanning implements OptimiserPass {
     private void require(LogicalPlan plan, OrderRequirement requirement) {
         final boolean isRandomAccessRequired = requirement.isRandomAccessRequired();
         requirement.passTo(plan);
+        plan.setRowOrder(requirement.rowOrder());
         switch (plan) {
             case WindowPlan window ->
                     requireWindow(window, requirement, window.isSelectOrdered() && requirement.isOrderOf(plan));
-            case ProjectPlan project when PlanToFactoryRules.generatedWindow(project) instanceof WindowPlan window ->
-                    requireWindow(window, requirements.next().inputOf(requirement)
-                                    .orderBy(LogicalPlans.projectedSourceColumnId(project, requirement.getOrderColumnId()), requirement.getDirection())
-                                    .order(project, requirement)
-                                    .rowOrderRequired(requirement.isRowOrderRequired()),
-                            window.isSelectOrdered() && requirement.isOrderOf(plan));
+            case ProjectPlan project when PlanToFactoryRules.generatedWindow(project) instanceof WindowPlan window -> {
+                // the projection designates the requested column when the window passes its input on in that order
+                project.setRequestedOrderColumnId(requirement.getOrderColumnId());
+                requireWindow(window, requirements.next().inputOf(requirement)
+                                .orderBy(LogicalPlans.projectedSourceColumnId(project, requirement.getOrderColumnId()), requirement.getDirection())
+                                .order(project, requirement)
+                                .rowOrderRequired(requirement.isRowOrderRequired()),
+                        window.isSelectOrdered() && requirement.isOrderOf(plan));
+            }
             case ProjectPlan project when PlanToFactoryRules.generatedWindowJoin(project) instanceof WindowJoinPlan windowJoin ->
                     requireWindowJoin(windowJoin, requirement);
             case LatestByPlan latest -> {
-                final ScanPlan scan = PlanToFactoryRules.latestByScan(latest);
+                final ScanPlan scan = LogicalPlans.latestByScan(latest);
                 if (scan != null) {
                     requireUnfilteredScan(scan, SortDirection.DESCENDING, requirement);
                 } else {
@@ -648,7 +653,7 @@ final class OrderPlanning implements OptimiserPass {
         scan.getRequestedOrder().clear();
         scan.setRewound(requirement.isRewound());
         scan.setLimit(null, null);
-        scan.setRowOrder(ScanPlan.RowOrder.REQUIRED);
+        scan.setRowOrder(RowOrder.REQUIRED);
         if (requirement.isScanRowIdRead()) {
             scan.markRowIdRead(requirement.getFrameReader());
         }
@@ -663,11 +668,7 @@ final class OrderPlanning implements OptimiserPass {
         if (requirement.isScanRowIdRead()) {
             scan.markRowIdRead(requirement.getFrameReader());
         }
-        if (requirement.isRowOrderRequired()) {
-            scan.setRowOrder(ScanPlan.RowOrder.REQUIRED);
-        } else {
-            scan.setRowOrder(requirement.isSingleGroupInput() ? ScanPlan.RowOrder.ANY_SINGLE_GROUP : ScanPlan.RowOrder.ANY);
-        }
+        scan.setRowOrder(requirement.rowOrder());
     }
 
     private void requireSetOperation(SetOperationPlan operation, int orderColumnId, SortDirection direction, OrderRequirement requirement) {
@@ -750,7 +751,7 @@ final class OrderPlanning implements OptimiserPass {
                 inputDirection = inputOrderColumnId < 0 ? null : direction;
                 input.topK(LogicalPlans.projectedSourceColumnId(project, requirement.getTopKColumnId()), requirement.getTopK());
                 final boolean isOrdered = !requirement.getOrder().isEmpty();
-                if (PlanToFactoryRules.hasNativeFilterInput(project)) {
+                if (LogicalPlans.hasFilteredScanInput(project)) {
                     input.order(project, requirement);
                     inputLimit = !isOrdered || !input.getOrder().isEmpty() ? limit : null;
                 } else if (project.getChild() instanceof WindowPlan || PlanToFactoryRules.hasOrderedJoinMasterInput(project)) {

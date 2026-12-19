@@ -29,16 +29,19 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.IndexReader;
 import io.questdb.griffin.engine.table.parquet.ParquetDecoder;
+import io.questdb.griffin.engine.table.parquet.ParquetPartitionDecoder;
 import io.questdb.std.ByteList;
 import io.questdb.std.DirectLongList;
 import io.questdb.std.IntList;
 import io.questdb.std.LongList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjList;
 import io.questdb.std.QuietCloseable;
 import io.questdb.std.Rows;
 import io.questdb.std.Transient;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.Arrays;
 
@@ -176,6 +179,62 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
             }
         }
         return true;
+    }
+
+    /** Copies a published frame descriptor into a cache the consumer can read independently. */
+    public void appendFrame(PageFrameAddressCache source, int frame) {
+        assert source.columnCount == columnCount;
+        assert source.hasCustomFrames == hasCustomFrames;
+        final int offset = source.toColumnOffset(frame);
+        for (int i = offset, n = offset + columnCount; i < n; i++) {
+            pageAddresses.add(source.pageAddresses.get(i));
+            pageSizes.add(source.pageSizes.get(i));
+            if (hasCustomFrames) {
+                pageTops.add(source.pageTops.get(i));
+            }
+            auxPageAddresses.add(source.auxPageAddresses.get(i));
+            auxPageSizes.add(source.auxPageSizes.get(i));
+        }
+        if (hasCustomFrames) {
+            designatedTimestampPageAddresses.add(source.designatedTimestampPageAddresses.getQuick(frame));
+            designatedTimestampPageSizes.add(source.designatedTimestampPageSizes.getQuick(frame));
+            designatedTimestampPageTops.add(source.designatedTimestampPageTops.getQuick(frame));
+            final long state = source.partitionFrameStates.getQuick(frame);
+            partitionFrameStates.add(state);
+            final int keyPageCount = source.dedupKeyPageCounts.getQuick(frame);
+            final int keyOffset = source.dedupKeyPageOffsets.getQuick(frame);
+            dedupKeyPageCounts.add(keyPageCount);
+            dedupKeyPageOffsets.add(dedupKeyPages.size());
+            for (int k = 0, m = keyPageCount * PageFrame.DEDUP_KEY_PAGE_CELLS; k < m; k++) {
+                dedupKeyPages.add(source.dedupKeyPages.getQuick(keyOffset + k));
+            }
+            final int rg = source.parquetRowGroups.getQuick(frame);
+            if (rg >= 0 && state != 0 && PartitionFrameState.requiresMaterialization(state, rg)) {
+                hasDecodedFrames = true;
+            }
+        }
+        final byte format = source.frameFormats.getQuick(frame);
+        final long frameSize = source.frameSizes.getQuick(frame);
+        final long rowCountLo = source.frameRowCountLos.getQuick(frame);
+        frameFormats.add(format);
+        frameSizes.add(frameSize);
+        frameRowCountLos.add(rowCountLo);
+        rowIdOffsets.add(source.rowIdOffsets.getQuick(frame));
+        indexRowLos.add(source.indexRowLos.getQuick(frame));
+        parquetDecoders.add(source.parquetDecoders.getQuick(frame));
+        parquetRowGroups.add(source.parquetRowGroups.getQuick(frame));
+        parquetRowGroupLos.add(source.parquetRowGroupLos.getQuick(frame));
+        parquetRowGroupHis.add(source.parquetRowGroupHis.getQuick(frame));
+        coveredColumns.add(source.coveredColumns.getQuick(frame));
+        coveredColumnIncludes.add(source.coveredColumnIncludes.getQuick(frame));
+        coveredKeys.add(source.coveredKeys.getQuick(frame));
+        coveredRowLos.add(source.coveredRowLos.getQuick(frame));
+        coveredRowHis.add(source.coveredRowHis.getQuick(frame));
+        coveredIncludeIndices.add(source.coveredIncludeIndices.getQuick(frame));
+        coveredIndexReaders.add(source.coveredIndexReaders.getQuick(frame));
+        hasDecodedFrames |= format != PartitionFormat.NATIVE;
+        hasCoveredFrames |= source.isFrameCovered(frame);
+        hasInexactFrames |= rowCountLo != frameSize;
     }
 
     @Override
@@ -629,6 +688,13 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
         }
     }
 
+    public void setMemoryTracker(@Nullable MemoryTracker tracker) {
+        pageAddresses.setMemoryTracker(tracker);
+        pageSizes.setMemoryTracker(tracker);
+        auxPageAddresses.setMemoryTracker(tracker);
+        auxPageSizes.setMemoryTracker(tracker);
+    }
+
     /**
      * Converts a frame index to an offset into the flat column arrays.
      * Usage: {@code cache.getPageAddresses().getQuick(cache.toColumnOffset(frameIndex) + columnIndex)}
@@ -855,7 +921,9 @@ public class PageFrameAddressCache implements QuietCloseable, Mutable {
             hasInexactFrames = true;
         }
         final ParquetDecoder decoder = frame.getParquetDecoder();
-        assert (decoder != null && decoder.getFileSize() > 0) || format != PartitionFormat.PARQUET;
+        assert format != PartitionFormat.PARQUET || (decoder instanceof ParquetPartitionDecoder partition
+                ? partition.getParquetMetaSize() > 0
+                : decoder != null && decoder.getFileSize() > 0);
         final long rowIdOffset = Rows.toRowID(frame.getPartitionIndex(), frame.getPartitionLo());
         // Covered-frame stash populated in the native pass above. Single-key covered frames are
         // metadata-only at production (CoveringPageFrameCursor#finalizeFrame emits PLACEHOLDER

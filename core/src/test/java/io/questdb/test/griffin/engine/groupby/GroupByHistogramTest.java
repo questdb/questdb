@@ -29,13 +29,49 @@ import io.questdb.griffin.engine.groupby.GroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByAllocatorFactory;
 import io.questdb.griffin.engine.groupby.GroupByHistogram;
 import io.questdb.std.Rnd;
+import io.questdb.std.histogram.org.HdrHistogram.DoubleHistogram;
 import io.questdb.std.histogram.org.HdrHistogram.Histogram;
+import io.questdb.std.histogram.org.HdrHistogram.PackedDoubleHistogram;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class GroupByHistogramTest extends AbstractCairoTest {
+
+    @Test
+    public void testDoubleCountsMatchHeapAcrossRangeChanges() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (GroupByAllocator allocator = GroupByAllocatorFactory.createAllocator(configuration)) {
+                for (int precision : new int[]{0, 2, 3, 5}) {
+                    final boolean packed = precision > 2;
+                    final DoubleHistogram expected = packed ? new PackedDoubleHistogram(1000, precision) : new DoubleHistogram(1000, precision);
+                    final DoubleHistogram actual = packed
+                            ? new PackedDoubleHistogram(1000, precision, allocator)
+                            : DoubleHistogram.forGroupBy(1000, precision, allocator);
+                    expected.setAutoResize(true);
+                    actual.setAutoResize(true);
+                    for (int pass = 0; pass < 2; pass++) {
+                        for (double scale : new double[]{1024, 0.03125, 131072, 0.000001}) {
+                            for (int i = 0; i < 1000; i++) {
+                                final double x = (1 + (i * 31) % 509) * scale;
+                                expected.recordValue(x);
+                                actual.recordValue(x);
+                            }
+                            Assert.assertEquals(expected.getTotalCount(), actual.getTotalCount());
+                            for (double percentile : new double[]{0, 1, 25, 50, 75, 99, 100}) {
+                                Assert.assertEquals(expected.getValueAtPercentile(percentile), actual.getValueAtPercentile(percentile), 0.0);
+                            }
+                        }
+                        expected.reset();
+                        actual.reset();
+                        Assert.assertEquals(0, actual.getTotalCount());
+                    }
+                    allocator.clear();
+                }
+            }
+        });
+    }
 
     @Test
     public void testBasicRecording() throws Exception {

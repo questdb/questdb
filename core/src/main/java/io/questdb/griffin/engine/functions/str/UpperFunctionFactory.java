@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.str;
 
+
 /**
  * Postgres-compatibility upper() alias for the to_uppercase() function.
  */

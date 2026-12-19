@@ -36,8 +36,15 @@ import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.Nullable;
 
+/**
+ * Memoizes the key and the text of a SYMBOL function per row. A function whose calls for a row agree answers each from
+ * its own getter, so a consumer that reads only the text, such as a table writer, makes it mint no key. A volatile
+ * function computes its key once, and its text is the key's, so the two agree.
+ */
 public final class SymbolFunctionMemoizer extends SymbolFunction implements MemoizerFunction {
     private final Function fn;
+    // whether the calls of the function for a row agree, so that its text can be read without its key
+    private final boolean isStable;
     private final StringSink sinkA = new StringSink();
     private final StringSink sinkB = new StringSink();
     private int cachedInt;
@@ -50,6 +57,7 @@ public final class SymbolFunctionMemoizer extends SymbolFunction implements Memo
 
     public SymbolFunctionMemoizer(Function fn) {
         this.fn = fn;
+        this.isStable = fn.isStableWithinExecution();
     }
 
     @Override
@@ -91,15 +99,13 @@ public final class SymbolFunctionMemoizer extends SymbolFunction implements Memo
     @Override
     public CharSequence getSymbol(Record rec) {
         if (!validAValue) {
-            CharSequence symbol;
+            final CharSequence symbol;
             if (validBValue) {
                 symbol = cachedSymbolB;
+            } else if (validIntValue || !isStable) {
+                symbol = valueOf(getInt(rec));
             } else {
-                if (!validIntValue) {
-                    cachedInt = fn.getInt(rec);
-                    validIntValue = true;
-                }
-                symbol = valueOf(cachedInt);
+                symbol = fn.getSymbol(rec);
             }
             if (symbol == null) {
                 cachedSymbolA = null;
@@ -116,15 +122,13 @@ public final class SymbolFunctionMemoizer extends SymbolFunction implements Memo
     @Override
     public CharSequence getSymbolB(Record rec) {
         if (!validBValue) {
-            CharSequence symbol;
+            final CharSequence symbol;
             if (validAValue) {
                 symbol = cachedSymbolA;
+            } else if (validIntValue || !isStable) {
+                symbol = valueBOf(getInt(rec));
             } else {
-                if (!validIntValue) {
-                    cachedInt = fn.getInt(rec);
-                    validIntValue = true;
-                }
-                symbol = valueBOf(cachedInt);
+                symbol = fn.getSymbolB(rec);
             }
             if (symbol == null) {
                 cachedSymbolB = null;

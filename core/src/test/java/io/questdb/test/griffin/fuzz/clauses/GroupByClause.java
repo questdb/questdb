@@ -27,11 +27,13 @@ package io.questdb.test.griffin.fuzz.clauses;
 import io.questdb.std.ObjList;
 import io.questdb.std.Rnd;
 import io.questdb.std.str.StringSink;
+import io.questdb.test.griffin.fuzz.FuzzColumn;
 import io.questdb.test.griffin.fuzz.FuzzSource;
 import io.questdb.test.griffin.fuzz.FuzzTable;
 import io.questdb.test.griffin.fuzz.GeneratedQuery;
 import io.questdb.test.griffin.fuzz.PredicateGenerator;
 import io.questdb.test.griffin.fuzz.expr.BindContext;
+import io.questdb.test.griffin.fuzz.expr.ColumnRefExpr;
 import io.questdb.test.griffin.fuzz.expr.ExpressionGenerator;
 import io.questdb.test.griffin.fuzz.expr.FuzzExpr;
 import io.questdb.test.griffin.fuzz.types.ColumnKind;
@@ -43,7 +45,13 @@ import io.questdb.test.griffin.fuzz.types.ColumnKind;
  * Key slots are {@link FuzzExpr}s of a groupable kind; the aggregate
  * operates on an expression of a kind compatible with the chosen
  * aggregate (numeric for sum/avg, any-non-array for count/first/last/
- * min/max/count_distinct/approx_count_distinct/mode). An explicit
+ * min/max/count_distinct/approx_count_distinct, array for first/last and
+ * their _not_null forms as well, boolean, numeric, text or any-non-array
+ * for mode (including guarded IS NULL checks), text for string_distinct_agg
+ * and string_agg, numeric for the exact percentiles, array_agg, sparkline
+ * and the statistical families, the absolute value of a numeric one for the
+ * histograms of approx_median and approx_percentile, array for array_elem_max
+ * and array_elem_min). An explicit
  * {@code GROUP BY} clause is emitted on roughly half the queries and
  * either references projection aliases or re-emits the expression,
  * which exercises different parser paths.
@@ -60,6 +68,34 @@ public final class GroupByClause {
             ColumnKind.BOOLEAN, ColumnKind.CHAR, null /* identifier */,
             ColumnKind.DECIMAL
     };
+
+    private static final String[] ARG_EXTREMES = {"arg_max", "arg_min"};
+    private static final String[] ARG_VALUE_TYPES = {"DOUBLE", "LONG", "VARCHAR"};
+    private static final String[] BIT_AGGREGATES = {"bit_and", "bit_or", "bit_xor"};
+    private static final String[] BOOL_AGGREGATES = {"bool_and", "bool_or"};
+    private static final String[] CONVERTED_TYPES = {"BYTE", "SHORT", "INT", "FLOAT"};
+    private static final String[] CONVERTING_AGGREGATES = {"sum", "avg", "min", "max", "count"};
+    private static final String[] FLOATING_AGGREGATES = {"ksum", "nsum", "geomean"};
+    private static final String[] INTEGER_TYPES = {"BYTE", "SHORT", "INT", "LONG"};
+    // The kinds mode() reads: BOOLEAN, LONG and DOUBLE, which the narrower
+    // numbers widen to, and the text types.
+    private static final ColumnKind[] MODE_KINDS = {
+            ColumnKind.BOOLEAN, ColumnKind.NUMERIC, ColumnKind.STRING_LIKE
+    };
+    private static final String[] MOMENT_AGGREGATES = {
+            "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp",
+            "skewness", "skewness_pop", "skewness_samp", "kurtosis", "kurtosis_pop", "kurtosis_samp"
+    };
+    private static final String[] NOT_NULL_AGGREGATES = {"first_not_null", "last_not_null"};
+    // The families that take a value by its row's place, over arrays.
+    private static final String[] ORDERED_AGGREGATES = {"first", "last", "first_not_null", "last_not_null"};
+    private static final String[] PAIR_AGGREGATES = {
+            "covar_pop", "covar_samp", "corr", "regr_slope", "regr_intercept", "regr_r2",
+            "weighted_avg", "weighted_stddev", "weighted_stddev_rel", "weighted_stddev_freq", "vwap"
+    };
+    // The aggregates of the elements of arrays at each position whose results are exact: legacy's parallel merge of the
+    // Kahan sums of array_elem_avg() and array_elem_sum() follows the order its workers finish in.
+    private static final String[] SEQUENCE_ARRAY_AGGREGATES = {"array_elem_max", "array_elem_min"};
 
     private GroupByClause() {
     }
@@ -80,25 +116,31 @@ public final class GroupByClause {
                 keys.add(exprGen.generateOfKind(pickGroupableKind(rnd, exprGen)));
             }
         }
-        Aggregate agg = pickAggregate(rnd, exprGen);
+        Aggregate agg = pickAggregate(rnd, exprGen, table.getColumns(), qualifier);
 
         StringSink sql = new StringSink();
         sql.put(source.getPrefixSql());
         sql.put("SELECT ");
+        boolean hasGroupingKey = false;
         for (int i = 0, n = keys.size(); i < n; i++) {
-            keys.getQuick(i).appendSql(sql, ctx);
+            FuzzExpr key = keys.getQuick(i);
+            hasGroupingKey |= !key.isConstant();
+            key.appendSql(sql, ctx);
             sql.put(" AS e").put(i);
             sql.put(", ");
         }
+        final int aggregateStart = sql.length();
         agg.appendSql(sql, ctx);
         sql.put(" AS a0");
+        final int fromStart = sql.length();
 
         sql.put(" FROM ").put(source.getFromSqlWithGarble(rnd));
         if (useAlias) {
             sql.put(' ').put(alias);
         }
 
-        PredicateGenerator.appendWhere(sql, rnd, table.getColumns(), qualifier, 2, ctx, injectFaultFn);
+        boolean hasWhere = PredicateGenerator.appendWhere(sql, rnd, table.getColumns(), qualifier, 2, ctx, injectFaultFn);
+        final int whereEnd = sql.length();
 
         // Explicit GROUP BY for roughly half of the queries. Each key can
         // be written as the projection alias, the re-emitted expression,
@@ -151,11 +193,36 @@ public final class GroupByClause {
         if (hasLimit) {
             sql.put(" LIMIT ").put(1 + rnd.nextInt(50));
         }
-        // first/last over a hash-grouped CTE/subquery is undefined: the inner
-        // iterates a hash map, so which row counts as "first" can change
-        // between runs and across JIT modes.
-        boolean deterministic = !hasLimit && (!agg.isOrderDependent() || source.isOrderStable());
-        return new GeneratedQuery(sql.toString(), deterministic);
+        // The planner folds constant grouping expressions into the projection. With one physical group, a
+        // filter may read each index key in turn on either storage layout, changing the aggregate's input order.
+        boolean isIndexOrdered = !hasGroupingKey && agg.followsInputOrder() && source.canFilterByIndex(hasWhere);
+        boolean deterministic = !hasLimit && !agg.hasTies() && (!agg.isOrderDependent() || source.isOrderStable()) && !isIndexOrdered;
+        final GeneratedQuery query = new GeneratedQuery(sql.toString(), deterministic);
+        final boolean covariance = deterministic && (agg.name.equals("covar_pop") || agg.name.equals("covar_samp"));
+        final GeneratedQuery.ScalarCheck scalarCheck = keys.size() == 0 ? switch (agg.name) {
+            case "regr_slope" -> GeneratedQuery.ScalarCheck.SLOPE;
+            case "percentile_disc" -> GeneratedQuery.ScalarCheck.DISCRETE_PERCENTILE;
+            default -> null;
+        } : null;
+        if (!injectFaultFn && (covariance || scalarCheck != null || agg.name.startsWith("skewness"))) {
+            // Project the same keys and filtered rows before grouping. The operands are generated column references.
+            final StringSink pairs = new StringSink();
+            pairs.put(sql, 0, aggregateStart);
+            for (int i = 0; i < agg.args.size(); i++) {
+                if (i > 0) {
+                    pairs.put(", ");
+                }
+                pairs.put("cast(");
+                agg.args.getQuick(i).appendSql(pairs, null);
+                pairs.put(" as double) AS operand").put(i);
+            }
+            if (scalarCheck == GeneratedQuery.ScalarCheck.DISCRETE_PERCENTILE) {
+                pairs.put(", cast(").put(agg.constants).put(" as double) AS operand1");
+            }
+            pairs.put(sql, fromStart, whereEnd);
+            return query.withMomentInputs(new GeneratedQuery.MomentInputs(pairs.toString(), scalarCheck == null ? agg.args.size() : 2, scalarCheck));
+        }
+        return query;
     }
 
     /**
@@ -229,51 +296,186 @@ public final class GroupByClause {
         return true;
     }
 
-    private static Aggregate pickAggregate(Rnd rnd, ExpressionGenerator gen) {
-        int pick = rnd.nextInt(8);
+    /**
+     * Draws the aggregate of a query: its arguments from {@code gen}, and those of the statistical families from the
+     * {@code columns} of their kind. Legacy's parallel plan merges partial moments in the order its workers finish,
+     * while the batch engine adds every row in order, as legacy's serial plan does, and the two differ by the condition
+     * number of the moment: over a computed value with a large offset, past any tolerance of the engine comparison,
+     * and over a constant, whose merged moments legacy's merge does not keep at zero.
+     */
+    private static Aggregate pickAggregate(Rnd rnd, ExpressionGenerator gen, ObjList<FuzzColumn> columns, String qualifier) {
+        int pick = rnd.nextInt(22);
         return switch (pick) {
             case 0 -> Aggregate.noArg("count");
             case 1 -> Aggregate.withArg("count", gen.generateAnyKind());
-            case 2 -> Aggregate.withArg(rnd.nextBoolean() ? "sum" : "avg",
-                    gen.generateOfKind(ColumnKind.NUMERIC));
+            // sum() and avg() over a DECIMAL and sum() over a LONG256 run on the kernels of those types
+            case 2 -> {
+                final boolean isSum = rnd.nextBoolean();
+                final ColumnKind kind = switch (rnd.nextInt(4)) {
+                    case 0 -> ColumnKind.DECIMAL;
+                    case 1 -> isSum ? ColumnKind.LONG256 : ColumnKind.NUMERIC;
+                    default -> ColumnKind.NUMERIC;
+                };
+                yield Aggregate.withArg(isSum ? "sum" : "avg", gen.generateOfKind(kind));
+            }
             case 3 -> Aggregate.withArg(rnd.nextBoolean() ? "min" : "max", gen.generateAnyKind());
             case 4 -> Aggregate.withArg(rnd.nextBoolean() ? "first" : "last", gen.generateAnyKind());
             case 5 -> Aggregate.withArg("count_distinct", gen.generateAnyKind());
             case 6 -> Aggregate.withArg("approx_count_distinct", gen.generateAnyKind());
+            // the floating families with their own summation orders
+            case 7 -> Aggregate.withArg(FLOATING_AGGREGATES[rnd.nextInt(FLOATING_AGGREGATES.length)], gen.generateOfKind(ColumnKind.NUMERIC));
+            // the bitwise families read an integer of each width
+            case 8 -> Aggregate.withCast(BIT_AGGREGATES[rnd.nextInt(BIT_AGGREGATES.length)], gen.generateOfKind(ColumnKind.NUMERIC),
+                    INTEGER_TYPES[rnd.nextInt(INTEGER_TYPES.length)]);
+            case 9 -> Aggregate.withArg(NOT_NULL_AGGREGATES[rnd.nextInt(NOT_NULL_AGGREGATES.length)], gen.generateAnyKind());
+            // the value is a function of the key, so that rows whose keys tie give the same value, whichever of them the
+            // order of legacy's parallel merge keeps
+            case 10 -> Aggregate.withKeyedValue(ARG_EXTREMES[rnd.nextInt(ARG_EXTREMES.length)], gen.generateOfKind(ColumnKind.NUMERIC),
+                    ARG_VALUE_TYPES[rnd.nextInt(ARG_VALUE_TYPES.length)]);
+            case 11 -> Aggregate.withArg(BOOL_AGGREGATES[rnd.nextInt(BOOL_AGGREGATES.length)], gen.generateOfKind(ColumnKind.BOOLEAN));
+            case 12 -> Aggregate.withArg("mode", gen.generateOfKind(MODE_KINDS[rnd.nextInt(MODE_KINDS.length)]));
+            case 13 -> Aggregate.withConstants(rnd.nextBoolean() ? "string_distinct_agg" : "string_agg", gen.generateOfKind(ColumnKind.STRING_LIKE),
+                    rnd.nextBoolean() ? "','" : "'|'");
+            // one percentile: legacy's parallel merge picks -0.0 or 0.0 by the order its workers finish in, which only the
+            // floating-point tolerance of a DOUBLE result absorbs
+            case 14 -> Aggregate.withConstants(rnd.nextBoolean() ? "percentile_cont" : "percentile_disc", gen.generateOfKind(ColumnKind.NUMERIC),
+                    rnd.nextBoolean() ? "0.5" : "0.25");
+            case 15 -> Aggregate.withArg(rnd.nextBoolean() ? "array_agg" : "sparkline", gen.generateOfKind(ColumnKind.NUMERIC));
+            case 16 -> Aggregate.histogram(rnd, gen.generateOfKind(ColumnKind.NUMERIC));
+            // the statistical families: the moments of one value, and the families of two values or of a path
+            case 17 -> {
+                final FuzzExpr value = column(rnd, columns, ColumnKind.NUMERIC, qualifier);
+                yield value != null ? Aggregate.withArg(MOMENT_AGGREGATES[rnd.nextInt(MOMENT_AGGREGATES.length)], value) : Aggregate.noArg("count");
+            }
+            case 18 -> {
+                final FuzzExpr first = column(rnd, columns, ColumnKind.NUMERIC, qualifier);
+                final FuzzExpr second = column(rnd, columns, ColumnKind.NUMERIC, qualifier);
+                final FuzzExpr timestamp = column(rnd, columns, ColumnKind.TEMPORAL, qualifier);
+                if (first == null) {
+                    yield Aggregate.noArg("count");
+                }
+                yield timestamp != null && rnd.nextInt(PAIR_AGGREGATES.length + 1) == 0
+                        ? Aggregate.withArgs("haversine_dist_deg", first, second, timestamp)
+                        : Aggregate.withArgs(PAIR_AGGREGATES[rnd.nextInt(PAIR_AGGREGATES.length)], first, second);
+            }
+            // the elements of arrays at each position, or the array a row's place takes
+            case 19 -> Aggregate.withArg(rnd.nextBoolean() ? SEQUENCE_ARRAY_AGGREGATES[rnd.nextInt(SEQUENCE_ARRAY_AGGREGATES.length)]
+                    : ORDERED_AGGREGATES[rnd.nextInt(ORDERED_AGGREGATES.length)], gen.generateOfKind(ColumnKind.ARRAY));
             // mode() picks among equally frequent values by hash order, which differs between serial
             // and parallel runs, so the query reads only whether the mode is NULL. A guarded argument
             // is NULL wherever its guard is false, which leaves groups whose values are all NULL in
             // some page frames or in all of them.
-            default -> rnd.nextBoolean()
+            case 20 -> rnd.nextBoolean()
                     ? Aggregate.modeIsNull(gen.generateAnyKind(), null)
                     : Aggregate.modeIsNull(gen.generateAnyKind(), gen.generateOfKind(ColumnKind.BOOLEAN));
+            // a narrower or another argument type than the overload declares, which converts as the overload reads it
+            default -> Aggregate.withCast(CONVERTING_AGGREGATES[rnd.nextInt(CONVERTING_AGGREGATES.length)], gen.generateOfKind(ColumnKind.NUMERIC),
+                    CONVERTED_TYPES[rnd.nextInt(CONVERTED_TYPES.length)]);
         };
     }
 
+    /**
+     * A reference to one of the {@code columns} of {@code kind}, or null when there is none.
+     */
+    private static FuzzExpr column(Rnd rnd, ObjList<FuzzColumn> columns, ColumnKind kind, String qualifier) {
+        int count = 0;
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            if (columns.getQuick(i).getType().getKind() == kind) {
+                count++;
+            }
+        }
+        if (count == 0) {
+            return null;
+        }
+        int pick = rnd.nextInt(count);
+        for (int i = 0, n = columns.size(); i < n; i++) {
+            if (columns.getQuick(i).getType().getKind() == kind && pick-- == 0) {
+                return new ColumnRefExpr(rnd, columns.getQuick(i), qualifier);
+            }
+        }
+        throw new AssertionError("the counting pass found columns the picking pass did not");
+    }
+
     private static final class Aggregate {
-        private final FuzzExpr arg;
+        private final ObjList<FuzzExpr> args = new ObjList<>();
+        // the type the first argument is cast to, or null
+        private final String cast;
+        // the constant arguments after the arguments, a literal each, or null
+        private final String constants;
         // When set, the argument becomes CASE WHEN guard THEN arg END.
         private final FuzzExpr guard;
+        // the type a histogram reads its argument in, null for another aggregate
+        private final String histogramType;
+        // the argument keys the aggregate as its second argument as well
+        private final boolean isKeyedValue;
         private final boolean isNullCheck;
         private final String name;
 
-        private Aggregate(String name, FuzzExpr arg, FuzzExpr guard, boolean isNullCheck) {
+        private Aggregate(
+                String name,
+                String cast,
+                boolean isKeyedValue,
+                String constants,
+                String histogramType,
+                FuzzExpr guard,
+                boolean isNullCheck,
+                FuzzExpr... args
+        ) {
             this.name = name;
-            this.arg = arg;
+            this.cast = cast;
+            this.isKeyedValue = isKeyedValue;
+            this.constants = constants;
+            this.histogramType = histogramType;
             this.guard = guard;
             this.isNullCheck = isNullCheck;
+            for (FuzzExpr arg : args) {
+                this.args.add(arg);
+            }
+        }
+
+        /**
+         * approx_median() or approx_percentile() at one percentile, with or without a precision, over the absolute
+         * value of {@code arg} below a million, as a LONG or a DOUBLE, which a histogram records: a negative value, or
+         * one beyond the reach of a DOUBLE histogram's range, fails the query.
+         */
+        static Aggregate histogram(Rnd rnd, FuzzExpr arg) {
+            final boolean isMedian = rnd.nextBoolean();
+            String constants = isMedian ? null : (rnd.nextBoolean() ? "0.5" : "0.9");
+            if (rnd.nextBoolean()) {
+                constants = (constants == null ? "" : constants + ", ") + rnd.nextInt(6);
+            }
+            return new Aggregate(isMedian ? "approx_median" : "approx_percentile", null, false, constants, rnd.nextBoolean() ? "DOUBLE" : "LONG", null, false, arg);
         }
 
         static Aggregate modeIsNull(FuzzExpr arg, FuzzExpr guard) {
-            return new Aggregate("mode", arg, guard, true);
+            return new Aggregate("mode", null, false, null, null, guard, true, arg);
         }
 
         static Aggregate noArg(String name) {
-            return new Aggregate(name, null, null, false);
+            return new Aggregate(name, null, false, null, null, null, false);
         }
 
         static Aggregate withArg(String name, FuzzExpr arg) {
-            return new Aggregate(name, arg, null, false);
+            return new Aggregate(name, null, false, null, null, null, false, arg);
+        }
+
+        static Aggregate withArgs(String name, FuzzExpr... args) {
+            return new Aggregate(name, null, false, null, null, null, false, args);
+        }
+
+        static Aggregate withCast(String name, FuzzExpr arg, String cast) {
+            return new Aggregate(name, cast, false, null, null, null, false, arg);
+        }
+
+        static Aggregate withConstants(String name, FuzzExpr arg, String constants) {
+            return new Aggregate(name, null, false, constants, null, null, false, arg);
+        }
+
+        /**
+         * {@code name((key)::valueType, key)}.
+         */
+        static Aggregate withKeyedValue(String name, FuzzExpr key, String valueType) {
+            return new Aggregate(name, valueType, true, null, null, null, false, key);
         }
 
         void appendSql(StringSink sink, BindContext ctx) {
@@ -283,11 +485,33 @@ public final class GroupByClause {
                 guard.appendSql(sink, ctx);
                 sink.put(" THEN ");
             }
-            if (arg != null) {
-                arg.appendSql(sink, ctx);
+            if (histogramType != null) {
+                sink.put("(abs(");
+                args.getQuick(0).appendSql(sink, ctx);
+                sink.put(") % 1_000_000)::").put(histogramType);
+            } else {
+                for (int i = 0, n = args.size(); i < n; i++) {
+                    if (i > 0) {
+                        sink.put(", ");
+                    }
+                    if (i == 0 && cast != null) {
+                        sink.put('(');
+                        args.getQuick(i).appendSql(sink, ctx);
+                        sink.put(")::").put(cast);
+                    } else {
+                        args.getQuick(i).appendSql(sink, ctx);
+                    }
+                }
+                if (isKeyedValue) {
+                    sink.put(", ");
+                    args.getQuick(0).appendSql(sink, ctx);
+                }
             }
             if (guard != null) {
                 sink.put(" END");
+            }
+            if (constants != null) {
+                sink.put(", ").put(constants);
             }
             sink.put(')');
             if (isNullCheck) {
@@ -295,8 +519,50 @@ public final class GroupByClause {
             }
         }
 
+        /**
+         * Whether the value follows the order of the input, which a scan leaves open, see
+         * {@code FunctionFactory.OrderDependence.INPUT_ORDER}: the text the values join in their order, the extreme
+         * that the first of tied rows gives, the path of the points. mode() breaks its ties by slot order, see
+         * {@link #hasTies()}.
+         */
+        boolean followsInputOrder() {
+            return switch (name) {
+                case "arg_max", "arg_min", "haversine_dist_deg", "string_agg", "string_distinct_agg" -> true;
+                default -> false;
+            };
+        }
+
+        boolean hasTies() {
+            return "mode".equals(name) && !isNullCheck && args.getQuick(0).getKind() != ColumnKind.BOOLEAN;
+        }
+
+        /**
+         * Whether the value depends on the order of the rows: first/last and their _not_null forms take a row by its
+         * place; the floating families whose summation order shows in the last bits merge the partial states of
+         * legacy's workers in the order the workers finish, as do the statistical families; haversine_dist_deg()
+         * follows its path in row order; string_agg(), array_agg() and sparkline() follow the order of the rows, and so
+         * does the range of a histogram of DOUBLE values, which the first value places.
+         */
         boolean isOrderDependent() {
-            return "first".equals(name) || "last".equals(name);
+            return switch (name) {
+                case "first", "last", "first_not_null", "last_not_null", "ksum", "nsum", "geomean", "haversine_dist_deg", "string_distinct_agg",
+                     "string_agg", "array_agg", "sparkline" -> true;
+                default -> "DOUBLE".equals(histogramType) || isStatistical();
+            };
+        }
+
+        private boolean isStatistical() {
+            for (String moment : MOMENT_AGGREGATES) {
+                if (moment.equals(name)) {
+                    return true;
+                }
+            }
+            for (String pair : PAIR_AGGREGATES) {
+                if (pair.equals(name)) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

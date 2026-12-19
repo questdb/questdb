@@ -29,7 +29,6 @@ import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTableSource;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.Long256Function;
@@ -42,7 +41,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.str.CharSink;
 import org.jetbrains.annotations.NotNull;
 
-public class RndLong256FunctionFactory implements FunctionFactory {
+public class RndLong256FunctionFactory implements RndFunctionFactory {
     private static final String SIGNATURE = "rnd_long256()";
 
     @Override
@@ -66,7 +65,7 @@ public class RndLong256FunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Long256s newInstance(
             int position,
             ObjList<Function> args,
             IntList argPositions,
@@ -76,39 +75,29 @@ public class RndLong256FunctionFactory implements FunctionFactory {
         return new RndFunction();
     }
 
-    private static class RndFunction extends Long256Function implements Function {
+    private static class RndFunction extends Long256Function implements Long256s {
         private final Long256Impl long256A = new Long256Impl();
         private final Long256Impl long256B = new Long256Impl();
         private Rnd rnd;
 
         @Override
         public void getLong256(Record rec, CharSink<?> sink) {
-            Numbers.appendLong256(rnd.nextLong(), rnd.nextLong(), rnd.nextLong(), rnd.nextLong(), sink);
+            Numbers.appendLong256(nextLong256(rnd, false), sink);
         }
 
         @Override
         public Long256 getLong256A(Record rec) {
-            return rndLong(long256A);
+            return nextLong256(rnd, false);
         }
 
         @Override
         public Long256 getLong256B(Record rec) {
-            return rndLong(long256B);
+            return nextLong256(rnd, true);
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override
@@ -121,8 +110,9 @@ public class RndLong256FunctionFactory implements FunctionFactory {
             sink.val(SIGNATURE);
         }
 
-        @NotNull
-        private Long256 rndLong(Long256Impl long256) {
+        @Override
+        public @NotNull Long256 nextLong256(Rnd rnd, boolean secondary) {
+            final Long256Impl long256 = secondary ? long256B : long256A;
             long256.fromRnd(rnd);
             return long256;
         }

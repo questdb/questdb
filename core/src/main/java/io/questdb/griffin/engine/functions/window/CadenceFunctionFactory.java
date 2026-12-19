@@ -286,6 +286,18 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
     }
 
     // cadence(stride[, seed]) over (order by xxx) - no partition by, no framing.
+    // Splitmix64 finalizer preserves deterministic seed compatibility without mutating the
+    // execution context's shared random generator.
+    public static long deterministicOffset(long seed, long stride) {
+        long h = seed;
+        h = (h ^ (h >>> 30)) * 0xbf58476d1ce4e5b9L;
+        h = (h ^ (h >>> 27)) * 0x94d049bb133111ebL;
+        h = h ^ (h >>> 31);
+        // floorMod (not Math.abs(h) % stride): Math.abs(Long.MIN_VALUE) stays negative, which
+        // would return a negative offset for the one seed that hashes to it.
+        return Math.floorMod(h, stride);
+    }
+
     static class CadenceFunction extends BaseWindowFunction implements Reopenable {
 
         private static final int CIRCUIT_BREAKER_CHECK_MASK = 1023;
@@ -566,6 +578,11 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
         }
 
         @Override
+        public void setCircuitBreaker(SqlExecutionCircuitBreaker circuitBreaker) {
+            this.circuitBreaker = circuitBreaker;
+        }
+
+        @Override
         public void setMemoryTracker(@Nullable MemoryTracker tracker) {
             selected.setMemoryTracker(tracker);
         }
@@ -616,18 +633,6 @@ public class CadenceFunctionFactory extends AbstractWindowFunctionFactory {
             pass2Ordinal = 0;
             selIdx = 0;
             selected.clear();
-        }
-
-        // Splitmix64 finalizer preserves deterministic seed compatibility without mutating the
-        // execution context's shared random generator.
-        private static long deterministicOffset(long seed, long stride) {
-            long h = seed;
-            h = (h ^ (h >>> 30)) * 0xbf58476d1ce4e5b9L;
-            h = (h ^ (h >>> 27)) * 0x94d049bb133111ebL;
-            h = h ^ (h >>> 31);
-            // floorMod (not Math.abs(h) % stride): Math.abs(Long.MIN_VALUE) stays negative, which
-            // would return a negative offset for the one seed that hashes to it.
-            return Math.floorMod(h, stride);
         }
     }
 }

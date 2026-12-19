@@ -125,6 +125,9 @@ import org.jetbrains.annotations.Nullable;
  *                   precision: 5
  *                   n_bytes_size = 168
  *                       (bits_per_elem:32 * product(all_dimensions):42 + 7) / 8
+ *         * VARCHAR elements, whose width varies, follow the shape without padding instead: one int per element,
+ *           the end of its UTF-8 bytes past the start of the first element's bytes, bitwise negated for a NULL
+ *           element, then the bytes of the elements.
  *         * enough padding for `int` alignment, ready for the next record (see START ALIGNMENT note).
  * </pre>
  */
@@ -173,16 +176,7 @@ public class ArrayTypeDriver implements ColumnTypeDriver {
             addr += Integer.BYTES;
         }
 
-        if (value.isVanilla()) {
-            short elemType = value.getElemType();
-            if (elemType == ColumnType.DOUBLE) {
-                value.flatView().appendPlainDoubleValue(addr, value.getFlatViewOffset(), value.getFlatViewLength());
-            } else {
-                throw new UnsupportedOperationException("Unsupported array element type: " + elemType);
-            }
-        } else {
-            appendToMemRecursive(value, 0, 0, addr);
-        }
+        appendArrayData(addr, value);
     }
 
     /**
@@ -224,12 +218,12 @@ public class ArrayTypeDriver implements ColumnTypeDriver {
     }
 
     public static long appendPlainValue(long appendAddress, ArrayView value) {
-        long startAddress = appendAddress;
         if (value == null || value.isNull()) {
             Unsafe.putLong(appendAddress, TableUtils.NULL_LEN);
             return Long.BYTES;
         }
-        Unsafe.putLong(appendAddress, value.getVanillaMemoryLayoutSize());
+        final long size = value.getVanillaMemoryLayoutSize();
+        Unsafe.putLong(appendAddress, size);
         appendAddress += Long.BYTES;
         Unsafe.putInt(appendAddress, value.getType());
         appendAddress += Integer.BYTES;
@@ -237,19 +231,8 @@ public class ArrayTypeDriver implements ColumnTypeDriver {
             Unsafe.putInt(appendAddress, value.getDimLen(i));
             appendAddress += Integer.BYTES;
         }
-        if (value.isVanilla()) {
-            short elemType = value.getElemType();
-            if (elemType == ColumnType.DOUBLE) {
-                appendAddress = value.flatView().appendPlainDoubleValue(appendAddress, value.getFlatViewOffset(), value.getFlatViewLength());
-            } else {
-                throw new UnsupportedOperationException("Unsupported array element type: " + elemType);
-            }
-        } else {
-            appendAddress = appendToMemRecursive(value, 0, 0, appendAddress);
-        }
-        long bytesWritten = appendAddress - startAddress;
-        assert bytesWritten > 0;
-        return bytesWritten;
+        appendArrayData(appendAddress, value);
+        return Long.BYTES + size;
     }
 
     public static void appendValue(
@@ -1011,6 +994,18 @@ public class ArrayTypeDriver implements ColumnTypeDriver {
      **/
     private static void writeDataEntry(@NotNull MemoryA dataMem, @NotNull ArrayView array) {
         writeShape(dataMem, array);
+        if (array.getElemType() == ColumnType.UNDEFINED) {
+            assert array.isEmpty();
+            return;
+        }
+        if (array.getElemType() == ColumnType.VARCHAR) {
+            if (!array.isEmpty()) {
+                writeVarcharElements(dataMem, array, 0, 0, 0, false);
+                writeVarcharElements(dataMem, array, 0, 0, 0, true);
+                padTo(dataMem, Integer.BYTES);
+            }
+            return;
+        }
         // We could be storing values of different datatypes.
         // We thus need to align accordingly. I.e., if we store doubles, we need to align
         // on an 8-byte boundary.
@@ -1020,6 +1015,33 @@ public class ArrayTypeDriver implements ColumnTypeDriver {
         array.appendDataToMem(dataMem);
         // We pad at the end, ready for the next entry that starts with an int.
         padTo(dataMem, Integer.BYTES);
+    }
+
+    /**
+     * Writes the elements of the sub-array at {@code dim} and {@code flatIndex} in row-major order: their ends after
+     * {@code end} when {@code isBytes} is false, their bytes otherwise. Returns the end of the last element.
+     */
+    private static int writeVarcharElements(@NotNull MemoryA dataMem, @NotNull ArrayView array, int dim, int flatIndex, int end, boolean isBytes) {
+        final int count = array.getDimLen(dim);
+        final int stride = array.getStride(dim);
+        final boolean atDeepestDim = dim == array.getDimCount() - 1;
+        for (int i = 0; i < count; i++, flatIndex += stride) {
+            if (!atDeepestDim) {
+                end = writeVarcharElements(dataMem, array, dim + 1, flatIndex, end, isBytes);
+                continue;
+            }
+            final Utf8Sequence value = array.getVarchar(flatIndex);
+            if (value != null) {
+                end += value.size();
+                if (isBytes) {
+                    dataMem.putVarchar(value);
+                }
+            }
+            if (!isBytes) {
+                dataMem.putInt(value != null ? end : ~end);
+            }
+        }
+        return end;
     }
 
     /**

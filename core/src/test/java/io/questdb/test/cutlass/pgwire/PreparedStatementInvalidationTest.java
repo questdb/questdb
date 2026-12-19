@@ -249,7 +249,7 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                         x\tcount
                         1\t3
                         2\t3
-                        42\t1
+                        42\t2
                         """
         );
     }
@@ -273,7 +273,7 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                         x\tcount
                         1\t2
                         2\t3
-                        42\t1
+                        42\t2
                         """
         );
     }
@@ -1643,9 +1643,19 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
             String invalidatingDdl,
             String expected
     ) throws Exception {
+        testInsertSelectInTransactionAfterPlanWentStale("WAL", source, invalidatingDdl, expected);
+        testInsertSelectInTransactionAfterPlanWentStale("BYPASS WAL", source, invalidatingDdl, expected);
+    }
+
+    private void testInsertSelectInTransactionAfterPlanWentStale(
+            String walClause,
+            String source,
+            String invalidatingDdl,
+            String expected
+    ) throws Exception {
         assertWithPgServer(CONN_AWARE_ALL, (connection, _, _, _) -> {
             execute("CREATE TABLE src_tbl (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
-            execute("CREATE TABLE dst (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("CREATE TABLE dst (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
             execute("INSERT INTO src_tbl VALUES ('2026-01-01T00:00:00.000000Z', 1), ('2026-01-02T00:00:00.000000Z', 2)");
             execute("CREATE VIEW src_view AS (SELECT ts, x FROM src_tbl)");
             drainWalAndViewQueues();
@@ -1663,10 +1673,12 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                 drainWalAndViewQueues();
 
                 // The cached plan fails as stale and is recompiled, after an earlier INSERT of the
-                // same transaction parked its row in the writer the retry appends to. The row has
+                // same transaction parked its rows in the writer the retry appends to. The rows have
                 // to survive the retry.
                 connection.setAutoCommit(false);
-                Assert.assertEquals(1, statement.executeUpdate("INSERT INTO dst VALUES ('2026-01-05T00:00:00.000000Z', 42)"));
+                Assert.assertEquals(2, statement.executeUpdate(
+                        "INSERT INTO dst VALUES ('2026-01-05T00:00:00.000000Z', 42), ('2026-01-01T00:00:00.000000Z', 42)"
+                ));
                 insertSelect.executeUpdate();
                 connection.commit();
                 connection.setAutoCommit(true);
@@ -1761,6 +1773,7 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
             final String walClause = isWal ? "WAL" : "BYPASS WAL";
             execute("CREATE TABLE src (ts TIMESTAMP, x INT) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
             execute("CREATE TABLE dst (ts TIMESTAMP, x INT, pages STRING) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
+            execute("CREATE TABLE sibling (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY " + walClause);
             execute("INSERT INTO src VALUES ('2026-01-01T00:00:00.000000Z', 1), ('2026-01-02T00:00:00.000000Z', 2)");
             drainWalQueue();
 
@@ -1783,28 +1796,31 @@ public class PreparedStatementInvalidationTest extends BasePGTest {
                 drainWalQueue();
 
                 connection.setAutoCommit(false);
-                Assert.assertEquals(1, statement.executeUpdate("INSERT INTO dst (ts, x) VALUES ('2026-01-03T00:00:00.000000Z', 42)"));
-                if (isWal) {
-                    try {
-                        insertSelect.executeUpdate();
-                        Assert.fail("the stale plan rolled the transaction's earlier row back, the INSERT should have failed");
-                    } catch (SQLException e) {
-                        assertMessageMatches(e, "cached query plan cannot be used because table schema has changed \\[table=src");
-                    }
-                } else {
+                Assert.assertEquals(1, statement.executeUpdate("INSERT INTO sibling VALUES ('2026-01-02')"));
+                Assert.assertEquals(2, statement.executeUpdate(
+                        "INSERT INTO dst (ts, x) VALUES ('2026-01-04T00:00:00.000000Z', 42), ('2026-01-02T00:00:00.000000Z', 43)"
+                ));
+                SQLException error = Assert.assertThrows(SQLException.class, () -> {
                     Assert.assertEquals(1, insertSelect.executeUpdate());
-                    try {
+                    if (!isWal) {
                         connection.commit();
-                        Assert.fail("the writer is distressed, the COMMIT should have failed");
-                    } catch (SQLException e) {
-                        assertMessageMatches(e, "Table 'dst' is distressed");
                     }
-                }
+                });
+                String stale = "cached query plan cannot be used because table schema has changed \\[table=src";
+                assertMessageMatches(error, isWal ? stale : stale + "|Table 'dst' is distressed");
                 connection.rollback();
                 connection.setAutoCommit(true);
             }
             drainWalQueue();
 
+            assertQuery("SELECT count() FROM sibling")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .expectSize()
+                    .returns("count\n0\n");
+
+            // The client saw a failure for either table kind, and the transaction left none of
+            // its rows behind: dst holds the two rows committed before it began.
             assertQuery("SELECT x, count() FROM dst ORDER BY x")
                     .noLeakCheck()
                     .expectSize()

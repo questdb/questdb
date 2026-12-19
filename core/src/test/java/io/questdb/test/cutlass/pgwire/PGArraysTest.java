@@ -229,7 +229,7 @@ public class PGArraysTest extends BasePGTest {
     @Test
     public void testArrayBindElemWise() throws Exception {
         // PARSE types an array bind variable with weak dims, so its shape reaches array_elem_*() only at BIND
-        assertWithPgServer(CONN_AWARE_EXTENDED, (connection, binary, mode, port) -> {
+        final PGJobContextTest.ConnectionAwareRunnable runnable = (connection, binary, mode, port) -> {
             execute("CREATE TABLE tab (n INT, da DOUBLE[])");
             execute("INSERT INTO tab VALUES (1, ARRAY[1.0, 2.0]), (2, ARRAY[3.0]), (3, NULL)");
             for (String name : new String[]{"array_elem_sum", "array_elem_avg", "array_elem_min", "array_elem_max"}) {
@@ -289,7 +289,68 @@ public class PGArraysTest extends BasePGTest {
                     }
                 }
             }
-        });
+        };
+        assertWithPgServer(CONN_AWARE_EXTENDED, runnable);
+        // the batch engine materializes the result, which must carry the dimensions BIND resolved
+        assertWithPgServer(CONN_AWARE_EXTENDED, runnable, () -> setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch"));
+    }
+
+    @Test
+    public void testArrayBindElemWiseCast() throws Exception {
+        final PGJobContextTest.ConnectionAwareRunnable runnable = (connection, binary, mode, port) -> {
+            try (PreparedStatement stmt = connection.prepareStatement("SELECT array_elem_max(?, ?)::double[][] a")) {
+                stmt.setArray(1, connection.createArrayOf("float8", new Double[]{1d, 3d}));
+                stmt.setArray(2, connection.createArrayOf("float8", new Double[]{2d, 1d}));
+                sink.clear();
+                try (ResultSet rs = stmt.executeQuery()) {
+                    assertResultSet("a[ARRAY]\n{{2.0,3.0}}\n", sink, rs);
+                }
+
+                stmt.setArray(1, connection.createArrayOf("float8", new Double[][][]{{{2d, 3d}}}));
+                stmt.setNull(2, Types.ARRAY, "_float8");
+                SQLException e = Assert.assertThrows(SQLException.class, stmt::executeQuery);
+                TestUtils.assertContains(e.getMessage(), "cannot cast array to lower dimension");
+                TestUtils.assertContains(e.getMessage(), "Position: 8");
+
+                stmt.setArray(1, connection.createArrayOf("float8", new Double[][]{{5d}, {1d}}));
+                stmt.setArray(2, connection.createArrayOf("float8", new Double[][]{{2d}, {4d}}));
+                sink.clear();
+                try (ResultSet rs = stmt.executeQuery()) {
+                    assertResultSet("a[ARRAY]\n{{5.0},{4.0}}\n", sink, rs);
+                }
+            }
+        };
+        assertWithPgServer(CONN_AWARE_EXTENDED, runnable);
+        assertWithPgServer(CONN_AWARE_EXTENDED, runnable, () -> setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch"));
+    }
+
+    @Test
+    public void testArrayBindDimsDifferByRow() throws Exception {
+        // binds give each UNION ALL branch its own dimensions; LIMIT -2 keeps rows of two branches together
+        final PGJobContextTest.ConnectionAwareRunnable runnable = (connection, binary, mode, port) ->
+                assertArrayBindDimsDifferByRow(connection, "LIMIT -2", """
+                        r[ARRAY]
+                        {{3.0,4.0}}
+                        null
+                        """);
+        assertWithPgServer(CONN_AWARE_EXTENDED, runnable);
+        assertWithPgServer(CONN_AWARE_EXTENDED, runnable, () -> setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch"));
+    }
+
+    @Test
+    public void testArrayBindDimsDifferByRowSortedOnBatchEngine() throws Exception {
+        // the sort copies rows of every branch into one buffer
+        assertWithPgServer(
+                CONN_AWARE_EXTENDED,
+                (connection, binary, mode, port) -> assertArrayBindDimsDifferByRow(connection, "ORDER BY k DESC", """
+                        r[ARRAY]
+                        null
+                        {{3.0,4.0}}
+                        {1.0,2.0}
+                        {1.0,2.0}
+                        """),
+                () -> setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch")
+        );
     }
 
     @Test
@@ -564,26 +625,24 @@ public class PGArraysTest extends BasePGTest {
 
     @Test
     public void testArrayNonFinite() throws Exception {
-        assertWithPgServer(CONN_AWARE_ALL, (connection, binary, mode, port) -> {
+        assertWithPgServer(CONN_AWARE_ALL, this::assertArrayNonFinite);
+    }
 
-            // we have to explicitly cast to double[] since in the Simple Mode PG JDBC sends array as string:
-            // `select ('{"NaN","-Infinity","Infinity","0.0"}') as arr from long_sequence(1)`
-            // and the server has no way to tell it should be an array. casting forces server to treat it as an array
-            try (PreparedStatement statement = connection.prepareStatement("select ?::double[] as arr from long_sequence(1);")) {
-                sink.clear();
-                double[] arr = new double[]{Double.NaN, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0.0};
-                PGConnection pgConnection = connection.unwrap(PGConnection.class);
-                statement.setArray(1, pgConnection.createArrayOf("float8", arr));
+    @Test
+    public void testArrayNonFiniteColumn() throws Exception {
+        // binary DataRow declares each array's length before writing it; +/-Infinity is NULL on the
+        // wire, so the declared length must count it as NULL too or the client reads past the field
+        assertWithPgServer(CONN_AWARE_ALL, this::assertArrayNonFiniteColumn);
+    }
 
-                try (ResultSet rs = statement.executeQuery()) {
-                    assertResultSet("""
-                                    arr[ARRAY]
-                                    {null,null,null,0.0}
-                                    """,
-                            sink, rs);
-                }
-            }
-        });
+    @Test
+    public void testArrayNonFiniteColumnOnBatchEngine() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, this::assertArrayNonFiniteColumn, () -> setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch"));
+    }
+
+    @Test
+    public void testArrayNonFiniteOnBatchEngine() throws Exception {
+        assertWithPgServer(CONN_AWARE_ALL, this::assertArrayNonFinite, () -> setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch"));
     }
 
     @Test
@@ -1159,6 +1218,46 @@ public class PGArraysTest extends BasePGTest {
     }
 
     @Test
+    public void testSendBufferOverflowVanillaNonFinite() throws Exception {
+        // larger than any send buffer setUp() picks, so the row resumes mid-array and each resume
+        // re-declares the remaining length from the elements still to send
+        final int elemCount = 3_000;
+        final Double[] values = new Double[elemCount];
+        final StringBuilder result = new StringBuilder("{");
+        for (int i = 0; i < elemCount; i++) {
+            values[i] = switch (i % 3) {
+                case 0 -> Double.POSITIVE_INFINITY;
+                case 1 -> Double.NEGATIVE_INFINITY;
+                default -> (double) i;
+            };
+            result.append(i == 0 ? "" : ",").append(i % 3 == 2 ? i + ".0" : "null");
+        }
+        result.append("}\n");
+        final PGJobContextTest.ConnectionAwareRunnable runnable = (conn, binary, mode, port) -> {
+            execute("CREATE TABLE tango (n INT, arr DOUBLE[])");
+            try (PreparedStatement stmt = conn.prepareStatement("INSERT INTO tango VALUES (?, ?)")) {
+                for (int i = 1; i < 4; i++) {
+                    stmt.setInt(1, i);
+                    stmt.setArray(2, conn.createArrayOf("float8", values));
+                    stmt.execute();
+                }
+            }
+            try (PreparedStatement stmt = conn.prepareStatement("SELECT n, arr FROM tango")) {
+                sink.clear();
+                try (ResultSet rs = stmt.executeQuery()) {
+                    assertResultSet("n[INTEGER],arr[ARRAY]\n1," + result + "2," + result + "3," + result, sink, rs);
+                }
+            }
+        };
+        // the bind of the INSERT carries the whole array
+        assertWithPgServer(Mode.EXTENDED, true, -1, runnable, () -> recvBufferSize = 64 * 1024);
+        assertWithPgServer(Mode.EXTENDED, true, -1, runnable, () -> {
+            recvBufferSize = 64 * 1024;
+            setProperty(PropertyKey.CAIRO_SQL_QUERY_ENGINE, "batch");
+        });
+    }
+
+    @Test
     public void testSendBufferOverflowVarcharWithArray() throws Exception {
         // Test with large VARCHAR and large array in the same row
         int elemCount = 100 + bufferSizeRnd.nextInt(900);
@@ -1322,6 +1421,75 @@ public class PGArraysTest extends BasePGTest {
                             {{1.0},{2.0}}
                             """);
         });
+    }
+
+    private void assertArrayBindDimsDifferByRow(Connection connection, String tail, String expected) throws Exception {
+        try (PreparedStatement stmt = connection.prepareStatement(
+                "SELECT r FROM (SELECT ? r, 1 k FROM long_sequence(2) UNION ALL SELECT ? r, 2 k FROM long_sequence(1) " +
+                        "UNION ALL SELECT ? r, 3 k FROM long_sequence(1)) " + tail
+        )) {
+            stmt.setArray(1, connection.createArrayOf("float8", new Double[]{1d, 2d}));
+            stmt.setArray(2, connection.createArrayOf("float8", new Double[][]{{3d, 4d}}));
+            stmt.setNull(3, Types.ARRAY, "_float8");
+            for (int i = 0; i < 2; i++) {
+                sink.clear();
+                try (ResultSet rs = stmt.executeQuery()) {
+                    assertResultSet(expected, sink, rs);
+                }
+            }
+        }
+    }
+
+    private void assertArrayNonFinite(Connection connection, boolean binary, Mode mode, int port) throws Exception {
+        // we have to explicitly cast to double[] since in the Simple Mode PG JDBC sends array as string:
+        // `select ('{"NaN","-Infinity","Infinity","0.0"}') as arr from long_sequence(1)`
+        // and the server has no way to tell it should be an array. casting forces server to treat it as an array
+        try (PreparedStatement statement = connection.prepareStatement("select ?::double[] as arr from long_sequence(1);")) {
+            sink.clear();
+            double[] arr = new double[]{Double.NaN, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0.0};
+            PGConnection pgConnection = connection.unwrap(PGConnection.class);
+            statement.setArray(1, pgConnection.createArrayOf("float8", arr));
+
+            try (ResultSet rs = statement.executeQuery()) {
+                assertResultSet("""
+                                arr[ARRAY]
+                                {null,null,null,0.0}
+                                """,
+                        sink, rs);
+            }
+        }
+    }
+
+    private void assertArrayNonFiniteColumn(Connection connection, boolean binary, Mode mode, int port) throws Exception {
+        execute("CREATE TABLE tab (n INT, arr DOUBLE[])");
+        try (PreparedStatement stmt = connection.prepareStatement("INSERT INTO tab VALUES (?, ?)")) {
+            final Double[][] values = {
+                    {Double.NEGATIVE_INFINITY, 1.5, Double.POSITIVE_INFINITY, Double.NaN},
+                    null,
+                    {Double.POSITIVE_INFINITY},
+                    {2.5}
+            };
+            for (int i = 0; i < values.length; i++) {
+                stmt.setInt(1, i + 1);
+                stmt.setArray(2, values[i] == null ? null : connection.createArrayOf("float8", values[i]));
+                stmt.execute();
+            }
+        }
+        try (PreparedStatement stmt = connection.prepareStatement("SELECT n, arr FROM tab")) {
+            for (int i = 0; i < 2; i++) {
+                sink.clear();
+                try (ResultSet rs = stmt.executeQuery()) {
+                    assertResultSet("""
+                                    n[INTEGER],arr[ARRAY]
+                                    1,{null,1.5,null,null}
+                                    2,null
+                                    3,{null}
+                                    4,{2.5}
+                                    """,
+                            sink, rs);
+                }
+            }
+        }
     }
 
     private void assertArrayBindVarQueryFails(Connection connection, String query, String expectedError) {

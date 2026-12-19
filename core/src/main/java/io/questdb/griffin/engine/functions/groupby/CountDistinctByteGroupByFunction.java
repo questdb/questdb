@@ -49,8 +49,10 @@ class CountDistinctByteGroupByFunction extends LongFunction implements UnaryFunc
 
     @Override
     public void computeFirst(MapValue mapValue, Record record, long rowId) {
+        final int value = arg.getByte(record) & 0xff;
         setEmpty(mapValue);
-        computeNext(mapValue, record, rowId);
+        mapValue.putLong(valueIndex + 1 + (value >>> 6), 1L << value);
+        mapValue.putLong(valueIndex, 1);
     }
 
     @Override
@@ -111,6 +113,11 @@ class CountDistinctByteGroupByFunction extends LongFunction implements UnaryFunc
     @Override
     public boolean isConstant() {
         return false;
+    }
+
+    @Override
+    public boolean isRestartable() {
+        return true;
     }
 
     @Override

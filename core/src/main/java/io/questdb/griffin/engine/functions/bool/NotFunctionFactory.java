@@ -31,6 +31,7 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.BooleanFunction;
 import io.questdb.griffin.engine.functions.ComparisonFunction;
@@ -79,7 +80,7 @@ public class NotFunctionFactory implements FunctionFactory {
     @Override
     public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) {
         final Function arg = args.getQuick(0);
-        if (arg instanceof ComparisonFunction comparison) {
+        if (arg instanceof ComparisonFunction comparison && sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
             comparison.complement();
             return comparison;
         }

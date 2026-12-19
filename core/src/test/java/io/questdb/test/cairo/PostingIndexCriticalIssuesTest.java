@@ -4222,14 +4222,15 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                             final long floor = rowFloor.get();
                             final long count;
                             final double sumPrice;
-                            final double sumQty;
+                            final long sumQty;
                             try (RecordCursorFactory f = compiler.compile(
                                     "SELECT count(), sum(price), sum(qty) FROM t_cov_wide WHERE sym = 'A'", ctx).getRecordCursorFactory();
                                  RecordCursor cur = f.getCursor(ctx)) {
                                 if (cur.hasNext()) {
                                     count = cur.getRecord().getLong(0);
                                     sumPrice = cur.getRecord().getDouble(1);
-                                    sumQty = cur.getRecord().getDouble(2);
+                                    // sum(LONG) is LONG
+                                    sumQty = cur.getRecord().getLong(2);
                                 } else {
                                     count = -1;
                                     sumPrice = -1;
@@ -4244,11 +4245,11 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                                 throw new AssertionError("covered sum(price) dropped below the initial total "
                                         + initialSum + ": " + sumPrice);
                             }
-                            if (sumQty < (double) initialSum - 0.5) {
+                            if (sumQty < initialSum) {
                                 throw new AssertionError("covered sum(qty) dropped below the initial total "
                                         + initialSum + ": " + sumQty);
                             }
-                            if (sumPrice < (double) count - 0.5 || sumQty < (double) count - 0.5) {
+                            if (sumPrice < (double) count - 0.5 || sumQty < count) {
                                 throw new AssertionError("a covered column resolved as < 1: count=" + count
                                         + " sum(price)=" + sumPrice + " sum(qty)=" + sumQty);
                             }
@@ -4321,7 +4322,7 @@ public class PostingIndexCriticalIssuesTest extends AbstractCairoTest {
                 Assert.assertTrue("final covered query returned no row", cur.hasNext());
                 Assert.assertEquals("final covered 'A' count", expectedRows, cur.getRecord().getLong(0));
                 Assert.assertEquals("final covered sum(price)", (double) expectedSum, cur.getRecord().getDouble(1), 0.5);
-                Assert.assertEquals("final covered sum(qty)", (double) expectedSum, cur.getRecord().getDouble(2), 0.5);
+                Assert.assertEquals("final covered sum(qty)", expectedSum, cur.getRecord().getLong(2));
             }
         });
     }

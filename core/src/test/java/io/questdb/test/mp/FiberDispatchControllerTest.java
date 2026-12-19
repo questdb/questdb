@@ -57,6 +57,78 @@ import java.util.concurrent.atomic.AtomicReference;
 public class FiberDispatchControllerTest {
 
     @Test
+    public void testPendingChildAndCancellationAtOrdinaryCapacity() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TestController controller = new TestController();
+            final FiberRuntime runtime = new FiberRuntime(1, 1, 64, 1, controller, FiberWakeSink.NO_OP);
+            final Fiber held = Objects.requireNonNull(runtime.tryReserveFiber());
+            final long epoch = held.getReservationEpoch();
+            try (var cancelled = runtime.awaitOrdinaryCapacity(); var ready = runtime.awaitOrdinaryCapacity()) {
+                final AtomicInteger cancelWake = new AtomicInteger();
+                final AtomicInteger readyWake = new AtomicInteger();
+                final CountingTask child = new CountingTask();
+                cancelled.arm(cancelWake::incrementAndGet);
+                ready.arm(readyWake::incrementAndGet);
+                Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(child));
+                controller.session.grantNext();
+                final int requests = controller.session.routes.size();
+                for (int i = 0; i < 64; i++) {
+                    Assert.assertEquals(0, runtime.drain(1));
+                }
+                Assert.assertEquals(requests, controller.session.routes.size());
+                Assert.assertEquals(1, runtime.getOutstandingTaskCount());
+                Assert.assertEquals(0, runtime.getParkedFiberCount());
+                Assert.assertEquals(0, cancelWake.get());
+                Assert.assertEquals(0, readyWake.get());
+                Assert.assertTrue(runtime.submitControl(() -> {
+                    cancelled.close();
+                    runtime.releaseReservedFiber(held, epoch);
+                }));
+                controller.session.grantNext();
+                Assert.assertEquals(1, runtime.drain(1));
+                Assert.assertEquals(0, cancelWake.get());
+                Assert.assertEquals(1, readyWake.get());
+                Assert.assertEquals(0, child.runCount);
+                controller.session.grantNextMatching(child);
+                Assert.assertEquals(1, runtime.drain(1));
+                Assert.assertEquals(1, child.runCount);
+                Assert.assertEquals(0, runtime.getOutstandingTaskCount());
+            } finally {
+                runtime.releaseReservedFiber(held, epoch);
+                close(runtime);
+            }
+        });
+    }
+
+    @Test
+    public void testControlProgressWhileAllOrdinarySlotsAreReserved() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final FiberRuntime runtime = new FiberRuntime(1, 1, 64, 1, null, FiberWakeSink.NO_OP);
+            final Fiber ordinary = runtime.tryReserveFiber();
+            Assert.assertNotNull(ordinary);
+            try {
+                final Fiber secondOrdinary = runtime.tryReserveFiber();
+                if (secondOrdinary != null) {
+                    runtime.releaseReservedFiber(secondOrdinary, secondOrdinary.getReservationEpoch());
+                }
+                Assert.assertNull(secondOrdinary);
+                final AtomicInteger completed = new AtomicInteger();
+                Assert.assertTrue(runtime.submitControl(completed::incrementAndGet));
+                Assert.assertTrue(runtime.submitControl(completed::incrementAndGet));
+                Assert.assertEquals(2, runtime.getOutstandingTaskCount());
+                Assert.assertEquals(1, runtime.drain(1));
+                Assert.assertEquals(1, completed.get());
+                Assert.assertEquals(1, runtime.drain(1));
+                Assert.assertEquals(2, completed.get());
+                Assert.assertEquals(1, runtime.getOutstandingTaskCount());
+            } finally {
+                runtime.releaseReservedFiber(ordinary, ordinary.getReservationEpoch());
+                close(runtime);
+            }
+        });
+    }
+
+    @Test
     public void testConcurrentExternalGrantsPublishEveryFiber() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final int count = 64;
@@ -147,6 +219,59 @@ public class FiberDispatchControllerTest {
             }
             Assert.assertEquals(count, resumed);
             close(runtime);
+        });
+    }
+
+    @Test
+    public void testHandoffPreservesContextAndWaitsForDestinationGrant() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TestController sender = new TestController();
+            final TestController receiver = new TestController();
+            final FiberRuntime source = newRuntime(1, sender);
+            final FiberRuntime destination = newRuntime(1, receiver);
+            final AtomicInteger steps = new AtomicInteger();
+            final FiberTask task = new FiberTask() {
+                private Fiber reservation;
+
+                @Override
+                protected boolean runStep() {
+                    if (steps.incrementAndGet() == 1) {
+                        reservation = destination.tryReserveHandoff();
+                        return false;
+                    }
+                    return true;
+                }
+
+                @Override
+                protected Fiber takeHandoffReservation() {
+                    return reservation;
+                }
+
+                @Override
+                protected FiberRuntime takeHandoffTarget() {
+                    return destination;
+                }
+            };
+            try {
+                Assert.assertEquals(LaunchResult.LAUNCHED, source.launch(task, TestDispatchContext.INSTANCE));
+                sender.session.grantNext();
+                Assert.assertEquals(1, source.drain(1));
+                Assert.assertEquals(1, sender.ticket.completionCount);
+                Assert.assertEquals(0, source.getOutstandingTaskCount());
+                Assert.assertEquals(0, destination.getOutstandingTaskCount());
+                Assert.assertEquals(0, destination.drain(1));
+                Assert.assertEquals(1, steps.get());
+                Assert.assertSame(TestDispatchContext.INSTANCE, receiver.session.pending.element().request.getDispatchContext());
+                receiver.session.grantNext();
+                Assert.assertEquals(1, destination.drain(1));
+                Assert.assertEquals(2, steps.get());
+                Assert.assertSame(TestDispatchContext.INSTANCE, receiver.ticket.mountContexts.get(0));
+                Assert.assertEquals(1, receiver.ticket.completionCount);
+                Assert.assertEquals(0, destination.getOutstandingTaskCount());
+            } finally {
+                close(source);
+                close(destination);
+            }
         });
     }
 
@@ -432,6 +557,70 @@ public class FiberDispatchControllerTest {
             Assert.assertEquals(1, controller.ticket.mountCount);
             Assert.assertEquals(1, controller.ticket.unmountCount);
 
+            close(runtime);
+        });
+    }
+
+    @Test
+    public void testSavedStateSignalReturnsFiberBeforeRedispatch() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TestController controller = new TestController();
+            final FiberRuntime runtime = newRuntime(1, controller);
+            final AtomicInteger steps = new AtomicInteger();
+            final FiberTask task = new FiberTask() {
+                @Override
+                protected void onParked() {
+                    signalAxisA(SIGNAL_READY);
+                }
+
+                @Override
+                protected boolean runStep() {
+                    return steps.incrementAndGet() == 2;
+                }
+            };
+            Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(task));
+            controller.session.grantNext();
+            Assert.assertEquals(1, runtime.drain(1));
+            Assert.assertEquals(1, steps.get());
+            Assert.assertEquals(0, runtime.getOutstandingTaskCount());
+            Assert.assertEquals(0, runtime.getQueuedCount());
+            final Fiber reservation = runtime.tryReserveFiber();
+            Assert.assertNotNull(reservation);
+            controller.session.grantNext();
+            Assert.assertEquals(0, runtime.getQueuedCount());
+            runtime.releaseReservedFiber(reservation, reservation.getReservationEpoch());
+            controller.session.grantNext();
+            Assert.assertEquals(1, runtime.drain(1));
+            Assert.assertEquals(2, steps.get());
+            Assert.assertEquals(0, runtime.getOutstandingTaskCount());
+            close(runtime);
+        });
+    }
+
+    @Test
+    public void testWithheldGrantDoesNotReserveFiber() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final TestController controller = new TestController();
+            final FiberRuntime runtime = newRuntime(1, controller);
+            final CountingTask first = new CountingTask();
+            final CountingTask second = new CountingTask();
+            Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(first));
+            Assert.assertEquals(0, runtime.getOutstandingTaskCount());
+            Assert.assertEquals(LaunchResult.ALREADY_OWNED, runtime.launch(first));
+            Assert.assertEquals(LaunchResult.LAUNCHED, runtime.launch(second));
+            controller.session.grantNextMatching(second);
+            Assert.assertEquals(1, runtime.getOutstandingTaskCount());
+            controller.session.grantNextMatching(first);
+            Assert.assertEquals(1, runtime.getOutstandingTaskCount());
+            Assert.assertEquals(1, runtime.drain(1));
+            Assert.assertEquals(1, second.runCount);
+            Assert.assertEquals(0, first.runCount);
+            Assert.assertEquals(1, controller.session.pending.size());
+            Assert.assertEquals(0, runtime.getOutstandingTaskCount());
+            controller.session.grantNextMatching(first);
+            Assert.assertEquals(1, runtime.drain(1));
+            Assert.assertEquals(1, first.runCount);
+            Assert.assertEquals(0, runtime.getOutstandingTaskCount());
             close(runtime);
         });
     }

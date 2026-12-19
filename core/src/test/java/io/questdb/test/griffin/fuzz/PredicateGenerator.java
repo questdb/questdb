@@ -96,9 +96,10 @@ public final class PredicateGenerator {
      * so it is evaluated for every scanned row -- forcing a WHERE even when none
      * would otherwise be emitted. The rnd draw sequence is identical regardless
      * of {@code injectFaultFn}, so non-fault generation stays byte-identical and
-     * the bind-variant determinism invariant holds.
+     * the bind-variant determinism invariant holds. Returns whether it appended
+     * a {@code WHERE}.
      */
-    public static void appendWhere(
+    public static boolean appendWhere(
             StringSink sql,
             Rnd rnd,
             ObjList<FuzzColumn> columns,
@@ -109,7 +110,7 @@ public final class PredicateGenerator {
     ) {
         boolean hasWhere = rnd.nextBoolean();
         if (!hasWhere && !injectFaultFn) {
-            return;
+            return false;
         }
         sql.put(" WHERE ");
         if (injectFaultFn) {
@@ -120,6 +121,7 @@ public final class PredicateGenerator {
         } else {
             sql.put(new PredicateGenerator(rnd, maxDepth).generate(columns, qualifier, ctx));
         }
+        return true;
     }
 
     public String generate(ObjList<FuzzColumn> columns, String qualifier, BindContext ctx) {

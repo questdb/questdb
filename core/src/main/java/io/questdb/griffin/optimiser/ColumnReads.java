@@ -33,6 +33,7 @@ import io.questdb.griffin.plan.logical.ExpressionVisitor;
 import io.questdb.griffin.plan.logical.FillMode;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
+import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
@@ -174,7 +175,22 @@ final class ColumnReads implements Mutable {
             // The keys define the groups. A count reads no column: the rows it counts are those of its input, whatever
             // the input computes.
             case AggregatePlan aggregate -> readOutputs(aggregate, aggregate.getGroupingExpressions().size());
-            case WindowPlan window -> readOutputs(window, 0);
+            case WindowPlan window -> {
+                readOutputs(window, 0);
+                final int timestampId = window.getChild().getOutput().getTimestampColumnId();
+                if (timestampId >= 0) {
+                    for (int i = 0, n = window.getFunctionColumnIds().size(); i < n; i++) {
+                        if (readColumnIds.contains(window.getFunctionColumnIds().getQuick(i))) {
+                            final FunctionExpression function = window.getFunctions().getQuick(i);
+                            if ((function.getFunctionFlags() & BoundExpression.DESIGNATED_TIMESTAMP) != 0
+                                    || WindowPlan.readsDesignatedTimestamp(function)) {
+                                readColumnIds.add(timestampId);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             case JoinPlan join -> {
                 final ObjList<JoinInput> steps = LogicalPlans.orderedSteps(join);
                 for (int i = 0, n = steps.size(); i < n; i++) {

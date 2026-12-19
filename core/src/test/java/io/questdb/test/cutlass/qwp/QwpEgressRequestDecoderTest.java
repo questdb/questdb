@@ -31,6 +31,7 @@ import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.protocol.QwpParseException;
 import io.questdb.cutlass.qwp.protocol.QwpVarint;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressRequestDecoder;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.engine.functions.bind.BindVariableServiceImpl;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
@@ -116,7 +117,7 @@ public class QwpEgressRequestDecoderTest {
         runWithBuf(64, (buf, bindVars, decoder) -> {
             int total = writeBindScaffold(buf, 0);
             decoder.decodeQueryRequest(buf, total, bindVars);
-            CharSequence key = decoder.buildSelectCacheKey(bindVars);
+            CharSequence key = decoder.buildSelectCacheKey(QueryEngine.LEGACY, null, bindVars);
             Assert.assertSame("bindless key must be the sql sink itself (no composition)",
                     decoder.sql, key);
         });
@@ -1304,13 +1305,13 @@ public class QwpEgressRequestDecoderTest {
             p = writeNonNullBind(p, QwpConstants.TYPE_INT);
             Unsafe.putInt(p, 7);
             decoder.decodeQueryRequest(buf, (int) (p + 4 - buf), bindVars);
-            String keyInt = decoder.buildSelectCacheKey(bindVars).toString();
+            String keyInt = decoder.buildSelectCacheKey(QueryEngine.LEGACY, null, bindVars).toString();
 
             // Rewrite the bind section as TYPE_LONG at the same offset.
             p = writeNonNullBind(saved, QwpConstants.TYPE_LONG);
             Unsafe.putLong(p, 7L);
             decoder.decodeQueryRequest(buf, (int) (p + 8 - buf), bindVars);
-            String keyLong = decoder.buildSelectCacheKey(bindVars).toString();
+            String keyLong = decoder.buildSelectCacheKey(QueryEngine.LEGACY, null, bindVars).toString();
 
             Assert.assertNotEquals("INT and LONG bind signatures must produce distinct cache keys",
                     keyInt, keyLong);
@@ -1330,13 +1331,13 @@ public class QwpEgressRequestDecoderTest {
             p = writeNonNullBind(p, QwpConstants.TYPE_INT);
             Unsafe.putInt(p, 1);
             decoder.decodeQueryRequest(buf, (int) (p + 4 - buf), bindVars);
-            String key1 = decoder.buildSelectCacheKey(bindVars).toString();
+            String key1 = decoder.buildSelectCacheKey(QueryEngine.LEGACY, null, bindVars).toString();
 
             // Decode the same request shape again with a different bind VALUE
             // but the same TYPE. decodeQueryRequest clears bindVars internally.
             Unsafe.putInt(p, 42);
             decoder.decodeQueryRequest(buf, (int) (p + 4 - buf), bindVars);
-            String key2 = decoder.buildSelectCacheKey(bindVars).toString();
+            String key2 = decoder.buildSelectCacheKey(QueryEngine.LEGACY, null, bindVars).toString();
 
             Assert.assertEquals("same SQL + same bind type must produce the same cache key",
                     key1, key2);

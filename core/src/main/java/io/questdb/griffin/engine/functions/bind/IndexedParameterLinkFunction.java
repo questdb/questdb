@@ -218,6 +218,10 @@ public class IndexedParameterLinkFunction implements Function, FunctionExtension
         return getBase().getLong256B(rec);
     }
 
+    public int getPosition() {
+        return position;
+    }
+
     @Override
     public Record getRecord(Record rec) {
         return getBase().extendedOps().getRecord(rec);
@@ -296,6 +300,10 @@ public class IndexedParameterLinkFunction implements Function, FunctionExtension
     @Override
     public int getVarcharSize(Record rec) {
         return getBase().getVarcharSize(rec);
+    }
+
+    public int getVariableIndex() {
+        return variableIndex;
     }
 
     @Override

@@ -123,6 +123,7 @@ int64_t minMaxCountInt_Vanilla(int32_t *pi, int64_t count, int32_t *minMax) {
     return nonNulls;
 }
 
+// NaN and +/-Infinity are NULL, as Numbers.isNull(double) tests
 int64_t countDouble_Vanilla(double *d, int64_t count) {
     if (count == 0) {
         return 0;
@@ -131,7 +132,7 @@ int64_t countDouble_Vanilla(double *d, int64_t count) {
     int64_t cnt = 0;
     for (; d < lim; d++) {
         const double v = *d;
-        if (!std::isnan(v)) {
+        if (std::isfinite(v)) {
             cnt += 1;
         }
     }
@@ -225,9 +226,10 @@ double minDouble_Vanilla(double *d, int64_t count) {
     double min = D_MAX;
     double *pd = d;
     for (; pd < ext; pd++) {
-        double x = *pd;
-        if (x < min && x > D_MIN) {
-            min = x;
+        // NaN and +/-Infinity are NULL, as Numbers.isNull(double) tests
+        const double x = *pd;
+        if (std::isfinite(x)) {
+            min = min_ordered(min, x);
         }
     }
     if (min < D_MAX) {
@@ -244,9 +246,10 @@ double maxDouble_Vanilla(double *d, int64_t count) {
     double max = D_MIN;
     double *pd = d;
     for (; pd < ext; pd++) {
-        double x = *pd;
-        if (x > max && x < D_MAX) {
-            max = x;
+        // NaN and +/-Infinity are NULL, as Numbers.isNull(double) tests
+        const double x = *pd;
+        if (std::isfinite(x)) {
+            max = max_ordered(max, x);
         }
     }
     if (max > D_MIN) {

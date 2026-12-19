@@ -1,0 +1,398 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+
+package io.questdb.cairo.read;
+
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.PartitionGeometry;
+import io.questdb.std.BoolList;
+import io.questdb.std.FilesFacade;
+import io.questdb.std.IntList;
+import io.questdb.std.LongList;
+import io.questdb.std.Misc;
+import io.questdb.std.ObjList;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * The column files of one native partition that an {@link IoTableReader} opened for explicit reads: for each of its
+ * columns, its top and the descriptors of its data and aux files, of which a column the read leaves unread has none.
+ * The reader's scan holds a reference while it hands out the rows of the partition and each morsel holds one while it
+ * reads them, as does each released window whose reads are still in flight, see {@link ColumnWindow#release}; the last
+ * release closes the files.
+ * <p>
+ * The first reference starts the open of the files, which a thread of the reader's pool runs, see {@link FileTask}:
+ * the descriptors are valid once {@link #getPendingOpen()} returns null and {@link #checkFiles()} passes. The bind
+ * takes from the snapshot what the open needs, so that an open reads nothing of the table reader. The last release
+ * takes back an open that no thread started; it hands one in progress to the open, which closes the files it opened as
+ * it completes. No thread waits for the open but the readers of the files, with saved state.
+ */
+public final class IoPartition {
+    private final LongList auxFds = new LongList();
+    private final IntList columnIndexes;
+    // the name, type and file txn of each column, which the open of its files reads
+    private final ObjList<String> columnNames = new ObjList<>();
+    private final LongList columnTxns = new LongList();
+    private final IntList columnTypes = new IntList();
+    private final LongList dataFds = new LongList();
+    private final FilesFacade ff;
+    private final Open open = new Open();
+    private final IoTableReader owner;
+    // per column, whether the open opens its files: the read reads the column
+    private final BoolList readColumns = new BoolList();
+    private final LongList tops = new LongList();
+    // the directory of the table, under the root of the database
+    private String dirName;
+    // what failed the open of the files, which closed those it had opened; null when they opened
+    private @Nullable Throwable failure;
+    private long fileRowCount;
+    private @Nullable PartitionGeometry geometry;
+    private boolean isDirect;
+    // whether the last release let go of the partition while its open ran, which closes the files as it completes
+    private boolean isHandedOff;
+    private long nameTxn;
+    // the queue the open waits in or runs from, null once it completed or when it ran on the binding thread
+    private @Nullable FileReadQueue openQueue;
+    private int partitionBy;
+    private int partitionIndex = -1;
+    private long partitionTimestamp;
+    // the references of released windows whose reads are in flight, which the reader lets keep the files open
+    private int readReferences;
+    private int references;
+    private long rowCount;
+    private int timestampType;
+
+    /**
+     * The partition of {@code owner} that opens the files of {@code columnIndexes}, the table reader's indexes of its
+     * columns, which the owner sets before it opens the partition.
+     */
+    IoPartition(IoTableReader owner, FilesFacade ff, IntList columnIndexes) {
+        this.owner = owner;
+        this.ff = ff;
+        this.columnIndexes = columnIndexes;
+    }
+
+    /**
+     * Throws what failed the open of the files, which no thread runs any longer, see {@link #getPendingOpen()}.
+     */
+    public void checkFiles() {
+        assert !open.isPending() : "files read before they opened";
+        CairoException.rethrowCleanupFailure(failure);
+    }
+
+    public long getAuxFd(int columnIndex) {
+        return auxFds.getQuick(columnIndex);
+    }
+
+    public long getDataFd(int columnIndex) {
+        return dataFds.getQuick(columnIndex);
+    }
+
+    /**
+     * The file rows of the partition, which exceed its rows when pieces of a composite partition leave space between
+     * them.
+     */
+    public long getFileRowCount() {
+        return fileRowCount;
+    }
+
+    public int getPartitionIndex() {
+        return partitionIndex;
+    }
+
+    /**
+     * The open of the files while it waits or runs, which a reader of the files waits for, see {@link FileTask}; null
+     * once it completed.
+     */
+    public @Nullable FileTask getPendingOpen() {
+        return open.isPending() ? open : null;
+    }
+
+    public long getRowCount() {
+        return rowCount;
+    }
+
+    /**
+     * The file rows that precede the first row of the file of {@code columnIndex}, the file rows of the partition when
+     * the partition has no file of it.
+     */
+    public long getTop(int columnIndex) {
+        return tops.getQuick(columnIndex);
+    }
+
+    public boolean hasFile(int columnIndex) {
+        return dataFds.getQuick(columnIndex) != -1 || auxFds.getQuick(columnIndex) != -1;
+    }
+
+    /**
+     * Lets go of a reference. The last one closes the files, takes back an open no thread started, or hands an open in
+     * progress the close of what it opens.
+     */
+    public synchronized void release() {
+        assert references > 0;
+        if (--references > 0) {
+            return;
+        }
+        if (open.isPending()) {
+            final FileReadQueue queue = openQueue;
+            if (queue.cancel(open)) {
+                openQueue = null;
+            } else {
+                isHandedOff = true;
+                final FileTask.ReleaseObserver observer = queue.getTaskReleaseObserver();
+                if (observer != null) {
+                    observer.onHandOff(open);
+                }
+                return;
+            }
+        }
+        closeFiles();
+    }
+
+    /**
+     * Takes a reference for the reads in flight of a released window to an open partition, see
+     * {@link #releaseForReads()}.
+     */
+    synchronized void acquireForReads() {
+        assert references > 0 && !open.isPending() : "reads hold a partition whose files are not open";
+        references++;
+        readReferences++;
+    }
+
+    /**
+     * Takes a reference to the partition. The first binds it to partition {@code partitionIndex} through the owner,
+     * which throws before it changes the partition, see {@link IoTableReader#bind}, and starts the open of its files
+     * through {@code queue}, or runs it on this thread without one. False when the last release handed an open in
+     * progress the close of the files, which keeps the partition: the owner then takes another.
+     */
+    synchronized boolean acquire(int partitionIndex, @Nullable FileReadQueue queue) {
+        if (references > 0) {
+            references++;
+            return true;
+        }
+        if (isHandedOff) {
+            return false;
+        }
+        owner.bind(this, partitionIndex);
+        references = 1;
+        if (queue == null) {
+            open.execute();
+            open.complete();
+        } else {
+            openQueue = queue;
+            queue.submit(open);
+        }
+        return true;
+    }
+
+    /**
+     * Adds the next column of the partition, whose file starts after {@code top} file rows, its name, type and the txn
+     * of its file, without opening it; the open of the partition opens its files when {@code isRead}.
+     */
+    void addColumn(long top, String name, int type, long txn, boolean isRead) {
+        tops.add(top);
+        readColumns.add(isRead);
+        columnNames.add(name);
+        columnTypes.add(type);
+        columnTxns.add(txn);
+        dataFds.add(-1);
+        auxFds.add(-1);
+    }
+
+    IntList getColumnIndexes() {
+        return columnIndexes;
+    }
+
+    String getColumnName(int columnIndex) {
+        return columnNames.getQuick(columnIndex);
+    }
+
+    long getColumnTxn(int columnIndex) {
+        return columnTxns.getQuick(columnIndex);
+    }
+
+    int getColumnType(int columnIndex) {
+        return columnTypes.getQuick(columnIndex);
+    }
+
+    String getDirName() {
+        return dirName;
+    }
+
+    /**
+     * The pieces of the composite partition, which the snapshot of the table froze, or null for a partition of one
+     * piece.
+     */
+    @Nullable PartitionGeometry getGeometry() {
+        return geometry;
+    }
+
+    long getNameTxn() {
+        return nameTxn;
+    }
+
+    int getPartitionBy() {
+        return partitionBy;
+    }
+
+    long getPartitionTimestamp() {
+        return partitionTimestamp;
+    }
+
+    int getTimestampType() {
+        return timestampType;
+    }
+
+    /**
+     * Whether no reference holds the partition but those of released windows whose reads are in flight, if any, see
+     * {@link #acquireForReads()}.
+     */
+    synchronized boolean isHeldByReadsAlone() {
+        return references == readReferences;
+    }
+
+    boolean isDirect() {
+        return isDirect;
+    }
+
+    /**
+     * Whether the open of the partition opens the files of column {@code columnIndex}, see {@link #addColumn}.
+     */
+    boolean isRead(int columnIndex) {
+        return readColumns.get(columnIndex);
+    }
+
+    synchronized boolean isOpen() {
+        return references > 0;
+    }
+
+    /**
+     * Binds the closed partition to partition {@code partitionIndex} of table directory {@code dirName}, of which the
+     * caller then adds the columns, see {@link #addColumn}.
+     */
+    void of(int partitionIndex, long rowCount, long fileRowCount, @Nullable PartitionGeometry geometry, String dirName, int timestampType,
+            int partitionBy, long partitionTimestamp, long nameTxn, boolean isDirect) {
+        assert dataFds.size() == 0 && !isHandedOff;
+        this.partitionIndex = partitionIndex;
+        this.rowCount = rowCount;
+        this.fileRowCount = fileRowCount;
+        this.geometry = geometry;
+        this.dirName = dirName;
+        this.timestampType = timestampType;
+        this.partitionBy = partitionBy;
+        this.partitionTimestamp = partitionTimestamp;
+        this.nameTxn = nameTxn;
+        this.isDirect = isDirect;
+    }
+
+    synchronized void releaseForReads() {
+        assert readReferences > 0;
+        readReferences--;
+        release();
+    }
+
+    void setFiles(int columnIndex, long dataFd, long auxFd) {
+        dataFds.setQuick(columnIndex, dataFd);
+        auxFds.setQuick(columnIndex, auxFd);
+    }
+
+    private CairoException close(long fd, CairoException failure) {
+        if (fd != -1 && !ff.close(fd) && failure == null) {
+            return CairoException.critical(ff.errno()).put("could not close column file [fd=").put(fd).put(']');
+        }
+        return failure;
+    }
+
+    private void closeFiles() {
+        final CairoException failure = closeOpenedFiles();
+        dataFds.clear();
+        auxFds.clear();
+        tops.clear();
+        columnNames.clear();
+        columnTypes.clear();
+        columnTxns.clear();
+        readColumns.clear();
+        this.failure = null;
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    /**
+     * Closes the files of the partition that are open, also when a close fails, and returns the first failure.
+     */
+    private @Nullable CairoException closeOpenedFiles() {
+        CairoException failure = null;
+        for (int i = 0, n = dataFds.size(); i < n; i++) {
+            failure = close(dataFds.getQuick(i), failure);
+            failure = close(auxFds.getQuick(i), failure);
+            dataFds.setQuick(i, -1);
+            auxFds.setQuick(i, -1);
+        }
+        return failure;
+    }
+
+    /**
+     * The open of the files of the partition, on the thread that runs it: a failure closes the files it opened, and is
+     * the outcome of the open. An open that the last release handed the close of the files closes them as it completes.
+     */
+    private final class Open extends FileTask {
+
+        @Override
+        protected void complete() {
+            synchronized (IoPartition.this) {
+                final FileReadQueue queue = openQueue;
+                openQueue = null;
+                if (isHandedOff) {
+                    // a failed close reaches the pool, which logs it
+                    isHandedOff = false;
+                    try {
+                        closeFiles();
+                    } finally {
+                        final FileTask.ReleaseObserver observer = queue.getTaskReleaseObserver();
+                        if (observer != null) {
+                            observer.onSettled(this);
+                        }
+                    }
+                    return;
+                }
+            }
+            owner.onTaskComplete();
+        }
+
+        @Override
+        protected void execute() {
+            try {
+                owner.openFiles(IoPartition.this);
+            } catch (Throwable th) {
+                try {
+                    CairoException.rethrowCleanupFailure(closeOpenedFiles());
+                } catch (Throwable closeFailure) {
+                    Misc.foldCleanupFailure(th, closeFailure);
+                }
+                failure = th;
+            }
+        }
+    }
+}

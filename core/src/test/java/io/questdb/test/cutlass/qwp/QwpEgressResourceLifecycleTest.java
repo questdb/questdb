@@ -30,22 +30,120 @@ import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.cutlass.http.ActiveConnectionTracker;
+import io.questdb.cutlass.http.ConnectionAware;
+import io.questdb.cutlass.http.DefaultHttpServerConfiguration;
+import io.questdb.cutlass.http.HttpConnectionContext;
+import io.questdb.cutlass.http.LocalValue;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressProcessorState;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
+import io.questdb.metrics.LongGauge;
+import io.questdb.metrics.LongGaugeImpl;
+import io.questdb.network.DefaultIODispatcherConfiguration;
+import io.questdb.network.IOContextFactoryImpl;
+import io.questdb.network.IODispatcher;
+import io.questdb.network.IODispatchers;
+import io.questdb.network.PlainSocketFactory;
 import io.questdb.std.AssociativeCache;
+import io.questdb.std.ConcurrentAssociativeCache;
+import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
+import io.questdb.std.QuietCloseable;
+import io.questdb.std.Unsafe;
+import io.questdb.std.WeakMutableObjectPool;
 import io.questdb.test.AbstractTest;
 import io.questdb.test.cairo.DefaultTestCairoConfiguration;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.Predicate;
 
 public class QwpEgressResourceLifecycleTest extends AbstractTest {
+
+    @Test
+    public void testDisconnectFailureRestartsListenerAtConnectionLimit() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final var configuration = new DefaultTestCairoConfiguration(root);
+            final var http = new DefaultHttpServerConfiguration(configuration);
+            final var gauge = new LongGaugeImpl("connections");
+            final var failure = new IllegalStateException("QWP cursor close");
+            final var dispatcherConfig = new DefaultIODispatcherConfiguration() {
+                @Override
+                public int getBindPort() {
+                    return 0;
+                }
+
+                @Override
+                public LongGauge getConnectionCountGauge() {
+                    return gauge;
+                }
+
+                @Override
+                public int getLimit() {
+                    return 1;
+                }
+            };
+            final var factory = new IOContextFactoryImpl<>(() -> new HttpConnectionContext(http, PlainSocketFactory.INSTANCE), 1);
+            try (
+                    factory;
+                    var dispatcher = IODispatchers.create(dispatcherConfig, factory);
+                    var first = new Socket("127.0.0.1", dispatcher.getPort())
+            ) {
+                final var checkedOut = new AtomicReference<HttpConnectionContext>();
+                first.getOutputStream().write(1);
+                TestUtils.assertEventually(() -> {
+                    dispatcher.run();
+                    dispatcher.processIOQueue((operation, context, d) -> {
+                        checkedOut.set(context);
+                        return true;
+                    });
+                    Assert.assertNotNull(checkedOut.get());
+                });
+                Assert.assertFalse(dispatcher.isListening());
+                Assert.assertEquals(1, gauge.getValue());
+
+                final var state = new QwpEgressProcessorState(configuration);
+                new LocalValue<QwpEgressProcessorState>().set(checkedOut.get(), state);
+                state.beginStreaming(1, null, new TrackingRecordCursor(new ArrayList<>()) {
+                    @Override
+                    public void close() {
+                        throw failure;
+                    }
+                }, 0, 0, "select 1", CompiledQuery.SELECT, false);
+                dispatcher.disconnect(checkedOut.get(), IODispatcher.DISCONNECT_REASON_TEST);
+                dispatcher.disconnect(checkedOut.get(), IODispatcher.DISCONNECT_REASON_TEST);
+
+                Assert.assertSame(failure, Assert.assertThrows(IllegalStateException.class, dispatcher::run));
+                dispatcher.run();
+                Assert.assertEquals(0, dispatcher.getConnectionCount());
+                Assert.assertEquals(0, gauge.getValue());
+                Assert.assertTrue(dispatcher.isListening());
+
+                try (var second = new Socket("127.0.0.1", dispatcher.getPort())) {
+                    second.getOutputStream().write(2);
+                    TestUtils.assertEventually(() -> {
+                        dispatcher.run();
+                        Assert.assertEquals(1, dispatcher.getConnectionCount());
+                    });
+                    Assert.assertEquals(1, gauge.getValue());
+                }
+            } finally {
+                factory.freeThreadLocal();
+            }
+        });
+    }
 
     @Test
     public void testEndWhileParkedDoesNotRemountOwner() throws Exception {
@@ -83,6 +181,93 @@ public class QwpEgressResourceLifecycleTest extends AbstractTest {
                         engine.events
                 );
             }
+        });
+    }
+
+    @Test
+    public void testHttpClearFinishesAfterCursorThrows() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final var configuration = new DefaultTestCairoConfiguration(root);
+            final var http = new DefaultHttpServerConfiguration(configuration);
+            final var failure = new IllegalStateException("cursor");
+            final AtomicInteger siblingsDisconnected = new AtomicInteger();
+            try (
+                    TrackingCairoEngine engine = new TrackingCairoEngine(configuration);
+                    var pool = new WeakMutableObjectPool<>(() -> new HttpConnectionContext(http, PlainSocketFactory.INSTANCE), 1);
+                    var context = pool.pop()
+            ) {
+                final long scratchBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+                final var state = new QwpEgressProcessorState(configuration);
+                final var key = new LocalValue<QwpEgressProcessorState>();
+                key.set(context, state);
+                state.zstdCompressScratch(65536);
+                for (int i = 0; i < 32; i++) {
+                    new LocalValue<ConnectionAware>().set(context, siblingsDisconnected::incrementAndGet);
+                }
+                final var breaker = context.getOrCreateCircuitBreaker(engine);
+                breaker.of(42);
+                breaker.resetTimer();
+                context.switchProtocol();
+                state.getConnSymbolDict().addEntry("old connection");
+                state.beginStreaming(1, null, new TrackingRecordCursor(engine.events) {
+                    @Override
+                    public void close() {
+                        throw failure;
+                    }
+                }, 0, 0, "select 1", CompiledQuery.SELECT, false);
+
+                Assert.assertSame(failure, Assert.assertThrows(IllegalStateException.class, () -> pool.push(context)));
+                Assert.assertEquals(0, pool.size());
+                Assert.assertNull(key.get(context));
+                Assert.assertEquals(scratchBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT));
+                Assert.assertEquals(0, state.getConnSymbolDict().size());
+                Assert.assertEquals(32, siblingsDisconnected.get());
+                Assert.assertEquals(-1, breaker.getFd());
+                Assert.assertFalse(breaker.isTimerSet());
+            }
+        });
+    }
+
+    @Test
+    public void testHttpCloseFinishesAfterCursorAndFactoryThrow() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            final var configuration = new DefaultTestCairoConfiguration(root);
+            final var http = new DefaultHttpServerConfiguration(configuration);
+            final var cursorFailure = new IllegalStateException("cursor");
+            final var factoryFailure = new IllegalStateException("factory");
+            final AtomicInteger siblingsClosed = new AtomicInteger();
+            final long nativeBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT);
+            final long httpBefore = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_HTTP_CONN);
+            try (var context = new HttpConnectionContext(http, PlainSocketFactory.INSTANCE)) {
+                final var state = new QwpEgressProcessorState(configuration);
+                final LocalValue<QwpEgressProcessorState> key = new LocalValue<>();
+                key.set(context, state);
+                for (int i = 0; i < 32; i++) {
+                    new LocalValue<QuietCloseable>().set(context, siblingsClosed::incrementAndGet);
+                }
+                state.zstdCompressScratch(65536);
+                state.getConnSymbolDict().addEntry("old connection");
+                state.beginStreaming(1, new TrackingRecordCursorFactory() {
+                    @Override
+                    public void close() {
+                        throw factoryFailure;
+                    }
+                }, new TrackingRecordCursor(new ArrayList<>()) {
+                    @Override
+                    public void close() {
+                        throw cursorFailure;
+                    }
+                }, 0, 0, "select 1", CompiledQuery.SELECT, false);
+
+                Assert.assertSame(cursorFailure, Assert.assertThrows(IllegalStateException.class, context::close));
+                Assert.assertArrayEquals(new Throwable[]{factoryFailure}, cursorFailure.getSuppressed());
+                Assert.assertNull(key.get(context));
+                Assert.assertEquals(32, siblingsClosed.get());
+                Assert.assertEquals(0, state.getConnSymbolDict().size());
+                Assert.assertEquals(nativeBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DEFAULT));
+                Assert.assertEquals(httpBefore, Unsafe.getMemUsedByTag(MemoryTag.NATIVE_HTTP_CONN));
+            }
+            Assert.assertEquals(32, siblingsClosed.get());
         });
     }
 
@@ -293,37 +478,54 @@ public class QwpEgressResourceLifecycleTest extends AbstractTest {
     }
 
     @Test
-    public void testSelectFactoryIsCached() throws Exception {
+    public void testSelectFactoryIsCachedAfterParkedCursorCloses() throws Exception {
         TestUtils.assertMemoryLeak(() -> {
             final DefaultTestCairoConfiguration configuration = new DefaultTestCairoConfiguration(root);
+            final var http = new DefaultHttpServerConfiguration(configuration);
             try (
                     TrackingCairoEngine engine = new TrackingCairoEngine(configuration);
+                    ConcurrentAssociativeCache<RecordCursorFactory> cache = new ConcurrentAssociativeCache<>(http.getConcurrentCacheConfiguration());
+                    HttpConnectionContext context = new HttpConnectionContext(
+                            http, PlainSocketFactory.INSTANCE, cache, ActiveConnectionTracker.NO_TRACKING
+                    );
                     QwpEgressProcessorState state = new QwpEgressProcessorState(configuration)
             ) {
-                final TrackingSelectCache cache = new TrackingSelectCache(engine.events);
-                try (cache) {
-                    final String sql = "SELECT 1";
-                    final TrackingRecordCursorFactory factory = new TrackingRecordCursorFactory();
-                    state.beginStreaming(
-                            1,
-                            factory,
-                            null,
-                            0,
-                            0,
-                            sql,
-                            CompiledQuery.SELECT,
-                            true
-                    );
-
-                    Assert.assertTrue(state.isStreamingFactoryCacheable());
-                    state.endStreaming(cache);
-
-                    final RecordCursorFactory cachedFactory = cache.poll(sql);
-                    Assert.assertSame(factory, cachedFactory);
-                    Assert.assertFalse(factory.closed);
-                    Misc.free(cachedFactory);
-                    Assert.assertTrue(factory.closed);
+                state.setSelectCache(context.getSelectCache());
+                final String sql = "SELECT 1";
+                final TrackingRecordCursorFactory factory = new TrackingRecordCursorFactory();
+                final CountDownLatch closing = new CountDownLatch(1);
+                final CountDownLatch finishClose = new CountDownLatch(1);
+                final TrackingRecordCursor cursor = new TrackingRecordCursor(engine.events) {
+                    @Override
+                    public void close() {
+                        closing.countDown();
+                        try {
+                            Assert.assertTrue(finishClose.await(10, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            throw new AssertionError(e);
+                        }
+                        super.close();
+                    }
+                };
+                state.beginStreaming(1, factory, cursor, 0, 1, sql, CompiledQuery.SELECT, true);
+                state.parkSqlExecutionOwner();
+                final FutureTask<Void> finish = new FutureTask<>(() -> {
+                    state.completeStreaming();
+                    return null;
+                });
+                Thread.ofPlatform().start(finish);
+                try {
+                    Assert.assertTrue(closing.await(10, TimeUnit.SECONDS));
+                    Assert.assertNull(cache.poll(sql));
+                } finally {
+                    finishClose.countDown();
+                    finish.get(10, TimeUnit.SECONDS);
                 }
+                final RecordCursorFactory cachedFactory = context.getSelectCache().poll(sql);
+                Assert.assertSame(factory, cachedFactory);
+                Assert.assertFalse(factory.closed);
+                Misc.free(cachedFactory);
+                Assert.assertTrue(factory.closed);
             }
         });
     }
@@ -392,7 +594,7 @@ public class QwpEgressResourceLifecycleTest extends AbstractTest {
         }
     }
 
-    private static final class TrackingRecordCursorFactory implements RecordCursorFactory {
+    private static class TrackingRecordCursorFactory implements RecordCursorFactory {
         private boolean closed;
 
         @Override
@@ -411,7 +613,7 @@ public class QwpEgressResourceLifecycleTest extends AbstractTest {
         }
     }
 
-    private static final class TrackingRecordCursor implements RecordCursor {
+    private static class TrackingRecordCursor implements RecordCursor {
         private final List<String> events;
 
         private TrackingRecordCursor(List<String> events) {
@@ -493,6 +695,14 @@ public class QwpEgressResourceLifecycleTest extends AbstractTest {
         }
 
         @Override
+        public void invalidate(CharSequence key, Predicate<RecordCursorFactory> matches) {
+            if (factory != null && matches.test(factory)) {
+                factory = Misc.free(factory);
+                this.key = null;
+            }
+        }
+
+        @Override
         public RecordCursorFactory poll(CharSequence key) {
             final RecordCursorFactory polled = factory;
             factory = null;
@@ -501,11 +711,29 @@ public class QwpEgressResourceLifecycleTest extends AbstractTest {
         }
 
         @Override
+        public RecordCursorFactory poll(CharSequence key, Function<RecordCursorFactory, RecordCursorFactory> acquire) {
+            if (factory != null && acquire != null) {
+                final RecordCursorFactory lease = acquire.apply(factory);
+                if (lease != null) {
+                    return lease;
+                }
+            }
+            return poll(key);
+        }
+
+        @Override
         public void put(CharSequence key, RecordCursorFactory value) {
             events.add("cache.put");
-            Misc.free(factory);
+            if (factory != value) {
+                Misc.free(factory);
+            }
             factory = value;
             this.key = key.toString();
+        }
+
+        @Override
+        public void putShared(CharSequence key, RecordCursorFactory value) {
+            put(key, value);
         }
     }
 }

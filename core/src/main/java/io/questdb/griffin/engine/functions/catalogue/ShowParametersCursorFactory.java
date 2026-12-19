@@ -37,12 +37,18 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import io.questdb.std.ObjObjHashMap;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.Iterator;
 
-public class ShowParametersCursorFactory extends AbstractRecordCursorFactory {
+public class ShowParametersCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     private static final GenericRecordMetadata METADATA = new GenericRecordMetadata();
     private final ShowParametersRecordCursor cursor = new ShowParametersRecordCursor();
 
@@ -51,9 +57,19 @@ public class ShowParametersCursorFactory extends AbstractRecordCursorFactory {
     }
 
     @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("show_parameters");
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) {
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
         return cursor.of(executionContext.getCircuitBreaker(), executionContext.getCairoEngine().getConfiguration().getAllPairs());
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override

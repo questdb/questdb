@@ -25,7 +25,13 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.CairoException;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.CursorExpression;
+import io.questdb.griffin.plan.logical.FunctionExpression;
+import io.questdb.griffin.plan.logical.LogicalPlan;
+import io.questdb.griffin.plan.logical.PlanExpressionVisitor;
 import io.questdb.griffin.plan.logical.RequirementFact;
+import io.questdb.griffin.plan.logical.TreeWalk;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
@@ -59,6 +65,7 @@ public final class SqlExecutionRequirements implements Mutable {
      */
     public static final int REQUIRES_ENTERPRISE_SECURITY_CONTEXT = 1 << 1;
     public static final int REQUIRES_LIVE_WAL_PROGRESS = 1;
+
     private static final int IS_SOURCE = 1 << 29;
     private static final int IS_STATEMENT = 1 << 30;
     private static final int IS_VIEW_ALTERABLE = 1 << 28;
@@ -113,6 +120,26 @@ public final class SqlExecutionRequirements implements Mutable {
         if (fact != null && fact.isAdministrative()) {
             throw administrativeCallRejected(fact.getPosition(), fact.isStatement()).put("view PIVOT IN subquery: ").put(fact.getName());
         }
+    }
+
+    public static boolean requiresLiveWalProgress(BoundExpression expression) {
+        return !expression.walk(SqlExecutionRequirements::visitWalDependency);
+    }
+
+    public static boolean requiresLiveWalProgress(LogicalPlan plan) {
+        final WalReadVisitor visitor = new WalReadVisitor();
+        return !plan.walkTopDown(visitor::visitPlan);
+    }
+
+    private static TreeWalk visitWalDependency(BoundExpression expression) {
+        if (expression instanceof FunctionExpression call
+                && (call.getOverload().getFactory().getExecutionRequirements() & REQUIRES_LIVE_WAL_PROGRESS) != 0) {
+            return TreeWalk.STOP;
+        }
+        if (expression instanceof CursorExpression cursor && requiresLiveWalProgress(cursor.getPlan())) {
+            return TreeWalk.STOP;
+        }
+        return TreeWalk.CONTINUE;
     }
 
     public void add(int requirements, int position) {
@@ -307,5 +334,25 @@ public final class SqlExecutionRequirements implements Mutable {
         checkStoredView(requirements, deferredPositions.getQuick(index), deferredNames.getQuick(index),
                 (requirements & IS_STATEMENT) != 0, deferredViewNames.getQuick(index), (requirements & IS_VIEW_ALTERABLE) != 0,
                 executionContext);
+    }
+
+    private static final class WalReadVisitor implements PlanExpressionVisitor {
+        private boolean found;
+
+        @Override
+        public int visitColumnId(int columnId, int position) {
+            return columnId;
+        }
+
+        @Override
+        public BoundExpression visitExpression(BoundExpression expression) {
+            found = found || requiresLiveWalProgress(expression);
+            return expression;
+        }
+
+        private TreeWalk visitPlan(LogicalPlan plan) {
+            plan.visitReads(this);
+            return found ? TreeWalk.STOP : TreeWalk.CONTINUE;
+        }
     }
 }

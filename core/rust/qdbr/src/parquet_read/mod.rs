@@ -1,10 +1,12 @@
 use crate::allocator::{AcVec, QdbAllocator};
+use crate::parquet_read::decode_progress::DecodeProgress;
 use qdb_core::col_type::ColumnType;
 
 pub(crate) mod array_levels;
 pub mod column_sink;
 pub mod decode;
 pub mod decode_column;
+pub mod decode_progress;
 pub mod decoders;
 #[cfg(feature = "jni-exports")]
 pub mod jni;
@@ -33,6 +35,13 @@ pub struct DecodeContext {
     /// Scratch outer-vec for varchar_slice dict-page buffers, hoisted for the same
     /// reason as `varchar_slice_page_bufs_scratch`.
     pub varchar_slice_dict_bufs_scratch: Vec<Vec<u8>>,
+    /// The progress the row-group decodes of the call that set it resume their chunks from, see
+    /// `decode_progress`; null otherwise. Its owner sets it for the duration of one decode call.
+    pub progress: *mut DecodeProgress,
+    /// Whether a compacting row-filtered decode of the call that set it copies the VarcharSlice
+    /// values of the rows it keeps into the chunk's own data, so the chunk holds no page, see
+    /// `ColumnChunkBuffers::copy_varchar_slices`. Its owner sets it for the duration of one call.
+    pub copies_varchar_slices: bool,
 }
 
 impl DecodeContext {
@@ -45,6 +54,8 @@ impl DecodeContext {
             varchar_slice_buf_pool: PageBufferPool::default(),
             varchar_slice_page_bufs_scratch: Vec::new(),
             varchar_slice_dict_bufs_scratch: Vec::new(),
+            progress: std::ptr::null_mut(),
+            copies_varchar_slices: false,
         }
     }
 }

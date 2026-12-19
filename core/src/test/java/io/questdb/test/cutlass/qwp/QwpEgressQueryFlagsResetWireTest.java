@@ -28,20 +28,36 @@ import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.std.str.DirectUtf8Sequence;
+import io.questdb.cutlass.SqlConnectionFiberTask;
 import io.questdb.cutlass.qwp.codec.QwpEgressMsgKind;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.cutlass.qwp.server.egress.QwpEgressMetrics;
 import io.questdb.cutlass.qwp.websocket.WebSocketOpcode;
+import io.questdb.griffin.batch.BatchRecord;
+import io.questdb.griffin.engine.functions.test.TestLatchedCounterFunctionFactory;
+import io.questdb.mp.continuation.Fiber;
+import io.questdb.mp.continuation.FiberRuntime;
+import io.questdb.mp.continuation.FiberRuntimeState;
 import io.questdb.test.TestServerMain;
+import io.questdb.test.mp.QueryDispatchGate;
 import io.questdb.test.tools.TestUtils;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.Socket;
+import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * End-to-end coverage of the per-query {@code QUERY_FLAG_RESET_DICT} flag over
@@ -67,6 +83,318 @@ public class QwpEgressQueryFlagsResetWireTest extends AbstractQwpBootstrapTest {
         super.setUp();
         TestUtils.unchecked(() -> createDummyConfiguration());
         dbPath.parent().$();
+    }
+
+    @Test
+    public void testCancelWhileAwaitingQueryHost() throws Exception {
+        assertControlWhileAwaitingQueryHost(WebSocketOpcode.BINARY, false);
+    }
+
+    @Test
+    public void testCancelledWaitersWakeNextConnectionWhileAwaitingQueryHost() throws Exception {
+        recvChunk = 7;
+        sendChunk = 4096;
+        TestUtils.assertMemoryLeak(() -> {
+            try (
+                    TestServerMain server = startFragmented("QDB_HTTP_WORKER_COUNT", "0",
+                            "QDB_SHARED_NETWORK_WORKER_COUNT", "1", "QDB_SHARED_NETWORK_WORKER_FIBER_MAX_LIVE", "1",
+                            "QDB_SHARED_QUERY_WORKER_COUNT", "1", "QDB_SHARED_QUERY_WORKER_FIBER_MAX_LIVE", "1");
+                    Socket first = new Socket("127.0.0.1", HTTP_PORT);
+                    Socket second = new Socket("127.0.0.1", HTTP_PORT);
+                    Socket last = new Socket("127.0.0.1", HTTP_PORT)
+            ) {
+                final var queries = server.getWorkerPoolManager().getSharedPoolQuery().getFiberRuntime();
+                final var network = server.getWorkerPoolManager().getSharedPoolNetwork().getFiberRuntime();
+                final Fiber querySlot = reserveOnlySlot(queries);
+                final long queryEpoch = querySlot.getReservationEpoch();
+                boolean querySlotReleased = false;
+                try {
+                    for (Socket socket : new Socket[]{first, second, last}) {
+                        socket.setSoTimeout(5000);
+                        QwpWireTestFixtures.performReadHandshake(socket);
+                        final InputStream in = socket.getInputStream();
+                        Assert.assertEquals(QwpEgressMsgKind.SERVER_INFO, QwpWireTestFixtures.readServerFrame(in)[QwpConstants.HEADER_SIZE]);
+                        final OutputStream out = socket.getOutputStream();
+                        out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildQueryRequest(7, "select 7")));
+                        out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, new byte[]{42}));
+                        Assert.assertArrayEquals(new byte[]{(byte) (0x80 | WebSocketOpcode.PONG), 1, 42}, in.readNBytes(3));
+                    }
+                    // Returning a reservation signals the physical fiber and then the ordinary slot.
+                    // Cancel both recipients before they can act on those signals. The third socket
+                    // sends nothing further and must be woken when a recipient gives up its turn.
+                    final Fiber networkSlot = reserveOnlySlot(network);
+                    final long networkEpoch = networkSlot.getReservationEpoch();
+                    try {
+                        queries.releaseReservedFiber(querySlot, queryEpoch);
+                        querySlotReleased = true;
+                        final byte[] cancel = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
+                                .put(QwpEgressMsgKind.CANCEL).putLong(7).array();
+                        for (Socket cancelled : new Socket[]{first, second}) {
+                            cancelled.getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, cancel));
+                        }
+                    } finally {
+                        network.releaseReservedFiber(networkSlot, networkEpoch);
+                    }
+                    for (Socket cancelled : new Socket[]{first, second}) {
+                        final byte[] error = QwpWireTestFixtures.readServerFrame(cancelled.getInputStream());
+                        Assert.assertEquals(QwpEgressMsgKind.QUERY_ERROR, error[QwpConstants.HEADER_SIZE]);
+                        Assert.assertEquals(QwpConstants.STATUS_CANCELLED, error[QwpConstants.HEADER_SIZE + 9]);
+                    }
+                    Assert.assertEquals(7, readLongLE(readFrameUntilKind(last.getInputStream(), QwpEgressMsgKind.RESULT_END), QwpConstants.HEADER_SIZE + 1));
+                } finally {
+                    if (!querySlotReleased) {
+                        queries.releaseReservedFiber(querySlot, queryEpoch);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCloseWhileAwaitingQueryHost() throws Exception {
+        assertControlWhileAwaitingQueryHost(WebSocketOpcode.CLOSE, false);
+    }
+
+    @Test
+    public void testPingWhileAwaitingQueryHost() throws Exception {
+        assertControlWhileAwaitingQueryHost(WebSocketOpcode.PING, false);
+    }
+
+    @Test
+    public void testCoalescedPingAndCancelWhileAwaitingQueryHost() throws Exception {
+        assertControlWhileAwaitingQueryHost(WebSocketOpcode.BINARY, true);
+    }
+
+    @Test
+    public void testControlWhileQueryDispatchGrantIsWithheld() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            for (String engine : new String[]{"legacy", "batch"}) {
+                try (TestServerMain server = new TestServerMain(newBootstrapWithEnvVariables(root, Map.of(
+                        "QDB_SHARED_QUERY_WORKER_COUNT", "1",
+                        "QDB_SHARED_QUERY_WORKER_FIBER_MAX_LIVE", "1",
+                        "QDB_HTTP_WORKER_COUNT", "1",
+                        "QDB_DEBUG_ENABLE_TEST_FACTORIES", "true",
+                        "QDB_CAIRO_SQL_QUERY_ENGINE", engine
+                )))) {
+                    final QueryDispatchGate gate = QueryDispatchGate.install(server, request -> request.getTask() instanceof SqlConnectionFiberTask<?>);
+                    server.start();
+                    final FiberRuntime runtime = server.getWorkerPoolManager().getSharedPoolQuery().getFiberRuntime();
+                    final AtomicInteger calls = new AtomicInteger();
+                    final AtomicBoolean onQueryHost = new AtomicBoolean();
+                    TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                        @Override
+                        public boolean onGet(io.questdb.cairo.sql.Record record, int count) {
+                            calls.incrementAndGet();
+                            onQueryHost.set(runtime.isCurrentFiberOwned());
+                            return true;
+                        }
+                    });
+                    try (Socket ping = new Socket("127.0.0.1", HTTP_PORT);
+                         Socket cancel = new Socket("127.0.0.1", HTTP_PORT);
+                         Socket close = new Socket("127.0.0.1", HTTP_PORT)) {
+                        for (Socket socket : new Socket[]{ping, cancel, close}) {
+                            socket.setSoTimeout(5000);
+                            QwpWireTestFixtures.performReadHandshake(socket);
+                            Assert.assertEquals(QwpEgressMsgKind.SERVER_INFO, QwpWireTestFixtures.readServerFrame(socket.getInputStream())[QwpConstants.HEADER_SIZE]);
+                            final byte[] query = QwpWireTestFixtures.buildQueryRequest(7, "select x from long_sequence(1) where test_latched_counter()");
+                            socket.getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, query));
+                        }
+                        TestUtils.assertEventually(() -> Assert.assertEquals(3, gate.getHeldCount()), 5);
+                        ping.getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, new byte[]{42}));
+                        Assert.assertArrayEquals(new byte[]{(byte) (0x80 | WebSocketOpcode.PONG), 1, 42}, ping.getInputStream().readNBytes(3));
+                        Assert.assertEquals(0, runtime.getOutstandingTaskCount());
+                        final byte[] cancelPayload = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN).put(QwpEgressMsgKind.CANCEL).putLong(7).array();
+                        cancel.getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, cancelPayload));
+                        final byte[] error = QwpWireTestFixtures.readServerFrame(cancel.getInputStream());
+                        Assert.assertEquals(QwpEgressMsgKind.QUERY_ERROR, error[QwpConstants.HEADER_SIZE]);
+                        Assert.assertEquals(7, readLongLE(error, QwpConstants.HEADER_SIZE + 1));
+                        Assert.assertEquals(QwpConstants.STATUS_CANCELLED, error[QwpConstants.HEADER_SIZE + 9]);
+                        close.getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.CLOSE, new byte[]{3, (byte) 232}));
+                        Assert.assertArrayEquals(new byte[]{(byte) (0x80 | WebSocketOpcode.CLOSE), 2, 3, (byte) 232}, close.getInputStream().readNBytes(4));
+                        Assert.assertEquals(-1, close.getInputStream().read());
+                        Assert.assertEquals(0, calls.get());
+                        final Fiber slot = reserveOnlySlot(runtime);
+                        try {
+                            gate.release();
+                            TestUtils.assertEventually(() -> Assert.assertEquals(1, gate.getUnmountedWithoutMountCount()), 5);
+                            ping.getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, new byte[]{43}));
+                            Assert.assertArrayEquals(new byte[]{(byte) (0x80 | WebSocketOpcode.PONG), 1, 43}, ping.getInputStream().readNBytes(3));
+                            Assert.assertEquals(0, calls.get());
+                        } finally {
+                            runtime.releaseReservedFiber(slot, slot.getReservationEpoch());
+                        }
+                        Assert.assertEquals(7, readLongLE(readFrameUntilKind(ping.getInputStream(), QwpEgressMsgKind.RESULT_END), QwpConstants.HEADER_SIZE + 1));
+                        cancel.getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildQueryRequest(8, "select 8")));
+                        Assert.assertEquals(8, readLongLE(readFrameUntilKind(cancel.getInputStream(), QwpEgressMsgKind.RESULT_END), QwpConstants.HEADER_SIZE + 1));
+                        Assert.assertEquals(1, calls.get());
+                        Assert.assertTrue(onQueryHost.get());
+                    } finally {
+                        gate.release();
+                        TestLatchedCounterFunctionFactory.reset(null);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testTwoConnectionsReuseOnlyTheConfiguredEngine() throws Exception {
+        // The first connection serves an /exec on the other engine before its upgrade. Its QWP query
+        // must still run on the configured engine and must not reuse the plan /exec left in the
+        // shared select cache.
+        TestUtils.assertMemoryLeak(() -> {
+            for (String engine : new String[]{"legacy", "batch"}) {
+                final String other = engine.equals("batch") ? "legacy" : "batch";
+                try (
+                        TestServerMain server = startFragmented(
+                                "QDB_CAIRO_SQL_QUERY_ENGINE", engine,
+                                "QDB_SHARED_QUERY_WORKER_COUNT", "2",
+                                "QDB_HTTP_WORKER_COUNT", "1",
+                                "QDB_HTTP_QUERY_CACHE_ENABLED", "true",
+                                "QDB_DEBUG_ENABLE_TEST_FACTORIES", "true",
+                                "QDB_METRICS_ENABLED", "true"
+                        );
+                        Socket first = new Socket("127.0.0.1", HTTP_PORT);
+                        Socket second = new Socket("127.0.0.1", HTTP_PORT)
+                ) {
+                    final var queryHost = server.getWorkerPoolManager().getSharedPoolQuery().getFiberRuntime();
+                    final AtomicBoolean onQueryHost = new AtomicBoolean();
+                    final AtomicReference<String> observed = new AtomicReference<>();
+                    final var metrics = server.getEngine().getMetrics().jsonQueryMetrics();
+                    TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                        @Override
+                        public boolean onGet(io.questdb.cairo.sql.Record rec, int count) {
+                            onQueryHost.set(queryHost.isCurrentFiberOwned());
+                            observed.set(rec instanceof BatchRecord ? "batch" : "legacy");
+                            return true;
+                        }
+                    });
+                    try {
+                        server.execute("create table qwp_retry as (select x from long_sequence(1))");
+                        final String sql = "select x from qwp_retry where test_latched_counter()";
+                        final long hits = metrics.cacheHitCounter().getValue();
+                        final long misses = metrics.cacheMissCounter().getValue();
+                        first.setSoTimeout(15_000);
+                        final String exec = QwpWireTestFixtures.exchange(first.getOutputStream(), first.getInputStream(),
+                                "GET /exec?query=" + URLEncoder.encode(sql, StandardCharsets.UTF_8) + "&query_engine=" + other
+                                        + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                        TestUtils.assertContains(exec, "\"dataset\":[[1]]");
+                        Assert.assertEquals(other, observed.get());
+                        for (Socket socket : new Socket[]{first, second}) {
+                            socket.setSoTimeout(15_000);
+                            QwpWireTestFixtures.performReadHandshake(socket);
+                        }
+                        final Socket[] connections = {first, second, first};
+                        for (int i = 0; i < connections.length; i++) {
+                            final Socket connection = connections[i];
+                            observed.set(null);
+                            onQueryHost.set(false);
+                            connection.getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY,
+                                    QwpWireTestFixtures.buildQueryRequest(i + 1, sql)));
+                            connection.getOutputStream().flush();
+                            readFrameUntilKind(connection.getInputStream(), QwpEgressMsgKind.RESULT_END);
+                            Assert.assertEquals(engine, observed.get());
+                            Assert.assertTrue(onQueryHost.get());
+                        }
+                        // /exec and the first QWP query miss, the later QWP queries reuse the QWP plan
+                        Assert.assertEquals(misses + 2, metrics.cacheMissCounter().getValue());
+                        Assert.assertEquals(hits + 2, metrics.cacheHitCounter().getValue());
+                        server.execute("drop table qwp_retry");
+                        server.execute("create table qwp_retry as (select x from long_sequence(3))");
+                        final Socket[] stale = {first, second};
+                        for (int i = 0; i < stale.length; i++) {
+                            observed.set(null);
+                            onQueryHost.set(false);
+                            stale[i].getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY,
+                                    QwpWireTestFixtures.buildQueryRequest(i + 5, sql)));
+                            final byte[] end = readFrameUntilKind(stale[i].getInputStream(), QwpEgressMsgKind.RESULT_END);
+                            Assert.assertEquals(i + 5, readLongLE(end, QwpConstants.HEADER_SIZE + 1));
+                            Assert.assertEquals(QwpConstants.HEADER_SIZE + 11, end.length);
+                            Assert.assertEquals(3, end[end.length - 1]);
+                            Assert.assertEquals(engine, observed.get());
+                            Assert.assertTrue(onQueryHost.get());
+                        }
+                        server.execute("drop table qwp_retry");
+                    } finally {
+                        TestLatchedCounterFunctionFactory.reset(null);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testCreditResumeKeepsReadingControlWhileGrantIsWithheld() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain server = new TestServerMain(newBootstrapWithEnvVariables(root, Map.of(
+                    "QDB_SHARED_QUERY_WORKER_COUNT", "1", "QDB_HTTP_WORKER_COUNT", "1", "QDB_METRICS_ENABLED", "true",
+                    "QDB_CAIRO_SQL_QUERY_ENGINE", "batch"
+            )))) {
+                final AtomicBoolean hold = new AtomicBoolean();
+                final QueryDispatchGate gate = QueryDispatchGate.install(server, request -> hold.get() && request.getTask() instanceof SqlConnectionFiberTask<?>);
+                server.start();
+                try (Socket socket = new Socket("127.0.0.1", HTTP_PORT)) {
+                    socket.setSoTimeout(5000);
+                    QwpWireTestFixtures.performReadHandshake(socket);
+                    final InputStream in = socket.getInputStream();
+                    final OutputStream out = socket.getOutputStream();
+                    Assert.assertEquals(QwpEgressMsgKind.SERVER_INFO, QwpWireTestFixtures.readServerFrame(in)[QwpConstants.HEADER_SIZE]);
+                    out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY,
+                            QwpWireTestFixtures.buildQueryRequest(7, "select x from long_sequence(50000)", 1)));
+                    Assert.assertEquals(QwpEgressMsgKind.RESULT_BATCH, QwpWireTestFixtures.readServerFrame(in)[QwpConstants.HEADER_SIZE]);
+                    final QwpEgressMetrics metrics = server.getEngine().getMetrics().qwpEgressMetrics();
+                    TestUtils.assertEventually(() -> Assert.assertEquals(1, metrics.creditSuspensionsCount()));
+                    hold.set(true);
+                    out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildCreditFrame(7, 65536)));
+                    TestUtils.assertEventually(() -> Assert.assertEquals(1, gate.getHeldCount()), 5);
+                    out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, new byte[]{42}));
+                    Assert.assertArrayEquals(new byte[]{(byte) (0x80 | WebSocketOpcode.PONG), 1, 42}, in.readNBytes(3));
+                    byte[] cancel = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN).put(QwpEgressMsgKind.CANCEL).putLong(7).array();
+                    out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, cancel));
+                    byte[] error = QwpWireTestFixtures.readServerFrame(in);
+                    Assert.assertEquals(QwpEgressMsgKind.QUERY_ERROR, error[QwpConstants.HEADER_SIZE]);
+                    Assert.assertEquals(QwpConstants.STATUS_CANCELLED, error[QwpConstants.HEADER_SIZE + 9]);
+                    Assert.assertEquals(1, metrics.batchesSentCount());
+                    gate.release();
+                    out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildQueryRequest(8, "select 8")));
+                    Assert.assertEquals(8, readLongLE(readFrameUntilKind(in, QwpEgressMsgKind.RESULT_END), QwpConstants.HEADER_SIZE + 1));
+                } finally {
+                    gate.release();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testDisconnectAndShutdownWhileQueryGrantIsWithheld() throws Exception {
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain server = new TestServerMain(newBootstrapWithEnvVariables(root, Map.of(
+                    "QDB_SHARED_QUERY_WORKER_COUNT", "1", "QDB_HTTP_WORKER_COUNT", "1", "QDB_METRICS_ENABLED", "true"
+            )))) {
+                final QueryDispatchGate gate = QueryDispatchGate.install(server, request -> request.getTask() instanceof SqlConnectionFiberTask<?>);
+                server.start();
+                final FiberRuntime runtime = server.getWorkerPoolManager().getSharedPoolQuery().getFiberRuntime();
+                final QwpEgressMetrics metrics = server.getEngine().getMetrics().qwpEgressMetrics();
+                try (Socket disconnect = new Socket("127.0.0.1", HTTP_PORT); Socket shutdown = new Socket("127.0.0.1", HTTP_PORT)) {
+                    for (Socket socket : new Socket[]{disconnect, shutdown}) {
+                        socket.setSoTimeout(5000);
+                        QwpWireTestFixtures.performReadHandshake(socket);
+                        Assert.assertEquals(QwpEgressMsgKind.SERVER_INFO, QwpWireTestFixtures.readServerFrame(socket.getInputStream())[QwpConstants.HEADER_SIZE]);
+                        socket.getOutputStream().write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildQueryRequest(9, "select 9")));
+                    }
+                    TestUtils.assertEventually(() -> Assert.assertEquals(2, gate.getHeldCount()), 5);
+                    disconnect.close();
+                    TestUtils.assertEventually(() -> Assert.assertEquals(1, metrics.connectionCountGauge().getValue()), 5);
+                    Assert.assertTrue(server.closeBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(10)));
+                    Assert.assertEquals(-1, shutdown.getInputStream().read());
+                    Assert.assertEquals(0, metrics.queriesStartedCount());
+                    Assert.assertEquals(0, runtime.getOutstandingTaskCount());
+                    Assert.assertEquals(FiberRuntimeState.CLOSED, runtime.state());
+                } finally {
+                    gate.release();
+                }
+            }
+        });
     }
 
     /**
@@ -461,6 +789,97 @@ public class QwpEgressQueryFlagsResetWireTest extends AbstractQwpBootstrapTest {
         };
     }
 
+    private void assertControlWhileAwaitingQueryHost(int opcode, boolean coalesced) throws Exception {
+        recvChunk = coalesced ? 4096 : 7;
+        sendChunk = 2;
+        TestUtils.assertMemoryLeak(() -> {
+            try (TestServerMain server = startFragmented("QDB_SHARED_QUERY_WORKER_COUNT", "1",
+                    "QDB_SHARED_QUERY_WORKER_FIBER_MAX_LIVE", "1", "QDB_HTTP_WORKER_COUNT", "1",
+                    "QDB_DEBUG_ENABLE_TEST_FACTORIES", "true", "QDB_CAIRO_SQL_QUERY_ENGINE", "batch");
+                 Socket socket = new Socket("127.0.0.1", HTTP_PORT)) {
+                socket.setSoTimeout(5000);
+                QwpWireTestFixtures.performReadHandshake(socket);
+                final InputStream in = socket.getInputStream();
+                final OutputStream out = socket.getOutputStream();
+                Assert.assertEquals(QwpEgressMsgKind.SERVER_INFO, QwpWireTestFixtures.readServerFrame(in)[QwpConstants.HEADER_SIZE]);
+                final var runtime = server.getWorkerPoolManager().getSharedPoolQuery().getFiberRuntime();
+                Assert.assertEquals(1, runtime.getMaxLiveFiberCount());
+                final AtomicInteger calls = new AtomicInteger();
+                final AtomicBoolean ranOnQueryHost = new AtomicBoolean();
+                TestLatchedCounterFunctionFactory.reset(new TestLatchedCounterFunctionFactory.Callback() {
+                    @Override
+                    public boolean onGet(io.questdb.cairo.sql.Record record, int count) {
+                        calls.incrementAndGet();
+                        ranOnQueryHost.set(runtime.isCurrentFiberOwned());
+                        return true;
+                    }
+                });
+                try {
+                    final Fiber held = runtime.tryReserveFiber();
+                    Assert.assertNotNull(held);
+                    try {
+                        final long saturated = runtime.getSaturationCount();
+                        final byte[] query = QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY,
+                                QwpWireTestFixtures.buildQueryRequest(7, "select x from long_sequence(1) where test_latched_counter()"));
+                        final byte[] payload = opcode == WebSocketOpcode.BINARY
+                                ? ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN).put(QwpEgressMsgKind.CANCEL).putLong(7).array()
+                                : opcode == WebSocketOpcode.PING ? new byte[]{42} : new byte[]{3, (byte) 232};
+                        final byte[] control = QwpWireTestFixtures.maskedFrame(opcode, payload);
+                        if (coalesced) {
+                            ByteArrayOutputStream frames = new ByteArrayOutputStream();
+                            frames.write(query);
+                            frames.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.PING, new byte[]{42}));
+                            frames.write(control);
+                            out.write(frames.toByteArray());
+                        } else {
+                            out.write(query);
+                        }
+                        TestUtils.assertEventually(() -> Assert.assertTrue(runtime.getSaturationCount() > saturated), 5);
+                        if (coalesced) {
+                            Assert.assertArrayEquals(new byte[]{(byte) (0x80 | WebSocketOpcode.PONG), 1, 42}, in.readNBytes(3));
+                        } else {
+                            out.write(control);
+                        }
+                        if (opcode == WebSocketOpcode.BINARY) {
+                            final byte[] error = QwpWireTestFixtures.readServerFrame(in);
+                            Assert.assertEquals(QwpEgressMsgKind.QUERY_ERROR, error[QwpConstants.HEADER_SIZE]);
+                            Assert.assertEquals(7, readLongLE(error, QwpConstants.HEADER_SIZE + 1));
+                            Assert.assertEquals(QwpConstants.STATUS_CANCELLED, error[QwpConstants.HEADER_SIZE + 9]);
+                        } else if (opcode == WebSocketOpcode.PING) {
+                            Assert.assertArrayEquals(new byte[]{(byte) (0x80 | WebSocketOpcode.PONG), 1, 42}, in.readNBytes(3));
+                            final byte[] unrelatedCancel = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
+                                    .put(QwpEgressMsgKind.CANCEL).putLong(9).array();
+                            out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, unrelatedCancel));
+                            out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildQueryRequest(8, "select 8")));
+                            final byte[] error = QwpWireTestFixtures.readServerFrame(in);
+                            Assert.assertEquals(QwpEgressMsgKind.QUERY_ERROR, error[QwpConstants.HEADER_SIZE]);
+                            Assert.assertEquals(8, readLongLE(error, QwpConstants.HEADER_SIZE + 1));
+                            Assert.assertEquals(QwpConstants.STATUS_PARSE_ERROR, error[QwpConstants.HEADER_SIZE + 9]);
+                        } else {
+                            Assert.assertArrayEquals(new byte[]{(byte) (0x80 | WebSocketOpcode.CLOSE), 2, 3, (byte) 232}, in.readNBytes(4));
+                        }
+                        Assert.assertEquals(0, calls.get());
+                    } finally {
+                        runtime.releaseReservedFiber(held, held.getReservationEpoch());
+                    }
+                    if (opcode == WebSocketOpcode.CLOSE) {
+                        Assert.assertEquals(-1, in.read());
+                    } else {
+                        if (opcode == WebSocketOpcode.BINARY) {
+                            out.write(QwpWireTestFixtures.maskedFrame(WebSocketOpcode.BINARY, QwpWireTestFixtures.buildQueryRequest(8, "select 8")));
+                        }
+                        final byte[] end = readFrameUntilKind(in, QwpEgressMsgKind.RESULT_END);
+                        Assert.assertEquals(opcode == WebSocketOpcode.PING ? 7 : 8, readLongLE(end, QwpConstants.HEADER_SIZE + 1));
+                    }
+                    Assert.assertEquals(opcode == WebSocketOpcode.PING ? 1 : 0, calls.get());
+                    Assert.assertEquals(opcode == WebSocketOpcode.PING, ranOnQueryHost.get());
+                } finally {
+                    TestLatchedCounterFunctionFactory.reset(null);
+                }
+            }
+        });
+    }
+
     /**
      * A handler that expects the query to fail: it records that {@code onError}
      * fired and the status byte, and fails the test if the query streams or
@@ -541,5 +960,12 @@ public class QwpEgressQueryFlagsResetWireTest extends AbstractQwpBootstrapTest {
             v |= (long) (buf[offset + i] & 0xFF) << (8 * i);
         }
         return v;
+    }
+
+    private static Fiber reserveOnlySlot(FiberRuntime runtime) throws Exception {
+        Assert.assertEquals(1, runtime.getMaxLiveFiberCount());
+        final Fiber[] slot = new Fiber[1];
+        TestUtils.assertEventually(() -> Assert.assertNotNull(slot[0] = runtime.tryReserveFiber()), 5);
+        return slot[0];
     }
 }

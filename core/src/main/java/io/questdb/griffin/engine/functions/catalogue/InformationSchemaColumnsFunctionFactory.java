@@ -43,6 +43,10 @@ import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionRequirements;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
 import io.questdb.griffin.engine.functions.CursorFunction;
 import io.questdb.std.IntList;
 import io.questdb.std.IntObjHashMap;
@@ -92,17 +96,24 @@ public class InformationSchemaColumnsFunctionFactory implements FunctionFactory 
             CairoConfiguration configuration,
             SqlExecutionContext sqlExecutionContext
     ) {
-        return new CursorFunction(new ColumnsCursorFactory(TYPE_TO_NAME, configuration), true);
+        return new CursorFunction(new ColumnsCursorFactory("information_schema.columns", TYPE_TO_NAME, configuration), true);
     }
 
-    static class ColumnsCursorFactory extends AbstractRecordCursorFactory {
+    static class ColumnsCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
         private final ColumnRecordCursor cursor;
+        private final String name;
         private final VisibleTablesSnapshot tables;
 
-        ColumnsCursorFactory(IntFunction<String> typeToName, CairoConfiguration configuration) {
+        ColumnsCursorFactory(String name, IntFunction<String> typeToName, CairoConfiguration configuration) {
             super(METADATA);
+            this.name = name;
             tables = new VisibleTablesSnapshot(configuration);
             this.cursor = new ColumnRecordCursor(tables, typeToName);
+        }
+
+        @Override
+        public ExplainNode explain(ObjList<CharSequence> arguments) {
+            return new ExplainNode("Function Scan").table(name);
         }
 
         @Override
@@ -110,6 +121,11 @@ public class InformationSchemaColumnsFunctionFactory implements FunctionFactory 
             tables.refresh(executionContext);
             cursor.of(executionContext.getCircuitBreaker());
             return cursor;
+        }
+
+        @Override
+        public BatchSource newBatchSource(IntList columnIndexes) {
+            return new CursorBatchSource(this, columnIndexes);
         }
 
         @Override

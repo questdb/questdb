@@ -72,6 +72,32 @@ public class SqlUnnestGenerationTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testJsonUnnestArgumentCloseFailurePreservesCompileOom() throws Exception {
+        node1.setProperty(PropertyKey.CAIRO_JSON_UNNEST_MAX_VALUE_SIZE, 256);
+        assertMemoryLeak(() -> {
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                fixture.failLongClose(new RuntimeException("argument close"), 1);
+                fixture.assertCompileOomSweep(compiler, sqlExecutionContext,
+                        "SELECT u.v FROM long_sequence(2) t, UNNEST(owned_long(t.x)::varchar COLUMNS(v INT)) u");
+            }
+        });
+    }
+
+    @Test
+    public void testUnnestArgumentInitFailureClosesOwners() throws Exception {
+        assertMemoryLeak(() -> {
+            try (OwnershipFixture fixture = new OwnershipFixture(engine);
+                 SqlCompilerImpl compiler = new SqlCompilerImpl(engine)) {
+                final RuntimeException failure = new RuntimeException("argument init");
+                fixture.failLongInit(failure);
+                fixture.assertCursorFails(compiler, sqlExecutionContext,
+                        "SELECT u.v FROM long_sequence(2) t, UNNEST(owned_long(t.x)::varchar COLUMNS(v INT)) u", failure);
+            }
+        });
+    }
+
+    @Test
     public void testNeverOpenedFactoryClosesArgumentsOnce() throws Exception {
         assertMemoryLeak(() -> {
             try (OwnershipFixture fixture = new OwnershipFixture(engine)) {

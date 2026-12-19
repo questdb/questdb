@@ -44,7 +44,7 @@ import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
-public class RndFloatCFunctionFactory implements FunctionFactory {
+public class RndFloatCFunctionFactory implements RndFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -82,7 +82,7 @@ public class RndFloatCFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
+    public Primitive newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext sqlExecutionContext) throws SqlException {
         int nanRate = args.getQuick(0).getInt(null);
         if (nanRate < 0) {
             throw SqlException.$(argPositions.getQuick(0), "invalid NaN rate");
@@ -91,7 +91,7 @@ public class RndFloatCFunctionFactory implements FunctionFactory {
         return new RndFunction(nanRate);
     }
 
-    private static class RndFunction extends FloatFunction implements Function {
+    private static class RndFunction extends FloatFunction implements Primitive {
 
         private final int nanRate;
         private Rnd rnd;
@@ -102,25 +102,20 @@ public class RndFloatCFunctionFactory implements FunctionFactory {
 
         @Override
         public float getFloat(Record rec) {
+            return Float.intBitsToFloat((int) nextBits(rnd));
+        }
+
+        @Override
+        public long nextBits(Rnd rnd) {
             if ((rnd.nextInt() % nanRate) == 1) {
-                return Float.NaN;
+                return Float.floatToRawIntBits(Float.NaN);
             }
-            return rnd.nextFloat();
+            return Float.floatToRawIntBits(rnd.nextFloat());
         }
 
         @Override
         public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
             this.rnd = executionContext.getRandom();
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isRandom() {
-            return true;
         }
 
         @Override

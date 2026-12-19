@@ -47,8 +47,6 @@ import io.questdb.std.str.Utf8String;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.Nullable;
 
-import java.util.regex.Pattern;
-
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.bindLikeCall;
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.countChar;
 import static io.questdb.griffin.engine.functions.regex.AbstractLikeStrFunctionFactory.escapeSpecialChars;
@@ -162,14 +160,9 @@ public abstract class AbstractLikeVarcharFunctionFactory implements NullRejectin
 
             String p = escapeSpecialChars(likeSeq, null);
             assert p != null;
-            int flags = Pattern.DOTALL;
-            if (isCaseInsensitive()) {
-                flags |= Pattern.CASE_INSENSITIVE;
-                p = p.toLowerCase();
-            }
             final Function result = new AbstractLikeStrFunctionFactory.ConstLikeStrFunction(
                     value,
-                    Pattern.compile(p, flags).matcher("")
+                    RegexUtils.likeMatcher(p, isCaseInsensitive())
             );
             Misc.free(pattern);
             return result;

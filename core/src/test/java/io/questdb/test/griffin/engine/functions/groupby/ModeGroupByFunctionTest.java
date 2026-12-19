@@ -25,13 +25,17 @@
 package io.questdb.test.griffin.engine.functions.groupby;
 
 import io.questdb.cairo.ArrayColumnTypes;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.engine.functions.DoubleFunction;
+import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.VarcharFunction;
+import io.questdb.griffin.engine.functions.constants.StrConstant;
+import io.questdb.griffin.engine.functions.constants.VarcharConstant;
 import io.questdb.griffin.engine.functions.groupby.ModeDoubleGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.ModeLongGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.ModeStringGroupByFunction;
@@ -39,6 +43,7 @@ import io.questdb.griffin.engine.functions.groupby.ModeSymbolGroupByFunction;
 import io.questdb.griffin.engine.functions.groupby.ModeVarcharGroupByFunction;
 import io.questdb.griffin.engine.groupby.FastGroupByAllocator;
 import io.questdb.griffin.engine.groupby.GroupByAllocator;
+import io.questdb.griffin.engine.groupby.GroupByAllocatorFactory;
 import io.questdb.griffin.engine.groupby.SimpleMapValue;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8String;
@@ -53,6 +58,62 @@ import org.junit.Test;
  * Please check the comment on `testModeWithGroupBy` for clarity.
  */
 public class ModeGroupByFunctionTest extends AbstractCairoTest {
+
+    @Test
+    public void testMergeAllNullTextGroups() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    GroupByAllocator allocator = GroupByAllocatorFactory.createAllocator(configuration);
+                    SimpleMapValue dest = new SimpleMapValue(1);
+                    SimpleMapValue src = new SimpleMapValue(1)
+            ) {
+                for (GroupByFunction mode : new GroupByFunction[]{
+                        new ModeStringGroupByFunction(configuration, StrConstant.NULL),
+                        new ModeVarcharGroupByFunction(configuration, VarcharConstant.NULL)
+                }) {
+                    mode.setAllocator(allocator);
+                    mode.initValueIndex(0);
+                    mode.computeFirst(dest, null, 0);
+                    mode.computeFirst(src, null, 1);
+                    mode.merge(dest, src);
+                    if (mode.getType() == ColumnType.STRING) {
+                        Assert.assertTrue(mode.getStrA(dest) == null && mode.getStrB(dest) == null);
+                    } else {
+                        Assert.assertTrue(mode.getVarcharA(dest) == null && mode.getVarcharB(dest) == null);
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testMergeEmptyAndPopulatedTextGroups() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    GroupByAllocator allocator = GroupByAllocatorFactory.createAllocator(configuration);
+                    SimpleMapValue dest = new SimpleMapValue(1);
+                    SimpleMapValue src = new SimpleMapValue(1)
+            ) {
+                for (GroupByFunction mode : new GroupByFunction[]{
+                        new ModeStringGroupByFunction(configuration, StrConstant.newInstance("")),
+                        new ModeVarcharGroupByFunction(configuration, new VarcharConstant(""))
+                }) {
+                    mode.setAllocator(allocator);
+                    mode.initValueIndex(0);
+                    mode.setNull(dest);
+                    mode.computeFirst(src, null, 0);
+                    mode.merge(dest, src);
+                    mode.setNull(src);
+                    mode.merge(dest, src);
+                    if (mode.getType() == ColumnType.STRING) {
+                        Assert.assertEquals(0, mode.getStrLen(dest));
+                    } else {
+                        Assert.assertEquals(0, mode.getVarcharSize(dest));
+                    }
+                }
+            }
+        });
+    }
 
     @Test
     public void testModeAllNull() throws Exception {

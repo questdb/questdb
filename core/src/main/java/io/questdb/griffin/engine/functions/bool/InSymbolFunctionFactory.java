@@ -210,7 +210,7 @@ public class InSymbolFunctionFactory implements MembershipFunctionFactory {
     /**
      * The text a value matches a SYMBOL by, the decimal text of an integer as {@code =} formats it.
      */
-    private static CharSequence valueText(Function func, StringSink sink) {
+    public static CharSequence valueText(Function func, StringSink sink) {
         switch (ColumnType.tagOf(func.getType())) {
             case ColumnType.CHAR -> {
                 final char c = func.getChar(null);

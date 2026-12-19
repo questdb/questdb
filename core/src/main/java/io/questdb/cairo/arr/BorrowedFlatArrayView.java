@@ -26,8 +26,11 @@ package io.questdb.cairo.arr;
 
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.vm.api.MemoryA;
+import io.questdb.std.Numbers;
 import io.questdb.std.Unsafe;
 import io.questdb.std.Vect;
+import io.questdb.std.str.DirectUtf8String;
+import io.questdb.std.str.Utf8Sequence;
 
 /**
  * Immutable view over the backing native memory of an array. Does not own the memory.
@@ -39,6 +42,8 @@ public final class BorrowedFlatArrayView implements FlatArrayView {
     private int length;
     private long ptr;
     private int size;
+    // the element of a VARCHAR array that the last read returned, see ArrayTypeDriver for the layout
+    private DirectUtf8String varchar;
 
     public long appendPlainDoubleValue(long addr, int offset, int length) {
         long size = (long) length * Double.BYTES;
@@ -54,9 +59,13 @@ public final class BorrowedFlatArrayView implements FlatArrayView {
 
     @Override
     public double avgDouble(int offset, int length) {
-        long count = Vect.countDouble(this.ptr + (long) offset * Double.BYTES, length);
-        double sum = Vect.sumDouble(this.ptr + (long) offset * Double.BYTES, length);
-        return sum / count;
+        final long count = Vect.countDouble(this.ptr + (long) offset * Double.BYTES, length);
+        if (count == 0) {
+            return Double.NaN;
+        }
+        // the native sum skips NaN but adds +/-Infinity, which makes it non-finite
+        final double sum = Vect.sumDouble(this.ptr + (long) offset * Double.BYTES, length);
+        return Numbers.isFinite(sum) ? sum / count : FlatArrayView.super.avgDouble(offset, length);
     }
 
     @Override
@@ -78,6 +87,22 @@ public final class BorrowedFlatArrayView implements FlatArrayView {
         assert elemIndex >= 0 && elemIndex < length;
         final long addr = ptr + ((long) elemIndex * Long.BYTES);
         return Unsafe.getLong(addr);
+    }
+
+    @Override
+    public Utf8Sequence getVarcharAt(int index) {
+        assert ptr != 0;
+        assert index >= 0 && index < length;
+        final int end = Unsafe.getInt(ptr + (long) index * Integer.BYTES);
+        if (end < 0) {
+            return null;
+        }
+        final int previous = index == 0 ? 0 : Unsafe.getInt(ptr + (long) (index - 1) * Integer.BYTES);
+        final long bytes = ptr + (long) length * Integer.BYTES;
+        if (varchar == null) {
+            varchar = new DirectUtf8String();
+        }
+        return varchar.of(bytes + (previous < 0 ? ~previous : previous), bytes + end);
     }
 
     @Override
@@ -124,6 +149,8 @@ public final class BorrowedFlatArrayView implements FlatArrayView {
 
     @Override
     public double sumDouble(int offset, int length) {
-        return Vect.sumDoubleKahan(this.ptr + (long) offset * Double.BYTES, length);
+        // the native sum skips NaN but adds +/-Infinity, which makes it non-finite
+        final double sum = Vect.sumDoubleKahan(this.ptr + (long) offset * Double.BYTES, length);
+        return Numbers.isFinite(sum) ? sum : FlatArrayView.super.sumDouble(offset, length);
     }
 }

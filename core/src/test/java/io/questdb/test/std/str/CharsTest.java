@@ -48,6 +48,15 @@ public class CharsTest {
     private static final FileNameExtractorUtf8Sequence extractor = new FileNameExtractorUtf8Sequence();
 
     @Test
+    public void testAsciiSubsequence() {
+        final CharSequence value = new Utf8String("abcdef").asAsciiCharSequence();
+        final CharSequence slice = value.subSequence(1, 5);
+        Assert.assertEquals("bcde", slice.toString());
+        Assert.assertEquals("cd", slice.subSequence(1, 3).toString());
+        Assert.assertEquals("", slice.subSequence(2, 2).toString());
+    }
+
+    @Test
     public void testBase64Decode() {
         String encoded = "+W8kK89c79Jb97CrQM3aGuPJE85fEdFoXwSsEWjU736IXm4v7+mZKiOL82uYhGaxmIYUUJh5/Xj44tX0NrD4lQ==";
         ByteBuffer buffer = ByteBuffer.allocate(1024);

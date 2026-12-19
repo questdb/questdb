@@ -30,6 +30,8 @@ import io.questdb.cairo.sql.PageFrameCursor;
 import io.questdb.cairo.sql.PartitionFrameCursorFactory;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.std.datetime.microtime.MicrosFormatUtils;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.QueryAssertion;
 import io.questdb.test.tools.TestUtils;
@@ -215,6 +217,35 @@ public class CoveringIndexForceHintTest extends AbstractCairoTest {
                     .withPlanContaining("Async Group By")
                     .withPlanNotContaining("backup: true")
                     .returns("sym\ttotal\tmarker\nA\t30.0\t-1.0\n");
+        });
+    }
+
+    @Test
+    public void testHintRecheckedOnBatchCursorReopen() throws Exception {
+        assertMemoryLeak(() -> {
+            createSplitTopTable("t_fc_reopen");
+            bindVariableService.setStr(0, "A");
+            bindVariableService.setTimestamp(1, 0);
+            final String sql = "SELECT %s val FROM t_fc_reopen WHERE sym = $1 AND ts >= $2 ORDER BY ts";
+            final QueryEngine previous = sqlExecutionContext.getQueryEngine();
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+            try (
+                    RecordCursorFactory forced = select(sql.formatted("/*+ force_use_covering */"));
+                    RecordCursorFactory ordinary = select(sql.formatted(""))
+            ) {
+                assertFactory(forced).withContext(sqlExecutionContext).noRandomAccess().sizeMayVary().returns("val\n30.0\n");
+                bindVariableService.setStr(0, null);
+                final CairoException error = Assert.assertThrows(CairoException.class, () -> forced.getCursor(sqlExecutionContext).close());
+                TestUtils.assertContains(error.getFlyweightMessage(), "[hint=force_use_covering, column=sym]");
+                assertFactory(ordinary).withContext(sqlExecutionContext).noRandomAccess().sizeMayVary().returns("val\n10.0\n20.0\n40.0\n60.0\n70.0\n");
+                bindVariableService.setTimestamp(1, MicrosFormatUtils.parseTimestamp("2024-01-02T00:00:00.000000Z"));
+                assertFactory(forced).withContext(sqlExecutionContext).noRandomAccess().sizeMayVary().returns("val\n40.0\n60.0\n70.0\n");
+                bindVariableService.setTimestamp(1, 0);
+                bindVariableService.setStr(0, "B");
+                assertFactory(forced).withContext(sqlExecutionContext).noRandomAccess().sizeMayVary().returns("val\n50.0\n");
+            } finally {
+                sqlExecutionContext.setQueryEngine(previous);
+            }
         });
     }
 

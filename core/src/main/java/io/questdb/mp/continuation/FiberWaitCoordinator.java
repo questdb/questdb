@@ -499,7 +499,7 @@ public final class FiberWaitCoordinator {
         return head;
     }
 
-    private void cancelInFlightRegistrations() {
+    void cancelInFlightRegistrations() {
         final FiberSlotWaitRegistration slotRegistration;
         synchronized (this) {
             cancelAllActive(activeCancellationRegistrations);

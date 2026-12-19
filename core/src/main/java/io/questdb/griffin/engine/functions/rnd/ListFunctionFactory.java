@@ -27,7 +27,6 @@ package io.questdb.griffin.engine.functions.rnd;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
-import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.BindCallContext;
@@ -38,13 +37,15 @@ import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.std.IntList;
+import io.questdb.std.MemoryTracker;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
+import io.questdb.std.Rnd;
 import io.questdb.std.Transient;
 import io.questdb.std.str.Sinkable;
 import org.jetbrains.annotations.Nullable;
 
-public class ListFunctionFactory implements FunctionFactory {
+public class ListFunctionFactory implements RndFunctionFactory {
 
     @Override
     public @Nullable BoundExpression bindCall(
@@ -82,7 +83,7 @@ public class ListFunctionFactory implements FunctionFactory {
     }
 
     @Override
-    public Function newInstance(
+    public Symbol newInstance(
             int position,
             @Transient ObjList<Function> args,
             @Transient IntList argPositions,
@@ -98,10 +99,10 @@ public class ListFunctionFactory implements FunctionFactory {
         return new Func(symbols);
     }
 
-    private static final class Func extends SymbolFunction implements Function {
+    private static final class Func extends Symbol {
         private final int count;
         private final ObjList<String> symbols;
-        private int position = 0;
+        private int position;
 
         public Func(ObjList<String> symbols) {
             this.symbols = symbols;
@@ -109,52 +110,27 @@ public class ListFunctionFactory implements FunctionFactory {
         }
 
         @Override
-        public int getInt(Record rec) {
-            final int key = next();
-            return symbols.getQuick(key) == null ? SymbolTable.VALUE_IS_NULL : key;
-        }
-
-        @Override
-        public CharSequence getSymbol(Record rec) {
-            return symbols.getQuick(next());
-        }
-
-        @Override
-        public CharSequence getSymbolB(Record rec) {
-            return getSymbol(rec);
-        }
-
-        @Override
-        public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) {
-            position = 0;
-        }
-
-        @Override
-        public boolean isNonDeterministic() {
-            return true;
-        }
-
-        @Override
-        public boolean isSymbolTableStatic() {
+        public boolean isRandom() {
             return false;
         }
 
         @Override
-        public boolean shouldMemoize() {
-            // Every accessor advances the cycle, so getInt() and getSymbol() on one row are two
-            // separate draws. Any consumer that reads both - an all-symbol UNION re-symbolises the
-            // column and then resolves a key against the row's own text - would otherwise see the
-            // key and the text describe different values. Memoizing pins one draw per row.
-            return true;
+        public SymbolTable newSymbolTable() {
+            return this;
         }
 
         @Override
-        public boolean supportsKeyValueAccess() {
-            // The dictionary is a fixed list built once per cursor, so getInt() returns an index
-            // for a value, or VALUE_IS_NULL for a null slot, and valueOf() resolves it without
-            // touching text. A key consumer (QWP egress) should therefore take the key path and
-            // encode each distinct value once, not once per row.
-            return true;
+        public int nextKey(Rnd random) {
+            final int key = position;
+            if (++position == count) {
+                position = 0;
+            }
+            return symbols.getQuick(key) == null ? SymbolTable.VALUE_IS_NULL : key;
+        }
+
+        @Override
+        public void prepare(Rnd random, @Nullable MemoryTracker tracker) {
+            position = 0;
         }
 
         @Override
@@ -169,15 +145,7 @@ public class ListFunctionFactory implements FunctionFactory {
 
         @Override
         public CharSequence valueOf(int symbolKey) {
-            // Non-null keys are raw indexes into symbols, so valueOf indexes them directly.
-            // Routing through TableUtils.toIndexKey assumed a leading null slot that this list
-            // does not have, which returned the following value for every key and ran off the end
-            // of the list on the last one.
             return symbolKey > -1 ? symbols.getQuick(symbolKey) : null;
-        }
-
-        private int next() {
-            return position++ % count;
         }
     }
 }

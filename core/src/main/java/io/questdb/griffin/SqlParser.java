@@ -1189,6 +1189,19 @@ public class SqlParser {
         return SqlException.$(position, "EXPIRE ROWS predicate can read only the view the policy is set on");
     }
 
+    private static int explainFormat(CharSequence tok) {
+        if (isTextKeyword(tok) || Chars.equalsLowerCaseAscii(tok, "typical")) {
+            return ExplainModel.FORMAT_TEXT;
+        }
+        if (isJsonKeyword(tok)) {
+            return ExplainModel.FORMAT_JSON;
+        }
+        if (Chars.equalsLowerCaseAscii(tok, "basic")) {
+            return ExplainModel.FORMAT_BASIC;
+        }
+        return isAllKeyword(tok) ? ExplainModel.FORMAT_ALL : 0;
+    }
+
     // The position of the SQL's first reference to the regular view of the given name that the parse expanded, or -1.
     // Walks the models as SqlUtil.findTableNamePosition() does, but not into the body of another expanded view, whose
     // positions point into that view's own SQL.
@@ -1240,7 +1253,6 @@ public class SqlParser {
                 && variables.length() > 0
                 && Chars.equalsNc(lexer.getContent(), executionContext.getQueryVariablesSqlText());
     }
-
     private static boolean isJsonUnnestSupportedType(int type) {
         int tag = ColumnType.tagOf(type);
         return tag == ColumnType.BOOLEAN
@@ -5771,9 +5783,9 @@ public class SqlParser {
         if (Chars.equals(tok, '(')) {
             tok = tok(lexer, "'format'");
             if (isFormatKeyword(tok)) {
-                tok = tok(lexer, "'text' or 'json'");
-                if (isTextKeyword(tok) || isJsonKeyword(tok)) {
-                    int format = isJsonKeyword(tok) ? ExplainModel.FORMAT_JSON : ExplainModel.FORMAT_TEXT;
+                tok = tok(lexer, "'text', 'json', 'basic', 'typical' or 'all'");
+                final int format = explainFormat(tok);
+                if (format != 0) {
                     tok = tok(lexer, "')'");
                     if (!Chars.equals(tok, ')')) {
                         throw SqlException.$((lexer.lastTokenPosition()), "unexpected explain option found");
@@ -8950,7 +8962,13 @@ public class SqlParser {
      * @param node expression node, provided by tree walking algo
      */
     private void rewriteCount(ExpressionNode node) {
-        if (node.type == ExpressionNode.FUNCTION && isCountKeyword(node.token)) {
+        if (node.type == ExpressionNode.FUNCTION && node.hasAggregateFilter && isCountKeyword(node.token) && node.paramCount == 2
+                && Chars.equalsNc(node.lhs.token, '*') && node.lhs.lhs == null && node.lhs.rhs == null) {
+            node.lhs = null;
+            node.paramCount = 1;
+            return;
+        }
+        if (node.type == ExpressionNode.FUNCTION && !node.hasAggregateFilter && isCountKeyword(node.token)) {
             if (node.paramCount == 1) {
                 // special case, typically something like
                 // case value else expression end

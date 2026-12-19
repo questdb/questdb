@@ -259,6 +259,10 @@ public class NamedParameterLinkFunction implements Function {
         return getBase().getVarcharSize(rec);
     }
 
+    public String getVariableName() {
+        return variableName;
+    }
+
     @Override
     public void init(SymbolTableSource symbolTableSource, SqlExecutionContext executionContext) throws SqlException {
         base = executionContext.getBindVariableService().getFunction(variableName);

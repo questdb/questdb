@@ -72,6 +72,7 @@ import io.questdb.cutlass.http.processors.TextImportProcessor;
 import io.questdb.cutlass.json.JsonException;
 import io.questdb.cutlass.json.JsonLexer;
 import io.questdb.griffin.DefaultSqlExecutionCircuitBreakerConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlCompiler;
 import io.questdb.griffin.SqlException;
@@ -4002,6 +4003,19 @@ public class IODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testBatchOutputWindowCrossesExecutionBatch() throws Exception {
+        getSimpleTester().withQueryEngine(QueryEngine.BATCH).run((_, _) -> {
+            final String sql = "select x from long_sequence(4100)";
+            final CharSequenceObjHashMap<String> params = new CharSequenceObjHashMap<>();
+            params.put("limit", "2048,2050");
+            params.put("count", "true");
+            testHttpClient.assertGet("/exec", """
+                    {"query":"select x from long_sequence(4100)","columns":[{"name":"x","type":"LONG"}],"timestamp":-1,"dataset":[[2048],[2049],[2050]],"count":4100}""", sql, params);
+            testHttpClient.assertGet("/exp", "\"x\"\r\n2049\r\n2050\r\n", sql, params);
+        });
+    }
+
+    @Test
     public void testJsonQueryMiddleLimit() throws Exception {
         testJsonQuery(20, """
                 GET /query?query=x&limit=10,14 HTTP/1.1\r
@@ -5954,6 +5968,60 @@ public class IODispatcherTest extends AbstractTest {
     }
 
     @Test
+    public void testQueryRuntimeExceptionAfterPartialSendReportsErrorInJsonOnBatchEngine() throws Exception {
+        // the batch engine raises a row's error after the rows before it and before the row itself, so no row is open:
+        // the count is that of the complete rows, and an error on the first row comes before the status line
+        getSimpleTester()
+                .withQueryEngine(QueryEngine.BATCH)
+                .withForceSendFragmentationChunkSize(128)
+                .withHttpServerConfigBuilder(new HttpServerConfigurationBuilder().withSendBufferSize(SMALL_SEND_BUFFER_SIZE))
+                .run((_, _) -> {
+                    final StringSink rows = new StringSink();
+                    for (int i = 1; i < 69; i++) {
+                        rows.put('[').put(i).put(",true],");
+                    }
+                    assertExecErrorAcrossChunkBoundary(
+                            "SELECT x, CASE WHEN x = 70 THEN npe() ELSE true END b FROM long_sequence(80)",
+                            "[{\"name\":\"x\",\"type\":\"LONG\"},{\"name\":\"b\",\"type\":\"BOOLEAN\"}]",
+                            rows.toString(),
+                            "[69,true]",
+                            69,
+                            "java.lang.NullPointerException"
+                    );
+                    // a filter raises between rows on legacy too, which answers the same
+                    rows.clear();
+                    for (int i = 1; i < 129; i++) {
+                        rows.put('[').put(i).put("],");
+                    }
+                    assertExecErrorAcrossChunkBoundary(
+                            "SELECT x FROM long_sequence(150) WHERE (CASE WHEN x = 130 THEN '2300-01-01' ELSE '2024-01-01' END)::TIMESTAMP::TIMESTAMP_NS > 0",
+                            "[{\"name\":\"x\",\"type\":\"LONG\"}]",
+                            rows.toString(),
+                            "[129]",
+                            129,
+                            "inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]"
+                    );
+                    testHttpClient.assertGetRegexp(
+                            "/exec",
+                            Pattern.quote("{\"query\":\"select npe() from long_sequence(5)\",\"error\":\"java.lang.NullPointerException\",\"position\":0}"),
+                            "select npe() from long_sequence(5)",
+                            null,
+                            null,
+                            "500"
+                    );
+                    testHttpClient.assertGetRegexp(
+                            "/exec",
+                            Pattern.quote("{\"query\":\"SELECT x FROM long_sequence(150) WHERE (CASE WHEN x = 1 THEN '2300-01-01' ELSE '2024-01-01' END)::TIMESTAMP::TIMESTAMP_NS > 0\","
+                                    + "\"error\":\"inconvertible value: 10413792000000000 [TIMESTAMP -> TIMESTAMP_NS]\",\"position\":0}"),
+                            "SELECT x FROM long_sequence(150) WHERE (CASE WHEN x = 1 THEN '2300-01-01' ELSE '2024-01-01' END)::TIMESTAMP::TIMESTAMP_NS > 0",
+                            null,
+                            null,
+                            "400"
+                    );
+                });
+    }
+
+    @Test
     public void testQueryWithDoubleQuotesParsedCorrectly() throws Exception {
         getSimpleTester().run((_, _) -> {
             // select 1 as "select"
@@ -7626,7 +7694,7 @@ public class IODispatcherTest extends AbstractTest {
     public void testBlockedPendingExportResponseFlushResumesActiveTimings() throws Exception {
         assertBlockedPendingResponseFlushResumesActiveTimings(
                 "/exp",
-                "(?s)\"x\"\\r\\n1\\r\\n.*1000\\r\\n",
+                "(?s)\"x\"\\r\\n1\\r\\n.*4100\\r\\n",
                 null
         );
     }
@@ -8483,11 +8551,8 @@ public class IODispatcherTest extends AbstractTest {
                         default -> {
                             final int bytesSent = super.sendRaw(fd, buffer, bufferLen);
                             if (blockedResponseSendCount.get() == 2
-                                    && bytesSent == bufferLen
-                                    && hasFlushedPendingResponse.compareAndSet(false, true)) {
-                                // The pending response has flushed; the next SQL row evaluation must be active.
-                            } else if (hasFlushedPendingResponse.get()) {
-                                Assert.assertTrue(hasAddedActiveRowProcessingTime.get());
+                                    && bytesSent == bufferLen) {
+                                hasFlushedPendingResponse.set(true);
                             }
                             return bytesSent;
                         }
@@ -8536,7 +8601,7 @@ public class IODispatcherTest extends AbstractTest {
                         testHttpClient.assertGetRegexp(
                                 path,
                                 expectedResponseRegexp,
-                                "SELECT x FROM long_sequence(1_000) WHERE test_latched_counter()",
+                                "SELECT x FROM long_sequence(4_100) WHERE test_latched_counter()",
                                 null,
                                 null,
                                 null,

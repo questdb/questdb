@@ -125,6 +125,8 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     private static final int FLAG_SCHEMA_MISMATCH = 1 << 9;
     private static final int FLAG_DATA_SYNC_FAILURE = 1 << 10;
     private static final int FLAG_MANAGED_ZONE_REFUSAL = 1 << 11;
+    private static final int FLAG_SOURCE_RETENTION_EXPIRED = 1 << 12;
+    private static final int FLAG_WAIT_FAILURE = 1 << 13;
     protected final StringSink message = new StringSink();
     protected final StringSink nativeBacktrace = new StringSink();
     protected int errno;
@@ -470,6 +472,17 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
         return critical(VIEW_DOES_NOT_EXIST).put("view does not exist [view=").put(viewName).put(']');
     }
 
+    /**
+     * A non-critical error that ends a wait for progress outside the query, such as the WAL apply that
+     * {@code wait_wal_table()} waits for, because the progress can no longer come: the table is suspended or the
+     * wait is aborted. It belongs to the wait and not to a value the query computes ({@link #isWaitFailure()}).
+     */
+    public static CairoException waitFailure() {
+        final CairoException exception = nonCritical();
+        exception.flags |= FLAG_WAIT_FAILURE;
+        return exception;
+    }
+
     public int getErrno() {
         return errno;
     }
@@ -618,6 +631,10 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
         return errno == SEQUENCER_METADATA_OPEN_FAILED;
     }
 
+    public boolean isSourceRetentionExpired() {
+        return (flags & FLAG_SOURCE_RETENTION_EXPIRED) != 0;
+    }
+
     public boolean isTableDoesNotExist() {
         return errno == TABLE_DOES_NOT_EXIST;
     }
@@ -637,6 +654,13 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
     // logged and skipped by WAL applying code
     public boolean isWALTolerable() {
         return errno == PARTITION_MANIPULATION_RECOVERABLE || errno == METADATA_VALIDATION_RECOVERABLE;
+    }
+
+    /**
+     * Whether a wait ended in this error, see {@link #waitFailure()}.
+     */
+    public boolean isWaitFailure() {
+        return (flags & FLAG_WAIT_FAILURE) != 0;
     }
 
     public CairoException position(int position) {
@@ -760,6 +784,11 @@ public class CairoException extends RuntimeException implements Sinkable, Flywei
 
     public CairoException ts(TimestampDriver driver, long timestamp) {
         driver.append(message, timestamp);
+        return this;
+    }
+
+    public CairoException setSourceRetentionExpired(boolean expired) {
+        setFlag(FLAG_SOURCE_RETENTION_EXPIRED, expired);
         return this;
     }
 

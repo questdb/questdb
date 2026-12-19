@@ -3216,6 +3216,7 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
 
     private static void assertSortAlgorithm(SortPlan.Algorithm expected, String sql) throws Exception {
         assertPlanned(engine, sqlExecutionContext, sql, SortPlan.class, sort -> Assert.assertEquals(expected, sort.getAlgorithm()));
+        PlanShape.assertSameRows(engine, sqlExecutionContext, sql);
     }
 
     private static void createDeclaredTable() throws Exception {

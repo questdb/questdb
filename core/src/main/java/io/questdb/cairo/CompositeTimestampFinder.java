@@ -74,7 +74,7 @@ public class CompositeTimestampFinder implements TimestampFinder, Mutable {
     public CompositeTimestampFinder of(TableReader reader, int partitionIndex, int timestampIndex, long rowCount) {
         this.timestampColumnOffset = TableReader.getPrimaryColumnIndex(reader.getColumnBase(partitionIndex), timestampIndex);
         this.reader = reader;
-        this.geometry = reader.getGeometry();
+        this.geometry = reader.getGeometry(partitionIndex);
         this.partitionIndex = partitionIndex;
         this.rowCount = rowCount;
         this.minTimestampApprox = reader.getPartitionMinTimestampFromMetadata(partitionIndex);

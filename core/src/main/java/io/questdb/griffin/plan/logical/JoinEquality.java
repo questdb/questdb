@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.plan.logical;
 
+import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Mutable;
 import io.questdb.std.ObjectFactory;
@@ -54,6 +55,11 @@ public final class JoinEquality implements Mutable {
                 this.owners.add(owner);
             }
         }
+    }
+
+    void ownNames() {
+        leftName = Chars.toString(leftName);
+        rightName = Chars.toString(rightName);
     }
 
     @Override

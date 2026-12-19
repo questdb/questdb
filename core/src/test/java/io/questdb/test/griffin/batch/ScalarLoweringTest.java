@@ -1,0 +1,1218 @@
+/*+*****************************************************************************
+ *     ___                  _   ____  ____
+ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
+ *   | | | | | | |/ _ \/ __| __| | | |  _ \
+ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
+ *    \__\_\\__,_|\___||___/\__|____/|____/
+ *
+ *  Copyright (c) 2014-2019 Appsicle
+ *  Copyright (c) 2019-2026 QuestDB
+ *
+ *  Licensed under the Apache License, Version 2.0 (the "License");
+ *  you may not use this file except in compliance with the License.
+ *  You may obtain a copy of the License at
+ *
+ *  http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *  Unless required by applicable law or agreed to in writing, software
+ *  distributed under the License is distributed on an "AS IS" BASIS,
+ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  See the License for the specific language governing permissions and
+ *  limitations under the License.
+ *
+ ******************************************************************************/
+
+package io.questdb.test.griffin.batch;
+
+import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.CursorPrinter;
+import io.questdb.cairo.GeoHashes;
+import io.questdb.cairo.ImplicitCastException;
+import io.questdb.cairo.TableReader;
+import io.questdb.cairo.sql.BindVariableService;
+import io.questdb.cairo.sql.Function;
+import io.questdb.cairo.sql.Record;
+import io.questdb.cairo.sql.RecordCursor;
+import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.cairo.sql.RecordMetadata;
+import io.questdb.griffin.BuiltinFunctionLowerings;
+import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.FunctionFactoryDescriptor;
+import io.questdb.griffin.QueryEngine;
+import io.questdb.griffin.ScalarLowering;
+import io.questdb.griffin.SqlException;
+import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchExpressionCompiler;
+import io.questdb.griffin.batch.BatchKernel;
+import io.questdb.griffin.batch.BatchKernelFactory;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
+import io.questdb.griffin.batch.FixedWidthKernel;
+import io.questdb.griffin.batch.TextKernel;
+import io.questdb.griffin.batch.kernel.ColumnKernels;
+import io.questdb.griffin.engine.functions.IntFunction;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
+import io.questdb.griffin.engine.functions.UnaryFunction;
+import io.questdb.griffin.engine.functions.math.AddIntFunctionFactory;
+import io.questdb.griffin.engine.functions.rnd.RndFunctionFactory;
+import io.questdb.griffin.engine.functions.str.LengthStrFunctionFactory;
+import io.questdb.griffin.engine.table.parquet.PartitionDescriptor;
+import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.OutputSchema;
+import io.questdb.mp.WorkerPoolMode;
+import io.questdb.std.IntList;
+import io.questdb.std.Numbers;
+import io.questdb.std.NumericException;
+import io.questdb.std.ObjList;
+import io.questdb.std.ReadOnlyObjList;
+import io.questdb.std.str.Path;
+import io.questdb.std.str.StringSink;
+import io.questdb.std.str.Utf8String;
+import io.questdb.test.AbstractCairoTest;
+import io.questdb.test.mp.TestWorkerPool;
+import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.Nullable;
+import org.junit.Assert;
+import org.junit.Test;
+
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+
+public class ScalarLoweringTest extends AbstractCairoTest {
+    // the result of a call whose legacy compile fails, which the sweep does not call on the batch engine
+    private static final String ROUTE_COMPILE_ERROR = "compile error";
+    // the value of the GEOHASH constant of the sweep, #u33d8b
+    private static final long ROUTE_GEOHASH = routeGeoHash();
+    // functions whose call has effects beyond its value
+    private static final Set<String> ROUTE_SWEEP_EXCLUDED = Set.of("cancel_query", "dump_memory_usage", "dump_thread_stacks",
+            "flush_query_cache", "hydrate_table_metadata", "reload_config", "simulate_crash", "simulate_warnings", "sleep", "touch",
+            "wait_wal_table", "wait_wal_table_seq_txn", "pg_advisory_unlock_all");
+    // the rows of the sweep table: NULL, zero and empty, the lower and upper bounds, special values and multi-byte text
+    private static final String ROUTE_SWEEP_ROWS = """
+            INSERT INTO sweep VALUES
+            (false, 0::BYTE, 0::SHORT, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+             NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+            (false, 0::BYTE, 0::SHORT, '0', 0, 0, '1970-01-01'::DATE, '1970-01-01T00:00:00.000000Z'::TIMESTAMP,
+             '1970-01-01T00:00:00.000000000Z'::TIMESTAMP_NS, 0.0::FLOAT, -0.0, '', '', '', '', '0x00'::LONG256, to_long128(0, 0),
+             #000000, #00, rnd_bin(1, 4, 0), '00000000-0000-0000-0000-000000000000'::UUID, '0.0.0.1'::IPV4, '0'::DECIMAL(18,4),
+             '0'::DECIMAL(38,5), ARRAY[0.0]),
+            (true, -128::BYTE, -32768::SHORT, 'Z', -2_147_483_647, -9_223_372_036_854_775_807, '1969-12-31T23:59:59.999Z'::DATE,
+             '1969-12-31T23:59:59.999999Z'::TIMESTAMP, '1969-12-31T23:59:59.999999999Z'::TIMESTAMP_NS, -3.4028234E38::FLOAT,
+             -1.7976931348623157E308, 'Ā-1', 'Ā-1', 'Ā-1', 'Ā-1', '0x01'::LONG256, to_long128(-1, -1), #zzzzzz, #zz, rnd_bin(1, 4, 0),
+             'ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID, '255.255.255.255'::IPV4, '-99999999999999.9999'::DECIMAL(18,4),
+             '-999999999999999999999999999999999.99999'::DECIMAL(38,5), ARRAY[-1.0, -2.5]),
+            (true, 127::BYTE, 32767::SHORT, '9', 2_147_483_647, 9_223_372_036_854_775_807, '9999-12-31T23:59:59.999Z'::DATE,
+             '9999-12-31T23:59:59.999999Z'::TIMESTAMP, '2261-12-31T23:59:59.999999999Z'::TIMESTAMP_NS, 3.4028234E38::FLOAT,
+             1.7976931348623157E308, '𝄞😀', '𝄞😀', '𝄞😀', '𝄞😀', '0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'::LONG256,
+             to_long128(9_223_372_036_854_775_807, 9_223_372_036_854_775_807), #s00000, #s0, rnd_bin(1, 4, 0),
+             '7fffffff-ffff-ffff-7fff-ffffffffffff'::UUID, '127.0.0.1'::IPV4, '99999999999999.9999'::DECIMAL(18,4),
+             '999999999999999999999999999999999.99999'::DECIMAL(38,5), ARRAY[1.0E308, 4.9E-324]),
+            (false, 1::BYTE, -1::SHORT, 'é', -1, -1, '2024-02-29'::DATE, '2024-02-29T12:00:00.000001Z'::TIMESTAMP,
+             '2024-02-29T12:00:00.000000001Z'::TIMESTAMP_NS, (1.0 / 0)::FLOAT, -1.0 / 0, '42', '42', '42', '42', '0x02'::LONG256,
+             to_long128(1, 2), #u33d8b, #u3, rnd_bin(1, 4, 0), '11111111-2222-3333-4444-555555555555'::UUID, '1.2.3.4'::IPV4,
+             '-0.0001'::DECIMAL(18,4), '0.00001'::DECIMAL(38,5), ARRAY[-0.0]),
+            (true, 42::BYTE, 300::SHORT, 'a', 42, 42, '2024-01-02T03:04:05.006Z'::DATE, '2024-01-02T03:04:05.123456Z'::TIMESTAMP,
+             '2024-01-02T03:04:05.123456789Z'::TIMESTAMP_NS, 1.5::FLOAT, 4.9E-324, '2024-01-02T03:04:05.123456Z',
+             '2024-01-02T03:04:05.123456Z', '2024-01-02T03:04:05.123456Z', '2024-01-02T03:04:05.123456Z', '0x03'::LONG256,
+             to_long128(42, 0), #sp052w, #sp, rnd_bin(1, 4, 0), 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::UUID, '10.1.2.3'::IPV4,
+             '1.25'::DECIMAL(18,4), '12345.67891'::DECIMAL(38,5), ARRAY[1.0, 2.0]),
+            (false, -42::BYTE, -300::SHORT, ' ', -42, -42, '1900-06-15'::DATE, '1900-06-15T00:00:00.000000Z'::TIMESTAMP,
+             '1900-06-15T00:00:00.000000000Z'::TIMESTAMP_NS, -1.5::FLOAT, 2.5, 'abc', 'abc', 'abc', 'abc', NULL, NULL, #ezs42e, #ez,
+             NULL, NULL, '192.168.0.1'::IPV4, '-1.25'::DECIMAL(18,4), '-12345.67891'::DECIMAL(38,5), ARRAY[NaN, 3.0])
+            """;
+    // the sweep table: a column of each type a signature accepts, and an alternative of another width or precision
+    private static final String ROUTE_SWEEP_TABLE = """
+            CREATE TABLE sweep (
+                c_bool BOOLEAN, c_byte BYTE, c_short SHORT, c_char CHAR, c_int INT, c_long LONG, c_date DATE, c_ts TIMESTAMP,
+                c_tsn TIMESTAMP_NS, c_float FLOAT, c_double DOUBLE, c_str STRING, c_varchar VARCHAR, c_sym SYMBOL, c_isym SYMBOL INDEX,
+                c_l256 LONG256, c_l128 LONG128, c_geo GEOHASH(6c), c_sgeo GEOHASH(2c), c_bin BINARY, c_uuid UUID, c_ip IPV4,
+                c_dec DECIMAL(18,4), c_wdec DECIMAL(38,5), c_arr DOUBLE[]
+            )""";
+    // functions whose value varies from one execution to the next, besides the random ones
+    private static final Set<String> ROUTE_SWEEP_VOLATILE = Set.of("now", "now_ns", "pg_catalog.txid_current", "sysdate", "systimestamp",
+            "systimestamp_ns", "timestamp_shuffle", "today", "tomorrow", "txid_current", "yesterday");
+    // the factories under io.questdb.griffin.engine.functions that declare no batch route: table functions, which return
+    // a cursor though they do not declare it, see FunctionFactory#isCursor, and which no expression calls
+    private static final String ROUTE_TABLE_FUNCTIONS = """
+            activity.ExportActivityFunctionFactory
+            activity.QueryActivityFunctionFactory
+            catalogue.AllTablesFunctionFactory
+            catalogue.CheckpointStatusFunctionFactory
+            catalogue.ExportFilesFunctionFactory
+            catalogue.FilesFunctionFactory
+            catalogue.FunctionListFunctionFactory
+            catalogue.GlobFilesFunctionFactory
+            catalogue.ImportFilesFunctionFactory
+            catalogue.InformationSchemaCharacterSetsFunctionFactory
+            catalogue.InformationSchemaColumnsFunctionFactory
+            catalogue.InformationSchemaQuestDBColumnsFunctionFactory
+            catalogue.InformationSchemaTablesFunctionFactory
+            catalogue.KeywordsFunctionFactory
+            catalogue.LiveViewsFunctionFactory
+            catalogue.MatViewsFunctionFactory
+            catalogue.PgAttrDefFunctionFactory
+            catalogue.PgAttributeFunctionFactory
+            catalogue.PgExtensionFunctionFactory
+            catalogue.PgGetKeywordsFunctionFactory
+            catalogue.PgNamespaceFunctionFactory
+            catalogue.PgProcFunctionFactory
+            catalogue.PrefixedPgAttrDefFunctionFactory
+            catalogue.PrefixedPgAttributeFunctionFactory
+            catalogue.PrefixedPgExtensionFunctionFactory
+            catalogue.PrefixedPgGetKeywordsFunctionFactory
+            catalogue.PrefixedPgNamespaceFunctionFactory
+            catalogue.TablesFunctionFactory
+            catalogue.ViewsFunctionFactory
+            catalogue.WalTableListFunctionFactory
+            catalogue.WalTransactionsFunctionFactory
+            date.GenerateSeriesDoubleDefaultFunctionFactory
+            date.GenerateSeriesDoubleFunctionFactory
+            date.GenerateSeriesLongDefaultFunctionFactory
+            date.GenerateSeriesLongFunctionFactory
+            date.GenerateSeriesTimestampLongFunctionFactory
+            date.GenerateSeriesTimestampStringFunctionFactory
+            date.SleepFunctionFactory
+            rnd.LongSequenceFunctionFactory
+            table.MemoryMetricsFunctionFactory
+            table.ReaderPoolFunctionFactory
+            table.TableColumnsFunctionFactory
+            table.TableStorageFunctionFactory
+            table.TableWriterMetricsFunctionFactory
+            table.WriterPoolFunctionFactory
+            test.TestFiberSleepFunctionFactory
+            test.TestOwnerCountingFunctionFactory
+            test.TestTableReferenceOutOfDateFunctionFactory
+            """;
+
+    @Test
+    public void testExpressionRouteSweepMatchesLegacy() throws Exception {
+        // every registered scalar overload, called with column, constant and bind variable arguments of each type its
+        // signature accepts and of the types the call converts to them, declares its batch route, compiles on the batch
+        // engine to kernels alone, which the compiler asserts, and returns legacy's rows, or legacy's error, over NULL,
+        // boundary, special and multi-byte values. A factory that declares no route is a table function, which no
+        // projection calls
+        assertMemoryLeak(() -> {
+            execute(ROUTE_SWEEP_TABLE);
+            execute(ROUTE_SWEEP_ROWS);
+            final StringSink failures = new StringSink();
+            final ObjList<RouteCall> calls = new ObjList<>();
+            final ObjList<FunctionFactoryDescriptor> overloads = scalarOverloads();
+            for (int k = 0, m = overloads.size(); k < m; k++) {
+                final FunctionFactoryDescriptor overload = overloads.getQuick(k);
+                calls.clear();
+                RouteCall.of(overload, calls);
+                final boolean hasRoute = hasRoute(overload);
+                final boolean isVolatile = overload.getImplementation() instanceof RndFunctionFactory || ROUTE_SWEEP_VOLATILE.contains(overload.getName());
+                for (int i = 0, n = calls.size(); i < n; i++) {
+                    final RouteCall call = calls.getQuick(i);
+                    final String legacy = call.run(QueryEngine.LEGACY);
+                    if (legacy.startsWith(ROUTE_COMPILE_ERROR)) {
+                        continue;
+                    }
+                    if (!hasRoute) {
+                        failures.put(overload.getFactory().getSignature()).put(": declares no batch route, and legacy calls it: ").put(call.sql).put('\n');
+                        break;
+                    }
+                    final String batch = call.run(QueryEngine.BATCH);
+                    // a call whose value varies from one execution to the next is checked for its route alone
+                    if (!isVolatile && !batch.equals(legacy)) {
+                        failures.put(overload.getFactory().getSignature()).put(": ").put(call.sql).put('\n')
+                                .put("legacy:\n").put(legacy).put("batch:\n").put(batch).put('\n');
+                    }
+                }
+            }
+            Assert.assertEquals("", failures.toString());
+        });
+    }
+
+    @Test
+    public void testRegisteredTableFunctionCompilation() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE registry_wal (x LONG, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY WAL");
+            execute("INSERT INTO registry_wal VALUES (1, 0)");
+            drainWalQueue();
+            try (Path path = new Path(); PartitionDescriptor partition = new PartitionDescriptor(); TableReader reader = engine.getReader("registry_wal")) {
+                PartitionEncoder.populateFromTableReader(reader, partition, 0);
+                PartitionEncoder.encode(partition, path.of(root).concat("registry.parquet"));
+            }
+
+            final Set<String> listed = new TreeSet<>(ROUTE_TABLE_FUNCTIONS.lines().map(String::trim).toList());
+            final Set<String> signatures = new TreeSet<>();
+            engine.getFunctionFactoryCache().getFactories().forEach((name, overloads) -> {
+                for (int i = 0, n = overloads.size(); i < n; i++) {
+                    final FunctionFactoryDescriptor overload = overloads.getQuick(i);
+                    if (overload.getFactory().isCursor() || listed.contains(factoryName(overload))) {
+                        signatures.add(overload.getFactory().getSignature());
+                    }
+                }
+            });
+            Assert.assertTrue("registered cursor signatures: " + signatures.size(), signatures.size() >= 73);
+            final String previousInputRoot = inputRoot;
+            inputRoot = root;
+            try (var legacy = TestUtils.createSqlExecutionCtx(engine); var batch = TestUtils.createSqlExecutionCtx(engine)) {
+                legacy.setQueryEngine(QueryEngine.LEGACY);
+                batch.setQueryEngine(QueryEngine.BATCH);
+                for (String signature : signatures) {
+                    final String sql = "SELECT * FROM " + tableFunctionCall(signature);
+                    // Administrative and test sources can inspect the host, sleep or throw when opened.
+                    // Compilation builds the physical source and specifies its result columns without consuming it.
+                    try (RecordCursorFactory expected = engine.select(sql, legacy); RecordCursorFactory actual = engine.select(sql, batch)) {
+                        Assert.assertFalse(sql, expected.getBaseFactory() instanceof BatchRecordCursorFactory);
+                        Assert.assertTrue(sql, actual.getBaseFactory() instanceof BatchRecordCursorFactory);
+                        final RecordMetadata left = expected.getMetadata();
+                        final RecordMetadata right = actual.getMetadata();
+                        Assert.assertEquals(sql, left.getColumnCount(), right.getColumnCount());
+                        Assert.assertEquals(sql, left.getTimestampIndex(), right.getTimestampIndex());
+                        for (int column = 0; column < left.getColumnCount(); column++) {
+                            Assert.assertEquals(sql, left.getColumnName(column), right.getColumnName(column));
+                            Assert.assertEquals(sql, left.getColumnType(column), right.getColumnType(column));
+                        }
+                    }
+                }
+            } finally {
+                inputRoot = previousInputRoot;
+            }
+        });
+    }
+
+    @Test
+    public void testExpressionRouteUnroutedFactoriesAreTableFunctions() {
+        // every factory of the registry that is not an aggregate, a window function or a declared table function
+        // declares its batch route, or is a listed table function: a new scalar factory without a route fails
+        final TreeSet<String> listed = new TreeSet<>(ROUTE_TABLE_FUNCTIONS.lines().map(String::trim).toList());
+        final TreeSet<String> found = new TreeSet<>();
+        engine.getFunctionFactoryCache().getFactories().forEach((name, overloads) -> {
+            for (int i = 0, n = overloads.size(); i < n; i++) {
+                final FunctionFactoryDescriptor overload = overloads.getQuick(i);
+                final FunctionFactory factory = overload.getFactory();
+                if (!factory.isGroupBy() && !factory.isWindow() && !factory.isCursor() && !hasRoute(overload)) {
+                    found.add(factoryName(overload));
+                }
+            }
+        });
+        Assert.assertEquals(listed, found);
+    }
+
+    @Test
+    public void testGuardedFilterAndEagerAndInBatchEngine() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE gf_l (k INT, lv INT)");
+            execute("CREATE TABLE gf_r (k INT, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO gf_l VALUES (1, 100), (2, 200), (3, 300)");
+            execute("""
+                    INSERT INTO gf_r VALUES
+                        (1, 10, '2024-01-01T00:00:00.000000Z'),
+                        (1, 20, '2024-01-01T01:00:00.000000Z'),
+                        (2, 30, '2024-01-01T02:00:00.000000Z')
+                    """);
+
+            // Non-scan LimitPlan keeps guarded_filter(TT) in a FilterPlan rather than splitting into GuardedReadPlan,
+            // exercising BatchScalarCompiler.GuardedFilter directly (select + PASS_ALL.select).
+            final String eqSql = """
+                    SELECT l.k, r.v
+                    FROM gf_l l
+                    LEFT JOIN (SELECT k, v, ts FROM gf_r ORDER BY ts LIMIT 10) r ON l.k = r.k
+                    WHERE r.v = $1
+                    ORDER BY l.k, r.v
+                    """;
+            // GROUP BY over LEFT JOIN marks the join fusible (isFrameReadRequired = true), so GuardedReadSplit keeps
+            // the unguarded v > 0 conjunct together with guarded_filter(eager_and(...), r.v + 0 = $1) and
+            // guarded_filter(eager_and(...), r.ts >= $2) in one FilterPlan, exercising forBatch, filterSelected,
+            // PASS_ALL.filterSelected, and eager_and guard failure handling.
+            final String compositeSql = """
+                    SELECT l.k, sum(r.v) AS v
+                    FROM gf_l l
+                    LEFT JOIN (SELECT k, v, ts FROM gf_r WHERE v > 0) r ON l.k = r.k
+                    WHERE r.v + 0 <= $2 AND r.ts >= $1
+                    GROUP BY l.k
+                    ORDER BY l.k
+                    """;
+
+            final QueryEngine saved = sqlExecutionContext.getQueryEngine();
+            try {
+                // Verify both shapes genuinely retain guarded_filter ("unless") in FilterPlan rather than GuardedReadPlan.
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                final StringSink planSink = new StringSink();
+                try (var compiler = engine.getSqlCompiler()) {
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, 10);
+                    TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + eqSql, planSink);
+                    TestUtils.assertContains(planSink, " unless ");
+                    planSink.clear();
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "2024-01-01T01:00:00.000000Z");
+                    bindVariableService.setInt(1, 30);
+                    TestUtils.printSql(compiler, sqlExecutionContext, "EXPLAIN " + compositeSql, planSink);
+                    TestUtils.assertContains(planSink, " unless ");
+                }
+
+                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(mode);
+
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, 10);
+                    assertQuery(eqSql)
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tv
+                                    1\t10
+                                    """);
+
+                    bindVariableService.clear();
+                    bindVariableService.setInt(0, Numbers.INT_NULL);
+                    assertQuery(eqSql)
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tv
+                                    3\tnull
+                                    """);
+
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "2024-01-01T01:00:00.000000Z");
+                    bindVariableService.setInt(1, 30);
+                    assertQuery(compositeSql)
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tv
+                                    1\t20
+                                    2\t30
+                                    """);
+
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, null);
+                    bindVariableService.setInt(1, Numbers.INT_NULL);
+                    assertQuery(compositeSql)
+                            .noLeakCheck()
+                            .inferRandomAccess()
+                            .sizeMayVary()
+                            .returns("""
+                                    k\tv
+                                    3\tnull
+                                    """);
+
+                    // Failing guard (unparseable timestamp) must not abort before join evaluation;
+                    // the outer filter fails identically in LEGACY and BATCH when evaluating the joined rows.
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, "not-a-timestamp");
+                    bindVariableService.setInt(1, 30);
+                    try (RecordCursorFactory factory = select(compositeSql);
+                         RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                        while (cursor.hasNext()) {
+                            cursor.getRecord();
+                        }
+                        Assert.fail("expected ImplicitCastException for " + mode);
+                    } catch (ImplicitCastException expected) {
+                        TestUtils.assertContains(expected.getFlyweightMessage(), "inconvertible value");
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(saved);
+                bindVariableService.clear();
+            }
+        });
+    }
+
+    @Test
+    public void testRightJoinUnmatchedRowsResolvePreProjectionSymbolTables() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE rj_a (k INT, sym SYMBOL, vk VARCHAR, c8 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE rj_b (k INT, sym SYMBOL, vk VARCHAR, c0 INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO rj_a VALUES
+                        (1, 's1', 's1', 'x1', '2024-01-01T00:00:00.000000Z'),
+                        (2, 's2', 's2', 'x2', '2024-01-01T01:00:00.000000Z')
+                    """);
+            execute("""
+                    INSERT INTO rj_b VALUES
+                        (1, 's1', 's1', 10, '2024-01-01T00:00:00.000000Z'),
+                        (3, 's3', 's3', 30, '2024-01-01T02:00:00.000000Z')
+                    """);
+
+            // Post-join projection places a non-SYMBOL column and a STRING expression ahead of the null-extended
+            // left-side SYMBOL column; UnmatchedRows must read symbol tables from the probe stage rather than
+            // the post-projection output of the probe segment.
+            final String[][] cases = {
+                    {
+                            """
+                            SELECT b.c0 AS e0, a.sym AS e1, 'const' AS e2, a.c8 AS e3
+                            FROM rj_a a RIGHT JOIN rj_b b ON a.sym = b.sym
+                            WHERE 42 != a.sym
+                            ORDER BY e0
+                            """,
+                            """
+                            e0\te1\te2\te3
+                            10\ts1\tconst\tx1
+                            30\t\tconst\t
+                            """
+                    },
+                    {
+                            """
+                            SELECT b.k AS e0, '0xd198' AS e1, a.c8 AS e2, true AS e3
+                            FROM rj_a a RIGHT JOIN rj_b b ON a.vk = b.vk
+                            WHERE b.vk NOT LIKE 'z%' AND a.c8 IS NULL
+                            ORDER BY e0
+                            """,
+                            """
+                            e0\te1\te2\te3
+                            3\t0xd198\t\ttrue
+                            """
+                    }
+            };
+
+            final QueryEngine saved = sqlExecutionContext.getQueryEngine();
+            try {
+                for (QueryEngine mode : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    sqlExecutionContext.setQueryEngine(mode);
+                    for (String[] tc : cases) {
+                        assertQuery(tc[0])
+                                .noLeakCheck()
+                                .inferRandomAccess()
+                                .sizeMayVary()
+                                .returns(tc[1]);
+                    }
+                }
+            } finally {
+                sqlExecutionContext.setQueryEngine(saved);
+            }
+        });
+
+        // Exercise the parallel ProbeSegmentPlanner + UnmatchedRows (both HashProbe and BlockJoin)
+        // and parallel stream-ordered Aggregate (OrderedMap shards + backward stream sort) on 4 workers.
+        assertMemoryLeak(() -> TestUtils.execute(new TestWorkerPool(4, WorkerPoolMode.FIBER_HOST), (db, compiler, context) -> {
+            db.execute("CREATE TABLE prj_a (k INT, sym SYMBOL, vk VARCHAR, c8 SYMBOL, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL", context);
+            db.execute("CREATE TABLE prj_b (k INT, sym SYMBOL, vk VARCHAR, c0 INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY HOUR BYPASS WAL", context);
+            db.execute("""
+                    INSERT INTO prj_a
+                    SELECT x::int, 's' || (x % 8), 's' || (x % 8), 'x' || (x % 8),
+                           timestamp_sequence('2024-01-01', 120_000_000)
+                    FROM long_sequence(64)
+                    """, context);
+            db.execute("""
+                    INSERT INTO prj_b
+                    SELECT (x + 32)::int, 's' || ((x % 12) + 4), 's' || ((x % 12) + 4), x::int,
+                           timestamp_sequence('2024-01-01', 120_000_000)
+                    FROM long_sequence(64)
+                    """, context);
+            context.changePageFrameSizes(4, 16);
+
+            final String[] parallelQueries = {
+                    // Parallel HashProbe RIGHT JOIN with post-join projection and null-extended left SYMBOL
+                    """
+                    SELECT b.c0 AS e0, a.sym AS e1, 'const' AS e2, a.c8 AS e3
+                    FROM prj_a a RIGHT JOIN prj_b b ON a.sym = b.sym
+                    WHERE 42 != a.sym
+                    ORDER BY e0, e1, e3
+                    LIMIT 12
+                    """,
+                    // Parallel HashProbe RIGHT JOIN where post-join projection puts STRING ahead of SYMBOL
+                    """
+                    SELECT b.k AS e0, '0xd198' AS e1, a.c8 AS e2, true AS e3
+                    FROM prj_a a RIGHT JOIN prj_b b ON a.vk = b.vk
+                    WHERE b.vk NOT LIKE 'z%' AND a.c8 IS NULL
+                    ORDER BY e0
+                    LIMIT 12
+                    """,
+                    // Parallel BlockJoin FULL JOIN (non-equi) with post-join projection and SYMBOL columns
+                    """
+                    SELECT b.k AS e0, 'tag' AS e1, a.c8 AS e2, b.sym AS e3
+                    FROM (SELECT * FROM prj_a WHERE k <= 8) a
+                    FULL JOIN (SELECT * FROM prj_b WHERE c0 <= 8) b ON a.k > b.k
+                    ORDER BY e0, e2, e3
+                    LIMIT 12
+                    """,
+                    // Parallel stream-ordered GROUP BY ts ORDER BY ts DESC (OrderedMap shards + backward stream sort)
+                    """
+                    SELECT ts, count() AS cnt
+                    FROM prj_a
+                    GROUP BY ts
+                    ORDER BY ts DESC
+                    LIMIT 10
+                    """
+            };
+
+            final StringSink legacyOut = new StringSink();
+            final StringSink batchOut = new StringSink();
+            for (String sql : parallelQueries) {
+                legacyOut.clear();
+                context.setQueryEngine(QueryEngine.LEGACY);
+                TestUtils.printSql(compiler, context, sql, legacyOut);
+
+                batchOut.clear();
+                context.setQueryEngine(QueryEngine.BATCH);
+                TestUtils.printSql(compiler, context, sql, batchOut);
+
+                TestUtils.assertEquals(sql, legacyOut, batchOut);
+            }
+        }, configuration, LOG));
+    }
+
+    @Test
+    public void testExtensionSuppliesItsOwnKernel() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    CairoEngine db = engineWith(LengthStrFunctionFactory.class, new OffsetLengthFactory());
+                    var context = TestUtils.createSqlExecutionCtx(db);
+                    var compiler = db.getSqlCompiler()
+            ) {
+                final String sql = "select length(x::string) from long_sequence(12)";
+                final StringBuilder expected = new StringBuilder();
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    context.setQueryEngine(queryEngine);
+                    final StringBuilder actual = new StringBuilder();
+                    try (var factory = CairoEngine.select(compiler, sql, context); var cursor = factory.getCursor(context)) {
+                        while (cursor.hasNext()) {
+                            actual.append(cursor.getRecord().getInt(0)).append(',');
+                        }
+                    }
+                    if (queryEngine == QueryEngine.LEGACY) {
+                        expected.append(actual);
+                    } else {
+                        Assert.assertEquals(expected.toString(), actual.toString());
+                    }
+                }
+                Assert.assertEquals("101,101,101,101,101,101,101,101,101,102,102,102,", expected.toString());
+            }
+        });
+    }
+
+    @Test
+    public void testLoweredFactoriesDeclareBindContract() {
+        // Every factory declaring a scalar lowering binds declaratively: it is a scalar factory, its declarative
+        // flags are consistent and preserved across negating/argument-swapping aliases, and every FOLDED operation
+        // guarantees bind-time constant folding.
+        final IntList argTypes = new IntList();
+        final int[] counts = new int[2];
+        engine.getFunctionFactoryCache().getFactories().forEach((name, overloads) -> {
+            for (int i = 0, n = overloads.size(); i < n; i++) {
+                final FunctionFactoryDescriptor overload = overloads.getQuick(i);
+                final ScalarLowering.Operation operation = overload.getScalarLowering();
+                if (operation == null) {
+                    continue;
+                }
+                counts[0]++;
+                final FunctionFactory factory = overload.getFactory();
+                final FunctionFactory impl = overload.getImplementation();
+                final String sig = factory.getSignature();
+                Assert.assertFalse(sig, factory.isGroupBy());
+                Assert.assertFalse(sig, factory.isWindow());
+                Assert.assertFalse(sig, factory.isCursor());
+
+                argTypes.clear();
+                boolean isAllArgsConstant = true;
+                for (int j = 0, m = overload.getSigArgCount(); j < m; j++) {
+                    final int argWithFlags = overload.getArgTypeWithFlags(j);
+                    final int tag = FunctionFactoryDescriptor.toTypeTag(argWithFlags);
+                    isAllArgsConstant &= FunctionFactoryDescriptor.isConstant(argWithFlags) || tag == ColumnType.NULL;
+                    if (tag == ColumnType.VAR_ARG) {
+                        continue;
+                    }
+                    final int type;
+                    if (FunctionFactoryDescriptor.isArray(argWithFlags)) {
+                        type = tag == ColumnType.DOUBLE || tag == ColumnType.LONG
+                                ? ColumnType.encodeArrayType((short) tag, 1)
+                                : ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+                    } else {
+                        type = switch (tag) {
+                            case ColumnType.ARRAY -> ColumnType.encodeArrayType(ColumnType.DOUBLE, 1);
+                            case ColumnType.DECIMAL -> ColumnType.getDecimalType(10, 2);
+                            case ColumnType.GEOHASH -> ColumnType.getGeoHashTypeWithBits(20);
+                            case ColumnType.INTERVAL -> ColumnType.INTERVAL_TIMESTAMP_MICRO;
+                            case ColumnType.TIMESTAMP -> ColumnType.TIMESTAMP_MICRO;
+                            default -> tag;
+                        };
+                    }
+                    argTypes.add(type);
+                }
+                Assert.assertFalse(sig, ColumnType.isCursor(factory.getResultType(argTypes)));
+
+                if (factory.isRandom()) {
+                    Assert.assertTrue(sig, factory.isNonDeterministic());
+                }
+                if (factory.getConstness() == FunctionFactory.Constness.CONSTANT) {
+                    Assert.assertFalse(sig, factory.isNonDeterministic());
+                }
+                if (overload.isNegated() || overload.isSwapped()) {
+                    Assert.assertEquals(sig, impl.getConstness(), factory.getConstness());
+                    Assert.assertEquals(sig, impl.isNonDeterministic(), factory.isNonDeterministic());
+                    Assert.assertEquals(sig, impl.isRandom(), factory.isRandom());
+                    Assert.assertEquals(sig, impl.isStableWithinExecution(), factory.isStableWithinExecution());
+                    Assert.assertEquals(sig, impl.supportsParallelism(), factory.supportsParallelism());
+                    Assert.assertEquals(sig, impl.supportsRandomAccess(), factory.supportsRandomAccess());
+                }
+                if (operation == ScalarLowering.Operation.FOLDED) {
+                    counts[1]++;
+                    Assert.assertFalse(sig, factory.isNonDeterministic());
+                    Assert.assertTrue(
+                            sig + " must fold at bind time",
+                            factory.getConstness() == FunctionFactory.Constness.CONSTANT
+                                    || (factory.getConstness() == FunctionFactory.Constness.ARGUMENTS && isAllArgsConstant)
+                    );
+                }
+            }
+        });
+        Assert.assertTrue("expected lowered scalar factories", counts[0] > 0);
+        Assert.assertTrue("expected folded scalar factories", counts[1] > 0);
+    }
+
+    @Test
+    public void testOperationSurvivesRenamedSignature() throws Exception {
+        assertMemoryLeak(() -> {
+            try (
+                    CairoEngine db = engineWith(null, new RenamedAdd());
+                    var context = TestUtils.createSqlExecutionCtx(db);
+                    var compiler = db.getSqlCompiler()
+            ) {
+                context.setQueryEngine(QueryEngine.BATCH);
+                final StringBuilder actual = new StringBuilder();
+                try (var factory = CairoEngine.select(compiler, "select renamed_add(x::int, 2147483646) from long_sequence(3)", context);
+                     var cursor = factory.getCursor(context)) {
+                    while (cursor.hasNext()) {
+                        actual.append(cursor.getRecord().getInt(0)).append(',');
+                    }
+                }
+                // INT arithmetic wraps; 2147483646 + 2 lands on INT_NULL and reads as null
+                Assert.assertEquals("2147483647," + Numbers.INT_NULL + ",-2147483647,", actual.toString());
+            }
+        });
+    }
+
+    @Test
+    public void testRegisteredFactoriesDeclareTheirOperation() {
+        final EnumSet<ScalarLowering.Operation> declared = EnumSet.noneOf(ScalarLowering.Operation.class);
+        engine.getFunctionFactoryCache().getFactories().forEach((name, overloads) -> {
+            for (int i = 0, n = overloads.size(); i < n; i++) {
+                final FunctionFactoryDescriptor overload = overloads.getQuick(i);
+                final ScalarLowering.Operation lowering = BuiltinFunctionLowerings.scalarLowering(overload.getImplementation().getClass());
+                Assert.assertEquals(overload.getFactory().getSignature(), lowering, overload.getScalarLowering());
+                if (lowering != null) {
+                    declared.add(lowering);
+                    if (ColumnKernels.of(lowering, false) != null && (overload.isNegated() || overload.isSwapped())) {
+                        Assert.assertNotNull(overload.getFactory().getSignature(), ColumnKernels.of(lowering, overload.isNegated()));
+                    }
+                }
+            }
+        });
+        Assert.assertEquals(EnumSet.allOf(ScalarLowering.Operation.class), declared);
+    }
+    @Test
+    public void testReplacementDoesNotInheritBuiltinLengthKernel() throws Exception {
+        assertMemoryLeak(() -> {
+            final var replacement = new OffsetLengthReplacement();
+            try (
+                    CairoEngine db = new CairoEngine(configuration) {
+                        @Override
+                        public Iterable<FunctionFactory> getFunctionFactories() {
+                            final var functions = new ArrayList<FunctionFactory>();
+                            for (FunctionFactory factory : super.getFunctionFactories()) {
+                                functions.add(factory.getClass() == LengthStrFunctionFactory.class ? replacement : factory);
+                            }
+                            return functions;
+                        }
+                    };
+                    var context = TestUtils.createSqlExecutionCtx(db);
+                    var compiler = db.getSqlCompiler()
+            ) {
+                // the replacement declares its own route, its function, not the builtin's operation, so the batch engine
+                // evaluates its function, as legacy does: 100 + length('1')
+                final String sql = "select length(x::string) from long_sequence(2)";
+                for (QueryEngine queryEngine : new QueryEngine[]{QueryEngine.LEGACY, QueryEngine.BATCH}) {
+                    context.setQueryEngine(queryEngine);
+                    try (var factory = CairoEngine.select(compiler, sql, context); var cursor = factory.getCursor(context)) {
+                        for (int i = 0; i < 2; i++) {
+                            Assert.assertTrue(cursor.hasNext());
+                            Assert.assertEquals(101, cursor.getRecord().getInt(0));
+                        }
+                        Assert.assertFalse(cursor.hasNext());
+                    }
+                }
+            }
+        });
+    }
+
+    private static String factoryName(FunctionFactoryDescriptor overload) {
+        final String name = overload.getImplementation().getClass().getName();
+        final String prefix = "io.questdb.griffin.engine.functions.";
+        return name.startsWith(prefix) ? name.substring(prefix.length()) : name;
+    }
+
+    private static String tableFunctionCall(String signature) {
+        if (signature.endsWith("()")) {
+            return signature;
+        }
+        final String arguments = switch (signature) {
+            case "files(s)" -> "'.'";
+            case "glob(s)" -> "'*.parquet'";
+            case "parquet_scan(s)", "read_parquet(s)" -> "'registry.parquet'";
+            case "wal_transactions(s)", "table_columns(s)", "table_partitions(s)" -> "'registry_wal'";
+            case "generate_series(DD)" -> "1::DOUBLE, 2::DOUBLE";
+            case "generate_series(DDD)" -> "1::DOUBLE, 2::DOUBLE, 0.5::DOUBLE";
+            case "generate_series(LL)" -> "1L, 2L";
+            case "generate_series(LLL)" -> "1L, 2L, 1L";
+            case "generate_series(NNL)" -> "0::TIMESTAMP, 100::TIMESTAMP, 1L";
+            case "generate_series(NNS)" -> "0::TIMESTAMP, 100::TIMESTAMP, '1s'::STRING";
+            case "information_schema._pg_expandarray(V)" -> "ARRAY[1.0]";
+            case "long_sequence(v)" -> "1L";
+            case "sleep(D)", "test_fiber_sleep(D)" -> "0::DOUBLE";
+            default -> throw new AssertionError("missing compile arguments for " + signature);
+        };
+        return signature.substring(0, signature.indexOf('(') + 1) + arguments + ')';
+    }
+
+    private static CairoEngine engineWith(Class<? extends FunctionFactory> replaced, FunctionFactory factory) {
+        return new CairoEngine(configuration) {
+            @Override
+            public Iterable<FunctionFactory> getFunctionFactories() {
+                final var functions = new ArrayList<FunctionFactory>();
+                for (FunctionFactory builtin : super.getFunctionFactories()) {
+                    if (builtin.getClass() != replaced) {
+                        functions.add(builtin);
+                    }
+                }
+                functions.add(factory);
+                return functions;
+            }
+        };
+    }
+
+    /** Whether {@code overload} declares its batch route: an extension, a random generator, a record-free call or an operation. */
+    private static boolean hasRoute(FunctionFactoryDescriptor overload) {
+        final FunctionFactory implementation = overload.getImplementation();
+        return implementation instanceof BatchKernelFactory<?> || implementation instanceof RndFunctionFactory
+                || implementation instanceof RecordFreeFunctionFactory || overload.getScalarLowering() != null;
+    }
+
+    private static long routeGeoHash() {
+        try {
+            return GeoHashes.fromString("u33d8b");
+        } catch (NumericException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    /**
+     * The scalar overloads of the registry the sweep calls: no aggregate, window or table function, and none whose call
+     * has effects beyond its value (it sleeps, crashes, cancels, reloads, waits, or is a test hook).
+     */
+    private static ObjList<FunctionFactoryDescriptor> scalarOverloads() {
+        final TreeMap<String, FunctionFactoryDescriptor> sorted = new TreeMap<>();
+        engine.getFunctionFactoryCache().getFactories().forEach((name, overloads) -> {
+            for (int i = 0, n = overloads.size(); i < n; i++) {
+                final FunctionFactoryDescriptor overload = overloads.getQuick(i);
+                final FunctionFactory factory = overload.getFactory();
+                if (!factory.isGroupBy() && !factory.isWindow() && !factory.isCursor() && !ROUTE_SWEEP_EXCLUDED.contains(name)
+                        && !factory.getClass().getName().startsWith("io.questdb.griffin.engine.functions.test.")) {
+                    sorted.put(factory.getSignature() + ' ' + factory.getClass().getName(), overload);
+                }
+            }
+        });
+        final ObjList<FunctionFactoryDescriptor> overloads = new ObjList<>();
+        sorted.values().forEach(overloads::add);
+        return overloads;
+    }
+
+    /** A factory the registry does not ship, which supplies its batch kernel through the public extension interface. */
+    private static final class OffsetLengthFactory extends LengthStrFunctionFactory implements BatchKernelFactory<FixedWidthKernel> {
+        @Override
+        public boolean canReadAhead() {
+            return true;
+        }
+
+        @Override
+        public FixedWidthKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments,
+                                             boolean negated) throws SqlException {
+            final TextKernel text = compiler.text(arguments.getQuick(0), input);
+            return row -> {
+                final CharSequence value = text.string(row, false);
+                return 100 + (value == null ? -1 : value.length());
+            };
+        }
+
+        @Override
+        public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext context) {
+            return new OffsetLength(args.getQuick(0));
+        }
+    }
+
+    /**
+     * A replacement of the builtin LENGTH of STRING whose kernel is its own function: it declares no scalar lowering of
+     * its own, so it inherits none of the builtin's.
+     */
+    private static final class OffsetLengthReplacement extends LengthStrFunctionFactory implements BatchKernelFactory<BatchKernel> {
+        @Override
+        public BatchKernel compileValue(BatchExpressionCompiler compiler, OutputSchema input, int position, ReadOnlyObjList<BoundExpression> arguments,
+                                        boolean negated) {
+            return compiler.functionValue();
+        }
+
+        @Override
+        public Function newInstance(int position, ObjList<Function> args, IntList argPositions, CairoConfiguration configuration, SqlExecutionContext context) {
+            return new OffsetLength(args.getQuick(0));
+        }
+    }
+
+    private static final class RenamedAdd extends AddIntFunctionFactory {
+        @Override
+        public ScalarLowering.Operation getScalarLowering() {
+            return ScalarLowering.Operation.ADD_INT;
+        }
+
+        @Override
+        public String getSignature() {
+            return "renamed_add(II)";
+        }
+    }
+
+    private static final class OffsetLength extends IntFunction implements UnaryFunction {
+        private final Function argument;
+
+        private OffsetLength(Function argument) {
+            this.argument = argument;
+        }
+
+        @Override
+        public Function getArg() {
+            return argument;
+        }
+
+        @Override
+        public int getInt(Record record) {
+            return 100 + argument.getStrLen(record);
+        }
+    }
+
+    @FunctionalInterface
+    private interface RouteBind {
+        void set(BindVariableService service, int index) throws SqlException;
+    }
+
+    /**
+     * How the sweep spells an argument of a signature type: a column of the sweep table, an alternative column of
+     * another width or precision of the type, constants, the first of which a bind variable also holds; null where the
+     * type has no such spelling. A column of an INTERVAL is a call over timestamp columns, and a sub-query reads a
+     * column of the type the call compares it with.
+     */
+    private record RouteType(int tag, String typeName, @Nullable String column, @Nullable String alternative, String[] constants,
+                             @Nullable RouteBind bind) {
+        // the constants of text arguments: the operands of parsers, units, zones, patterns, addresses and paths
+        private static final String[] TEXT_CONSTANTS = {"'abc'", "'d'", "'1h'", "'year'", "'Europe/London'", "'00:15'", "'yyyy-MM-dd'",
+                "'1.2.3.4'", "'1.2.3.0/24'", "'255.255.0.0'", "'u33'", "'0x01'", "'11111111-2222-3333-4444-555555555555'", "'3'", "'.a'",
+                "'2024-01-02T03:04:05.123456Z'", "''", "NULL"};
+
+        static @Nullable RouteType of(int tag, boolean isArray) {
+            if (isArray) {
+                return tag == ColumnType.DOUBLE ? new RouteType(ColumnType.ARRAY, "DOUBLE[]", "c_arr", null, new String[]{"ARRAY[1.0, 2.0]"}, null) : null;
+            }
+            return switch (tag) {
+                case ColumnType.BOOLEAN -> new RouteType(tag, "BOOLEAN", "c_bool", null, new String[]{"true"}, (s, i) -> s.setBoolean(i, true));
+                case ColumnType.BYTE -> new RouteType(tag, "BYTE", "c_byte", null, new String[]{"1::BYTE"}, (s, i) -> s.setByte(i, (byte) 1));
+                case ColumnType.SHORT -> new RouteType(tag, "SHORT", "c_short", null, new String[]{"2::SHORT"}, (s, i) -> s.setShort(i, (short) 2));
+                case ColumnType.CHAR -> new RouteType(tag, "CHAR", "c_char", null, new String[]{"'a'", "'d'", "'t'", "'1'"}, (s, i) -> s.setChar(i, 'a'));
+                case ColumnType.INT -> new RouteType(tag, "INT", "c_int", null, new String[]{"3", "30", "-1", "NULL"}, (s, i) -> s.setInt(i, 3));
+                case ColumnType.LONG -> new RouteType(tag, "LONG", "c_long", null, new String[]{"4::LONG", "NULL::LONG"}, (s, i) -> s.setLong(i, 4));
+                case ColumnType.DATE -> new RouteType(tag, "DATE", "c_date", null, new String[]{"'2024-01-02'::DATE"}, (s, i) -> s.setDate(i, 1_704_153_600_000L));
+                case ColumnType.TIMESTAMP -> new RouteType(tag, "TIMESTAMP", "c_ts", "c_tsn",
+                        new String[]{"'2024-01-02T03:04:05.123456Z'::TIMESTAMP", "'2024-01-01'::TIMESTAMP"}, (s, i) -> s.setTimestamp(i, 1_704_164_645_123_456L));
+                case ColumnType.FLOAT -> new RouteType(tag, "FLOAT", "c_float", null, new String[]{"1.5::FLOAT"}, (s, i) -> s.setFloat(i, 1.5f));
+                case ColumnType.DOUBLE -> new RouteType(tag, "DOUBLE", "c_double", null, new String[]{"2.5", "NULL::DOUBLE"}, (s, i) -> s.setDouble(i, 2.5));
+                case ColumnType.STRING -> new RouteType(tag, "STRING", "c_str", null, TEXT_CONSTANTS, (s, i) -> s.setStr(i, "abc"));
+                case ColumnType.VARCHAR -> new RouteType(tag, "VARCHAR", "c_varchar", null, varchar(TEXT_CONSTANTS), (s, i) -> s.setVarchar(i, new Utf8String("abc")));
+                case ColumnType.SYMBOL -> new RouteType(tag, "SYMBOL", "c_sym", "c_isym", new String[]{"'abc'::SYMBOL"}, null);
+                case ColumnType.LONG256 -> new RouteType(tag, "LONG256", "c_l256", null, new String[]{"'0x01'::LONG256"}, (s, i) -> s.setLong256(i, 1, 0, 0, 0));
+                case ColumnType.LONG128 -> new RouteType(tag, "LONG128", "c_l128", null, new String[]{"to_long128(1, 2)"}, null);
+                case ColumnType.GEOHASH -> new RouteType(tag, "GEOHASH(6c)", "c_geo", "c_sgeo", new String[]{"#u33d8b", "#u3"},
+                        (s, i) -> s.setGeoHash(i, ROUTE_GEOHASH, ColumnType.getGeoHashTypeWithBits(30)));
+                case ColumnType.BINARY -> new RouteType(tag, "BINARY", "c_bin", null, new String[]{"NULL::BINARY"}, null);
+                case ColumnType.UUID -> new RouteType(tag, "UUID", "c_uuid", null, new String[]{"'11111111-2222-3333-4444-555555555555'::UUID"},
+                        (s, i) -> s.setUuid(i, 0x4444_5555_5555_5555L, 0x1111_1111_2222_3333L));
+                case ColumnType.IPv4 -> new RouteType(tag, "IPV4", "c_ip", null, new String[]{"'1.2.3.4'::IPV4"}, (s, i) -> s.setIPv4(i, "1.2.3.4"));
+                case ColumnType.DECIMAL -> new RouteType(tag, "DECIMAL(18,4)", "c_dec", "c_wdec", new String[]{"'1.25'::DECIMAL(18,4)", "2"},
+                        (s, i) -> s.setDecimal(i, 0, 0, 0, 12_500, ColumnType.getDecimalType(18, 4)));
+                case ColumnType.INTERVAL -> new RouteType(tag, "INTERVAL", "interval(c_ts, c_ts)", "interval(c_tsn, c_tsn)",
+                        new String[]{"interval('2024-01-01', '2024-01-02')"}, null);
+                case ColumnType.NULL -> new RouteType(tag, "NULL", null, null, new String[]{"NULL"}, null);
+                case ColumnType.ARRAY_STRING -> new RouteType(tag, "text[]", null, null, new String[]{"'{abc,d}'::text[]"}, null);
+                case ColumnType.REGCLASS -> new RouteType(tag, "regclass", null, null, new String[]{"'sweep'::regclass"}, null);
+                case ColumnType.REGPROCEDURE -> new RouteType(tag, "regprocedure", null, null, new String[]{"'abc'::regprocedure"}, null);
+                default -> null;
+            };
+        }
+
+        /** The sub-query that reads a column of {@code partner}, the type of the operand the call compares it with. */
+        static RouteType subquery(@Nullable RouteType partner) {
+            final String column = partner == null || partner.column == null ? "c_ts" : partner.column;
+            return new RouteType(ColumnType.CURSOR, "CURSOR", null, null, new String[]{"(SELECT " + column + " FROM sweep LIMIT 4, 5)"}, null);
+        }
+
+        private static String[] varchar(String[] constants) {
+            final String[] varchars = new String[constants.length];
+            for (int i = 0; i < constants.length; i++) {
+                varchars[i] = constants[i] + "::VARCHAR";
+            }
+            return varchars;
+        }
+    }
+
+    /** A call of the sweep: its SQL and the bind variables it reads. */
+    private static final class RouteCall {
+        // the element types of a variadic argument list
+        private static final int[] ELEMENT_TYPES = {ColumnType.BOOLEAN, ColumnType.BYTE, ColumnType.SHORT, ColumnType.CHAR, ColumnType.INT,
+                ColumnType.LONG, ColumnType.DATE, ColumnType.TIMESTAMP, ColumnType.FLOAT, ColumnType.DOUBLE, ColumnType.STRING,
+                ColumnType.VARCHAR, ColumnType.SYMBOL, ColumnType.LONG256, ColumnType.LONG128, ColumnType.GEOHASH, ColumnType.BINARY,
+                ColumnType.UUID, ColumnType.IPv4, ColumnType.DECIMAL, ColumnType.INTERVAL};
+        private final ObjList<RouteBind> binds = new ObjList<>();
+        private final String sql;
+
+        private RouteCall(String sql, ObjList<RouteBind> binds) {
+            this.sql = sql;
+            this.binds.addAll(binds);
+        }
+
+        /** The calls of {@code overload}, one per spelling of its arguments, each spelling once. */
+        static void of(FunctionFactoryDescriptor overload, ObjList<RouteCall> calls) {
+            final int count = overload.getSigArgCount();
+            final boolean isVariadic = count > 0 && overload.getArgType(count - 1) == ColumnType.VAR_ARG;
+            final ObjList<RouteType> fixed = new ObjList<>();
+            final IntList constants = new IntList();
+            int subqueries = 0;
+            for (int i = 0, n = isVariadic ? count - 1 : count; i < n; i++) {
+                final int flags = overload.getArgTypeWithFlags(i);
+                final int tag = overload.getArgType(i);
+                if (tag == ColumnType.CURSOR) {
+                    fixed.add(null);
+                    constants.add(1);
+                    subqueries++;
+                    continue;
+                }
+                final RouteType type = RouteType.of(tag, FunctionFactoryDescriptor.isArray(flags));
+                if (type == null) {
+                    return;
+                }
+                fixed.add(type);
+                constants.add(FunctionFactoryDescriptor.isConstant(flags) ? 1 : 0);
+            }
+            if (subqueries > 0) {
+                RouteType partner = null;
+                for (int i = 0, n = fixed.size(); i < n && partner == null; i++) {
+                    partner = fixed.getQuick(i);
+                }
+                for (int i = 0, n = fixed.size(); i < n; i++) {
+                    if (fixed.getQuick(i) == null) {
+                        fixed.setQuick(i, RouteType.subquery(partner));
+                    }
+                }
+            }
+            final TreeSet<String> spelled = new TreeSet<>();
+            if (!isVariadic) {
+                spell(overload, fixed, constants, calls, spelled);
+                return;
+            }
+            // an array subscript reads the indexes of its leading dimensions alone
+            if (overload.getName().equals("[]")) {
+                spell(overload, fixed, constants, calls, spelled);
+                return;
+            }
+            final boolean isConstantList = FunctionFactoryDescriptor.isConstant(overload.getArgTypeWithFlags(count - 1));
+            final ObjList<RouteType> elements = new ObjList<>();
+            // a list of the type of the first argument, as IN and WITHIN read, and of each type
+            if (fixed.size() > 0) {
+                elements.add(fixed.getQuick(0));
+            }
+            for (int elementType : ELEMENT_TYPES) {
+                elements.add(RouteType.of(elementType, false));
+            }
+            elements.add(RouteType.of(ColumnType.DOUBLE, true));
+            for (int e = 0, m = elements.size(); e < m; e++) {
+                final ObjList<RouteType> types = new ObjList<>();
+                types.addAll(fixed);
+                final IntList flags = new IntList();
+                flags.addAll(constants);
+                for (int i = 0; i < 2; i++) {
+                    types.add(elements.getQuick(e));
+                    flags.add(isConstantList ? 1 : 0);
+                }
+                spell(overload, types, flags, calls, spelled);
+            }
+        }
+
+        private static void add(FunctionFactoryDescriptor overload, ObjList<RouteType> types, ObjList<String> args, ObjList<RouteBind> binds,
+                                ObjList<RouteCall> calls, TreeSet<String> spelled) {
+            final String expression = format(overload, types, args);
+            if (expression != null && spelled.add(expression)) {
+                calls.add(new RouteCall("SELECT " + expression + " v FROM sweep", binds));
+            }
+        }
+
+        private static void spell(FunctionFactoryDescriptor overload, ObjList<RouteType> types, IntList constants, ObjList<RouteCall> calls,
+                                  TreeSet<String> spelled) {
+            final int n = types.size();
+            int first = -1;
+            for (int i = 0; i < n && first < 0; i++) {
+                if (constants.getQuick(i) == 0) {
+                    first = i;
+                }
+            }
+            // all columns, all alternative columns, the first argument a column, all bind variables, the first argument a
+            // constant; each with the first constant of each type
+            for (int spelling = 0; spelling < 5; spelling++) {
+                final ObjList<String> args = new ObjList<>();
+                final ObjList<RouteBind> binds = new ObjList<>();
+                for (int i = 0; i < n; i++) {
+                    final RouteType type = types.getQuick(i);
+                    String arg = null;
+                    if (constants.getQuick(i) == 0) {
+                        arg = switch (spelling) {
+                            case 0 -> type.column;
+                            case 1 -> type.alternative != null ? type.alternative : type.column;
+                            case 2 -> i == first ? type.column : null;
+                            case 3 -> type.bind != null ? "$" + (binds.size() + 1) : null;
+                            default -> i == first ? null : type.column;
+                        };
+                        if (spelling == 3 && arg != null) {
+                            binds.add(type.bind);
+                        }
+                    }
+                    args.add(arg != null ? arg : type.constants[0]);
+                }
+                add(overload, types, args, binds, calls, spelled);
+            }
+            if (first < 0) {
+                return;
+            }
+            // the first non-constant argument a column of each type the call converts to its type, the others columns
+            final RouteType declared = types.getQuick(first);
+            for (int elementType : ELEMENT_TYPES) {
+                final RouteType other = RouteType.of(elementType, false);
+                if (other == null || other.column == null || elementType == declared.tag || declared.tag == ColumnType.ARRAY
+                        || ColumnType.overloadDistance((short) elementType, (short) declared.tag) == ColumnType.OVERLOAD_NONE) {
+                    continue;
+                }
+                final ObjList<String> args = new ObjList<>();
+                for (int i = 0; i < n; i++) {
+                    final RouteType type = types.getQuick(i);
+                    args.add(i == first ? other.column : constants.getQuick(i) == 0 && type.column != null ? type.column : type.constants[0]);
+                }
+                final ObjList<RouteType> converted = new ObjList<>();
+                converted.addAll(types);
+                converted.setQuick(first, other);
+                add(overload, converted, args, new ObjList<>(), calls, spelled);
+            }
+            // each other constant of each argument, with the first argument a column and the others their first constant,
+            // and of every argument of the type at once
+            for (int i = 0; i < n; i++) {
+                final RouteType type = types.getQuick(i);
+                for (int c = 1; c < type.constants.length; c++) {
+                    final ObjList<String> args = new ObjList<>();
+                    for (int j = 0; j < n; j++) {
+                        final RouteType other = types.getQuick(j);
+                        args.add(j == i ? type.constants[c] : j == first && other.column != null ? other.column : other.constants[0]);
+                    }
+                    add(overload, types, args, new ObjList<>(), calls, spelled);
+                    final ObjList<String> same = new ObjList<>();
+                    for (int j = 0; j < n; j++) {
+                        final RouteType other = types.getQuick(j);
+                        same.add(j == first && other.column != null ? other.column : other.tag == type.tag ? type.constants[c] : other.constants[0]);
+                    }
+                    add(overload, types, same, new ObjList<>(), calls, spelled);
+                }
+            }
+        }
+
+        /** The SQL of a call of {@code overload} over {@code args}, or null for a call the sweep does not spell. */
+        private static @Nullable String format(FunctionFactoryDescriptor overload, ObjList<RouteType> types, ObjList<String> args) {
+            final String name = overload.getName();
+            final int n = args.size();
+            switch (name) {
+                case "cast":
+                    return n == 2 ? "CAST(" + args.getQuick(0) + " AS " + types.getQuick(1).typeName + ")" : null;
+                case "case":
+                    return "CASE WHEN c_bool THEN " + args.getQuick(0) + " ELSE " + args.getQuick(1) + " END";
+                case "switch":
+                    return "CASE c_int WHEN 3 THEN " + args.getQuick(0) + " ELSE " + args.getQuick(1) + " END";
+                case "in":
+                    return "(" + args.getQuick(0) + " IN (" + join(args, 1) + "))";
+                case "between":
+                    return "(" + args.getQuick(0) + " BETWEEN " + args.getQuick(1) + " AND " + args.getQuick(2) + ")";
+                case "within":
+                    return "(" + args.getQuick(0) + " WITHIN (" + join(args, 1) + "))";
+                case "not":
+                    return "(NOT " + args.getQuick(0) + ")";
+                case "<>all":
+                    return "(" + args.getQuick(0) + " <> ALL(" + args.getQuick(1) + "))";
+                case "[]":
+                    return types.getQuick(1).tag == ColumnType.INTERVAL ? args.getQuick(0) + "[1:2]" : args.getQuick(0) + "[" + join(args, 1) + "]";
+                case ".", ":", "VARCHAR":
+                    return null;
+                default:
+                    if (Character.isLetter(name.charAt(0)) || name.charAt(0) == '_') {
+                        return name.equals("and") || name.equals("or") || name.equals("like") || name.equals("ilike")
+                                ? "(" + args.getQuick(0) + " " + name + " " + args.getQuick(1) + ")"
+                                : name + "(" + join(args, 0) + ")";
+                    }
+                    return n == 1 ? "(" + name + " " + args.getQuick(0) + ")" : n == 2 ? "(" + args.getQuick(0) + " " + name + " " + args.getQuick(1) + ")" : null;
+            }
+        }
+
+        private static String join(ObjList<String> args, int from) {
+            final StringBuilder sb = new StringBuilder();
+            for (int i = from, n = args.size(); i < n; i++) {
+                sb.append(i > from ? ", " : "").append(args.getQuick(i));
+            }
+            return sb.toString();
+        }
+
+        /**
+         * The rows of the call on {@code queryEngine}, or its error: a compile error is reported as such, and any other
+         * throwable but a SQL error fails the sweep.
+         */
+        String run(QueryEngine queryEngine) throws SqlException {
+            bindVariableService.clear();
+            for (int i = 0, n = binds.size(); i < n; i++) {
+                binds.getQuick(i).set(bindVariableService, i);
+            }
+            sqlExecutionContext.setQueryEngine(queryEngine);
+            try (RecordCursorFactory factory = compile(queryEngine)) {
+                if (factory == null) {
+                    return ROUTE_COMPILE_ERROR;
+                }
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    final StringSink rows = new StringSink();
+                    CursorPrinter.println(cursor, factory.getMetadata(), rows, true, true);
+                    return rows.toString();
+                }
+            } catch (SqlException e) {
+                return "error [" + e.getPosition() + "] " + e.getFlyweightMessage() + '\n';
+            } catch (CairoException | ImplicitCastException e) {
+                return "error " + e.getFlyweightMessage() + '\n';
+            } catch (RuntimeException e) {
+                // legacy's own failures, which the batch engine reproduces
+                return "error " + e.getClass().getSimpleName() + ": " + e.getMessage() + '\n';
+            } finally {
+                sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+                bindVariableService.clear();
+            }
+        }
+
+        private @Nullable RecordCursorFactory compile(QueryEngine queryEngine) throws SqlException {
+            try {
+                return select(sql);
+            } catch (SqlException | CairoException | ImplicitCastException | UnsupportedOperationException e) {
+                if (queryEngine == QueryEngine.LEGACY) {
+                    return null;
+                }
+                throw e;
+            }
+        }
+    }
+}

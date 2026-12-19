@@ -38,7 +38,7 @@ import io.questdb.std.Decimals;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
-public class CountDecimalWindowFunctionFactory extends AbstractWindowFunctionFactory {
+public class CountDecimalWindowFunctionFactory extends AbstractWindowFunctionFactory.ResumableArguments implements AbstractWindowFunctionFactory.RowsFrames {
 
     private static final CountFunctionFactoryHelper.IsRecordNotNull DECIMAL16_NOT_NULL =
             (arg, record) -> arg.getDecimal16(record) != Decimals.DECIMAL16_NULL;

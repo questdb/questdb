@@ -25,6 +25,7 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.sql.Function;
+import io.questdb.griffin.engine.functions.DeferredScalarBooleanFunction;
 import io.questdb.griffin.engine.functions.GroupByFunction;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.functions.groupby.HashJoinGroupByAggregates;
@@ -50,6 +51,7 @@ public final class FunctionFlags {
                 | (function.isNonDeterministic() ? BoundExpression.NON_DETERMINISTIC : 0)
                 | (function.isStableWithinExecution() ? BoundExpression.STABLE_WITHIN_EXECUTION : 0)
                 | (function.isRandom() ? BoundExpression.RANDOM : 0)
+                | (function instanceof DeferredScalarBooleanFunction.Scalar ? BoundExpression.SCALAR_SUBQUERY : 0)
                 | (function.supportsRandomAccess() ? 0 : BoundExpression.NO_RANDOM_ACCESS)
                 | (function instanceof WindowFunction window ? windowFlags(window) : 0)
                 | (function.supportsParallelism() ? 0 : BoundExpression.NO_PARALLELISM)
@@ -57,7 +59,13 @@ public final class FunctionFlags {
     }
 
     private static int aggregateFlags(GroupByFunction aggregate) {
-        return (aggregate.isEarlyExitSupported() ? BoundExpression.EARLY_EXIT : 0)
+        final int order = switch (aggregate.getAccumulationOrder()) {
+            case ANY -> 0;
+            case PER_GROUP -> BoundExpression.ORDER_SENSITIVE_MERGE;
+            case INPUT -> BoundExpression.ORDER_SENSITIVE_ACCUMULATION;
+        };
+        return order
+                | (aggregate.isEarlyExitSupported() ? BoundExpression.EARLY_EXIT : 0)
                 | (aggregate.isAscendingTimestampRequired() ? BoundExpression.ASCENDING_TIMESTAMP : 0)
                 | (aggregate.isTimestampArgumentRequired() ? BoundExpression.TIMESTAMP_ARGUMENT : 0)
                 | (aggregate.isStateSelfContained() ? BoundExpression.SELF_CONTAINED_STATE : 0)

@@ -28,7 +28,7 @@ import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
+import io.questdb.griffin.engine.functions.RecordFreeFunctionFactory;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -48,7 +48,7 @@ import io.questdb.std.Unsafe;
  * leak. It is a test-only helper (only referenced from tests) that frees its buffer in {@link
  * Func#close()}, so a correctly-managed caller never leaks it.
  */
-public class TestRuntimeConstAllocatingTimestampFunctionFactory implements FunctionFactory {
+public class TestRuntimeConstAllocatingTimestampFunctionFactory implements RecordFreeFunctionFactory {
     private static final long ALLOC_BYTES = 1024;
 
     @Override
@@ -93,7 +93,7 @@ public class TestRuntimeConstAllocatingTimestampFunctionFactory implements Funct
         }
     }
 
-    private static class Func extends TimestampFunction {
+    private static class Func extends TimestampFunction implements RecordFreeFunctionFactory.Num {
         private final long value;
         private long addr;
 
@@ -112,6 +112,11 @@ public class TestRuntimeConstAllocatingTimestampFunctionFactory implements Funct
 
         @Override
         public long getTimestamp(Record rec) {
+            return getLong();
+        }
+
+        @Override
+        public long getLong() {
             return value;
         }
 

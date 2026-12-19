@@ -32,11 +32,17 @@ import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.std.IntList;
 import io.questdb.std.MemoryTag;
+import io.questdb.std.ObjList;
 import io.questdb.std.Os;
 import io.questdb.std.Unsafe;
 
-public final class MemoryMetricsRecordCursorFactory extends AbstractRecordCursorFactory {
+public final class MemoryMetricsRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     private static final RecordMetadata METADATA;
     private static final int METRIC_COUNT = MemoryTag.SIZE + 2; // 1 per each tag + 2 extra for total memory and rss 
     private static final String[] KEYS = new String[METRIC_COUNT];
@@ -48,10 +54,20 @@ public final class MemoryMetricsRecordCursorFactory extends AbstractRecordCursor
     }
 
     @Override
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("memory_metrics");
+    }
+
+    @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) {
         collectMetrics(values);
         cursor.of(KEYS, values, executionContext.getCircuitBreaker());
         return cursor;
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override

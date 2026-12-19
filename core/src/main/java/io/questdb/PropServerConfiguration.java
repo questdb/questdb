@@ -38,6 +38,7 @@ import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TableUtils;
 import io.questdb.cairo.idx.PostingIndexUtils;
 import io.questdb.cairo.idx.PostingIndexWriter;
+import io.questdb.cairo.read.ColumnReadMode;
 import io.questdb.cairo.sql.SqlExecutionCircuitBreakerConfiguration;
 import io.questdb.cutlass.auth.AuthUtils;
 import io.questdb.cutlass.http.BrowserAllowedOrigins;
@@ -61,6 +62,7 @@ import io.questdb.cutlass.qwp.server.QwpUdpReceiverConfiguration;
 import io.questdb.cutlass.text.CsvFileIndexer;
 import io.questdb.cutlass.text.TextConfiguration;
 import io.questdb.cutlass.text.types.InputFormatConfiguration;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlParser;
 import io.questdb.griffin.SqlUtil;
@@ -168,6 +170,10 @@ public class PropServerConfiguration implements ServerConfiguration {
     private static final String ILP_PROTO_SUPPORT_VERSIONS = "[1,2,3]";
     private static final String ILP_PROTO_SUPPORT_VERSIONS_NAME = "line.proto.support.versions";
     private static final String ILP_PROTO_TRANSPORTS = "ilp.proto.transports";
+    // Each read worker keeps one positional read of a window in flight, and such large reads saturate a device at a far
+    // lower queue depth than 256: more threads only wait on the same queues. The engine starts the threads at the first
+    // explicit read, where a count the JVM cannot start would fail the query rather than the startup.
+    private static final int MAX_BATCH_READ_WORKER_COUNT = 256;
     private static final long MAX_MEMORY_USAGE_LOG_INTERVAL_MILLIS = 24L * 60 * 60 * 1000;
     // Keeps WAL apply block row counts, and the look-ahead txn estimates derived from them, within int range
     private static final long MAX_WAL_APPLY_BLOCK_MAX_ROWS = 2_000_000_000L;
@@ -639,6 +645,13 @@ public class PropServerConfiguration implements ServerConfiguration {
     private final int sqlJitIRMemoryPageSize;
     private final int sqlJitMaxInListSizeThreshold;
     private final int sqlJitMode;
+    private final QueryEngine sqlQueryEngine;
+    private final ColumnReadMode batchReadMode;
+    private final boolean batchReadDirectIoEnabled;
+    private final long batchReadLateGapBytes;
+    private final boolean batchReadLateMaterializationEnabled;
+    private final int batchReadLocatorOpenPartitions;
+    private final int batchReadWorkerCount;
     private final int sqlJoinContextPoolCapacity;
     private final int sqlJoinMetadataMaxResizes;
     private final int sqlJoinMetadataPageSize;
@@ -2104,6 +2117,21 @@ public class PropServerConfiguration implements ServerConfiguration {
             }
 
             this.sqlJitMode = getSqlJitMode(properties, env);
+            this.sqlQueryEngine = getSqlQueryEngine(properties, env);
+            this.batchReadMode = getBatchReadMode(properties, env);
+            this.batchReadDirectIoEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_DIRECT_IO_ENABLED, false);
+            this.batchReadLateGapBytes = getLongSize(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_LATE_GAP_BYTES, 16 * 1024, 0);
+            this.batchReadLateMaterializationEnabled = getBoolean(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_LATE_MATERIALIZATION_ENABLED, true);
+            this.batchReadLocatorOpenPartitions = getInt(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS, 16);
+            if (batchReadLocatorOpenPartitions < 1) {
+                throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_BATCH_READ_LOCATOR_OPEN_PARTITIONS.getPropertyPath(),
+                        String.valueOf(batchReadLocatorOpenPartitions));
+            }
+            this.batchReadWorkerCount = getInt(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT, 4);
+            if (batchReadWorkerCount < 0 || batchReadWorkerCount > MAX_BATCH_READ_WORKER_COUNT) {
+                throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_BATCH_READ_WORKER_COUNT.getPropertyPath(),
+                        String.valueOf(batchReadWorkerCount));
+            }
             this.sqlJitIRMemoryPageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_JIT_IR_MEMORY_PAGE_SIZE, 8 * 1024);
             this.sqlJitIRMemoryMaxPages = getInt(properties, env, PropertyKey.CAIRO_SQL_JIT_IR_MEMORY_MAX_PAGES, 8);
             this.sqlJitBindVarsMemoryPageSize = getIntSize(properties, env, PropertyKey.CAIRO_SQL_JIT_BIND_VARS_MEMORY_PAGE_SIZE, 4 * 1024);
@@ -3281,6 +3309,24 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         throw ServerConfigurationException.forInvalidKey(key.getPropertyPath(), strategy);
+    }
+
+    private ColumnReadMode getBatchReadMode(Properties properties, @Nullable Map<String, String> env) throws ServerConfigurationException {
+        final String value = getString(properties, env, PropertyKey.CAIRO_SQL_BATCH_READ_MODE, ColumnReadMode.MMAP.getName());
+        final ColumnReadMode mode = ColumnReadMode.of(value);
+        if (mode == null) {
+            throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_BATCH_READ_MODE.getPropertyPath(), value);
+        }
+        return mode;
+    }
+
+    private QueryEngine getSqlQueryEngine(Properties properties, @Nullable Map<String, String> env) throws ServerConfigurationException {
+        final String value = getString(properties, env, PropertyKey.CAIRO_SQL_QUERY_ENGINE, QueryEngine.LEGACY.getName());
+        final QueryEngine engine = QueryEngine.of(value);
+        if (engine == null) {
+            throw ServerConfigurationException.forInvalidKey(PropertyKey.CAIRO_SQL_QUERY_ENGINE.getPropertyPath(), value);
+        }
+        return engine;
     }
 
     private int getSqlJitMode(Properties properties, @Nullable Map<String, String> env) {
@@ -4773,6 +4819,26 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public long getBatchReadLateGapBytes() {
+            return batchReadLateGapBytes;
+        }
+
+        @Override
+        public int getBatchReadLocatorOpenPartitions() {
+            return batchReadLocatorOpenPartitions;
+        }
+
+        @Override
+        public ColumnReadMode getBatchReadMode() {
+            return batchReadMode;
+        }
+
+        @Override
+        public int getBatchReadWorkerCount() {
+            return batchReadWorkerCount;
+        }
+
+        @Override
         public int getBinaryEncodingMaxLength() {
             return binaryEncodingMaxLength;
         }
@@ -6076,6 +6142,11 @@ public class PropServerConfiguration implements ServerConfiguration {
         }
 
         @Override
+        public QueryEngine getSqlQueryEngine() {
+            return sqlQueryEngine;
+        }
+
+        @Override
         public int getSqlJoinContextPoolCapacity() {
             return sqlJoinContextPoolCapacity;
         }
@@ -6619,6 +6690,16 @@ public class PropServerConfiguration implements ServerConfiguration {
         @Override
         public boolean isAllPartitionOperationsAllowed() {
             return sqlAllPartitionOperationsAllowed;
+        }
+
+        @Override
+        public boolean isBatchReadDirectIoEnabled() {
+            return batchReadDirectIoEnabled;
+        }
+
+        @Override
+        public boolean isBatchReadLateMaterializationEnabled() {
+            return batchReadLateMaterializationEnabled;
         }
 
         @Override

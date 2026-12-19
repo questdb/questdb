@@ -35,21 +35,27 @@ import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.TableColumnMetadata;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
-import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordMetadata;
-import io.questdb.cairo.sql.SqlExecutionCircuitBreaker;
 import io.questdb.cairo.sql.StaticSymbolTable;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.batch.BatchSource;
+import io.questdb.griffin.batch.BatchSourceProvider;
+import io.questdb.griffin.batch.CursorBatchSource;
+import io.questdb.griffin.batch.ExplainNode;
+import io.questdb.griffin.engine.functions.catalogue.CatalogueRecordCursor;
+import io.questdb.griffin.engine.functions.catalogue.CatalogueRows;
 import io.questdb.std.IntList;
+import io.questdb.std.ObjList;
 import io.questdb.std.Transient;
 import io.questdb.std.str.StringSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory {
+public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory implements BatchSourceProvider {
     public static final int N_NAME_COL = 0;
     public static final int N_TYPE_COL = N_NAME_COL + 1;
     private static final int N_INDEXED_COL = N_TYPE_COL + 1;
@@ -65,7 +71,7 @@ public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory 
     private static final int N_INDEX_TYPE_COL = N_UPSERT_KEY_COL + 1;
     private static final int N_INDEX_INCLUDE_COL = N_INDEX_TYPE_COL + 1;
     private static final RecordMetadata METADATA;
-    private final ShowColumnsCursor cursor = new ShowColumnsCursor();
+    private final CatalogueRecordCursor cursor = new CatalogueRecordCursor(new ColumnRows());
     private final TableToken tableToken;
     private final int tokenPosition;
     private final SqlExecutionContext.TableFunctionView view;
@@ -78,9 +84,19 @@ public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory 
     }
 
     @Override
-    public RecordCursor getCursor(SqlExecutionContext executionContext) {
+    public ExplainNode explain(ObjList<CharSequence> arguments) {
+        return new ExplainNode("Function Scan").table("table_columns").detail("of", tableToken.getTableName());
+    }
+
+    @Override
+    public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         executionContext.getCircuitBreaker().statefulThrowExceptionIfTrippedTimeThrottledOrYield();
-        return cursor.of(executionContext, tableToken, tokenPosition, view);
+        return cursor.of(executionContext);
+    }
+
+    @Override
+    public BatchSource newBatchSource(IntList columnIndexes) {
+        return new CursorBatchSource(this, columnIndexes);
     }
 
     @Override
@@ -94,30 +110,25 @@ public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory 
         sink.meta("of").val(tableToken.getTableName());
     }
 
-    private static class ShowColumnsCursor implements NoRandomAccessRecordCursor {
+    /**
+     * The columns of the table, read from the metadata cache, with the symbol table sizes of its reader.
+     */
+    private class ColumnRows implements CatalogueRows {
         private final StringSink includeSink = new StringSink();
         private final StringSink includeSinkB = new StringSink();
         private final ShowColumnsRecord record = new ShowColumnsRecord();
         private final IntList staticSymbolTableSizes = new IntList();
         private CairoColumn cairoColumn = new CairoColumn();
         private CairoTable cairoTable;
-        private SqlExecutionCircuitBreaker circuitBreaker;
         private int columnIndex;
 
         @Override
-        public void close() {
-            cairoTable = null;
-            cairoColumn = null;
-        }
-
-        @Override
-        public Record getRecord() {
+        public Record getRow() {
             return record;
         }
 
         @Override
-        public boolean hasNext() {
-            circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
+        public boolean next() {
             if (columnIndex < cairoTable.getColumnCount() - 1) {
                 cairoColumn = cairoTable.getColumnQuiet(++columnIndex);
                 return true;
@@ -125,7 +136,13 @@ public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory 
             return false;
         }
 
-        public ShowColumnsCursor of(CairoTable cairoTable, @Transient @Nullable TableReader tableReader) {
+        @Override
+        public void release() {
+            cairoTable = null;
+            cairoColumn = null;
+        }
+
+        private void of(CairoTable cairoTable, @Transient @Nullable TableReader tableReader) {
             this.cairoTable = cairoTable;
             staticSymbolTableSizes.restoreInitialCapacity();
             staticSymbolTableSizes.setAll(cairoTable.getColumnCount(), 0);
@@ -146,15 +163,14 @@ public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory 
                 }
             }
             toTop();
-            return this;
         }
 
-        public ShowColumnsCursor of(SqlExecutionContext executionContext, TableToken tableToken, int tokenPosition, SqlExecutionContext.TableFunctionView view) {
+        @Override
+        public void open(SqlExecutionContext executionContext) {
             // Compilation already checked visibility, but the factory can be cached across a revoke.
             if (!executionContext.isTableFunctionVisible(tableToken, view)) {
                 throw CairoException.tableDoesNotExist(tableToken.getTableName()).position(tokenPosition);
             }
-            this.circuitBreaker = executionContext.getCircuitBreaker();
             final CairoEngine engine = executionContext.getCairoEngine();
             // The token is resolved from the synchronously loaded registry, but the
             // metadata cache is hydrated lazily; hydrate this table on demand so we do
@@ -169,24 +185,16 @@ public class ShowColumnsRecordCursorFactory extends AbstractRecordCursorFactory 
                     // no reader to open. Live views are physical WAL-backed tables that do own their
                     // symbol maps, so they take the reader path and report real symbol table sizes.
                     if (tableToken.isView()) {
-                        return of(cairoTable, null);
+                        of(cairoTable, null);
+                        return;
                     }
                     try (TableReader tableReader = engine.getReader(tableToken)) {
-                        return of(cairoTable, tableReader);
+                        of(cairoTable, tableReader);
+                        return;
                     }
                 }
             }
             throw CairoException.tableDoesNotExist(tableToken.getTableName()).position(tokenPosition);
-        }
-
-        @Override
-        public long preComputedStateSize() {
-            return 0;
-        }
-
-        @Override
-        public long size() {
-            return -1;
         }
 
         @Override

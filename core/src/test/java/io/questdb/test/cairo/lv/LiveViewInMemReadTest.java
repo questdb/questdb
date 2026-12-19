@@ -44,7 +44,9 @@ import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.TimeFrameCursor;
 import io.questdb.cairo.vm.Vm;
 import io.questdb.cairo.vm.api.MemoryCMARW;
+import io.questdb.griffin.QueryEngine;
 import io.questdb.griffin.SqlException;
+import io.questdb.griffin.batch.BatchRecordCursorFactory;
 import io.questdb.griffin.engine.lv.LiveViewPageFrameCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursor;
 import io.questdb.griffin.engine.lv.LiveViewRecordCursorFactory;
@@ -149,7 +151,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             // Aligned identity read: same LV-table version on both sides.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertTrue("aligned identity read must be routing-eligible", cursor.isRoutingEligible());
@@ -168,14 +170,14 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // the seam - the cursor resolves each projected column to its tier column
             // through the scan's mapping.
             try (
-                    RecordCursorFactory factory = select("SELECT rn FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT rn FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertEquals("timestamp-pruned projection must route lead-only",
                         LiveViewRecordCursor.ROUTING_LEAD_ONLY_FWD, cursor.routingMode());
             }
             try (
-                    RecordCursorFactory factory = select("SELECT ts, rn FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT ts, rn FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertEquals("timestamp-bearing pruned projection must keep the seam",
@@ -199,7 +201,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // report. The fence must fall back to disk-only.
             slot.setLvSeqTxn(slot.lvSeqTxn() + 1000);
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertFalse("seqTxn mismatch must not be routing-eligible", cursor.isRoutingEligible());
@@ -231,7 +233,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             // A seam read holds the pin for its lifetime, released on close.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertEquals("aligned identity read must seam",
@@ -242,7 +244,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             // A timestamp-pruned projection routes lead-only, so it holds the pin too.
             try (
-                    RecordCursorFactory factory = select("SELECT rn FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT rn FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertEquals("timestamp-pruned projection must route lead-only",
@@ -253,7 +255,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             // So does a backward scan.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv ORDER BY ts DESC");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv ORDER BY ts DESC");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertEquals("backward scan must route lead-only descending",
@@ -267,7 +269,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // the interval narrows the disk scan beneath the wrapper, so the scan's
             // trailing rows are no longer the slot's overlap band.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv WHERE ts >= '2020-01-01'");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv WHERE ts >= '2020-01-01'");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertEquals("an interval-filtered scan must route lead-only forward",
@@ -282,7 +284,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // LV-table seqTxn to fence against. It stays statically disk-only and hands the
             // slot straight back - the control that keeps both sides of the rule here.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv LATEST ON ts PARTITION BY x");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv LATEST ON ts PARTITION BY x");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertEquals("a non-page-frame scan must be disk-only",
@@ -321,7 +323,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // the statically-disk-only branch that already releases at open).
             slot.setLvSeqTxn(slot.lvSeqTxn() - 1);
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertEquals("an older-slot fence miss must serve disk-only",
@@ -353,7 +355,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             Assert.assertTrue("published slot must hold rows", tier.getSlot(tier.getPublishedIdx()).rowCount() > 0);
 
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv WHERE ts >= '2026-05-12T00:00:00.000000Z'");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv WHERE ts >= '2026-05-12T00:00:00.000000Z'");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertEquals("an interval-filtered read must route lead-only forward",
@@ -371,7 +373,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // An unsized scan cannot report a size, and the interval cursor never can - so
             // the read gives up LIMIT pushdown rather than reporting a wrong number.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv WHERE ts >= '2026-05-12T00:00:00.000000Z'");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv WHERE ts >= '2026-05-12T00:00:00.000000Z'");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertEquals("an interval-filtered read cannot size itself", -1, cursor.size());
@@ -392,12 +394,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
     }
 
     @Test
-    public void testVersionFenceMissKeepsTierPin() throws Exception {
-        // M3 guard: a version-fence miss (full-schema projection + ascending scan,
-        // but the slot is stamped NEWER than the disk snapshot) serves disk-only
-        // yet must KEEP the slot pinned, so getCursor's isSlotNewerThanDisk()
-        // staleness retry still sees the slot. Only the STATIC disk-only cases
-        // (projection shape / scan direction) release the pin early.
+    public void testVersionFenceMissReleasesTierPinAfterRetries() throws Exception {
         assertMemoryLeak(() -> {
             createIngestRefresh();
             LiveViewInstance instance = engine.getLiveViewRegistry().getViewInstance("lv");
@@ -407,15 +404,14 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             LiveViewInMemoryBuffer slot = tier.getSlot(tier.getPublishedIdx());
             Assert.assertTrue(slot.rowCount() > 0);
 
-            // Force the slot newer than any reader's snapshot: the fence disengages
-            // but the slot must stay pinned for the retry.
+            // Force every retry to find a newer slot, including the last attempt.
             slot.setLvSeqTxn(slot.lvSeqTxn() + 1000);
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertFalse("seqTxn mismatch must not route", cursor.isRoutingEligible());
-                Assert.assertTrue("a version-fence miss must keep the slot pinned for the retry", isPublishedSlotReaderPinned(tier));
+                Assert.assertFalse("a reader that falls back to disk must release the slot", isPublishedSlotReaderPinned(tier));
             }
         });
     }
@@ -441,7 +437,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             // Before the pin: the disk cursor is open and owned by nobody, so the catch
             // must free it. assertMemoryLeak's busy-reader check is what proves it did.
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 assertOpenFailsBeforePin(() -> unwrapLvFactory(factory).getCursor(sqlExecutionContext));
                 Assert.assertFalse(
                         "a failure before the pin must leave the slot unpinned",
@@ -451,7 +447,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             // With the pin held: of() adopted the disk cursor and the slot before this
             // throws, so close() is the only thing that can release either.
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 assertOpenFailsWithPinHeld(() -> unwrapLvFactory(factory).getCursor(sqlExecutionContext));
                 Assert.assertFalse(
                         "a failure while the slot is pinned must release the pin",
@@ -461,7 +457,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             // The injected failures are per-open, not sticky: the next read routes.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertTrue("a read after the injected failures must still route", cursor.isRoutingEligible());
@@ -488,7 +484,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             Assert.assertNotNull(tier);
             Assert.assertTrue("published slot must hold rows", tier.getSlot(tier.getPublishedIdx()).rowCount() > 0);
 
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 assertOpenFailsBeforePin(
                         () -> unwrapLvFactory(factory).getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
                 );
@@ -498,7 +494,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
                 );
             }
 
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 assertOpenFailsWithPinHeld(
                         () -> unwrapLvFactory(factory).getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
                 );
@@ -509,7 +505,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             }
 
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     PageFrameCursor cursor = unwrapLvFactory(factory).getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
             ) {
                 Assert.assertTrue(
@@ -535,7 +531,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
                 // trailing-frame rounding. Assert the split because the filters below
                 // also pass when the cursor emits a single frame.
                 try (
-                        RecordCursorFactory factory = select("SELECT * FROM lv");
+                        RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                         PageFrameCursor cursor = unwrapLvFactory(factory).getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
                 ) {
                     Assert.assertTrue(cursor instanceof LiveViewPageFrameCursor);
@@ -640,7 +636,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             Assert.assertFalse("no reader open -> slot unpinned", isPublishedSlotReaderPinned(tier));
 
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     PageFrameCursor cursor = unwrapLvFactory(factory).getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
             ) {
                 Assert.assertTrue("an aligned identity read must route through the tier's frame",
@@ -653,7 +649,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // and cuts the slot's band by the same intervals, so it pins like any other
             // routed read.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv WHERE ts >= '2026-05-12T00:00:00.000000Z'");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv WHERE ts >= '2026-05-12T00:00:00.000000Z'");
                     PageFrameCursor cursor = unwrapLvFactory(factory).getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
             ) {
                 Assert.assertTrue("an interval-filtered read must route",
@@ -668,7 +664,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // read. The order is the consumer's ask, not the base's shape, so the same
             // factory answers it either way.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     PageFrameCursor cursor = unwrapLvFactory(factory).getPageFrameCursor(sqlExecutionContext, ORDER_DESC)
             ) {
                 Assert.assertTrue("a backward frame order must route lead-only",
@@ -685,7 +681,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             long seqTxn = slot.lvSeqTxn();
             slot.setLvSeqTxn(mismatch(seqTxn));
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     PageFrameCursor cursor = unwrapLvFactory(factory).getPageFrameCursor(sqlExecutionContext, ORDER_ASC)
             ) {
                 Assert.assertFalse("a seqTxn mismatch must not route", cursor instanceof LiveViewPageFrameCursor);
@@ -712,7 +708,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             Assert.assertFalse("no reader open -> slot unpinned", isPublishedSlotReaderPinned(tier));
 
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     TimeFrameCursor cursor = unwrapLvFactory(factory).getTimeFrameCursor(sqlExecutionContext)
             ) {
                 Assert.assertNotNull(cursor);
@@ -726,7 +722,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             long seqTxn = slot.lvSeqTxn();
             slot.setLvSeqTxn(mismatch(seqTxn));
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     TimeFrameCursor cursor = unwrapLvFactory(factory).getTimeFrameCursor(sqlExecutionContext)
             ) {
                 Assert.assertNotNull(cursor);
@@ -751,7 +747,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             Assert.assertNotNull(tier);
             Assert.assertTrue("published slot must hold rows", tier.getSlot(tier.getPublishedIdx()).rowCount() > 0);
 
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 assertOpenFailsBeforePin(
                         () -> unwrapLvFactory(factory).getTimeFrameCursor(sqlExecutionContext)
                 );
@@ -761,7 +757,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
                 );
             }
 
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 assertOpenFailsWithPinHeld(
                         () -> unwrapLvFactory(factory).getTimeFrameCursor(sqlExecutionContext)
                 );
@@ -772,7 +768,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             }
 
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     TimeFrameCursor cursor = unwrapLvFactory(factory).getTimeFrameCursor(sqlExecutionContext)
             ) {
                 Assert.assertNotNull("a read after the injected failures must still open", cursor);
@@ -1179,7 +1175,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
     public void testInMemRowIdRoundTrip() throws Exception {
         assertMemoryLeak(() -> {
             createSeamSplitLv();
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 LiveViewRecordCursorFactory lvf = unwrapLvFactory(factory);
                 try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) lvf.getCursor(sqlExecutionContext)) {
                     Assert.assertTrue("seam-split read must be Mode B", cursor.isRoutingEligible());
@@ -1242,7 +1238,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
         // each other's var-size reads (they share the one pinned slot's flyweights).
         assertMemoryLeak(() -> {
             createVarSizeSeamSplitLv();
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 LiveViewRecordCursorFactory lvf = unwrapLvFactory(factory);
                 try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) lvf.getCursor(sqlExecutionContext)) {
                     Assert.assertTrue("view must serve the in-mem tier (Mode B)", cursor.isRoutingEligible());
@@ -1324,7 +1320,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
         // first. This is the SYMBOL analogue of testInMemVarSizeRecordsAreIndependent.
         assertMemoryLeak(() -> {
             createSymbolSeamSplitLvNoCache();
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 LiveViewRecordCursorFactory lvf = unwrapLvFactory(factory);
                 try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) lvf.getCursor(sqlExecutionContext)) {
                     Assert.assertTrue("view must serve the in-mem tier (Mode B)", cursor.isRoutingEligible());
@@ -1388,7 +1384,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
         // testInMemSymbolGetSymBIndependentOfGetSymA (which only covers within-cursor A/B).
         assertMemoryLeak(() -> {
             createSymbolSeamSplitLvNoCache();
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 LiveViewRecordCursorFactory lvf = unwrapLvFactory(factory);
                 try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) lvf.getCursor(sqlExecutionContext)) {
                     Assert.assertTrue("view must serve the in-mem tier (Mode B)", cursor.isRoutingEligible());
@@ -1447,7 +1443,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // reversed lead and then the whole disk scan and so needs no ordering
             // assumption of its own.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv ORDER BY ts DESC");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv ORDER BY ts DESC");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertEquals("backward scan must route lead-only descending",
@@ -2192,7 +2188,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // the slot's band by the same interval; the seam is out, because the narrowed
             // scan's trailing rows are no longer the slot's overlap band.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv WHERE ts >= '2023-11-14T22:13:25.000000Z'");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv WHERE ts >= '2023-11-14T22:13:25.000000Z'");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertEquals("interval-filtered scan must route lead-only forward",
@@ -2523,7 +2519,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
                 // disk-only: the stale slot's pre-O3 seqTxn no longer matches the
                 // rewritten disk, so the fence correctly refuses Mode B.
                 try (
-                        RecordCursorFactory factory = select("SELECT * FROM lv");
+                        RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                         LiveViewRecordCursor cursor = openLvCursor(factory)
                 ) {
                     Assert.assertFalse("stale slot must fence disk-only", cursor.isRoutingEligible());
@@ -2702,7 +2698,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // a from-base recompute rather than against the disk-only path.
             assertLvMatchesOracle("SELECT * FROM lv",
                     "SELECT ts, x, count(*) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1000000 PRECEDING AND CURRENT ROW) AS rn FROM base");
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 try (LiveViewRecordCursor cursor = openLvCursor(factory)) {
                     long streamed = 0;
                     while (cursor.hasNext()) {
@@ -3446,7 +3442,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
     public void testToTopReReadIsConsistent() throws Exception {
         assertMemoryLeak(() -> {
             createSeamSplitLv();
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 LiveViewRecordCursorFactory lvf = unwrapLvFactory(factory);
                 try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) lvf.getCursor(sqlExecutionContext)) {
                     RecordMetadata md = lvf.getMetadata();
@@ -3649,7 +3645,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             // size() folds the lead on top of the applied disk prefix.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertTrue(cursor.isRoutingEligible());
@@ -3814,7 +3810,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             // size() folds the lead on top of the applied disk prefix.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertTrue(cursor.isRoutingEligible());
@@ -3881,7 +3877,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             // size() folds the lead on top of the applied disk prefix.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertTrue(cursor.isRoutingEligible());
@@ -3954,7 +3950,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             // Routing-eligible: size() = disk.size() (3) + leadRowCount (2) = 5.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertTrue("lead read must be routing-eligible", cursor.isRoutingEligible());
@@ -3972,7 +3968,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             tier.getSlot(0).setLvSeqTxn(mismatch(s0));
             tier.getSlot(1).setLvSeqTxn(mismatch(s1));
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertFalse("stamp mismatch must fence disk-only", cursor.isRoutingEligible());
@@ -4065,7 +4061,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // Pre-fix the vanished disk row left size() one over the rows actually
             // served, so a LIMIT past the boundary diverged from the oracle.
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertTrue(cursor.isRoutingEligible());
@@ -4432,7 +4428,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             // Every row survives the seam, and size() agrees with what the stream yields.
             assertLvMatchesOracle("SELECT * FROM lv",
                     "SELECT ts, x, count(*) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1000000 PRECEDING AND CURRENT ROW) AS rn FROM base");
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 try (LiveViewRecordCursor cursor = openLvCursor(factory)) {
                     long streamed = 0;
                     while (cursor.hasNext()) {
@@ -4483,7 +4479,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
 
             assertLvMatchesOracle("SELECT * FROM lv",
                     "SELECT ts, x, count(*) OVER (PARTITION BY g ORDER BY ts ROWS BETWEEN 1000000 PRECEDING AND CURRENT ROW) AS rn FROM base");
-            try (RecordCursorFactory factory = select("SELECT * FROM lv")) {
+            try (RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv")) {
                 try (LiveViewRecordCursor cursor = openLvCursor(factory)) {
                     long streamed = 0;
                     while (cursor.hasNext()) {
@@ -5242,7 +5238,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
             tier.getSlot(0).setLvSeqTxn(mismatch(s0));
             tier.getSlot(1).setLvSeqTxn(mismatch(s1));
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertFalse("mismatched stamps must fence disk-only", cursor.isRoutingEligible());
@@ -5276,7 +5272,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
         assertMemoryLeak(() -> {
             buildFlushedPlusLead(); // 5 rows (x 1..5), all served through the slot
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertTrue(cursor.isRoutingEligible());
@@ -5313,7 +5309,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
         assertMemoryLeak(() -> {
             createSeamSplitLv(); // disk: 5 rows (x 1..5); slot: 2 recent (x 4,5); seam after x=3
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertTrue(cursor.isRoutingEligible());
@@ -5349,7 +5345,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
         assertMemoryLeak(() -> {
             buildFlushedPlusLead(); // disk: x 1..3; lead (RAM): x 4,5; diskRoutedCount == 0
             try (
-                    RecordCursorFactory factory = select("SELECT * FROM lv");
+                    RecordCursorFactory factory = selectForCursorInspection("SELECT * FROM lv");
                     LiveViewRecordCursor cursor = openLvCursor(factory)
             ) {
                 Assert.assertTrue(cursor.isRoutingEligible());
@@ -5912,7 +5908,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
     // Opens a fresh inner LiveViewRecordCursor for the SELECT, drains it, and
     // reports the printed output alongside the Mode B observability counters.
     private static InnerRead readInner(String sql) throws SqlException {
-        try (RecordCursorFactory factory = select(sql)) {
+        try (RecordCursorFactory factory = selectForCursorInspection(sql)) {
             LiveViewRecordCursorFactory lvf = unwrapLvFactory(factory);
             try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) lvf.getCursor(sqlExecutionContext)) {
                 StringSink out = new StringSink();
@@ -5937,7 +5933,7 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
     //    slot's overlap band holds the same values as disk, so a skip that lands in the
     //    wrong band still prints the right rows. Only inMemRowsServed separates them.
     private static InnerRead readInnerAfterSkip(String sql, long skip) throws SqlException {
-        try (RecordCursorFactory factory = select(sql)) {
+        try (RecordCursorFactory factory = selectForCursorInspection(sql)) {
             LiveViewRecordCursorFactory lvf = unwrapLvFactory(factory);
             try (LiveViewRecordCursor cursor = (LiveViewRecordCursor) lvf.getCursor(sqlExecutionContext)) {
                 RecordCursor.Counter counter = new RecordCursor.Counter();
@@ -5957,13 +5953,52 @@ public class LiveViewInMemReadTest extends AbstractLiveViewTest {
         }
     }
 
-    private static LiveViewRecordCursorFactory unwrapLvFactory(RecordCursorFactory factory) {
-        RecordCursorFactory f = factory;
-        while (f != null && !(f instanceof LiveViewRecordCursorFactory)) {
-            f = f.getBaseFactory();
+    // The counters, random-access record and raw frame APIs belong to the legacy cursor.
+    // Verify the configured batch query and its actual route before inspecting that cursor.
+    private static RecordCursorFactory selectForCursorInspection(String sql) throws SqlException {
+        if (sqlExecutionContext.getQueryEngine() != QueryEngine.BATCH) {
+            return select(sql);
         }
-        Assert.assertNotNull("expected a LiveViewRecordCursorFactory in the plan", f);
-        return (LiveViewRecordCursorFactory) f;
+        final RecordCursorFactory reference;
+        sqlExecutionContext.setQueryEngine(QueryEngine.LEGACY);
+        try {
+            reference = select(sql);
+        } finally {
+            sqlExecutionContext.setQueryEngine(QueryEngine.BATCH);
+        }
+        try {
+            final boolean routes;
+            try (LiveViewRecordCursor cursor = openLvCursor(reference)) {
+                routes = cursor.isRoutingEligible();
+            }
+            final StringSink expected = new StringSink();
+            try (RecordCursor cursor = reference.getCursor(sqlExecutionContext)) {
+                println(reference.getMetadata(), cursor, expected);
+            }
+            try (RecordCursorFactory factory = select(sql); RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                BatchRecordCursorFactory batch = unwrapFactory(factory, BatchRecordCursorFactory.class);
+                Assert.assertEquals("tier route for " + sql, routes, batch.hasOpenLiveViewFrames());
+                final StringSink actual = new StringSink();
+                println(factory.getMetadata(), cursor, actual);
+                TestUtils.assertEquals(expected, actual);
+            }
+            return reference;
+        } catch (Throwable th) {
+            Misc.free(reference, th);
+            throw th;
+        }
+    }
+
+    private static LiveViewRecordCursorFactory unwrapLvFactory(RecordCursorFactory factory) {
+        return unwrapFactory(factory, LiveViewRecordCursorFactory.class);
+    }
+
+    private static <T extends RecordCursorFactory> T unwrapFactory(RecordCursorFactory factory, Class<T> type) {
+        while (factory != null && !type.isInstance(factory)) {
+            factory = factory.getBaseFactory();
+        }
+        Assert.assertNotNull("expected " + type.getSimpleName() + " in the plan", factory);
+        return type.cast(factory);
     }
 
     // One inner-cursor open, over either read path: getCursor or getPageFrameCursor. Both
