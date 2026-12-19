@@ -1047,7 +1047,8 @@ final class AccessPathPlanning implements Mutable {
     /**
      * Plans the access path of every scan of a plan the generator builds at {@code depth}, whose consumer requires
      * its designated timestamp when {@code isTimestampRequired}, and the operators over them, which keep the order of
-     * the rows an UPDATE writes back, see {@link OperatorPlanning#readUpdateOrder}; rejects what the generator cannot
+     * the rows an UPDATE writes back, see {@link OperatorPlanning#readUpdateOrder}, and the timestamps the selections
+     * under sorts keep, see {@link OperatorPlanning#settleSortInputTimestamps}; rejects what the generator cannot
      * build.
      */
     void plan(LogicalPlan root, int depth, boolean isTimestampRequired) throws SqlException {
@@ -1065,6 +1066,7 @@ final class AccessPathPlanning implements Mutable {
             walk(root, isTimestampRequired);
             operatorPlanning.readUpdateOrder(root);
             operatorPlanning.settleJoinSteps();
+            operatorPlanning.settleSortInputTimestamps();
         } catch (Throwable th) {
             operatorPlanning.clear();
             throw th;

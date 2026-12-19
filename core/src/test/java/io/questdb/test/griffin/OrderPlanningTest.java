@@ -226,16 +226,15 @@ public class OrderPlanningTest extends AbstractCairoTest {
                     .withPlan("""
                             Encode sort
                               keys: [s]
-                                SelectedRecord
-                                    Async Stream Group By workers: 1
-                                      segmentKey: timestamp_floor_utc('1d',ts)
-                                      keys: [ts,s]
-                                      keyFunctions: [timestamp_floor_utc('1d',ts)]
-                                      values: [count(*)]
-                                        PageFrame
-                                            Row forward scan
-                                            Interval forward scan on: t
-                                              intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1d',ts)
+                                  keys: [ts,s]
+                                  keyFunctions: [timestamp_floor_utc('1d',ts)]
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: t
+                                          intervals: [("2024-01-01T00:00:00.000000Z","2024-01-01T23:59:59.999999Z")]
                             """)
                     .returns("""
                             ts	s	count

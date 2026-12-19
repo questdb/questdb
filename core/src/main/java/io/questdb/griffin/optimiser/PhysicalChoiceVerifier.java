@@ -958,6 +958,28 @@ final class PhysicalChoiceVerifier {
     }
 
     /**
+     * Checks the selections that keep the designated timestamp of their input, see
+     * {@link ProjectPlan#isInputTimestampKept}, the node reads, or the node itself at the root of the plan: a sort reads
+     * one exactly where its algorithm and keys let it, see {@link PlanToFactoryRules#isSortInputTimestampKept}, as the
+     * timestamp of the factory any other consumer reads, or the statement at the root, would change what it reads.
+     */
+    static String keptInputTimestamps(LogicalPlan plan, boolean isRoot) {
+        if (isRoot && plan instanceof ProjectPlan project && project.isInputTimestampKept()) {
+            return PlanVerifier.PROJECT_TIMESTAMP_KEPT;
+        }
+        if (plan instanceof SortPlan sort) {
+            return sort.getChild() instanceof ProjectPlan project && project.isInputTimestampKept() != PlanToFactoryRules.isSortInputTimestampKept(sort)
+                    ? PlanVerifier.PROJECT_TIMESTAMP_KEPT : null;
+        }
+        for (int i = 0, n = plan.inputCount(); i < n; i++) {
+            if (plan.inputAt(i) instanceof ProjectPlan project && project.isInputTimestampKept()) {
+                return PlanVerifier.PROJECT_TIMESTAMP_KEPT;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Checks the algorithm operator planning records for a LATEST BY that does not scan a table: the ascending one,
      * which takes the last row of each key as its latest, over an input whose ascending timestamp order the plan
      * proves, see {@link PhysicalProperties#isAscendingLatestBy}.

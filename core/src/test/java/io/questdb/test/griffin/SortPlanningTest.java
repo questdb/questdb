@@ -249,6 +249,117 @@ public class SortPlanningTest extends AbstractCairoTest {
         });
     }
 
+    @Test
+    public void testSortOverSampleByBuildsNoSelection() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE sk (s SYMBOL, v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("""
+                    INSERT INTO sk VALUES
+                    ('a', 5, '2024-01-01T01:00:00.000000Z'),
+                    ('b', 3, '2024-01-01T02:00:00.000000Z'),
+                    ('a', 1, '2024-01-02T01:00:00.000000Z'),
+                    ('b', 10, '2024-01-03T01:00:00.000000Z'),
+                    ('a', 2, '2024-01-03T05:00:00.000000Z'),
+                    ('a', null, '2024-01-04T01:00:00.000000Z')
+                    """);
+            assertQuery("SELECT ts, sum(v) sv FROM sk SAMPLE BY 1d ORDER BY sv")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [sv]
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1d',ts)]
+                                  values: [sum(v)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: sk
+                            """)
+                    .returns("""
+                            ts\tsv
+                            2024-01-04T00:00:00.000000Z\tnull
+                            2024-01-02T00:00:00.000000Z\t1
+                            2024-01-01T00:00:00.000000Z\t8
+                            2024-01-03T00:00:00.000000Z\t12
+                            """);
+            assertQuery("SELECT ts, s, sum(v) sv FROM sk SAMPLE BY 1d ORDER BY sv DESC")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [sv desc]
+                                Async Stream Group By workers: 1
+                                  segmentKey: timestamp_floor_utc('1d',ts)
+                                  keys: [ts,s]
+                                  keyFunctions: [timestamp_floor_utc('1d',ts)]
+                                  values: [sum(v)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: sk
+                            """)
+                    .returns("""
+                            ts\ts\tsv
+                            2024-01-03T00:00:00.000000Z\tb\t10
+                            2024-01-01T00:00:00.000000Z\ta\t5
+                            2024-01-01T00:00:00.000000Z\tb\t3
+                            2024-01-03T00:00:00.000000Z\ta\t2
+                            2024-01-02T00:00:00.000000Z\ta\t1
+                            2024-01-04T00:00:00.000000Z\ta\tnull
+                            """);
+            assertQuery("SELECT ts, sum(v) sv FROM sk SAMPLE BY 1d ALIGN TO FIRST OBSERVATION ORDER BY sv")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [sv]
+                                Sample By
+                                  fill: none
+                                  values: [sum(v)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: sk
+                            """)
+                    .returns("""
+                            ts\tsv
+                            2024-01-04T01:00:00.000000Z\tnull
+                            2024-01-02T01:00:00.000000Z\t1
+                            2024-01-01T01:00:00.000000Z\t8
+                            2024-01-03T01:00:00.000000Z\t12
+                            """);
+            assertQuery("SELECT ts, sum(v) sv FROM sk SAMPLE BY 1d ORDER BY ts DESC NULLS FIRST, sv")
+                    .noLeakCheck()
+                    .withPlan("""
+                            Encode sort
+                              keys: [ts desc nulls first, sv]
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1d',ts)]
+                                  values: [sum(v)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: sk
+                            """)
+                    .returns("""
+                            ts\tsv
+                            2024-01-04T00:00:00.000000Z\tnull
+                            2024-01-03T00:00:00.000000Z\t12
+                            2024-01-02T00:00:00.000000Z\t1
+                            2024-01-01T00:00:00.000000Z\t8
+                            """);
+            final String limited = "SELECT ts, sum(v) sv FROM sk SAMPLE BY 1d ORDER BY sv DESC, ts LIMIT 3";
+            assertQuery(limited).noLeakCheck().assertsPlanNotContaining("SelectedRecord");
+            assertQuery(limited)
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            ts\tsv
+                            2024-01-03T00:00:00.000000Z\t12
+                            2024-01-01T00:00:00.000000Z\t8
+                            2024-01-02T00:00:00.000000Z\t1
+                            """);
+            assertException("SELECT ts, count() FROM (SELECT ts, sum(v) sv FROM sk SAMPLE BY 1d ORDER BY sv) SAMPLE BY 2d",
+                    0, "base query does not provide designated TIMESTAMP column");
+        });
+    }
+
     private void assertSorts(boolean encoded) throws Exception {
         assertMemoryLeak(() -> {
             Assert.assertEquals(encoded, configuration.isSqlOrderBySortEnabled());

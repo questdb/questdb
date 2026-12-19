@@ -1663,14 +1663,13 @@ public class OrderOperatorPlanningTest extends AbstractCairoTest {
                     .withPlan("""
                             Encode sort
                               keys: [sx desc]
-                                SelectedRecord
-                                    Async Stream Group By workers: 1
-                                      keys: [ts]
-                                      keyFunctions: [timestamp_floor_utc('1h',ts)]
-                                      values: [count(*),sum(x)]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: t
+                                Async Stream Group By workers: 1
+                                  keys: [ts]
+                                  keyFunctions: [timestamp_floor_utc('1h',ts)]
+                                  values: [count(*),sum(x)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t
                             """)
                     .returns("""
                             ts\tc\tsx

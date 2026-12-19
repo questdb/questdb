@@ -335,6 +335,18 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * True when the factory of the plan names its columns as the plan does: everywhere but over a join of several
+     * inputs, directly or through nodes that forward its columns or projections that pass them through, whose factories
+     * name its columns qualifier.name, which the plan does not model.
+     */
+    public static boolean hasPlannedColumnNames(LogicalPlan plan) {
+        while (plan instanceof ForwardingPlan || plan instanceof ProjectPlan project && isPassThroughProjection(project)) {
+            plan = plan.inputAt(0);
+        }
+        return !(plan instanceof JoinPlan join && join.getOrderedInputs().size() > 1);
+    }
+
+    /**
      * Whether the aggregate has a single vector key and a vector implementation of every aggregate call.
      */
     public static boolean hasVectorShape(AggregatePlan plan) {
@@ -1024,6 +1036,27 @@ public final class PlanToFactoryRules {
     }
 
     /**
+     * True when the selection under the sort, a sort over a projection, keeps the designated timestamp of its input, see
+     * {@link ProjectPlan#isInputTimestampKept}: the sort builds a factory of its own, which designates its own timestamp,
+     * see {@link SortPlan.Algorithm#isInputOrder} and {@link SortPlan.Algorithm#isParallel}, by a first key whose order
+     * no decision of the sort reads, see {@link PhysicalProperties#timestampKeyOrder}: a column other than that
+     * timestamp, or one whose NULLs the sort places. The selection passes every column of its input on in place, under
+     * the name the input's factory gives it, so the generator builds no factory for it.
+     */
+    public static boolean isSortInputTimestampKept(SortPlan sort) {
+        final SortPlan.Algorithm algorithm = sort.getAlgorithm();
+        final ProjectPlan project = (ProjectPlan) sort.getChild();
+        if (algorithm == null || algorithm.isInputOrder() || algorithm.isParallel() || project.hasTimestampDeclaration()) {
+            return false;
+        }
+        final LogicalPlan input = project.getChild();
+        final int timestampIndex = PhysicalProperties.timestampIndex(input);
+        return timestampIndex >= 0
+                && (project.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)) != timestampIndex || sort.getNullPlacement(0) != null)
+                && isColumnPassThrough(project, null, timestampIndex, timestampIndex) && hasPlannedColumnNames(input);
+    }
+
+    /**
      * True when the light cached window under the filter selects the filtered rows itself: the filter reads, at its
      * first position, the BOOLEAN result of the window's sole function, a row-selecting window function SUBSAMPLE
      * binds as its keep flag, which the projection above the filter drops.
@@ -1332,11 +1365,14 @@ public final class PlanToFactoryRules {
 
     /**
      * The designated timestamp of the factory of a projection over an input whose factory designates
-     * {@code inputTimestampIndex}: the one it declares, else the column its requested order reaches when that column
-     * is the input's timestamp, else the timestamp it selects, lost when that column only passes through an input
-     * that designates none.
+     * {@code inputTimestampIndex}: the input's for a selection that keeps it, see {@link ProjectPlan#isInputTimestampKept},
+     * else the one it declares, else the column its requested order reaches when that column is the input's timestamp,
+     * else the timestamp it selects, lost when that column only passes through an input that designates none.
      */
     public static int projectedTimestampIndex(ProjectPlan project, int inputTimestampIndex) {
+        if (project.isInputTimestampKept()) {
+            return inputTimestampIndex;
+        }
         final LogicalPlan input = project.getChild();
         final int timestampIndex = requestedTimestampIndex(project, inputTimestampIndex);
         if (timestampIndex < 0) {

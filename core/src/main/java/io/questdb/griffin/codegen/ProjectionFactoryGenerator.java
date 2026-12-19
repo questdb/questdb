@@ -48,7 +48,6 @@ import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.DistinctPlan;
 import io.questdb.griffin.plan.logical.FillPlan;
 import io.questdb.griffin.plan.logical.FilterPlan;
-import io.questdb.griffin.plan.logical.ForwardingPlan;
 import io.questdb.griffin.plan.logical.FunctionExpression;
 import io.questdb.griffin.plan.logical.GroupingPlan;
 import io.questdb.griffin.plan.logical.GuardedReadPlan;
@@ -95,17 +94,12 @@ final class ProjectionFactoryGenerator {
     }
 
     /**
-     * Whether a projection the plan passes through must be one the generator elides: everywhere but over a join of
-     * several inputs, directly or through nodes that forward its columns or projections that pass them through, whose
-     * factories name its columns qualifier.name, which the plan does not model; no planner decision reads the plan's
-     * answer differently.
+     * Whether a projection the plan passes through must be one the generator elides: one that computes no column, over
+     * an input whose factory names its columns as the plan does, see {@link PlanToFactoryRules#hasPlannedColumnNames};
+     * no planner decision reads the plan's answer differently elsewhere.
      */
     private static boolean isPlannedPassThroughChecked(ProjectPlan project) {
-        LogicalPlan input = project.getChild();
-        while (input instanceof ForwardingPlan || input instanceof ProjectPlan inner && PlanToFactoryRules.isPassThroughProjection(inner)) {
-            input = input.inputAt(0);
-        }
-        return !LogicalPlans.isComputedProjection(project) && !(input instanceof JoinPlan join && join.getOrderedInputs().size() > 1);
+        return !LogicalPlans.isComputedProjection(project) && PlanToFactoryRules.hasPlannedColumnNames(project.getChild());
     }
 
     private static RecordCursorFactory newSelected(GenericRecordMetadata metadata, IntList mapping, RecordCursorFactory base, LogicalPlan input) {

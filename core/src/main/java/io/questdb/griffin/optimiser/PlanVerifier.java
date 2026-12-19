@@ -178,6 +178,7 @@ public final class PlanVerifier {
     public static final String PREDICATE_TYPE = "predicate is not BOOLEAN";
     public static final String PROJECT_COUNTS = "projection column reference counts are stale";
     public static final String PROJECT_SHAPE = "projection expression count differs from its output";
+    public static final String PROJECT_TIMESTAMP_KEPT = "selection keeps the designated timestamp of its input under a consumer other than a sort that designates its own";
     public static final String PROJECT_TYPE = "projection output type differs from its expression";
     public static final String READ_UNCHECKED = "node reads an expression or column id its checks do not cover";
     public static final String SAMPLE_BY_ALGORITHM = "SAMPLE BY algorithm contradicts its fill";
@@ -1201,6 +1202,7 @@ public final class PlanVerifier {
         }
         if (stage.isRewritten()) {
             failIfViolated(PhysicalChoiceVerifier.check(plan, isPlanned()));
+            failIfViolated(PhysicalChoiceVerifier.keptInputTimestamps(plan, plan == root));
         }
         site = null;
         reads(plan);

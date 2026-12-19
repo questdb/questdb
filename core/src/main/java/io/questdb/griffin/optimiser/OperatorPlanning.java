@@ -116,6 +116,7 @@ final class OperatorPlanning implements Mutable {
     private final PlanNodePools planNodes;
     private final OrderProof proof = new OrderProof();
     private final RowCopyPlanning rowCopyPlanning;
+    private final ObjList<SortPlan> selectionSorts = new ObjList<>();
     private final ColumnReads sourceColumnReads = new ColumnReads();
     private final IntHashSet sourceReadColumnIds = new IntHashSet();
     private final PlanVisitor sourceReads = plan -> {
@@ -142,6 +143,7 @@ final class OperatorPlanning implements Mutable {
         joinPlanning.clear();
         frameInputLo = 0;
         proof.clear();
+        selectionSorts.clear();
         sourceColumnReads.clear();
         sourceReadColumnIds.clear();
     }
@@ -1270,6 +1272,9 @@ final class OperatorPlanning implements Mutable {
         proof.pinIf(deliveredAlgorithm != null);
         sort.setAlgorithm(deliveredAlgorithm != null ? deliveredAlgorithm : sortAlgorithm(sort.getChild()));
         sort.setEncoded(isEncodedSort(sort));
+        if (sort.getChild() instanceof ProjectPlan) {
+            selectionSorts.add(sort);
+        }
         rowCopyPlanning.copyInput(sort, 0);
     }
 
@@ -1670,6 +1675,19 @@ final class OperatorPlanning implements Mutable {
      */
     void settleJoinSteps() throws SqlException {
         joinPlanning.settleJoinSteps();
+    }
+
+    /**
+     * Records, once the sorts and the join steps under them are settled, whether the selection under each sort keeps
+     * the designated timestamp of its input, see {@link PlanToFactoryRules#isSortInputTimestampKept}: a LIMIT over the
+     * sort decides its algorithm again, and a join step that settles its build side the timestamp the input designates.
+     */
+    void settleSortInputTimestamps() {
+        for (int i = 0, n = selectionSorts.size(); i < n; i++) {
+            final SortPlan sort = selectionSorts.getQuick(i);
+            ((ProjectPlan) sort.getChild()).setInputTimestampKept(PlanToFactoryRules.isSortInputTimestampKept(sort));
+        }
+        selectionSorts.clear();
     }
 
     /**

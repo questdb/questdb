@@ -29,17 +29,34 @@ import io.questdb.griffin.optimiser.PlanVerifier;
 import io.questdb.griffin.plan.logical.ColumnExpression;
 import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.griffin.plan.logical.FunctionSourcePlan;
+import io.questdb.griffin.plan.logical.JoinInput;
+import io.questdb.griffin.plan.logical.JoinKind;
+import io.questdb.griffin.plan.logical.JoinPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
 import io.questdb.griffin.plan.logical.PlanStage;
 import io.questdb.griffin.plan.logical.PlanToFactoryRules;
 import io.questdb.griffin.plan.logical.ProjectPlan;
+import io.questdb.griffin.plan.logical.SortPlan;
 import io.questdb.griffin.plan.logical.WindowPlan;
 import io.questdb.std.IntHashSet;
 import org.junit.Assert;
 import org.junit.Test;
 
 public class ProjectPlanTest {
+    @Test
+    public void testPlannedColumnNamesStopAtJoinOfSeveralInputs() {
+        Assert.assertTrue(PlanToFactoryRules.hasPlannedColumnNames(source()));
+        final JoinPlan single = JoinPlan.FACTORY.newInstance().of(0);
+        single.addInput(JoinInput.FACTORY.newInstance().of(source(), JoinKind.CROSS, "a", 0));
+        Assert.assertTrue(PlanToFactoryRules.hasPlannedColumnNames(single));
+        final JoinPlan joined = JoinPlan.FACTORY.newInstance().of(0);
+        joined.addInput(JoinInput.FACTORY.newInstance().of(source(), JoinKind.CROSS, "a", 0));
+        joined.addInput(JoinInput.FACTORY.newInstance().of(source(), JoinKind.CROSS, "b", 0));
+        Assert.assertFalse(PlanToFactoryRules.hasPlannedColumnNames(joined));
+        Assert.assertFalse(PlanToFactoryRules.hasPlannedColumnNames(SortPlan.FACTORY.newInstance().of(joined, 0)));
+    }
+
     @Test
     public void testRepeatedColumnIgnoresComputedExpressions() {
         final ProjectPlan project = project(source(), 2, 1, 3);

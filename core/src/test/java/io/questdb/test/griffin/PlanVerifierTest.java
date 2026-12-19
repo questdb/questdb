@@ -2499,6 +2499,39 @@ public class PlanVerifierTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testProjectTimestampKept() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE kept (v INT, ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            final PlanFailure atSort = (plan, invariant, nodeName) -> assertFails(plan, invariant, "SortPlan");
+            assertAlgorithmContradicts("SELECT ts, sum(v) sv FROM kept SAMPLE BY 1d ORDER BY sv", ProjectPlan.class, project -> {
+                Assert.assertTrue(project.isInputTimestampKept());
+                project.setInputTimestampKept(false);
+            }, PlanVerifier.PROJECT_TIMESTAMP_KEPT, atSort);
+            assertAlgorithmContradicts("SELECT ts, sum(v) sv FROM kept SAMPLE BY 1d", ProjectPlan.class, project -> {
+                Assert.assertFalse(project.isInputTimestampKept());
+                project.setInputTimestampKept(true);
+            }, PlanVerifier.PROJECT_TIMESTAMP_KEPT, atSort);
+            assertAlgorithmContradicts("SELECT v + 1 w, ts FROM kept", ProjectPlan.class,
+                    project -> project.setInputTimestampKept(true), PlanVerifier.PROJECT_TIMESTAMP_KEPT);
+            assertAlgorithmContradicts("SELECT v + 1 w, ts FROM kept LIMIT 2", ProjectPlan.class,
+                    project -> project.setInputTimestampKept(true), PlanVerifier.PROJECT_TIMESTAMP_KEPT,
+                    (plan, invariant, nodeName) -> assertFails(plan, invariant, "LimitPlan"));
+            execute("CREATE TABLE other (k SYMBOL, w INT, ts2 TIMESTAMP) TIMESTAMP(ts2) PARTITION BY DAY");
+            for (String query : new String[]{
+                    "SELECT sum(v) sv, ts FROM kept SAMPLE BY 1d ORDER BY sv",
+                    "SELECT * FROM kept ASOF JOIN other ON kept.v = other.w ORDER BY w",
+                    "SELECT * FROM (SELECT ts, sum(v) sv FROM kept SAMPLE BY 1d) TIMESTAMP(ts) ORDER BY sv"
+            }) {
+                assertAlgorithmContradicts(query, SortPlan.class, sort -> {
+                    final ProjectPlan project = (ProjectPlan) sort.getChild();
+                    Assert.assertFalse(query, project.isInputTimestampKept());
+                    project.setInputTimestampKept(true);
+                }, PlanVerifier.PROJECT_TIMESTAMP_KEPT);
+            }
+        });
+    }
+
+    @Test
     public void testProjectType() {
         final FunctionSourcePlan source = source();
         final ProjectPlan project = ProjectPlan.FACTORY.newInstance().of(source, 4);

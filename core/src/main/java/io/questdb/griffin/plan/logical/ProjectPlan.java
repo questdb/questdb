@@ -38,6 +38,7 @@ public final class ProjectPlan extends UnaryPlan {
     private int distinctWindowColumnCount = -1;
     private boolean hasTimestampDeclaration;
     private boolean isImplied;
+    private boolean isInputTimestampKept;
     private int requestedOrderColumnId = -1;
 
     @Override
@@ -50,6 +51,7 @@ public final class ProjectPlan extends UnaryPlan {
         distinctWindowColumnCount = -1;
         hasTimestampDeclaration = false;
         isImplied = false;
+        isInputTimestampKept = false;
         requestedOrderColumnId = -1;
     }
 
@@ -121,6 +123,16 @@ public final class ProjectPlan extends UnaryPlan {
         return isImplied;
     }
 
+    /**
+     * Whether the selection designates the timestamp its input designates, where its output designates none: operator
+     * planning records it under a sort that designates a timestamp of its own, so the generator builds no factory that
+     * only drops the input's, see {@link PlanToFactoryRules#isSortInputTimestampKept}.
+     */
+    public boolean isInputTimestampKept() {
+        checkPhysicalRead("ProjectPlan.isInputTimestampKept");
+        return isInputTimestampKept;
+    }
+
     public void markImplied() {
         isImplied = true;
     }
@@ -132,6 +144,10 @@ public final class ProjectPlan extends UnaryPlan {
     public ProjectPlan of(LogicalPlan input, int position) {
         configure(input, position);
         return this;
+    }
+
+    public void setInputTimestampKept(boolean isInputTimestampKept) {
+        this.isInputTimestampKept = isInputTimestampKept;
     }
 
     public void setRequestedOrderColumnId(int requestedOrderColumnId) {
@@ -149,6 +165,7 @@ public final class ProjectPlan extends UnaryPlan {
         visitor.fact("distinctWindowColumnCount", distinctWindowColumnCount);
         visitor.fact("hasTimestampDeclaration", hasTimestampDeclaration);
         visitor.fact("isImplied", isImplied);
+        visitor.fact("isInputTimestampKept", isInputTimestampKept);
         visitor.columnId("requestedOrderColumnId", requestedOrderColumnId);
     }
 
