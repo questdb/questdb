@@ -2156,7 +2156,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 }
             }
         } catch (CairoException e) {
-            dropViewOrMatViewOfFailedCreate(securityContext, path, matViewToken, e);
+            dropTableOrViewOrMatViewOfFailedCreate(securityContext, path, matViewToken, e);
             throw e;
         }
         return result;
@@ -2225,7 +2225,7 @@ public class CairoEngine implements Closeable, WriterSource {
                 viewStateStore.createViewState(viewDefinition, metadata);
             }
         } catch (CairoException e) {
-            dropViewOrMatViewOfFailedCreate(securityContext, path, viewToken, e);
+            dropTableOrViewOrMatViewOfFailedCreate(securityContext, path, viewToken, e);
             throw e;
         }
         return result;
@@ -2363,6 +2363,57 @@ public class CairoEngine implements Closeable, WriterSource {
             }
             throw CairoException.nonCritical().put("could not lock '").put(tableToken)
                     .put("' [reason='").put(lockedReason).put("']");
+        }
+    }
+
+    /**
+     * Drops the table, view or materialized view that a {@code CREATE} statement has created, when the statement fails
+     * after that: {@code CREATE TABLE AS SELECT} when the copy of its rows fails, and {@code CREATE VIEW} or
+     * {@code CREATE MATERIALIZED VIEW} when the engine refuses to register the view. It tells the DDL listener the
+     * creation is rolled back, between the pair of calls {@code GenericDropOperation} makes around a {@code DROP}
+     * statement: the listener heard of the creation, and one that keeps state by name would otherwise keep the state the
+     * creation added for the next object of the name. The drop frees the name, and the pair of calls lets the listener
+     * hold back such an object until it has taken that state back, see {@link DdlListener}.
+     * <p>
+     * A failure of the listener is added to createFailure, which the caller throws: the object is dropped all the same.
+     * The name needs no unlock: the creation registered it, which ends its lock, so once the drop frees the name, a lock
+     * of it can only be that of a {@code CREATE} in another session.
+     *
+     * @param securityContext the security context of the creation
+     * @param path            scratch path
+     * @param tableToken      the token of the object the statement created
+     * @param createFailure   the failure of the statement, which the caller throws
+     */
+    public void dropTableOrViewOrMatViewOfFailedCreate(
+            SecurityContext securityContext,
+            @Transient Path path,
+            TableToken tableToken,
+            Throwable createFailure
+    ) {
+        final DdlListener ddlListener = getDdlListener(tableToken);
+        final String tableName = tableToken.getTableName();
+        boolean isDropStarted = false;
+        try {
+            ddlListener.onTableOrViewOrMatViewDropStarted(tableName);
+            isDropStarted = true;
+        } catch (Throwable th) {
+            createFailure.addSuppressed(th);
+        }
+        try {
+            dropTableOrViewOrMatView(path, tableToken);
+            try {
+                ddlListener.onTableOrViewOrMatViewCreateRolledBack(securityContext, tableToken);
+            } catch (Throwable th) {
+                createFailure.addSuppressed(th);
+            }
+        } finally {
+            if (isDropStarted) {
+                try {
+                    ddlListener.onTableOrViewOrMatViewDropFinished(tableName);
+                } catch (Throwable th) {
+                    createFailure.addSuppressed(th);
+                }
+            }
         }
     }
 
@@ -5373,45 +5424,6 @@ public class CairoEngine implements Closeable, WriterSource {
         if (token != null) {
             try (Path path = new Path()) {
                 dropTableOrViewOrMatView(path, token);
-            }
-        }
-    }
-
-    // Drops the view or materialized view that createView() or createMatView() has created, when registering it fails,
-    // and tells the DDL listener the creation is rolled back, between the pair of calls GenericDropOperation makes
-    // around a DROP statement: the listener heard of the creation, and one that keeps state by name would otherwise keep
-    // the state the creation added for the next object of the name. The drop frees the name, and the pair of calls lets
-    // the listener hold back such an object until it has taken that state back. A failure of the listener is added to
-    // that of the creation, which the caller throws: the object is dropped all the same.
-    private void dropViewOrMatViewOfFailedCreate(
-            SecurityContext securityContext,
-            Path path,
-            TableToken viewToken,
-            Throwable createFailure
-    ) {
-        final DdlListener ddlListener = getDdlListener(viewToken);
-        final String viewName = viewToken.getTableName();
-        boolean isDropStarted = false;
-        try {
-            ddlListener.onTableOrViewOrMatViewDropStarted(viewName);
-            isDropStarted = true;
-        } catch (Throwable th) {
-            createFailure.addSuppressed(th);
-        }
-        try {
-            dropTableOrViewOrMatView(path, viewToken);
-            try {
-                ddlListener.onTableOrViewOrMatViewCreateRolledBack(securityContext, viewToken);
-            } catch (Throwable th) {
-                createFailure.addSuppressed(th);
-            }
-        } finally {
-            if (isDropStarted) {
-                try {
-                    ddlListener.onTableOrViewOrMatViewDropFinished(viewName);
-                } catch (Throwable th) {
-                    createFailure.addSuppressed(th);
-                }
             }
         }
     }
