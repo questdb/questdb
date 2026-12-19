@@ -2670,7 +2670,9 @@ public class SqlParser {
     }
 
     private @Nullable TableToken getTableTokenIfExists(CharSequence tableName) {
-        return sqlExecutionContext != null && viewsBeingCompiled.size() == 0
+        return sqlExecutionContext != null
+                && (sqlExecutionContext.isWalApplication() || sqlExecutionContext.isRemoteSqlValidation())
+                && viewsBeingCompiled.size() == 0
                 ? sqlExecutionContext.getTableTokenIfExists(tableName)
                 : cairoEngine.getTableTokenIfExists(tableName);
     }
