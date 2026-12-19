@@ -36,6 +36,7 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.VirtualRecordNoRowid;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.LimitBounds;
 import io.questdb.griffin.engine.LimitRecordCursorFactory;
 import io.questdb.griffin.engine.functions.LongFunction;
 import io.questdb.griffin.engine.functions.constants.BooleanConstant;
@@ -135,7 +136,7 @@ public class ExpectLimitedIterationTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             final CountingFactory base = new CountingFactory(new GenericRecordMetadata());
             final MutableLimit lo = new MutableLimit();
-            try (RecordCursorFactory limit = new LimitRecordCursorFactory(base, lo, null, 0)) {
+            try (RecordCursorFactory limit = new LimitRecordCursorFactory(base, new LimitBounds(lo, null, 0), null)) {
                 lo.value = 3;
                 limit.getCursor(sqlExecutionContext).close();
                 Assert.assertEquals(1, base.cursor.callCount);
@@ -164,7 +165,7 @@ public class ExpectLimitedIterationTest extends AbstractCairoTest {
                     new ObjList<>()
             );
             // the LIMIT owns the UNNEST factory
-            try (RecordCursorFactory limit = new LimitRecordCursorFactory(unnest, LongConstant.newInstance(3), null, 0)) {
+            try (RecordCursorFactory limit = new LimitRecordCursorFactory(unnest, new LimitBounds(LongConstant.newInstance(3), null, 0), null)) {
                 try (RecordCursor cursor = unnest.getCursor(sqlExecutionContext)) {
                     cursor.expectLimitedIteration();
                     Assert.assertEquals(1, base.cursor.callCount);
@@ -179,7 +180,7 @@ public class ExpectLimitedIterationTest extends AbstractCairoTest {
 
     private static void assertLimitCalls(Function lo, Function hi, int expectedCallCount) throws Exception {
         final CountingFactory base = new CountingFactory(new GenericRecordMetadata());
-        try (RecordCursorFactory limit = new LimitRecordCursorFactory(base, lo, hi, 0)) {
+        try (RecordCursorFactory limit = new LimitRecordCursorFactory(base, new LimitBounds(lo, hi, 0), null)) {
             try (RecordCursor ignore = limit.getCursor(sqlExecutionContext)) {
                 Assert.assertEquals(expectedCallCount, base.cursor.callCount);
             }

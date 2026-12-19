@@ -26,8 +26,10 @@ package io.questdb.griffin.engine.functions.regex;
 
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.CairoException;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
+import io.questdb.griffin.BindCallContext;
 import io.questdb.griffin.PlanSink;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
@@ -35,6 +37,8 @@ import io.questdb.griffin.engine.functions.StrFunction;
 import io.questdb.griffin.engine.functions.UnaryFunction;
 import io.questdb.griffin.engine.functions.VarcharFunction;
 import io.questdb.griffin.engine.functions.constants.VarcharConstant;
+import io.questdb.griffin.plan.logical.BoundExpression;
+import io.questdb.griffin.plan.logical.ConstantExpression;
 import io.questdb.std.Chars;
 import io.questdb.std.IntList;
 import io.questdb.std.Misc;
@@ -48,6 +52,7 @@ import io.questdb.std.str.DirectUtf8Sink;
 import io.questdb.std.str.Utf8Sequence;
 import io.questdb.std.str.Utf8s;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.regex.Matcher;
 
@@ -95,8 +100,101 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
     }
 
     @Override
+    public @Nullable BoundExpression bindCall(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression pattern = args.getQuick(1);
+        final int patternPos = argPositions.getQuick(1);
+        final BoundExpression replacement = args.getQuick(2);
+        final int replacementPos = argPositions.getQuick(2);
+        validateBoundInputs(pattern, patternPos, replacement, replacementPos);
+
+        if (pattern instanceof ConstantExpression patternConst && replacement instanceof ConstantExpression replacementConst) {
+            final CharSequence patternStr = patternConst.getStr();
+            if (patternStr == null) {
+                return bindContext.nullConstant(ColumnType.VARCHAR, position);
+            }
+            final CharSequence replacementStr = replacementConst.getStr();
+            if (replacementStr == null) {
+                return bindContext.nullConstant(ColumnType.VARCHAR, position);
+            }
+            if (isSingleGroupCandidate(patternStr, replacementStr)) {
+                final Matcher matcher = RegexUtils.createMatcher(patternStr, patternPos);
+                try {
+                    final int group = Numbers.parseInt(replacementStr, 1, replacementStr.length());
+                    if (group > matcher.groupCount()) {
+                        throw SqlException.$(replacementPos, "no group ").put(group);
+                    }
+                } catch (NumericException ignore) {
+                }
+            }
+        }
+        return null;
+    }
+
+    @Override
+    public int getResultType(IntList argTypes) {
+        return ColumnType.UNDEFINED;
+    }
+
+    @Override
+    public Constness getConstness() {
+        return Constness.ROW;
+    }
+
+    @Override
     public String getSignature() {
         return "regexp_replace(ØSS)";
+    }
+
+    @Override
+    public int resolveResultType(
+            int position,
+            ObjList<BoundExpression> args,
+            IntList argPositions,
+            CairoConfiguration configuration,
+            BindCallContext bindContext
+    ) throws SqlException {
+        final BoundExpression pattern = args.getQuick(1);
+        final int patternPos = argPositions.getQuick(1);
+        final BoundExpression replacement = args.getQuick(2);
+        final int replacementPos = argPositions.getQuick(2);
+        validateBoundInputs(pattern, patternPos, replacement, replacementPos);
+
+        if (pattern instanceof ConstantExpression patternConst && replacement instanceof ConstantExpression replacementConst) {
+            final CharSequence patternStr = patternConst.getStr();
+            if (patternStr == null) {
+                return ColumnType.VARCHAR;
+            }
+            final CharSequence replacementStr = replacementConst.getStr();
+            if (replacementStr == null) {
+                return ColumnType.VARCHAR;
+            }
+            if (isSingleGroupCandidate(patternStr, replacementStr)) {
+                final Matcher matcher = RegexUtils.createMatcher(patternStr, patternPos);
+                try {
+                    final int group = Numbers.parseInt(replacementStr, 1, replacementStr.length());
+                    if (group > matcher.groupCount()) {
+                        throw SqlException.$(replacementPos, "no group ").put(group);
+                    }
+                    return canSkipUtf8Decoding(patternStr) ? ColumnType.VARCHAR : ColumnType.STRING;
+                } catch (NumericException ignore) {
+                }
+            }
+        }
+        return ColumnType.STRING;
+    }
+
+    private static boolean isSingleGroupCandidate(CharSequence patternStr, CharSequence replacementStr) {
+        return patternStr.length() > 2
+                && patternStr.charAt(0) == '^'
+                && patternStr.charAt(patternStr.length() - 1) == '$'
+                && replacementStr.length() > 1
+                && replacementStr.charAt(0) == '$';
     }
 
     @Override
@@ -264,9 +362,9 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
 
         @Override
         public void close() {
-            UnaryFunction.super.close();
             Misc.free(utf8SinkA);
             Misc.free(utf8SinkB);
+            UnaryFunction.super.close();
         }
 
         @Override
@@ -373,9 +471,9 @@ public class RegexpReplaceVarcharFunctionFactory extends RegexpReplaceStrFunctio
 
         @Override
         public void close() {
-            UnaryFunction.super.close();
             Misc.free(utf16SinkA);
             Misc.free(utf16SinkB);
+            UnaryFunction.super.close();
         }
 
         @Override

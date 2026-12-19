@@ -137,24 +137,14 @@ public class SharedRecordCursorFactoryExternalSourceTest extends AbstractCairoTe
         try (RecordCursorFactory compiled = select(sql)) {
             final ObjList<SharedRecordCursorFactory> sharedFactories = new ObjList<>();
             final ObjList<RecordCursorFactory> primaryFactories = new ObjList<>();
+            // The plan names the join input a shared cursor reads, so the primary is the one at the input's own place.
             final TextPlanSink collector = new TextPlanSink() {
-                private boolean isCapturingPrimary;
-
                 @Override
                 public PlanSink child(Plannable p) {
-                    if (isCapturingPrimary) {
-                        isCapturingPrimary = false;
-                        primaryFactories.add((RecordCursorFactory) p);
-                        return super.child(p);
-                    }
                     if (p instanceof SharedRecordCursorFactory shared) {
                         sharedFactories.add(shared);
-                        isCapturingPrimary = true;
-                        try {
-                            return super.child(p);
-                        } finally {
-                            isCapturingPrimary = false;
-                        }
+                    } else if (sharedFactories.size() == 0 && p instanceof RecordCursorFactory factory && factory.supportsSharedCursors()) {
+                        primaryFactories.add(factory);
                     }
                     return super.child(p);
                 }
@@ -167,13 +157,14 @@ public class SharedRecordCursorFactoryExternalSourceTest extends AbstractCairoTe
                     sharedFactories.size()
             );
             Assert.assertEquals(
-                    "precondition: expected SharedRecordCursorFactory to expose its primary child in the plan",
+                    "precondition: expected one factory that serves shared cursors before the shared one",
                     1,
                     primaryFactories.size()
             );
 
             final SharedRecordCursorFactory shared = sharedFactories.getQuick(0);
             final RecordCursorFactory primary = primaryFactories.getQuick(0);
+            Assert.assertSame("precondition: the shared factory must read the primary", primary.getMetadata(), shared.getMetadata());
             if (expectedPrimaryClass != null) {
                 Assert.assertTrue(
                         "precondition: expected primary factory " + expectedPrimaryClass.getSimpleName()

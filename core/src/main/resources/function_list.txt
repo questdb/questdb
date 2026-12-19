@@ -71,10 +71,12 @@ io.questdb.griffin.engine.functions.eq.EqTimestampCursorFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqDoubleCursorFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqIntCursorFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqLongCursorFunctionFactory
+io.questdb.griffin.engine.functions.eq.EqStrCursorFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqCharCharFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqIntStrCFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqTimestampFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqTimestampKeyFunctionFactory
+io.questdb.griffin.engine.functions.eq.EqDoubleKeyFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqDateFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqBooleanFunctionFactory
 io.questdb.griffin.engine.functions.eq.EqBooleanCharFunctionFactory
@@ -101,6 +103,7 @@ io.questdb.griffin.engine.functions.conditional.NullIfVarcharFunctionFactory
 io.questdb.griffin.engine.functions.conditional.NullIfIPv4FunctionFactory
 io.questdb.griffin.engine.functions.conditional.NullIfIntFunctionFactory
 io.questdb.griffin.engine.functions.conditional.NullIfLongFunctionFactory
+io.questdb.griffin.engine.functions.conditional.NullIfLong256FunctionFactory
 io.questdb.griffin.engine.functions.conditional.NullIfDoubleFunctionFactory
 
 # '<' operator
@@ -111,6 +114,8 @@ io.questdb.griffin.engine.functions.lt.LtIntCursorFunctionFactory
 io.questdb.griffin.engine.functions.lt.GtIntCursorFunctionFactory
 io.questdb.griffin.engine.functions.lt.LtLongCursorFunctionFactory
 io.questdb.griffin.engine.functions.lt.GtLongCursorFunctionFactory
+io.questdb.griffin.engine.functions.lt.LtStrCursorFunctionFactory
+io.questdb.griffin.engine.functions.lt.GtStrCursorFunctionFactory
 io.questdb.griffin.engine.functions.lt.LtTimestampFunctionFactory
 io.questdb.griffin.engine.functions.lt.LtTimestampCursorFunctionFactory
 io.questdb.griffin.engine.functions.lt.GtTimestampCursorFunctionFactory
@@ -576,6 +581,7 @@ io.questdb.griffin.engine.functions.bool.BetweenTimestampCursorFunctionFactory
 io.questdb.griffin.engine.functions.bool.BetweenTimestampCursorLoFunctionFactory
 io.questdb.griffin.engine.functions.bool.BetweenTimestampCursorHiFunctionFactory
 io.questdb.griffin.engine.functions.bool.InUuidFunctionFactory
+io.questdb.griffin.engine.functions.bool.InLong256FunctionFactory
 io.questdb.griffin.engine.functions.bool.InTimestampIntervalFunctionFactory
 
 # 'all'
@@ -609,14 +615,15 @@ io.questdb.griffin.engine.functions.groupby.LastCharGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.LastShortGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.LastBooleanGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.LastByteGroupByFunctionFactory
-io.questdb.griffin.engine.functions.groupby.LastSymbolGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.LastStrGroupByFunctionFactory
+io.questdb.griffin.engine.functions.groupby.LastSymbolGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.LastVarcharGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.LastTimestampGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.LastDateGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.LastLongGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.LastGeoHashGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.LastUuidGroupByFunctionFactory
+io.questdb.griffin.engine.functions.groupby.LastLong256GroupByFunctionFactory
 
 # 'last_not_null' group by function
 io.questdb.griffin.engine.functions.groupby.LastNotNullCharGroupByFunctionFactory
@@ -632,6 +639,7 @@ io.questdb.griffin.engine.functions.groupby.LastNotNullVarcharGroupByFunctionFac
 io.questdb.griffin.engine.functions.groupby.LastNotNullSymbolGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.LastNotNullTimestampGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.LastNotNullUuidGroupByFunctionFactory
+io.questdb.griffin.engine.functions.groupby.LastNotNullLong256GroupByFunctionFactory
 
 # 'first' group by function
 io.questdb.griffin.engine.functions.groupby.FirstDoubleGroupByFunctionFactory
@@ -647,6 +655,7 @@ io.questdb.griffin.engine.functions.groupby.FirstDateGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.FirstLongGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.FirstGeoHashGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.FirstUuidGroupByFunctionFactory
+io.questdb.griffin.engine.functions.groupby.FirstLong256GroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.FirstVarcharGroupByFunctionFactory
 
 # 'first_not_null' group by function
@@ -663,6 +672,7 @@ io.questdb.griffin.engine.functions.groupby.FirstNotNullVarcharGroupByFunctionFa
 io.questdb.griffin.engine.functions.groupby.FirstNotNullSymbolGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.FirstNotNullTimestampGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.FirstNotNullUuidGroupByFunctionFactory
+io.questdb.griffin.engine.functions.groupby.FirstNotNullLong256GroupByFunctionFactory
 
 # 'max' group
 io.questdb.griffin.engine.functions.groupby.MaxDoubleGroupByFunctionFactory
@@ -715,6 +725,8 @@ io.questdb.griffin.engine.functions.groupby.CountDistinctUuidGroupByFunctionFact
 # 'approx_count_distinct' group by function
 io.questdb.griffin.engine.functions.groupby.ApproxCountDistinctIntGroupByDefaultFunctionFactory
 io.questdb.griffin.engine.functions.groupby.ApproxCountDistinctIntGroupByFunctionFactory
+io.questdb.griffin.engine.functions.groupby.ApproxCountDistinctSymbolGroupByDefaultFunctionFactory
+io.questdb.griffin.engine.functions.groupby.ApproxCountDistinctSymbolGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.ApproxCountDistinctLongGroupByDefaultFunctionFactory
 io.questdb.griffin.engine.functions.groupby.ApproxCountDistinctLongGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.ApproxCountDistinctIPv4GroupByDefaultFunctionFactory
@@ -754,6 +766,8 @@ io.questdb.griffin.engine.functions.math.FloorFloatFunctionFactory
 # case conditional statement
 io.questdb.griffin.engine.functions.conditional.CaseFunctionFactory
 io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory
+# '__pivot_snap', the FOR key of a PIVOT over a floating-point key
+io.questdb.griffin.engine.functions.conditional.PivotSnapFunctionFactory
 io.questdb.griffin.engine.functions.conditional.CoalesceFunctionFactory
 
 # replace()
@@ -818,8 +832,8 @@ io.questdb.griffin.engine.functions.table.ParquetScanFunctionFactory
 io.questdb.griffin.engine.functions.table.HydrateTableMetadataFunctionFactory
 io.questdb.griffin.engine.functions.table.WaitWalTableFunctionFactory
 
-io.questdb.griffin.engine.functions.groupby.FirstSymbolGroupByFunctionFactory
 io.questdb.griffin.engine.functions.groupby.FirstStrGroupByFunctionFactory
+io.questdb.griffin.engine.functions.groupby.FirstSymbolGroupByFunctionFactory
 
 
 # 'approx_percentile'

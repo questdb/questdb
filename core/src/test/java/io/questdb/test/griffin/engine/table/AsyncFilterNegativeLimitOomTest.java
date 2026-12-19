@@ -31,10 +31,9 @@ import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
+import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.SqlExecutionContextImpl;
-import io.questdb.griffin.engine.join.UnnestRecordCursorFactory;
-import io.questdb.griffin.engine.table.AsyncFilteredRecordCursorFactory;
-import io.questdb.griffin.engine.table.AsyncJitFilteredRecordCursorFactory;
+import io.questdb.griffin.TextPlanSink;
 import io.questdb.jit.JitUtil;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Misc;
@@ -102,7 +101,7 @@ public class AsyncFilterNegativeLimitOomTest extends AbstractCairoTest {
 
                 final String sql = "SELECT t.x, u.v FROM tj t, UNNEST(json_extract(t.j, '$.items') COLUMNS(v INT)) u WHERE t.x > $1 LIMIT -5";
                 try (RecordCursorFactory factory = engine.select(sql, ctx)) {
-                    assertFactoryType(factory, SqlJitMode.JIT_MODE_ENABLED);
+                    assertFactoryType(factory, ctx);
                     final long rssAfterCompile = Unsafe.getRssMemUsed();
                     final long sinkAfterCompile = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_DIRECT_UTF8_SINK);
                     final long leakBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
@@ -187,24 +186,13 @@ public class AsyncFilterNegativeLimitOomTest extends AbstractCairoTest {
         assertPlainNegativeLimitOom(SqlJitMode.JIT_MODE_ENABLED, true);
     }
 
-    private static void assertFactoryType(RecordCursorFactory factory, int jitMode) {
-        RecordCursorFactory f = factory;
-        while (f != null) {
-            if (f instanceof AsyncJitFilteredRecordCursorFactory) {
-                Assert.assertEquals(SqlJitMode.JIT_MODE_ENABLED, jitMode);
-                return;
-            }
-            if (f instanceof AsyncFilteredRecordCursorFactory) {
-                Assert.assertEquals(SqlJitMode.JIT_MODE_DISABLED, jitMode);
-                return;
-            }
-            if (f instanceof UnnestRecordCursorFactory uf) {
-                f = uf.getUnnestBaseFactory();
-            } else {
-                f = f.getBaseFactory();
-            }
-        }
-        Assert.fail("Expected AsyncFilteredRecordCursorFactory or AsyncJitFilteredRecordCursorFactory in plan");
+    private static void assertFactoryType(RecordCursorFactory factory, SqlExecutionContext context) {
+        final TextPlanSink sink = new TextPlanSink();
+        sink.of(factory, context);
+        TestUtils.assertContains(
+                sink.getSink(),
+                context.getJitMode() == SqlJitMode.JIT_MODE_ENABLED ? "Async JIT Filter" : "Async Filter"
+        );
     }
 
     private void assertArrayUnnestFanOutNegativeLimitOom(int jitMode) throws Exception {
@@ -232,7 +220,7 @@ public class AsyncFilterNegativeLimitOomTest extends AbstractCairoTest {
                 final String sql = "SELECT t.x, u.v FROM tarr t, UNNEST(t.arr) u(v) WHERE t.x > 0 LIMIT -5";
                 final long leakBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
                 try (RecordCursorFactory factory = engine.select(sql, ctx)) {
-                    assertFactoryType(factory, jitMode);
+                    assertFactoryType(factory, ctx);
                     Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 32_768L);
                     try {
                         try (RecordCursor ignore = factory.getCursor(ctx)) {
@@ -283,7 +271,7 @@ public class AsyncFilterNegativeLimitOomTest extends AbstractCairoTest {
                 final String sql = "SELECT x FROM tcol WHERE ts >= '2026-01-01T00:00:00.000000Z' AND x > 0 LIMIT -5";
                 final long leakBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
                 try (RecordCursorFactory factory = engine.select(sql, ctx)) {
-                    assertFactoryType(factory, jitMode);
+                    assertFactoryType(factory, ctx);
                     Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 32_768L);
                     try {
                         try (RecordCursor ignore = factory.getCursor(ctx)) {
@@ -343,7 +331,7 @@ public class AsyncFilterNegativeLimitOomTest extends AbstractCairoTest {
                 final String sql = "SELECT t.x, u.v FROM tj t, UNNEST(json_extract(t.j, '$.items') COLUMNS(v INT)) u WHERE t.x > 0 LIMIT -5";
                 final long leakBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
                 try (RecordCursorFactory factory = engine.select(sql, ctx)) {
-                    assertFactoryType(factory, jitMode);
+                    assertFactoryType(factory, ctx);
                     final long rssAfterCompile = Unsafe.getRssMemUsed();
                     Unsafe.setRssMemLimit(rssAfterCompile + 32_768L);
                     try {
@@ -403,7 +391,7 @@ public class AsyncFilterNegativeLimitOomTest extends AbstractCairoTest {
                 final long leakBefore = engine.getMetrics().healthMetrics().readerLeakCounter();
                 RecordCursorFactory f1 = engine.select("SELECT x FROM tcol WHERE x > 0 LIMIT -5", ctx1);
                 try {
-                    assertFactoryType(f1, jitMode);
+                    assertFactoryType(f1, ctx1);
                     Unsafe.setRssMemLimit(Unsafe.getRssMemUsed() + 32_768L);
                     try {
                         try (RecordCursor ignore = f1.getCursor(ctx1)) {

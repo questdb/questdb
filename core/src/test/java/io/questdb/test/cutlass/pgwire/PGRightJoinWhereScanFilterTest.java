@@ -305,20 +305,27 @@ public class PGRightJoinWhereScanFilterTest extends BasePGTest {
                 }
             }
             if (mode != Mode.SIMPLE) {
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "SELECT count(*) FROM a_pg a RIGHT JOIN b_pg b ON a.id = b.id WHERE a.s ~ '^never$' AND a.ts >= ?"
-                )) {
-                    for (int i = 0; i < 2; i++) {
-                        statement.setString(1, "not_a_timestamp");
-                        assertCount(statement, 0);
-                    }
-                }
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "SELECT count(*) FROM a_pg a RIGHT JOIN b_pg b ON a.id = b.id WHERE a.s ~ '^never$' AND dateadd('h', 1, a.ts) >= ?"
-                )) {
-                    for (int i = 0; i < 2; i++) {
-                        statement.setString(1, "not_a_timestamp");
-                        assertCount(statement, 0);
+                // the bound reads once per execution, as over the table alone, so the text fails whether or not the
+                // first conjunct keeps a row, and the next execution reads its own bound
+                for (String pattern : new String[]{"^never$", "^200$"}) {
+                    for (String bound : new String[]{"a.ts", "dateadd('h', 1, a.ts)"}) {
+                        for (String from : new String[]{"a_pg a RIGHT JOIN b_pg b ON a.id = b.id", "a_pg a JOIN b_pg b ON a.id = b.id", "a_pg a"}) {
+                            try (PreparedStatement statement = connection.prepareStatement(
+                                    "SELECT count(*) FROM " + from + " WHERE a.s ~ '" + pattern + "' AND " + bound + " >= ?"
+                            )) {
+                                for (int i = 0; i < 2; i++) {
+                                    statement.setString(1, "not_a_timestamp");
+                                    try {
+                                        assertCount(statement, 0);
+                                        Assert.fail();
+                                    } catch (SQLException e) {
+                                        TestUtils.assertContains(e.getMessage(), "inconvertible value: `not_a_timestamp` [STRING -> TIMESTAMP]");
+                                    }
+                                    statement.setString(1, "2024-01-05T00:00:00.000000Z");
+                                    assertCount(statement, pattern.equals("^200$") ? 1 : 0);
+                                }
+                            }
+                        }
                     }
                 }
             }

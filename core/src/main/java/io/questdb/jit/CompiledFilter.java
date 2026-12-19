@@ -51,6 +51,7 @@ import java.io.Closeable;
 public class CompiledFilter implements Closeable {
     private static final CarrierLocal<FiltersCompiler.JitError> tlJitError = new CarrierLocal<>(FiltersCompiler.JitError::new);
     private long fnAddress;
+    private boolean isPartial;
 
     /**
      * Executes the compiled filter function on the given data.
@@ -91,6 +92,7 @@ public class CompiledFilter implements Closeable {
      */
     @Override
     public void close() {
+        isPartial = false;
         if (fnAddress > 0) {
             FiltersCompiler.freeFunction(fnAddress);
             Unsafe.recordMemAlloc(-1, MemoryTag.NATIVE_JIT);
@@ -124,5 +126,20 @@ public class CompiledFilter implements Closeable {
                     .put(", msg=").put(error.message()).put("]");
         }
         Unsafe.recordMemAlloc(1, MemoryTag.NATIVE_JIT);
+    }
+
+    /**
+     * Whether the filter evaluates only some conjuncts of the filter it stands for: a row it keeps may still fail the
+     * others, so its consumer keeps only the rows that pass the Java filter of the whole predicate as well.
+     */
+    public boolean isPartial() {
+        return isPartial;
+    }
+
+    /**
+     * Records that the filter evaluates only some conjuncts of the filter it stands for, see {@link #isPartial}.
+     */
+    public void markPartial() {
+        isPartial = true;
     }
 }

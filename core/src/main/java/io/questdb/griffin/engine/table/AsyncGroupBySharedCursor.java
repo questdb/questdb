@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.table;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.ShardedMapCursor;
 import io.questdb.cairo.sql.Function;
@@ -34,22 +35,20 @@ import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.cairo.sql.VirtualRecord;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.griffin.engine.groupby.GroupByUtils;
-import io.questdb.griffin.engine.groupby.SharedCursorOwnership;
 import io.questdb.std.Misc;
 import io.questdb.std.ObjList;
 
 public class AsyncGroupBySharedCursor implements RecordCursor {
-    private final SharedCursorOwnership.Holder ownerHolder;
     private final VirtualRecord record;
     private final VirtualRecord recordB;
     private final ObjList<Function> recordFunctions;
     private final ShardedMapCursor shardedMapCursor = new ShardedMapCursor();
+    private boolean isOpen;
     private MapRecordCursor mapCursor;
     private MapRecordCursor nonShardedMapCursor;
     private AsyncGroupByRecordCursor primaryCursor;
 
-    public AsyncGroupBySharedCursor(ObjList<Function> recordFunctions, SharedCursorOwnership.Holder ownerHolder) {
-        this.ownerHolder = ownerHolder;
+    public AsyncGroupBySharedCursor(ObjList<Function> recordFunctions) {
         this.recordFunctions = recordFunctions;
         this.record = new VirtualRecord(recordFunctions);
         this.recordB = new VirtualRecord(recordFunctions);
@@ -63,9 +62,18 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
 
     @Override
     public void close() {
-        final Throwable cleanupFailure = Misc.freeBestEffort(null, mapCursor);
-        mapCursor = null;
-        GroupByUtils.closeSharedCursor(cleanupFailure, recordFunctions, ownerHolder);
+        if (!isOpen) {
+            return;
+        }
+        isOpen = false;
+        final MapRecordCursor mapCursor = this.mapCursor;
+        this.mapCursor = null;
+        Throwable failure = Misc.freeBestEffort(null, mapCursor);
+        failure = GroupByUtils.closeSharedFunctions(failure, recordFunctions);
+        if (primaryCursor.getHandover().releaseShared()) {
+            failure = primaryCursor.closeUnderlyingBestEffort(failure);
+        }
+        CairoException.rethrowCleanupFailure(failure);
     }
 
     @Override
@@ -131,8 +139,12 @@ public class AsyncGroupBySharedCursor implements RecordCursor {
         }
     }
 
+    boolean isOpen() {
+        return isOpen;
+    }
+
     void of(AsyncGroupByRecordCursor primaryCursor) {
         this.primaryCursor = primaryCursor;
-        ownerHolder.hold();
+        this.isOpen = true;
     }
 }

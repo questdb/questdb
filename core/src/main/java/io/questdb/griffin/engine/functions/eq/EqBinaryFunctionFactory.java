@@ -27,13 +27,13 @@ package io.questdb.griffin.engine.functions.eq;
 import io.questdb.cairo.CairoConfiguration;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
-import io.questdb.griffin.FunctionFactory;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.functions.EqualityFunctionFactory;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.IntList;
 import io.questdb.std.ObjList;
 
-public class EqBinaryFunctionFactory implements FunctionFactory {
+public class EqBinaryFunctionFactory implements EqualityFunctionFactory {
 
     public static boolean isEqual(BinarySequence lBin, BinarySequence rBin) {
         if (lBin == rBin) {

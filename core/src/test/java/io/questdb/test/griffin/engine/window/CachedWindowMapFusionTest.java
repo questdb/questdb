@@ -1586,7 +1586,8 @@ public class CachedWindowMapFusionTest extends AbstractCairoTest {
                 // but the counter, which is exact and zero. The group projects the first three
                 // off its identity buffer and every other output computes its own; these are the
                 // two rows the map no longer holds an entry for, read twice over by the
-                // assertion itself.
+                // assertion itself. The filter on the partition key runs below the window, which
+                // caches the two rows it computes and so knows its size.
                 assertQuery("""
                         SELECT * FROM (
                           SELECT k, sum(x) OVER w AS s, avg(x) OVER w AS a, ksum(x) OVER w AS ks,
@@ -1595,7 +1596,7 @@ public class CachedWindowMapFusionTest extends AbstractCairoTest {
                                  var_samp(x) OVER w AS vs, var_pop(x) OVER w AS vp,
                                  stddev_samp(x) OVER w AS ss, stddev_pop(x) OVER w AS sp
                           FROM t WINDOW w AS (PARTITION BY k)
-                        ) WHERE k = 'nx'""").returns("""
+                        ) WHERE k = 'nx'""").expectSize().returns("""
                         k\ts\ta\tks\tmx\tmn\tfv\tc\tvs\tvp\tss\tsp
                         nx\tnull\tnull\tnull\tnull\tnull\tnull\t0\tnull\tnull\tnull\tnull
                         nx\tnull\tnull\tnull\tnull\tnull\tnull\t0\tnull\tnull\tnull\tnull

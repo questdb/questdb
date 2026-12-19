@@ -2825,6 +2825,7 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             node1.setProperty(PropertyKey.DEV_MODE_ENABLED, true);
             node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_MEMORY_LIMIT_BYTES, 512 * 1024L);
+            setCurrentMicros(0);
             createBase();
             execute("""
                     INSERT INTO base VALUES
@@ -2838,12 +2839,14 @@ public class MatViewBaseOperationsTest extends AbstractCairoTest {
             execute("UPDATE base SET price = alloc_tracked(1_048_576)::double WHERE sym = 'b'");
             drainWalAndMatViewQueues();
 
-            assertQuery("SELECT suspended, errorMessage LIKE '%query memory limit exceeded%' AS oom FROM wal_tables() WHERE name = 'base'")
+            // The UPDATE fails with an out-of-memory error, so the table backs off before it suspends.
+            assertQuery("SELECT suspended, errorTag, errorMessage LIKE '%query memory limit exceeded%' AS oom FROM wal_tables() WHERE name = 'base'")
                     .noLeakCheck()
                     .noRandomAccess()
-                    .returns("suspended\toom\ntrue\ttrue\n");
+                    .returns("suspended\terrorTag\toom\ntrue\tOUT OF MEMORY\ttrue\n");
 
             node1.setProperty(PropertyKey.CAIRO_WAL_APPLY_MEMORY_LIMIT_BYTES, 4 * 1024 * 1024L);
+            setCurrentMicros((configuration.getWriteBackOffTimeoutOnMemPressureMs() + 1) * 1000);
             execute("ALTER TABLE base RESUME WAL");
             drainWalAndMatViewQueues();
 

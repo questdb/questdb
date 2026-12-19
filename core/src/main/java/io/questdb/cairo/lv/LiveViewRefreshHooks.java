@@ -115,6 +115,15 @@ public interface LiveViewRefreshHooks {
     }
 
     /**
+     * Called by every whole-view derivation from the applied base - a recovery's rebuild, the
+     * restart's rebuild and the WAL-loss re-derive - once it has settled whether it stores the
+     * un-flushed lead over the base snapshot it pinned, and before its replay reads that
+     * snapshot, with the refresh latch held.
+     */
+    default void beforeRecoveryBaseRead() {
+    }
+
+    /**
      * Called by the WAL-loss re-derive after its entry broken-dependency check and before
      * its replay, with the refresh latch held, inside the try whose catch logs and refuses.
      */

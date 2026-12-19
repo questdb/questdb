@@ -36,7 +36,6 @@ import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
-import io.questdb.cairo.sql.RecordFanOut;
 import io.questdb.griffin.QueryRegistry;
 import io.questdb.griffin.SqlExecutionContextImpl;
 import io.questdb.griffin.engine.functions.BinaryFunction;
@@ -125,14 +124,12 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                         .noLeakCheck()
                         .expectSize()
                         .withPlan("""
-                                VirtualRecord
-                                  functions: [k,cnt]
-                                    GroupBy vectorized: false
-                                      keys: [k]
-                                      values: [count(*)]
-                                        PageFrame
-                                            Row forward scan
-                                            Frame forward scan on: tg
+                                GroupBy vectorized: false
+                                  keys: [k]
+                                  values: [count(*)]
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: tg
                                 """)
                         .returns("""
                                 k\tcnt
@@ -935,9 +932,6 @@ public class JsonExtractMemoryTrackerTest extends AbstractCairoTest {
                 }
             }
             final MultiArgFunction multi = new MultiArgWrapper();
-
-            final RecordFanOut defaultFanOut = scanRecord -> 1L;
-            defaultFanOut.releaseOversizedBuffers();
 
             long queryId = -1L;
             long queryId2 = -1L;
