@@ -7361,6 +7361,34 @@ public class MatViewTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrderByNulls() throws Exception {
+        assertMemoryLeak(() -> {
+            execute(
+                    "create table base (sym varchar, price double, v int, ts #TIMESTAMP) timestamp(ts) partition by DAY WAL"
+                            .replace("#TIMESTAMP", timestampType.getTypeName())
+            );
+            execute("insert into base values ('a', 1.0, 1, '2024-01-01T01:00'), ('b', 2.0, 2, '2024-01-02T01:00')");
+            drainWalQueue();
+            execute("create materialized view by_first as (select ts, sum(price) sv from base sample by 1d order by ts nulls first) partition by DAY");
+            drainWalAndMatViewQueues();
+            assertQuery("select view_status from materialized_views() where view_name = 'by_first'")
+                    .noLeakCheck().noRandomAccess().returns("view_status\nvalid\n");
+            execute("insert into base values ('c', 3.0, 3, '2024-01-03T01:00')");
+            drainWalAndMatViewQueues();
+            assertQuery("select view_status from materialized_views() where view_name = 'by_first'")
+                    .noLeakCheck().noRandomAccess().returns("view_status\nvalid\n");
+            assertQuery("select count() from by_first")
+                    .noLeakCheck().noRandomAccess().expectSize().returns("count\n3\n");
+
+            execute("create materialized view by_last as (select ts, sum(price) sv from base sample by 1d order by ts nulls last) partition by DAY");
+            drainWalAndMatViewQueues();
+            assertQuery("select view_status, invalidation_reason from materialized_views() where view_name = 'by_last'")
+                    .noLeakCheck().noRandomAccess()
+                    .returns("view_status\tinvalidation_reason\ninvalid\t[-1]: timestamp type mismatch between materialized view and query [view=" + timestampType.getTypeName() + ", query=NULL]\n");
+        });
+    }
+
+    @Test
     public void testPeriodMatViewSmoke() throws Exception {
         assertMemoryLeak(() -> {
             executeWithRewriteTimestamp(

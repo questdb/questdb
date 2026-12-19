@@ -69,6 +69,7 @@ import io.questdb.griffin.model.ExpressionNode;
 import io.questdb.griffin.model.HorizonJoinContext;
 import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.InsertModel;
+import io.questdb.griffin.model.OrderDirection;
 import io.questdb.griffin.model.PivotForColumn;
 import io.questdb.griffin.model.QueryColumn;
 import io.questdb.griffin.model.QueryModel;
@@ -7567,16 +7568,33 @@ public class SqlParser {
 
                 tok = optTok(lexer);
 
+                int direction;
                 if (tok != null && isDescKeyword(tok)) {
-                    model.addOrderBy(n, IQueryModel.ORDER_DIRECTION_DESCENDING);
+                    direction = IQueryModel.ORDER_DIRECTION_DESCENDING;
                     tok = optTok(lexer);
                 } else {
-                    model.addOrderBy(n, IQueryModel.ORDER_DIRECTION_ASCENDING);
-
+                    direction = IQueryModel.ORDER_DIRECTION_ASCENDING;
                     if (tok != null && isAscKeyword(tok)) {
                         tok = optTok(lexer);
                     }
                 }
+
+                // NULLS is not a reserved word: only its place after the term and direction makes it the keyword
+                if (tok != null && isNullsWord(tok)) {
+                    // Not optTok(): in a sub-query it hides the closing bracket, which the lexer has already read
+                    // ahead, and the error must point at that bracket.
+                    tok = SqlUtil.fetchNext(lexer);
+                    if (tok != null && isFirstKeyword(tok)) {
+                        direction |= OrderDirection.NULLS_FIRST;
+                    } else if (tok != null && isLastKeyword(tok)) {
+                        direction |= OrderDirection.NULLS_LAST;
+                    } else {
+                        final int position = tok == null ? lexer.getPosition() : lexer.lastTokenPosition();
+                        throw SqlException.$(position, "'first' or 'last' expected");
+                    }
+                    tok = optTok(lexer);
+                }
+                model.addOrderBy(n, direction);
 
                 if (model.getOrderBy().size() >= MAX_ORDER_BY_COLUMNS) {
                     throw err(lexer, tok, "Too many columns");

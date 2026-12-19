@@ -95,6 +95,15 @@ public final class SimpleClause {
         return new GeneratedQuery(sql.toString(), !hasLimit);
     }
 
+    /**
+     * Adds NULLS FIRST or NULLS LAST to about a third of the ORDER BY terms.
+     */
+    public static void appendNullsPlacement(StringSink sink, Rnd rnd) {
+        if (rnd.nextInt(3) == 0) {
+            sink.put(rnd.nextBoolean() ? " NULLS FIRST" : " NULLS LAST");
+        }
+    }
+
     private static void appendOrderBy(
             StringSink sink,
             Rnd rnd,
@@ -126,6 +135,7 @@ public final class SimpleClause {
                 if (rnd.nextBoolean()) {
                     sink.put(rnd.nextBoolean() ? " ASC" : " DESC");
                 }
+                appendNullsPlacement(sink, rnd);
             }
             return;
         }
@@ -135,6 +145,7 @@ public final class SimpleClause {
         }
         sink.put(FuzzNames.column(rnd, table.getTsColumnName()));
         sink.put(rnd.nextBoolean() ? " ASC" : " DESC");
+        appendNullsPlacement(sink, rnd);
     }
 
     /**
