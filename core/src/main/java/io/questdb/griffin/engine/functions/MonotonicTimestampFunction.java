@@ -25,6 +25,7 @@
 package io.questdb.griffin.engine.functions;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.cairo.ImplicitCastException;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.Function;
 import io.questdb.std.Interval;
@@ -72,6 +73,20 @@ public interface MonotonicTimestampFunction {
      */
     static boolean calendarShiftWrapsIntoRange(int stride, long lo, long hi) {
         return stride > 0 && lo == Numbers.LONG_NULL && hi != Long.MAX_VALUE;
+    }
+
+    /**
+     * The LONG value of the constant {@code shift} of a constant-shift function, or {@link Numbers#LONG_NULL} when the
+     * constant does not convert to LONG, such as a non-digit CHAR: the function raises that conversion error on every
+     * row it computes, so it keeps no order and inverts no interval. The error is left to the evaluation, which a
+     * constant fold reports at the position of the call.
+     */
+    static long constantShift(Function shift) {
+        try {
+            return shift.getLong(null);
+        } catch (ImplicitCastException e) {
+            return Numbers.LONG_NULL;
+        }
     }
 
     /**
@@ -152,6 +167,13 @@ public interface MonotonicTimestampFunction {
         }
         io.of(widenedLo, widenedHi);
         return SUPERSET;
+    }
+
+    /**
+     * The {@link #shiftInputCeiling(int)} of a shift whose timestamp argument is or is not itself monotonic.
+     */
+    static long shiftInputCeiling(boolean isTimestampArgMonotonic, int timestampType) {
+        return isTimestampArgMonotonic ? Long.MAX_VALUE : ColumnType.getTimestampDriver(timestampType).getMaxDesignatedTimestamp();
     }
 
     /**
@@ -257,9 +279,7 @@ public interface MonotonicTimestampFunction {
      * prune and drop matching rows.
      */
     default long shiftInputCeiling(int timestampType) {
-        return getTimestampArg() instanceof MonotonicTimestampFunction
-                ? Long.MAX_VALUE
-                : ColumnType.getTimestampDriver(timestampType).getMaxDesignatedTimestamp();
+        return shiftInputCeiling(getTimestampArg() instanceof MonotonicTimestampFunction, timestampType);
     }
 
     /**

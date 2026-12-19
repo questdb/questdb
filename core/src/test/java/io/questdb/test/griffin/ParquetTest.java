@@ -497,8 +497,7 @@ public class ParquetTest extends AbstractCairoTest {
                     .noLeakCheck()
                     .expectSize()
                     .withPlan("""
-                            VirtualRecord
-                              functions: [count]
+                            SelectedRecord
                                 Async Group By workers: 1
                                   keys: [column]
                                   keyFunctions: [3]
@@ -727,7 +726,7 @@ public class ParquetTest extends AbstractCairoTest {
     @Test
     public void testDecimalFilterMismatchedScaleOverParquet() throws Exception {
         // Regression for two bugs the fuzzer surfaced together:
-        //   (1) PushdownFilterExtractor pushed the literal's raw value at the
+        //   (1) Parquet pushdown pushed the literal's raw value at the
         //       literal's scale, so parquet row group statistics were compared
         //       against a value at the wrong scale and pruned every group.
         //   (2) CompareDecimal{64,128,256}Function did not short-circuit NULL,
@@ -779,7 +778,7 @@ public class ParquetTest extends AbstractCairoTest {
 
     @Test
     public void testDecimalFilterWithBindVariableSkipsPushdown() throws Exception {
-        // Regression: PushdownFilterExtractor.rescaleDecimalForPushdown
+        // Regression: PushdownFilterConditionBuilder.rescaleDecimalForPushdown
         // called DecimalUtil.load(... null) which evaluates the function. For
         // a bind variable wrapped in a chained ::BYTE::DECIMAL cast, the
         // unbound NamedParameterLinkFunction.getBase() asserted at compile

@@ -25,6 +25,12 @@
 package io.questdb.griffin;
 
 import io.questdb.cairo.ColumnType;
+import io.questdb.griffin.engine.functions.bool.AndFunctionFactory;
+import io.questdb.griffin.engine.functions.bool.NotFunctionFactory;
+import io.questdb.griffin.engine.functions.bool.OrFunctionFactory;
+import io.questdb.griffin.engine.functions.conditional.CaseFunctionFactory;
+import io.questdb.griffin.engine.functions.conditional.SwitchFunctionFactory;
+import io.questdb.griffin.plan.logical.ComparisonOperator;
 import io.questdb.std.IntObjHashMap;
 import io.questdb.std.Misc;
 import io.questdb.std.str.StringSink;
@@ -35,15 +41,55 @@ public class FunctionFactoryDescriptor {
     private static final int TYPE_MASK = ~(ARRAY_MASK | CONST_MASK);
     private static final IntObjHashMap<String> typeNameMap = new IntObjHashMap<>();
     private final long[] argTypes;
+    private final ComparisonOperator comparisonOperator;
     private final FunctionFactory factory;
+    private final boolean isAnd;
+    private final boolean isArrayElementWiseScalar;
+    private final boolean isCase;
+    private final boolean isCast;
+    private final boolean isEquality;
+    private final boolean isListed;
+    private final boolean isNot;
+    private final boolean isOr;
+    private final boolean isRowCount;
+    private final boolean isSwitch;
+    private final String name;
     private final int openParenIndex;
+    private final FunctionFactory.OrderDependence orderDependence;
+    private final FunctionFactoryDescriptor policyVariant;
     private final int sigArgCount;
+    private FunctionFactoryDescriptor commutedEquality;
 
     public FunctionFactoryDescriptor(FunctionFactory factory) throws SqlException {
+        this(factory, FunctionFactoryScanner.isListed(factory));
+    }
+
+    /**
+     * Describes an argument-swapping or negating alias the cache derives from the source overload. The alias inherits
+     * the source's place in the function list, so that
+     * {@link OverloadResolver} breaks a tie between two aliases exactly as it breaks the tie between their sources:
+     * {@code a != b} binds the negation of the overload {@code a = b} binds, and {@code b > a}, {@code a >= b} and
+     * {@code b <= a} bind the overload {@code a < b} binds.
+     */
+    FunctionFactoryDescriptor(FunctionFactory alias, FunctionFactoryDescriptor source) throws SqlException {
+        this(alias, source.isListed);
+    }
+
+    private FunctionFactoryDescriptor(FunctionFactory factory, boolean isListed) throws SqlException {
         this.factory = factory;
+        final Class<?> factoryClass = factory.getClass();
+        this.isAnd = factoryClass == AndFunctionFactory.class;
+        this.isArrayElementWiseScalar = factory.isArrayElementWiseScalar();
+        this.isCase = factoryClass == CaseFunctionFactory.class;
+        this.isListed = isListed;
+        this.isNot = factoryClass == NotFunctionFactory.class;
+        this.isOr = factoryClass == OrFunctionFactory.class;
+        this.isSwitch = factoryClass == SwitchFunctionFactory.class;
 
         final String sig = factory.getSignature();
         this.openParenIndex = validateSignatureAndGetNameSeparator(sig);
+        this.name = sig.substring(0, openParenIndex);
+        this.orderDependence = factory.isGroupBy() ? factory.getOrderDependence() : FunctionFactory.OrderDependence.NONE;
         // validate data types
         int typeCount = 0;
         for (
@@ -89,6 +135,12 @@ public class FunctionFactoryDescriptor {
         }
         this.argTypes = types;
         this.sigArgCount = typeCount;
+        this.comparisonOperator = sigArgCount == 2 ? ComparisonOperator.of(name) : null;
+        this.isCast = "cast".equals(name);
+        this.isEquality = comparisonOperator == ComparisonOperator.EQUAL;
+        this.isRowCount = sigArgCount == 0 && factory.isGroupBy() && factory.isNonNullRowCount();
+        final FunctionFactory variant = factory.getPolicyVariant();
+        this.policyVariant = variant == factory ? this : new FunctionFactoryDescriptor(variant, isListed);
     }
 
     public static short getArgTypeTag(char c) {
@@ -250,16 +302,104 @@ public class FunctionFactoryDescriptor {
         return (int) (mask >>> (32 - (index % 2) * 32));
     }
 
+    public FunctionFactoryDescriptor getCommutedEquality() {
+        return commutedEquality;
+    }
+
+    /**
+     * The binary comparison the overload computes, {@code =}, {@code !=}, {@code <}, {@code <=}, {@code >} or
+     * {@code >=}, which the function list registers under its operator, the aliases the cache derives from a
+     * comparison included; null for any other overload.
+     */
+    public ComparisonOperator getComparisonOperator() {
+        return comparisonOperator;
+    }
+
+    void setCommutedEquality(FunctionFactoryDescriptor descriptor) {
+        commutedEquality = descriptor;
+        if (policyVariant != this) {
+            policyVariant.commutedEquality = descriptor.policyVariant;
+        }
+    }
+
     public FunctionFactory getFactory() {
         return factory;
     }
 
     public String getName() {
-        return factory.getSignature().substring(0, openParenIndex);
+        return name;
+    }
+
+    /**
+     * How the value of the aggregate depends on the order of its input rows; NONE for a function that is not an
+     * aggregate.
+     */
+    public FunctionFactory.OrderDependence getOrderDependence() {
+        return orderDependence;
+    }
+
+    /**
+     * The overload a call an EXPIRE ROWS policy states binds instead of this one, see
+     * {@link FunctionFactory#getPolicyVariant}; this overload itself when its factory has no policy variant.
+     */
+    public FunctionFactoryDescriptor getPolicyVariant() {
+        return policyVariant;
     }
 
     public int getSigArgCount() {
         return sigArgCount;
+    }
+
+    public boolean isAnd() {
+        return isAnd;
+    }
+
+    public boolean isArrayElementWiseScalar() {
+        return isArrayElementWiseScalar;
+    }
+
+    public boolean isCase() {
+        return isCase;
+    }
+
+    /**
+     * Whether the overload is a cast, which the function list registers under {@code cast}: the call converts its
+     * first argument to the type its second names.
+     */
+    public boolean isCast() {
+        return isCast;
+    }
+
+    public boolean isEquality() {
+        return isEquality;
+    }
+
+    /**
+     * Whether a function list file orders this factory, or the factory a negating or argument-swapping alias derives
+     * from, so that {@link OverloadResolver} keeps the list order on a tie with it instead of comparing the arguments.
+     */
+    public boolean isListed() {
+        return isListed;
+    }
+
+    public boolean isNot() {
+        return isNot;
+    }
+
+    public boolean isOr() {
+        return isOr;
+    }
+
+    /**
+     * Whether the overload counts every row of its group: it takes no argument and its factory counts the rows whose
+     * arguments are not NULL, see {@link FunctionFactory#isNonNullRowCount()}.
+     */
+    public boolean isRowCount() {
+        return isRowCount;
+    }
+
+    public boolean isSwitch() {
+        return isSwitch;
     }
 
     private static long toUnsignedLong(int type) {

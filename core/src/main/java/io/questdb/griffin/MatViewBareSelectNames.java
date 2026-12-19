@@ -25,8 +25,8 @@
 package io.questdb.griffin;
 
 import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
 import io.questdb.griffin.model.QueryColumn;
+import io.questdb.griffin.model.QueryModel;
 import io.questdb.std.Chars;
 import io.questdb.std.LowerCaseCharSequenceHashSet;
 import io.questdb.std.ObjList;
@@ -45,22 +45,22 @@ final class MatViewBareSelectNames {
     private MatViewBareSelectNames() {
     }
 
-    static void collect(@Nullable IQueryModel model, LowerCaseCharSequenceHashSet sink) {
-        for (IQueryModel m = model; m != null; m = m.getNestedModel()) {
+    static void collect(@Nullable QueryModel model, LowerCaseCharSequenceHashSet sink) {
+        for (QueryModel m = model; m != null; m = m.getNestedModel()) {
             if (m.getViewNameExpr() != null) {
                 // this model and the ones below it are a regular view's text
                 return;
             }
-            final ObjList<QueryColumn> columns = m.getBottomUpColumns();
+            final ObjList<QueryColumn> columns = m.getColumns();
             for (int i = 0, n = columns.size(); i < n; i++) {
                 final ExpressionNode ast = columns.getQuick(i).getAst();
                 if (ast.type == ExpressionNode.LITERAL && !ast.isWildcard() && Chars.indexOfLastUnquoted(ast.token, '.') < 0) {
                     sink.add(Chars.toString(ast.token));
                 }
             }
-            final ObjList<IQueryModel> joinModels = m.getJoinModels();
+            final ObjList<QueryModel> joinModels = m.getJoinModels();
             for (int i = 0, n = joinModels.size(); i < n; i++) {
-                final IQueryModel joinModel = joinModels.getQuick(i);
+                final QueryModel joinModel = joinModels.getQuick(i);
                 if (joinModel != m) {
                     collect(joinModel, sink);
                 }

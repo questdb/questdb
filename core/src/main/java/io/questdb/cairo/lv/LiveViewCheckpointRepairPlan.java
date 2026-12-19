@@ -305,11 +305,8 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
      * the one a checkpoint root at {@code outputFloor} has to meet, because a restore puts the
      * runtime back on the root and a later row at exactly its timestamp folds over it.
      * <p>
-     * The answer is a lower bound valid at its own output floor only, not a monotone function
-     * of it: a zoned anchor of a day or longer answers S for a segment a DST transition leaves
-     * open below, while the segments either side of it keep finite starts
-     * ({@link LiveViewCheckpointAnchorPlan#getSegmentStart}). A caller compares a floor with
-     * the read that actually happened, never with a floor taken at another output floor.
+     * The answer is a lower bound valid at its own output floor only. A caller compares a floor
+     * with the read that actually happened, never with a floor taken at another output floor.
      * ROWS has no closed form and is not an arm here.
      *
      * @param rangeFrameWidth the RANGE arm's widest look-behind W, or {@link Numbers#LONG_NULL}
@@ -330,9 +327,8 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
         if (anchorPlan != null) {
             // getSegmentStart reports Long.MIN_VALUE for a segment that is open below -
             // every row under a non-zero alignment origin or in the first aligned bucket
-            // above it shares one, and so does a zoned segment a DST transition leaves
-            // without a start of its own - and the clamp resolves it to S, which is as far
-            // down as a rebuild would read anyway.
+            // above it shares one - and the clamp resolves it to S, which is as far down as
+            // a rebuild would read anyway.
             floorTs = Math.min(floorTs, Math.max(viewLowerBoundTimestamp, anchorPlan.getSegmentStart(outputFloor)));
         }
         return floorTs;
@@ -381,8 +377,8 @@ public final class LiveViewCheckpointRepairPlan implements QuietCloseable {
      * below the lowest row it re-emits, is the trigger's own timestamp, as it is for the change
      * set's union range.
      *
-     * @param triggerTs               the lowest row of the commits the refresh drained, or
-     *                                {@link Numbers#LONG_NULL} for a non-DATA trigger
+     * @param triggerTs               the trigger commit's lowest row at or above START FROM,
+     *                                or {@link Numbers#LONG_NULL} for a non-DATA trigger
      * @param viewLowerBoundTimestamp START FROM boundary S
      */
     public void bindCorrectionToTrigger(long triggerTs, long viewLowerBoundTimestamp) {
