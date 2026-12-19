@@ -34,6 +34,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.LimitBounds;
+import io.questdb.griffin.engine.orderby.SortColumn;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.std.DirectIntList;
 import io.questdb.std.DirectLongList;
@@ -149,7 +150,7 @@ public final class BatchSort implements BatchOperator {
             throws SqlException {
         assert (payload == null) == (payloadMetadata == null);
         // an early stop compares the first word of the entries, which only an 8-byte leading key fills
-        assert !isPresorted || ColumnType.sizeOf(metadata.getColumnType(Math.abs(keys.getQuick(0)) - 1)) == Long.BYTES;
+        assert !isPresorted || ColumnType.sizeOf(metadata.getColumnType(SortColumn.columnIndex(keys.getQuick(0)))) == Long.BYTES;
         this.payload = payload;
         this.payloadMetadata = payloadMetadata;
         this.metadata = metadata;
@@ -188,7 +189,7 @@ public final class BatchSort implements BatchOperator {
     private static IntHashSet keyColumns(IntList sortKeys) {
         final IntHashSet columns = new IntHashSet();
         for (int i = 0; i < sortKeys.size(); i++) {
-            columns.add(Math.abs(sortKeys.getQuick(i)) - 1);
+            columns.add(SortColumn.columnIndex(sortKeys.getQuick(i)));
         }
         return columns;
     }

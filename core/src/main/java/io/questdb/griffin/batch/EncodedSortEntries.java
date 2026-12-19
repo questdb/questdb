@@ -32,6 +32,7 @@ import io.questdb.cairo.sql.SymbolTableSource;
 import io.questdb.cairo.vm.MemoryCARWImpl;
 import io.questdb.cairo.vm.api.MemoryCARW;
 import io.questdb.griffin.SqlExecutionContext;
+import io.questdb.griffin.engine.orderby.SortColumn;
 import io.questdb.griffin.engine.orderby.SortKeyEncoder;
 import io.questdb.griffin.engine.orderby.SortKeyType;
 import io.questdb.std.DirectIntList;
@@ -130,7 +131,7 @@ final class EncodedSortEntries implements QuietCloseable {
             return false;
         }
         for (int i = 0, n = keys.size(); i < n; i++) {
-            if (batch.getColumn(Math.abs(keys.getQuick(i)) - 1).hasRowErrors()) {
+            if (batch.getColumn(SortColumn.columnIndex(keys.getQuick(i))).hasRowErrors()) {
                 return false;
             }
         }
@@ -179,7 +180,7 @@ final class EncodedSortEntries implements QuietCloseable {
     void encodeColumns(BatchView batch, long dest, int lo, int count, long selectedRows, int slotBase, boolean hasRowIds) {
         assert !hasRowIds || lo == 0 && selectedRows == 0;
         for (int i = 0, n = keys.size(); i < n; i++) {
-            final ColumnView key = batch.getColumn(Math.abs(keys.getQuick(i)) - 1);
+            final ColumnView key = batch.getColumn(SortColumn.columnIndex(keys.getQuick(i)));
             final int step = key.getIdentityStep();
             final int start = key.getIdentityStart() + (selectedRows == 0 ? lo * step : 0);
             final long indexes = key.getIndexAddress();

@@ -42,6 +42,7 @@ import io.questdb.griffin.engine.functions.memoization.MemoizerFunction;
 import io.questdb.griffin.engine.functions.window.AbstractWindowFunctionFactory;
 import io.questdb.griffin.engine.functions.window.FollowingRowsFrame;
 import io.questdb.griffin.engine.orderby.RecordComparatorCompiler;
+import io.questdb.griffin.engine.orderby.SortColumn;
 import io.questdb.griffin.plan.logical.AggregatePlan;
 import io.questdb.griffin.plan.logical.BoundExpression;
 import io.questdb.griffin.plan.logical.ColumnExpression;
@@ -57,6 +58,7 @@ import io.questdb.griffin.plan.logical.LatestByPlan;
 import io.questdb.griffin.plan.logical.LimitPlan;
 import io.questdb.griffin.plan.logical.LogicalPlan;
 import io.questdb.griffin.plan.logical.LogicalPlans;
+import io.questdb.griffin.plan.logical.NullPlacement;
 import io.questdb.griffin.plan.logical.OutputSchema;
 import io.questdb.griffin.plan.logical.PhysicalProperties;
 import io.questdb.griffin.plan.logical.ProjectPlan;
@@ -695,7 +697,11 @@ final class BatchOperatorLowering {
         final ProjectPlan payloadPlan = sortPayload(sort);
         for (int i = 0; i < keyCount; i++) {
             final int index = sortInputColumn(sort, i, payloadPlan);
-            keys.add(sort.getDirections().getQuick(i) == SortDirection.DESCENDING ? -index - 1 : index + 1);
+            final boolean isDesc = sort.getDirections().getQuick(i) == SortDirection.DESCENDING;
+            final NullPlacement placement = sort.getNullPlacement(i);
+            keys.add(placement != null
+                    ? SortColumn.encode(index, isDesc, placement == NullPlacement.FIRST)
+                    : SortColumn.encode(index, isDesc));
         }
         // the binder lets some types that do not compare through, and legacy rejects them as it compiles the comparator
         RecordComparatorCompiler.validateKeyTypes(metadata, keys);
@@ -860,7 +866,8 @@ final class BatchOperatorLowering {
     boolean indexOrdersLeadingKey(SortPlan sort, @Nullable ScanPlan scan) {
         if (scan == null || !isIndexRead(scan.getAccessPath()) || scan.getIndexOrder() == IndexOrder.KEY
                 || scan.getResidual() != null || !sort.requiresSort() || sort.getColumnIds().size() != 1 || sortLimit(sort) == null
-                || sort.getDirections().getQuick(0) != scan.getScanDirection()) {
+                || sort.getDirections().getQuick(0) != scan.getScanDirection()
+                || sort.getNullPlacement(0) != null) {
             return false;
         }
         LogicalPlan input = sort.getChild();
@@ -875,7 +882,8 @@ final class BatchOperatorLowering {
 
     boolean supportsTopKCandidates(SortPlan sort) {
         final LimitPlan limit = sortLimit(sort);
-        if (sort.getColumnIds().size() != 1 || sort.isLeadingKeyOrdered() || !sort.requiresSort() || limit == null || !canPrefilter(limit)) {
+        if (sort.getColumnIds().size() != 1 || sort.isLeadingKeyOrdered() || !sort.requiresSort() || limit == null || !canPrefilter(limit)
+                || sort.getNullPlacement(0) != null) {
             return false;
         }
         final OutputSchema input = sort.getChild().getOutput();

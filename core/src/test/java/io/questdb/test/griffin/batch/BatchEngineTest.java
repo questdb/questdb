@@ -53538,16 +53538,16 @@ public class BatchEngineTest extends AbstractCairoTest {
                     (-1, -1, -1.5, -1.5, '', 'a', '00000000-0000-0000-0000-000000000001', '10.0.0.1', #s00b, 3),
                     (NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 4)
                     """);
-            // NULL is the smallest value, except the NaN of the floating-point types, which is the largest
-            for (String key : new String[]{"i", "l", "v", "s", "u", "ip", "g"}) {
+            // NULL is the smallest value for every type, including floating-point NaN
+            for (String key : new String[]{"i", "l", "d", "f", "v", "s", "u", "ip", "g"}) {
                 assertBatch("SELECT id FROM n ORDER BY " + key, "id\n2\n4\n3\n1\n", null);
                 assertBatch("SELECT id FROM n ORDER BY " + key + " DESC", "id\n1\n3\n2\n4\n", null);
+                assertBatch("SELECT id FROM n ORDER BY " + key + " NULLS LAST", "id\n3\n1\n2\n4\n", null);
+                assertBatch("SELECT id FROM n ORDER BY " + key + " DESC NULLS FIRST", "id\n2\n4\n1\n3\n", null);
                 assertBatchMatchesLegacy("SELECT * FROM n ORDER BY " + key, null);
-            }
-            for (String key : new String[]{"d", "f"}) {
-                assertBatch("SELECT id FROM n ORDER BY " + key, "id\n3\n1\n2\n4\n", null);
-                assertBatch("SELECT id FROM n ORDER BY " + key + " DESC", "id\n2\n4\n1\n3\n", null);
                 assertBatchMatchesLegacy("SELECT * FROM n ORDER BY " + key + " DESC", null);
+                assertBatchMatchesLegacy("SELECT * FROM n ORDER BY " + key + " NULLS LAST", null);
+                assertBatchMatchesLegacy("SELECT * FROM n ORDER BY " + key + " DESC NULLS FIRST", null);
             }
         });
     }

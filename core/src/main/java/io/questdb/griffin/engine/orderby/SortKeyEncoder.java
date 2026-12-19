@@ -485,8 +485,17 @@ public class SortKeyEncoder implements QuietCloseable {
                     encodeUnsignedRank(dest, rank, columnByteWidths[key], desc);
                 }
                 case ColumnType.LONG128 -> {
-                    encodeLong(dest, addr == 0 ? missing : Unsafe.getLong(addr + 8), desc);
-                    encodeUnsignedLong(dest + 8, addr == 0 ? missing : Unsafe.getLong(addr), desc);
+                    final long hi = addr == 0 ? missing : Unsafe.getLong(addr + 8);
+                    long lo = addr == 0 ? missing : Unsafe.getLong(addr);
+                    if (hasNullOrder[key] && hi == Numbers.LONG_NULL) {
+                        if (lo == Numbers.LONG_NULL) {
+                            lo = 0;
+                        } else if (lo >= 0) {
+                            lo++;
+                        }
+                    }
+                    encodeLong(dest, hi, desc);
+                    encodeUnsignedLong(dest + 8, lo, desc);
                 }
                 case ColumnType.UUID -> encodeUuid(dest, addr == 0 ? missing : Unsafe.getLong(addr + 8),
                         addr == 0 ? missing : Unsafe.getLong(addr), desc);
@@ -517,6 +526,13 @@ public class SortKeyEncoder implements QuietCloseable {
                     encodeUnsignedLong(entries + offsets[tie], source, false);
                 } else {
                     rowId = source;
+                }
+            }
+            if (hasMovedNull) {
+                for (int i = 0; i < columnIndices.length; i++) {
+                    if (isNullMoved[i]) {
+                        moveNull(i, entries + offsets[i]);
+                    }
                 }
             }
             finishFixedKey(entries);

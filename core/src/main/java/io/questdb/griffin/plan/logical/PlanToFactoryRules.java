@@ -1038,7 +1038,7 @@ public final class PlanToFactoryRules {
         final int timestampIndex = PhysicalProperties.timestampIndex(input);
         return timestampIndex >= 0
                 && (project.getOutput().getColumnIndexById(sort.getColumnIds().getQuick(0)) != timestampIndex || sort.getNullPlacement(0) != null)
-                && isColumnPassThrough(project, null, timestampIndex, timestampIndex) && hasPlannedColumnNames(input);
+                && PhysicalProperties.isPassThroughProjection(project, null, timestampIndex, timestampIndex) && hasPlannedColumnNames(input);
     }
 
     /**

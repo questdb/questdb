@@ -119,7 +119,7 @@ public class RecordComparatorCompiler {
      */
     public static void validateKeyTypes(RecordMetadata metadata, @Transient IntList keyColumnIndices) throws SqlException {
         for (int i = 0, n = keyColumnIndices.size(); i < n; i++) {
-            final int columnType = metadata.getColumnType(Math.abs(keyColumnIndices.getQuick(i)) - 1);
+            final int columnType = metadata.getColumnType(SortColumn.columnIndex(keyColumnIndices.getQuick(i)));
             if (!SortKeyEncoder.isEncodable(ColumnType.tagOf(columnType))) {
                 throw SqlException.$(0, "column type is not supported for order by: ").put(ColumnType.nameOf(columnType));
             }
