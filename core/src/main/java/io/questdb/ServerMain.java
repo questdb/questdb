@@ -105,6 +105,7 @@ public class ServerMain implements Closeable {
     private volatile Thread hydrateMetadataThread;
     private volatile LifecycleOrchestrator orchestrator;
     private Thread shutdownHookThread;
+    private volatile WorkerPool telemetrySendPool;
 
     public ServerMain(String... args) {
         this(new Bootstrap(args));
@@ -298,6 +299,9 @@ public class ServerMain implements Closeable {
                 }
             }
             if (workerPoolManager != null && !workerPoolManager.haltBy(deadlineNanos)) {
+                return false;
+            }
+            if (telemetrySendPool != null && !telemetrySendPool.haltBy(deadlineNanos)) {
                 return false;
             }
             if (!engine.isCloseReady(deadlineNanos)) {
@@ -558,9 +562,17 @@ public class ServerMain implements Closeable {
                     if (workerPoolManager != null) {
                         workerPoolManager.halt();
                     }
+                    final WorkerPool telemetryPool = telemetrySendPool;
+                    if (telemetryPool != null) {
+                        telemetryPool.halt();
+                    }
                 });
                 lifecycleOrchestrator.setPreStopHookWithDeadline(deadlineNanos -> {
                     if (workerPoolManager != null && !workerPoolManager.haltBy(deadlineNanos)) {
+                        throw new Component.ShutdownIncompleteException();
+                    }
+                    final WorkerPool telemetryPool = telemetrySendPool;
+                    if (telemetryPool != null && !telemetryPool.haltBy(deadlineNanos)) {
                         throw new Component.ShutdownIncompleteException();
                     }
                 });
@@ -573,6 +585,9 @@ public class ServerMain implements Closeable {
                     lifecycleOrchestrator.requestStop();
                 }
                 lifecycleOrchestrator.run();   // BLOCKS until graph stable; throws LifecycleStartupException on boot-essential failure
+                if (!closed.get()) {
+                    startTelemetrySendPool();
+                }
                 // Banner, DataID log, System.gc, 'enjoy' advisory all emit from the network-services envelope tail
                 // (W4 -- moved verbatim from this method's :263-:272 region).
             } catch (Throwable th) {
@@ -598,6 +613,55 @@ public class ServerMain implements Closeable {
                 // true and every retry is a silent no-op that never re-runs the orchestrator.
                 running.set(false);
                 throw th;
+            }
+        }
+    }
+
+    private void startTelemetrySendPool() {
+        TelemetrySendJob job = null;
+        WorkerPool pool = null;
+        boolean isJobOwnedByPool = false;
+        try {
+            job = createTelemetrySendJob();
+            if (job == null) {
+                return;
+            }
+            pool = new WorkerPool(new TelemetrySendPoolConfiguration());
+            pool.freeOnExit(job);
+            isJobOwnedByPool = true;
+            pool.assign(job);
+            pool.start(null);
+            telemetrySendPool = pool;
+        } catch (AssertionError e) {
+            cleanupFailedTelemetrySendPool(pool, isJobOwnedByPool ? null : job, e);
+            throw e;
+        } catch (Throwable th) {
+            // Telemetry is best-effort and must never fail server boot or orphan an already-running orchestrator.
+            cleanupFailedTelemetrySendPool(pool, isJobOwnedByPool ? null : job, null);
+        }
+    }
+
+    private static void cleanupFailedTelemetrySendPool(
+            @Nullable WorkerPool pool,
+            @Nullable TelemetrySendJob unownedJob,
+            @Nullable Throwable primary
+    ) {
+        if (pool != null) {
+            try {
+                pool.halt();
+            } catch (Throwable suppressed) {
+                if (primary != null && primary != suppressed) {
+                    primary.addSuppressed(suppressed);
+                }
+            }
+        }
+        if (unownedJob != null) {
+            try {
+                unownedJob.close();
+            } catch (Throwable suppressed) {
+                if (primary != null && primary != suppressed) {
+                    primary.addSuppressed(suppressed);
+                }
             }
         }
     }
@@ -750,6 +814,17 @@ public class ServerMain implements Closeable {
             }
         }
         Throwable cleanupFailure = workerPoolManager != null ? workerPoolManager.getHaltFailure() : null;
+        if (telemetrySendPool != null) {
+            try {
+                telemetrySendPool.halt();
+            } catch (Throwable th) {
+                if (cleanupFailure == null) {
+                    cleanupFailure = th;
+                } else if (cleanupFailure != th) {
+                    cleanupFailure.addSuppressed(th);
+                }
+            }
+        }
         try {
             freeOnExit.close();
         } catch (Throwable th) {
@@ -1061,6 +1136,20 @@ public class ServerMain implements Closeable {
         components.add(new WebHttpEnvelope(bootstrap.getLog()));
         components.add(new QwipEnvelope(bootstrap.getLog()));
         return components;
+    }
+
+    protected @Nullable TelemetrySendJob createTelemetrySendJob() {
+        final ServerConfiguration config = bootstrap.getConfiguration();
+        final TelemetryConfiguration telemetryConfig = config.getCairoConfiguration().getTelemetryConfiguration();
+        if (telemetryConfig.getDisableCompletely()) {
+            return null;
+        }
+        final TelemetryEndpoint endpoint = telemetryConfig.getSendEndpoint();
+        if (endpoint == null || (!telemetryConfig.getEnabled() && !config.isTelemetryHeartbeatRequired())) {
+            return null;
+        }
+        final String releaseType = config.getReleaseType();
+        return new TelemetrySendJob(engine, endpoint, releaseType != null ? releaseType : ServerConfiguration.OSS);
     }
 
     /**
@@ -1704,6 +1793,53 @@ public class ServerMain implements Closeable {
         @Override
         public int getWorkerCount() {
             return 1;
+        }
+    }
+
+    private static final class TelemetrySendPoolConfiguration implements WorkerPoolConfiguration {
+        @Override
+        public Metrics getMetrics() {
+            return Metrics.DISABLED;
+        }
+
+        @Override
+        public long getNapThreshold() {
+            return 1;
+        }
+
+        @Override
+        public String getPoolName() {
+            return "telemetry-send";
+        }
+
+        @Override
+        public long getSleepThreshold() {
+            return 1;
+        }
+
+        @Override
+        public long getSleepTimeout() {
+            return 50;
+        }
+
+        @Override
+        public int getWorkerCount() {
+            return 1;
+        }
+
+        @Override
+        public long getYieldThreshold() {
+            return 1;
+        }
+
+        @Override
+        public boolean isDaemonPool() {
+            return true;
+        }
+
+        @Override
+        public int workerPoolPriority() {
+            return Thread.MIN_PRIORITY;
         }
     }
 

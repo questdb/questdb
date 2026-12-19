@@ -24,21 +24,64 @@
 
 package io.questdb.cutlass.http.client;
 
+import io.questdb.std.FiberLocal;
+import io.questdb.std.FlyweightMessageContainer;
+import io.questdb.std.str.CharSink;
+import io.questdb.std.str.Sinkable;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
-public class HttpClientException extends RuntimeException {
-
-    private final StringSink message = new StringSink();
+public class HttpClientException extends RuntimeException implements Sinkable, FlyweightMessageContainer {
+    private static final FiberLocal<HttpClientException> tlInstance = new FiberLocal<>(HttpClientException::new);
+    private final StringSink message = new StringSink(256);
     private int errno = Integer.MIN_VALUE;
+    private boolean isPeerDisconnect;
+    private boolean isStopped;
+    private boolean isTimeout;
 
     public HttpClientException(String message) {
         this.message.put(message);
     }
 
+    private HttpClientException() {
+        super(null, null, false, false);
+    }
+
+    public static HttpClientException instance(CharSequence message) {
+        final HttpClientException ex = tlInstance.get();
+        ex.message.clear();
+        ex.message.put(message);
+        ex.errno = Integer.MIN_VALUE;
+        ex.isPeerDisconnect = false;
+        ex.isTimeout = false;
+        ex.isStopped = false;
+        return ex;
+    }
+
     public HttpClientException errno(int errno) {
         this.errno = errno;
         return this;
+    }
+
+    public HttpClientException flagAsPeerDisconnect() {
+        isPeerDisconnect = true;
+        return this;
+    }
+
+    public HttpClientException flagAsStopped() {
+        isStopped = true;
+        return this;
+    }
+
+    public HttpClientException flagAsTimeout() {
+        isTimeout = true;
+        return this;
+    }
+
+    @Override
+    public CharSequence getFlyweightMessage() {
+        return message;
     }
 
     @Override
@@ -51,6 +94,18 @@ public class HttpClientException extends RuntimeException {
             return errNoRender;
         }
         return errNoRender + " " + message;
+    }
+
+    public boolean isPeerDisconnect() {
+        return isPeerDisconnect;
+    }
+
+    public boolean isStopped() {
+        return isStopped;
+    }
+
+    public boolean isTimeout() {
+        return isTimeout;
     }
 
     public HttpClientException put(char value) {
@@ -76,5 +131,15 @@ public class HttpClientException extends RuntimeException {
     public HttpClientException putSize(long value) {
         message.putSize(value);
         return this;
+    }
+
+    @Override
+    public void toSink(@NotNull CharSink<?> sink) {
+        if (errno != Integer.MIN_VALUE) {
+            sink.put('[');
+            sink.put(errno);
+            sink.put("] ");
+        }
+        sink.put((CharSequence) message);
     }
 }

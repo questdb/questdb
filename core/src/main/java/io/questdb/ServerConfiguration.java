@@ -115,4 +115,9 @@ public interface ServerConfiguration {
 
     default void init(CairoEngine engine, FreeOnExit freeOnExit) {
     }
+
+    default boolean isTelemetryHeartbeatRequired() {
+        final String releaseType = getReleaseType();
+        return releaseType != null && !OSS.equals(releaseType);
+    }
 }

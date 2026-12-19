@@ -27,6 +27,7 @@ package io.questdb.test.cutlass.http.client;
 
 import io.questdb.cutlass.http.client.AbstractChunkedResponse;
 import io.questdb.cutlass.http.client.Fragment;
+import io.questdb.cutlass.http.client.HttpClientException;
 import io.questdb.std.MemoryTag;
 import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
@@ -205,10 +206,44 @@ public class ChunkedResponseTest {
         encoded.put("00\r\n");
         encoded.put("\r\n");
 
-        assertResponse(
-                input,
-                createChunks(rnd, encoded.toString(), fragCount)
-        );
+        String[] wireFragments = createChunks(rnd, encoded.toString(), fragCount);
+        assertResponse(input, wireFragments);
+        assertResponse(input, wireFragments, input.length());
+        if (input.length() > 0) {
+            assertChunkFailure(wireFragments, input.length() - 1, "response body exceeds the limit");
+        }
+    }
+
+    @Test
+    public void testMaxResponseBodySizeAndMalformedChunkSize() {
+        final long memSize = 64;
+        final long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
+        try {
+            assertChunkFailure(mem, memSize, 4, "5\r\n12345\r\n0\r\n\r\n", "response body exceeds the limit");
+            assertChunkFailure(mem, memSize, 4, "2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n", "response body exceeds the limit");
+            assertChunkFailure(mem, memSize, 1024, "1000000000000000\r\n", "malformed chunk size");
+            assertChunkFailure(mem, memSize, 1024, "1".repeat(64), "malformed chunk size");
+            assertChunkFailure(mem, memSize, 1024, "1\r\naXX", "malformed chunk");
+            assertResponse("abcd", new String[]{"2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"}, 4);
+            assertResponse("abcd", new String[]{"4\r\nabcd\r\n0\r\n\r\n"}, 4);
+            assertResponse("", new String[]{"0\r\n\r\n"}, 0);
+
+            final AbstractChunkedResponse timeoutRsp = new AbstractChunkedResponse(mem, mem + memSize, -1) {
+                @Override
+                protected int recvOrDie(long bufLo, long bufHi, int timeout) {
+                    throw HttpClientException.instance("unexpected recv");
+                }
+            };
+            timeoutRsp.begin(mem, mem, 64);
+            try {
+                timeoutRsp.recv(0);
+                Assert.fail("expected timeout");
+            } catch (HttpClientException expected) {
+                Assert.assertTrue(expected.isTimeout());
+            }
+        } finally {
+            Unsafe.free(mem, memSize, MemoryTag.NATIVE_DEFAULT);
+        }
     }
 
     @Test
@@ -226,7 +261,43 @@ public class ChunkedResponseTest {
         assertResponse("abcdefghjklzxnmd0123456789", fragments);
     }
 
+    private static void assertChunkFailure(long mem, long memSize, long maxBodySize, String wire, String expectedError) {
+        final AbstractChunkedResponse rsp = new AbstractChunkedResponse(mem, mem + memSize, -1) {
+            int offset = 0;
+
+            @Override
+            protected int recvOrDie(long bufLo, long bufHi, int timeout) {
+                final int n = Math.min(wire.length() - offset, (int) (bufHi - bufLo));
+                for (int i = 0; i < n; i++) {
+                    Unsafe.putByte(bufLo + i, (byte) wire.charAt(offset++));
+                }
+                return n;
+            }
+        };
+        rsp.begin(mem, mem, maxBodySize);
+        try {
+            while (rsp.recv(1_000) != null) {
+            }
+            Assert.fail("expected failure: " + expectedError);
+        } catch (HttpClientException expected) {
+            TestUtils.assertContains(expected.getMessage(), expectedError);
+        }
+    }
+
+    private static void assertChunkFailure(String[] fragments, long maxBodySize, String expectedError) {
+        try {
+            assertResponse("", fragments, maxBodySize);
+            Assert.fail("expected failure: " + expectedError);
+        } catch (HttpClientException expected) {
+            TestUtils.assertContains(expected.getMessage(), expectedError);
+        }
+    }
+
     private static void assertResponse(CharSequence expected, String[] fragments) {
+        assertResponse(expected, fragments, Long.MAX_VALUE);
+    }
+
+    private static void assertResponse(CharSequence expected, String[] fragments, long maxResponseBodySize) {
         long memSize = 4096;
         long mem = Unsafe.malloc(memSize, MemoryTag.NATIVE_DEFAULT);
         try {
@@ -259,7 +330,7 @@ public class ChunkedResponseTest {
 
             StringSink sink = new StringSink();
             Fragment fragment;
-            rsp.begin(mem, mem);
+            rsp.begin(mem, mem, maxResponseBodySize);
             while ((fragment = rsp.recv()) != null) {
                 for (long p = fragment.lo(); p < fragment.hi(); p++) {
                     sink.put((char) Unsafe.getByte(p));

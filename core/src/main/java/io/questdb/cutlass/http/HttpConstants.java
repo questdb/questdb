@@ -102,6 +102,7 @@ public final class HttpConstants {
     public static final Utf8String URL_PARAM_SRC = new Utf8String("src");
     public static final Utf8String URL_PARAM_STATUS_FORMAT = new Utf8String("f");
     public static final Utf8String URL_PARAM_STATUS_TABLE_NAME = new Utf8String("j");
+    public static final Utf8String URL_PARAM_TELEMETRY = new Utf8String("telemetry");
     public static final Utf8String URL_PARAM_TIMEOUT = new Utf8String("timeout");
     public static final Utf8String URL_PARAM_TIMESTAMP = new Utf8String("timestamp");
     public static final Utf8String URL_PARAM_TIMINGS = new Utf8String("timings");
