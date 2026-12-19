@@ -550,6 +550,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private BlockFileWriter blockFileWriter;
     private int columnCount;
     private long commitRowCount;
+    private long committedActivePartitionFloor;
     // Highest and lowest partition timestamps whose ATTACH PARTITION or UPDATE published a _txn commit
     // since the last clearCommittedChangedPartitionTimestamps() call; LONG_NULL when none published.
     private long committedChangedPartitionTimestampHi = Numbers.LONG_NULL;
@@ -575,6 +576,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // so a change no WAL replay can redo must be followed by a save point. Set once the constructor has settled
     // the commit mode; the table's WAL flag changes only across a restart.
     private boolean enrolledAdaptive;
+    // The logical partition getCachedLogicalPartitionFloor() resolved last, [floorCacheLo, floorCacheHi).
+    private long floorCacheHi = Long.MIN_VALUE;
+    private long floorCacheLo = Long.MIN_VALUE;
+    // Cumulative since the writer opened: the binary searches isFloorRangeReadOnly() made for the end of a commit's
+    // floor range. Tests assert that a commit into the newest logical partition makes none.
+    private long floorRangeSearchCount;
     // Mirrors the hasParquetPartitions flag last published to the metadata cache, so
     // commit00() only takes the global metadata-cache write lock when the flag flips.
     private boolean hasNotifiedParquetPartitions;
@@ -601,11 +608,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private long lastPartitionTimestamp;
     private long lastWalCommitTimestampMicros;
     private LifecycleManager lifecycleManager;
+    // The logical partition getCachedLiveFloor() resolved last, [liveFloorCacheLo, liveFloorCacheHi).
+    private long liveFloorCacheHi = Long.MIN_VALUE;
+    private long liveFloorCacheLo = Long.MIN_VALUE;
+    // Cumulative since the writer opened: the commits that worked out the live range for the activity stamp, see
+    // prepareDataCommit(). Tests assert that only the first commit in each wall-clock second does.
+    private long liveRangeCheckCount;
     private long lockFd = -2;
     // Set by makePartitionPlain() when it declined only because the durable-epoch pin holds the range: the
     // compaction passes then take no decline backoff, since the next save point is what frees it.
     private boolean makePlainWaitsForSavePoint;
     private long masterRef = 0L;
+    private long maxTimestampSinceLastCommit = Long.MIN_VALUE;
     // A flag that during WAL processing o3MemColumns1 or o3MemColumns2 were
     // set to a "shifted" state and the state has to be cleaned.
     private boolean memColumnShifted;
@@ -668,6 +682,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // they may wait for a save point, and each save point queues a purge until the older pin reaches this txn.
     private long partitionPurgeOwedTxn = -1;
     private long partitionTimestampHi;
+    private long pendingRowTimestamp = Long.MIN_VALUE;
     private boolean performRecovery;
     // The highest seqTxn this writer's own flush of the sequencer log covered, -1 before one; see
     // isPostingSealCoveredBySavePoint(). Volatile: a seal on an O3 worker thread asks too.
@@ -699,6 +714,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     // Row limit of WAL apply blocks grown above cairo.wal.apply.block.size, 0 until the first growth.
     private long walBlockRows;
     private long walRowsProcessed;
+    // Cumulative since the writer opened: the applied WAL transactions whose max timestamp
+    // commitWalInsertTransactions() folded into the activity tracker. Tests assert that only the first apply commit
+    // past the stamped second does.
+    private long walTxnActivityFoldCount;
     private WalTxnDetails walTxnDetails;
 
     public TableWriter(
@@ -830,6 +849,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             this.timestampDriver = ColumnType.getTimestampDriver(timestampType);
             this.partitionBy = metadata.getPartitionBy();
             this.txWriter.initPartitionBy(timestampType, metadata.getPartitionBy());
+            this.committedActivePartitionFloor = txWriter.getMaxTimestamp() != Long.MIN_VALUE
+                    ? txWriter.getLogicalPartitionTimestamp(txWriter.getMaxTimestamp())
+                    : Long.MIN_VALUE;
+            if (txWriter.getLagRowCount() > 0) {
+                maxTimestampSinceLastCommit = txWriter.getLagMaxTimestamp();
+            }
             recountCompositePartitions();
             // Lock the table against an older release before the first _cv write, which may be the rollback
             // below (rollbackColumnVersionToTxn), not a commit: once a trailer is in _cv, an older binary must
@@ -1458,9 +1483,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * selectable epoch before completion; physical/background changes retain their best-effort epoch. The
      * dispatcher, a command run once the writer frees up and the
      * writer's command queue end here. A WAL lag the writer holds is dropped first, so the command sees only
-     * committed rows and the apply job applies the lag's transactions again afterwards. The Enterprise storage
-     * policy jobs apply their commands inline, without this method; they work on partitions older than the
-     * active one, where no WAL lag sits.
+     * committed rows and the apply job applies the lag's transactions again afterwards. Jobs that take an idle
+     * writer from the pool apply their commands inline, without this method: the partition compaction job's swaps
+     * and the Enterprise storage policy jobs. Such a writer can still hold the WAL lag an apply run persisted in the
+     * newest partition when its time quota stopped it, so a command that rewrites the newest partition must refuse
+     * it while lag sits there, as the frozen and licensed checks of {@link #swapMergedLogicalPartition} do.
      */
     public long applyOutsideWal(AsyncWriterCommand command, boolean contextAllowsAnyStructureChanges) throws AlterTableContextException {
         final boolean isRequiredCompletion = enrolledAdaptive && command instanceof AlterOperation alter && switch (alter.getCommand()) {
@@ -1825,6 +1852,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 engine.getTableSequencerAPI().getTxnTracker(tableToken).recordPartitionAttach(txWriter.getTruncateVersion());
             }
 
+            prepareAttachCommit(timestamp);
             columnVersionWriter.commit();
             txWriter.setColumnVersion(columnVersionWriter.getVersion());
             try {
@@ -2273,6 +2301,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         LOG.debug().$("closing last partition [table=").$(tableToken).I$();
         closeAppendMemoryTruncate(truncate);
         freeIndexers(truncate);
+        // The in-order append state assumes open native columns. Make the next row re-check the last
+        // partition: when the partition it lands on is parquet, its native append columns stay closed,
+        // and newRow() must then reroute through O3 instead of appending to the closed columns.
+        if (rowAction == ROW_ACTION_SWITCH_PARTITION) {
+            rowAction = ROW_ACTION_OPEN_PARTITION;
+        }
     }
 
     public ColumnVersionReader columnVersionReader() {
@@ -2360,6 +2394,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         dedupRowsRemovedSinceLastCommit.reset();
         hasTtlEvictedPartitionsSinceLastCommit = false;
         txWriter.beginPartitionSizeUpdate();
+        final long firstSeqTxn = seqTxn;
         walApplyCommitTimestamp = txnCommitTimestamp;
         long commitToTimestamp = walTxnDetails.getCommitToTimestamp(seqTxn);
         if (!avgRecordSizeMeasured && !avgRecordSizeFromWal) {
@@ -2461,11 +2496,24 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         if (committed) {
             assert txWriter.getLagRowCount() == 0;
 
+            // Only a commit past the stamped second reads the tracker, see prepareDataCommit(). Every other apply
+            // commit in that second would walk the metadata of each transaction it applies for nothing.
+            if (!isInStampedSecond(wallClockMicros)) {
+                for (long committedSeqTxn = firstSeqTxn; committedSeqTxn <= seqTxn; committedSeqTxn++) {
+                    maxTimestampSinceLastCommit = Math.max(
+                            maxTimestampSinceLastCommit,
+                            walTxnDetails.getMaxTimestamp(committedSeqTxn)
+                    );
+                }
+                walTxnActivityFoldCount += seqTxn - firstSeqTxn + 1;
+            }
             txWriter.setSeqTxn(seqTxn);
             txWriter.setLagTxnCount(0);
             txWriter.setLagOrdered(true);
 
+            prepareDataCommit(wallClockMicros);
             commit00(effectiveCommitMode);
+            dataCommitSucceeded();
             if (compositeFrameCache != null) {
                 // Before housekeeping, which commits on its own and so leaves whatever it touches uncertified.
                 compositeFrameCache.certify(txWriter, txWriter.getTxn(), true);
@@ -2484,6 +2532,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             LOG.debug().$("table ranges after the commit [table=").$(tableToken)
                     .$(", minTs=").$ts(timestampDriver, txWriter.getMinTimestamp())
                     .$(", maxTs=").$ts(timestampDriver, txWriter.getMaxTimestamp()).I$();
+        }
+
+        if (txWriter.getLagRowCount() > 0) {
+            maxTimestampSinceLastCommit = Math.max(maxTimestampSinceLastCommit, txWriter.getLagMaxTimestamp());
         }
 
         // Sometimes nothing is committed to the table, only copied to LAG.
@@ -3192,6 +3244,31 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
 
         return true;
+    }
+
+    /**
+     * Converts back to native, in a commit of its own, a parquet partition that an UPDATE is about to rewrite: any one
+     * of a WAL table, which this instance may have converted on its own, outside the WAL order, and outside WAL one a
+     * storage policy converted under a conversion licence, see {@link TxReader#PARTITION_CONVERSION_LICENCE_BIT}. On the
+     * WAL apply path, {@link #apply(AbstractOperation, long)} has already set the UPDATE's seqTxn: the conversion commits
+     * under the seqTxn committed before it instead, so that the WAL applies the UPDATE again if it fails or the process
+     * stops before the UPDATE's own commit.
+     */
+    public void convertPartitionParquetToNativeForUpdate(long partitionTimestamp) {
+        final long updateSeqTxn = walApplySeqTxn;
+        if (updateSeqTxn > 0) {
+            // Unset, so the conversion stamps the native partition with the seqTxn it commits under.
+            walApplySeqTxn = -1;
+            txWriter.setSeqTxn(txWriter.getCommittedSeqTxn());
+        }
+        try {
+            convertPartitionParquetToNative(partitionTimestamp);
+        } finally {
+            if (updateSeqTxn > 0) {
+                txWriter.setSeqTxn(updateSeqTxn);
+                walApplySeqTxn = updateSeqTxn;
+            }
+        }
     }
 
     // Takes the seal purges of an index writer whose owner frees it before the commit lands (the O3 copy, the frame
@@ -3946,7 +4023,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 columnVersionWriter.truncate();
                 freeColumns(false);
                 releaseIndexerWriters(true);
-                txWriter.truncate(columnVersionWriter.getVersion(), denseSymbolMapWriters);
+                truncateTxWriter(denseSymbolMapWriters);
                 resetCompositePartitionTracking();
             }
 
@@ -4088,6 +4165,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return ff;
     }
 
+    @TestOnly
+    public long getFloorRangeSearchCount() {
+        return floorRangeSearchCount;
+    }
+
     /**
      * The merge-append frames this writer keeps open across commits, or null when that cache is off.
      */
@@ -4104,6 +4186,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             partitionGeometry = new PartitionGeometry().of(ff, txWriter, tableRoot, timestampType, partitionBy, MemoryTag.NATIVE_TABLE_WRITER);
         }
         return partitionGeometry;
+    }
+
+    @TestOnly
+    public long getLiveRangeCheckCount() {
+        return liveRangeCheckCount;
     }
 
     public long getLogicalPartitionTimestamp(long timestamp) {
@@ -4293,7 +4380,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     public long getPartitionRowCountByPartitionTimestamp(long partitionTimestamp) {
-        return txWriter.getPartitionRowCountByTimestamp(partitionTimestamp);
+        final int partitionIndex = txWriter.getPartitionIndex(partitionTimestamp);
+        return partitionIndex > -1 ? getPartitionSize(partitionIndex) : -1L;
     }
 
     public long getPartitionSize(int partitionIndex) {
@@ -4430,6 +4518,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return walBlockCopyRatioRewrite;
     }
 
+    @TestOnly
+    public long getWalTxnActivityFoldCount() {
+        return walTxnActivityFoldCount;
+    }
+
     public long getWriterId() {
         return writerId;
     }
@@ -4513,7 +4606,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     /**
      * Installs a staged parquet copy beside a plain native partition's files and marks it parquet_generated.
      * The partition has to still be as the copy found it; see {@link #swapMergedLogicalPartition} for why each
-     * expected value is re-checked.
+     * expected value is re-checked. The newest partition takes a copy only while it is frozen, see
+     * {@link TxReader#isLastPartitionFrozen()}: otherwise its files take rows the copy never sees.
      */
     public void installGeneratedParquet(
             long partitionTimestamp,
@@ -4530,25 +4624,28 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         final boolean isOpenedPartitionConflict = !commitOpenTransactionThatOpenedPartitions(logicalPartitionTimestamp);
         final int partitionIndex = txWriter.getPartitionIndex(partitionTimestamp);
         final long liveNameTxn = partitionIndex > -1 ? txWriter.getPartitionNameTxn(partitionIndex) : -1;
+        final int lastPartitionIndex = txWriter.getPartitionCount() - 1;
         final boolean isInTransaction = inTransaction();
         final boolean isTransactionConflict = isOpenedPartitionConflict || isInTransaction
                 && (partitionIndex < 0 || !isPartitionRangeClearOfOpenTransaction(partitionIndex, partitionIndex + 1, logicalPartitionTimestamp));
         final boolean stale = isTransactionConflict
                 || partitionIndex < 0
-                || partitionIndex >= txWriter.getPartitionCount() - 1
+                || (partitionIndex == lastPartitionIndex && !txWriter.isLastPartitionFrozen())
                 || txWriter.isPartitionParquet(partitionIndex)
                 || txWriter.isPartitionParquetGenerated(partitionIndex)
                 || txWriter.isPartitionComposite(partitionIndex)
                 || txWriter.isPartitionRemote(partitionIndex)
                 || txWriter.isPartitionDeltaActive(partitionIndex)
                 || liveNameTxn != expectedNameTxn
-                || txWriter.getPartitionSize(partitionIndex) != expectedRowCount
+                // The writer's own accessor: _txn keeps the last partition's row count as the transient one.
+                || getPartitionSize(partitionIndex) != expectedRowCount
                 || columnVersionWriter.getMaxPartitionVersion(partitionTimestamp) != expectedColumnVersion
                 || getPartitionSquashTracker(partitionIndex) != expectedSquashTracker
                 || getMetadataVersion() != expectedMetadataVersion
                 // The copy is of the whole logical partition: a split on either side holds rows it does not.
                 || partitionTimestamp != logicalPartitionTimestamp
-                || txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(partitionIndex + 1)) == logicalPartitionTimestamp;
+                || (partitionIndex < lastPartitionIndex
+                && txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(partitionIndex + 1)) == logicalPartitionTimestamp);
 
         other.trimTo(pathSize);
         setPathForNativePartition(other, timestampType, partitionBy, partitionTimestamp, expectedNameTxn);
@@ -4728,6 +4825,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return kind != PartitionFrameSource.NATIVE && kind != PartitionFrameSource.PARQUET;
     }
 
+    public boolean isPartitionConversionLicensed(int partitionIndex) {
+        return txWriter.isPartitionConversionLicensed(partitionIndex);
+    }
+
     public boolean isPartitionDeltaActive(int partitionIndex) {
         return txWriter.isPartitionDeltaActive(partitionIndex);
     }
@@ -4897,6 +4998,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         txWriter.bumpPartitionTableVersion();
     }
 
+    public void markPartitionDataActivity(int partitionIndex) {
+        if (partitionIndex < 0 || partitionIndex >= txWriter.getPartitionCount()) {
+            throw CairoException.nonCritical().put("bad partition index ").put(partitionIndex);
+        }
+        maxTimestampSinceLastCommit = Math.max(
+                maxTimestampSinceLastCommit,
+                txWriter.getPartitionTimestampByIndex(partitionIndex)
+        );
+    }
+
     public void markPartitionDataChanged(int partitionIndex) {
         if (partitionIndex < 0 || partitionIndex >= txWriter.getPartitionCount()) {
             throw CairoException.nonCritical().put("bad partition index ").put(partitionIndex);
@@ -4963,12 +5074,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private Row newRow0(long timestamp) {
         if (rowAction != ROW_ACTION_NO_TIMESTAMP) {
             timestampDriver.validateBounds(timestamp);
+            // The new row's, for rowAppend(). Set ahead of the cancel of a row the caller left pending, below,
+            // so rowCancel() must leave it alone.
+            pendingRowTimestamp = timestamp;
         }
         if ((masterRef & 1) != 0) {
             // The caller left its previous row unfinished: no append() or cancel(), or its newRow() failed after the
             // row started. Cancel it before choosing the path of this row, because the cancel restores what the path
             // depends on: rowAction - the cancel of the first out-of-order row of the transaction leaves O3 mode, the
-            // cancel of the only row of an empty table removes its partition - and the max timestamp of txWriter.
+            // cancel of the only row of an empty table removes its partition, the cancel of the first row after a
+            // parquet last partition returns to that partition - and the max timestamp of txWriter.
             rowCancel();
         }
         switch (rowAction) {
@@ -4988,7 +5103,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 o3TimestampSetter(timestamp);
                 return row;
             case ROW_ACTION_OPEN_PARTITION:
-                newRowOpenPartition(timestamp);
+                final Row parquetPartitionRow = newRowOpenPartition(timestamp);
+                if (parquetPartitionRow != null) {
+                    return parquetPartitionRow;
+                }
                 // fall thru
             case ROW_ACTION_SWITCH_PARTITION:
                 masterRef++;
@@ -5576,6 +5694,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             engine.getTableDiskSizeCache().evict(tableToken);
         }
         checkDistressed();
+        maxTimestampSinceLastCommit = Long.MIN_VALUE;
+        pendingRowTimestamp = Long.MIN_VALUE;
         if (o3InError || inTransaction()) {
             // Only a rollback that rolls something back: the pool calls this on every return, with nothing in
             // flight, and the cache is meant to live across exactly those returns.
@@ -5624,6 +5744,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // If it's a manual rollback call, throw exception to indicate that the rollback was not successful
             // and the writer must be closed.
             checkDistressed();
+        }
+        if (txWriter.getLagRowCount() > 0) {
+            maxTimestampSinceLastCommit = txWriter.getLagMaxTimestamp();
         }
     }
 
@@ -6285,10 +6408,17 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      * <p>
      * The run may not end on the last {@code _txn} entry. That partition is the one this writer holds open, and
      * whose files carry the WAL lag rows past the live ones - rows no piece accounts for and the copy therefore
-     * never saw. The writer's own squash folds the active logical partition on commit; this path stands down.
+     * never saw. The writer's own squash folds the active logical partition on commit; this path stands down. The
+     * one exception is a parquet conversion of a frozen run ({@link TxReader#isLastPartitionRunFrozen}), which takes
+     * no rows, or of a licensed one ({@link TxReader#isLastPartitionRunLicensed}), which a storage policy found idle
+     * and which has taken no rows since: either parks no LAG, so its files hold exactly what {@code _txn} records. Its
+     * native append columns are closed once the parquet folder is in, as {@link #convertPartitionNativeToParquet}
+     * leaves them, and a licensed run stays writable: rows aimed at it later merge into the parquet folder through O3.
      * <p>
      * READ ONLY source folders are merged like any other. The merged folder is READ ONLY when any source folder
-     * is, set in the same {@code _txn} commit that swaps it in, so the freeze is never lost.
+     * is, set in the same {@code _txn} commit that swaps it in, so the freeze is never lost. A sealed folder keeps
+     * its seal stamp too: the parquet file takes the seal's seqTxn, whether the seal applied before the build or
+     * between the build and this swap, which moves nothing else this re-checks.
      * A non-negative {@code parquetFileSize} marks a parquet conversion.
      * <p>
      * {@code isIndexLinkedAtSwap} marks a conversion whose staging directory holds no index files. The re-check
@@ -6324,11 +6454,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 : -1;
         final boolean isTransactionConflict = isOpenedPartitionConflict || isInTransaction
                 && (firstIndex < 0 || !isPartitionRangeClearOfOpenTransaction(firstIndex, firstIndex + folderCount, logicalPartitionTimestamp));
+        final int partitionCount = txWriter.getPartitionCount();
         // A run that reaches the last entry is the active logical partition - see the method doc.
+        final boolean isLastRun = firstIndex > -1 && firstIndex + folderCount == partitionCount;
         boolean stale = isTransactionConflict
                 || firstIndex < 0
                 || liveMetadataVersion != expectedMetadataVersion
-                || firstIndex + folderCount > txWriter.getPartitionCount() - 1;
+                || firstIndex + folderCount > partitionCount
+                || (isLastRun && !(isParquetConversion
+                && (txWriter.isLastPartitionRunFrozen(firstIndex) || txWriter.isLastPartitionRunLicensed(firstIndex))))
+                // Never around an open transaction: the swap moves the run's rows into the last partition's transient
+                // count, which the transaction's own rows extend.
+                || (isLastRun && isInTransaction);
         for (int i = 0; !stale && i < folderCount; i++) {
             final int offset = i * CompositePartitionSwapCommand.LONGS_PER_FOLDER;
             final int partitionIndex = firstIndex + i;
@@ -6336,12 +6473,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     || txWriter.getPartitionNameTxn(partitionIndex) != folders.getQuick(offset + 1)
                     // A parquet conversion carries an upload over - see below; nothing else may drop one.
                     || (!isParquetConversion && txWriter.isPartitionRemote(partitionIndex))
-                    // A seal moves nothing checked here, and the new entry would lose its stamp. The conversion
-                    // skips a frozen partition, so the sealed native goes on through its upload.
-                    || (isParquetConversion && txWriter.isPartitionSealStamped(partitionIndex))
                     || txWriter.isPartitionDeltaActive(partitionIndex)
                     || txWriter.isPartitionParquet(partitionIndex)
-                    || txWriter.getPartitionSize(partitionIndex) != folders.getQuick(offset + 3)
+                    // The writer's own accessor: _txn keeps the last partition's row count as the transient one.
+                    || getPartitionSize(partitionIndex) != folders.getQuick(offset + 3)
                     || compositePartitionGeneration(partitionIndex) != folders.getQuick(offset + 2)
                     || columnVersionWriter.getMaxPartitionVersion(folders.getQuick(offset)) != folders.getQuick(offset + 4)
                     || getPartitionSquashTracker(partitionIndex) != folders.getQuick(offset + 5);
@@ -6350,7 +6485,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // The run has to still BE the logical partition: a split that appeared on either side of it holds
             // rows the staging copy does not, and dropping its entry would drop those rows.
             stale = txWriter.getLogicalPartitionTimestamp(folders.getQuick(0)) != logicalPartitionTimestamp
-                    || txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(firstIndex + folderCount)) == logicalPartitionTimestamp
+                    || (!isLastRun
+                    && txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(firstIndex + folderCount)) == logicalPartitionTimestamp)
                     || (firstIndex > 0
                     && txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(firstIndex - 1)) == logicalPartitionTimestamp);
         }
@@ -6382,6 +6518,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             throw TableReferenceOutOfDateException.ofOutdatedView(tableToken, expectedWriterTxn, -1L);
         }
 
+        if (isParquetConversion) {
+            stampConvertedRunSeal(firstIndex, folderCount);
+        }
         if (isIndexLinkedAtSwap) {
             if (compositeFrameCache != null) {
                 // Close and trim any cached index writer before hard-linking its files into the Parquet staging dir.
@@ -7103,6 +7242,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 // legacy head by the Possible-predicate guard; the block-apply gate
                 // bails earlier still. See lastPartitionHasLegacyCoveringHead().
                 && !lastPartitionHasLegacyCoveringHead()
+                // Same reason, same shape: a sealed active partition is frozen, and this
+                // method makes lag rows visible in the last partition by raising its
+                // transient row count. The pre-existing-lag-before-O3 call site bypasses
+                // the Possible-predicate, so the read-only decision has to live here too
+                // or a frozen partition grows after the seal.
+                && !isLastPartitionReadOnly()
                 // A delta-active last partition takes no direct appends: its rows must go
                 // through the O3 path, which routes them into the table-scoped delta.
                 && !txWriter.isPartitionDeltaActiveByPartitionTimestamp(lastPartitionTimestamp)) {
@@ -7404,6 +7549,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 && committedMaxTimestamp <= lagMinTimestamp
                 && txWriter.getPartitionTimestampByTimestamp(lagMinTimestamp) == lastPartitionTimestamp
                 && lagMaxTimestamp <= Math.min(commitToTimestamp, partitionTimestampHi)
+                // A sealed active partition is frozen. This fast path appends straight into the last
+                // partition's columns and has no read-only gate of its own, so defer to O3, which is
+                // where the read-only decision lives. Mirrors the block-apply gate.
+                && !isLastPartitionReadOnly()
                 // Never fast-lag-extend a LEGACY (format-0) covering head in place
                 // (that writes the aliased footer and re-exposes the concurrent
                 // covered-read OOB): fall back to the full commit, whose reseal
@@ -8537,7 +8686,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
     private void clearO3() {
         this.o3MasterRef = -1; // clears o3 flag, hasO3() will be returning false
-        rowAction = ROW_ACTION_SWITCH_PARTITION;
+        // An O3 commit into a parquet last partition leaves its native append columns closed.
+        rowAction = isLastPartitionParquet() ? ROW_ACTION_OPEN_PARTITION : ROW_ACTION_SWITCH_PARTITION;
         // transaction log is either not required or pending
         activeColumns = columns;
         activeNullSetters = nullSetters;
@@ -8769,7 +8919,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             // Capture wall clock once for TTL wall clock comparison in housekeep()
             final long wallClockMicros = configuration.getMicrosecondClock().getTicks();
 
+            prepareDataCommit(wallClockMicros);
             commit00(commitMode);
+            dataCommitSucceeded();
             if (compositeFrameCache != null) {
                 compositeFrameCache.certify(txWriter, txWriter.getTxn(), o3);
             }
@@ -8885,7 +9037,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private void commitTxWithStorageVersionSync(int commitMode) {
         assert assertCompositeCountMatchesScan();
         maybeUpgradeStorageVersion();
+        final long activePartitionFloor = prepareActivePartitionFloorCommit();
         txWriter.commit(commitMode, denseSymbolMapWriters);
+        committedActivePartitionFloor = activePartitionFloor;
         maybeDowngradeStorageVersion();
     }
 
@@ -10700,6 +10854,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    private void dataCommitSucceeded() {
+        // A commit with an O3 max lag, such as ic(), can keep the newest rows in the in-memory O3 lag. The commit that
+        // makes them visible is activity, as for rows parked in WAL LAG, so keep the tracker until the lag empties: the
+        // lag always holds the newest row, which is the tracker's max.
+        if (!hasO3()) {
+            maxTimestampSinceLastCommit = txWriter.getLagRowCount() > 0
+                    ? txWriter.getLagMaxTimestamp()
+                    : Long.MIN_VALUE;
+        }
+        pendingRowTimestamp = Long.MIN_VALUE;
+    }
+
     private long deduplicateSortedIndex(long longIndexLength, long indexSrcAddr, long indexDstAddr, long tempIndexAddr, long lagRows) {
         int dedupKeyIndex = 0;
         long dedupCommitAddr = 0;
@@ -12375,6 +12541,45 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         }
     }
 
+    /**
+     * {@link #getCachedLogicalPartitionFloor(long)} for the floor of the live range, through a cache entry of its own.
+     * With rows dated after the wall clock, the live floor is the partition holding the wall clock, not the one the
+     * commit writes, and a single entry for both would miss twice on every commit.
+     */
+    private long getCachedLiveFloor(long timestamp) {
+        if (timestamp >= liveFloorCacheLo && timestamp < liveFloorCacheHi) {
+            return liveFloorCacheLo;
+        }
+        final long floor = txWriter.getLogicalPartitionTimestamp(timestamp);
+        liveFloorCacheLo = floor;
+        liveFloorCacheHi = txWriter.getNextLogicalPartitionTimestamp(floor);
+        return floor;
+    }
+
+    /**
+     * {@link TxReader#getLogicalPartitionTimestamp(long)} through a one-entry cache of the logical partition it
+     * resolved last. Each commit asks for the floor of the same partition several times, and a MONTH or YEAR floor is
+     * calendar arithmetic. The timestamp must not be {@link Long#MIN_VALUE}.
+     */
+    private long getCachedLogicalPartitionFloor(long timestamp) {
+        if (timestamp >= floorCacheLo && timestamp < floorCacheHi) {
+            return floorCacheLo;
+        }
+        final long floor = txWriter.getLogicalPartitionTimestamp(timestamp);
+        floorCacheLo = floor;
+        floorCacheHi = txWriter.getNextLogicalPartitionTimestamp(floor);
+        return floor;
+    }
+
+    /**
+     * {@link TxReader#getNextLogicalPartitionTimestamp(long)} of the logical partition holding the timestamp, through
+     * the cache of {@link #getCachedLogicalPartitionFloor(long)}.
+     */
+    private long getCachedNextLogicalPartitionTimestamp(long timestamp) {
+        getCachedLogicalPartitionFloor(timestamp);
+        return floorCacheHi;
+    }
+
     private CharSequence getColumnNameSafe(int columnIndex) {
         try {
             return metadata.getColumnName(columnIndex);
@@ -13599,6 +13804,48 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
+     * Whether every physical partition whose logical floor lies in {@code [floorLo, floorHi]} is
+     * read-only, and at least one exists. No commit can land rows in such partitions: the O3 read-only
+     * skip drops them. Non-WAL in-order rows become no-op rows, and WAL in-order rows are routed to
+     * that same O3 skip by the isLastPartitionReadOnly() gates. Walks down from the last partition of
+     * {@code floorHi}'s logical partition, so the cost is bounded by the partitions in the range, not by
+     * those past it, such as future-dated ones. That is the newest partition unless one starts past
+     * {@code floorHi}'s logical partition, and only then does a binary search find it.
+     */
+    private boolean isFloorRangeReadOnly(long floorLo, long floorHi) {
+        final long nextFloor = getCachedNextLogicalPartitionTimestamp(floorHi);
+        final int partitionCount = txWriter.getPartitionCount();
+        // The partitions below hi are the ones that start before the logical partition after floorHi: all of them in
+        // the common case, a commit into the newest logical partition.
+        int hi = partitionCount;
+        if (partitionCount > 0 && txWriter.getPartitionTimestampByIndex(partitionCount - 1) >= nextFloor) {
+            floorRangeSearchCount++;
+            final int index = txWriter.findAttachedPartitionIndexByLoTimestamp(nextFloor);
+            hi = index > -1 ? index : -index - 1;
+        }
+        boolean hasPartition = false;
+        for (int i = hi - 1; i > -1; i--) {
+            if (getCachedLogicalPartitionFloor(txWriter.getPartitionTimestampByIndex(i)) < floorLo) {
+                break;
+            }
+            if (!txWriter.isPartitionReadOnly(i)) {
+                return false;
+            }
+            hasPartition = true;
+        }
+        return hasPartition;
+    }
+
+    /**
+     * Whether a commit at {@code commitMicros} falls in the wall-clock second the activity stamp holds, or before it.
+     * The stamp holds whole seconds and only rises (TxWriter.setActivePartitionLastCommitMicros), so such a commit
+     * cannot move it.
+     */
+    private boolean isInStampedSecond(long commitMicros) {
+        return commitMicros <= txWriter.getActivePartitionLastCommitMicros();
+    }
+
+    /**
      * Whether the last partition refuses to be opened and positioned for an in-place append, so every commit into it
      * has to go through the O3 path instead: it is parquet, it is composite, it is Delta-active, or the table is a
      * merge-append table. An empty table has no last partition to block. For the table-wide rule, which holds from the
@@ -13635,6 +13882,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return partitionCount > 0 && txWriter.isPartitionParquet(partitionCount - 1);
     }
 
+    /**
+     * Whether the last (active) partition is frozen read-only. Storage policies can seal the active
+     * logical partition, so this is reachable on the in-order append paths, which otherwise have no
+     * read-only gate. Callers use it to fall back to the O3 path, whose partition loop is the single
+     * place that decides what happens to a write aimed at a frozen partition.
+     * <p>
+     * Read from {@code txWriter} rather than the cached {@code lastOpenPartitionIsReadOnly}: the
+     * latter is computed in {@link #openPartition} only, and applying a seal does not reopen the
+     * partition, so the cached value goes stale the moment the freeze lands.
+     */
     private boolean isLastPartitionReadOnly() {
         final int partitionCount = txWriter.getPartitionCount();
         return partitionCount > 0 && txWriter.isPartitionReadOnly(partitionCount - 1);
@@ -13853,7 +14110,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     private void linkPartitionIndexFiles(long partitionTimestamp, long partitionNameTxn, int partitionDirLen, int newPartitionDirLen) {
         try {
             final int columnCount = metadata.getColumnCount();
-            final long partitionSize = txWriter.getPartitionRowCountByTimestamp(partitionTimestamp);
+            // Not txWriter's slot: it is stale for the active partition, whose rows live in transientRowCount.
+            final long partitionSize = getPartitionRowCountByPartitionTimestamp(partitionTimestamp);
             for (int columnIndex = 0; columnIndex < columnCount; columnIndex++) {
                 if (!ColumnType.isSymbol(metadata.getColumnType(columnIndex)) || !metadata.isIndexed(columnIndex)) {
                     continue;
@@ -14703,9 +14961,10 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         return row;
     }
 
-    // newRow0() calls this for the first row after the writer sets rowAction to ROW_ACTION_OPEN_PARTITION. The call
-    // keeps code that rarely runs out of newRow0(), which must stay small enough to inline.
-    private void newRowOpenPartition(long timestamp) {
+    // newRow0() calls this for a row while rowAction is ROW_ACTION_OPEN_PARTITION. The call keeps code that rarely
+    // runs out of newRow0(), which must stay small enough to inline. Returns the row when the last partition is
+    // parquet, or null after switching to ROW_ACTION_SWITCH_PARTITION to continue with the in-order append.
+    private Row newRowOpenPartition(long timestamp) {
         if (metadata.isWalEnabled()) {
             // A WAL table is written through its WalWriter and applied by ApplyWal2TableJob, which always goes
             // through the O3 path. Nothing appends rows to it in place: the last partition is deliberately left
@@ -14717,7 +14976,22 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             txWriter.setMinTimestamp(timestamp);
             initLastPartition(txWriter.getPartitionTimestampByTimestamp(timestamp));
         }
+        if (timestamp <= partitionTimestampHi && isLastPartitionParquet()) {
+            // A parquet last partition has no native append columns. Resume writes through O3 so
+            // the committed parquet body is merged instead of dereferencing the closed native
+            // append columns. rowAction stays OPEN_PARTITION, so SWITCH_PARTITION is only ever
+            // entered with a native last partition. The parquet partition was never opened, so
+            // lastOpenPartitionIsReadOnly describes whichever native partition was: read _txn instead.
+            masterRef++;
+            if (timestamp >= txWriter.getMaxTimestamp() && isLastPartitionReadOnly()) {
+                masterRef--;
+                noOpRowCount++;
+                return NOOP_ROW;
+            }
+            return newRowO3(timestamp);
+        }
         rowAction = ROW_ACTION_SWITCH_PARTITION;
+        return null;
     }
 
     // newRow0() calls this for a row past the end of the open partition. The call keeps code that rarely runs out of
@@ -15505,7 +15779,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 txWriter.resetTimestamp();
 
                 columnVersionWriter.truncate();
-                txWriter.truncate(columnVersionWriter.getVersion(), denseSymbolMapWriters);
+                truncateTxWriter(denseSymbolMapWriters);
                 resetCompositePartitionTracking();
             }
             txWriter.bumpPartitionTableVersion();
@@ -16437,6 +16711,71 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         this.hasPostingIndexers = hasPostingIndexers;
     }
 
+    private long prepareActivePartitionFloorCommit() {
+        final long activeTimestamp = txWriter.getMaxTimestamp();
+        final long activePartitionFloor = activeTimestamp != Long.MIN_VALUE
+                ? getCachedLogicalPartitionFloor(activeTimestamp)
+                : Long.MIN_VALUE;
+        if (activePartitionFloor != committedActivePartitionFloor) {
+            txWriter.setActivePartitionLastCommitMicros(configuration.getMicrosecondClock().getTicks());
+        }
+        return activePartitionFloor;
+    }
+
+    /**
+     * Restarts the IDLE window of the storage-policy live range (see {@link TableUtils#getStoragePolicyLiveFloor}) when
+     * an ATTACH puts a partition into it: its rows land there as the rows of a commit do, which
+     * {@link #prepareDataCommit} stamps. {@link #prepareActivePartitionFloorCommit} stamps only an attach that moves the
+     * newest partition, not one below it, such as an attach of the day holding the wall clock while future-dated rows
+     * make a later partition the newest.
+     */
+    private void prepareAttachCommit(long partitionTimestamp) {
+        final long commitMicros = configuration.getMicrosecondClock().getTicks();
+        final long liveFloor = TableUtils.getStoragePolicyLiveFloor(
+                txWriter,
+                timestampDriver,
+                commitMicros,
+                configuration.isTtlWallClockEnabled()
+        );
+        if (txWriter.getLogicalPartitionTimestamp(partitionTimestamp) >= liveFloor) {
+            txWriter.setActivePartitionLastCommitMicros(commitMicros);
+        }
+    }
+
+    private void prepareDataCommit(long commitMicros) {
+        if (maxTimestampSinceLastCommit == Long.MIN_VALUE || txWriter.getMaxTimestamp() == Long.MIN_VALUE) {
+            return;
+        }
+        // Skip the floor work below, which searches the partition list: every commit after the first in a wall-clock
+        // second would pay for it.
+        if (isInStampedSecond(commitMicros)) {
+            return;
+        }
+        liveRangeCheckCount++;
+        // The live range starts at the partition holding the TTL reference timestamp, not the newest
+        // one: with future-dated rows present, the partition covering the current time is still live
+        // and its writes must restart the IDLE window. This is TableUtils.getStoragePolicyLiveFloor,
+        // through the live floor's own cache entry.
+        final long liveFloor = getCachedLiveFloor(TableUtils.getMaxTimestamp(
+                txWriter,
+                timestampDriver,
+                commitMicros,
+                configuration.isTtlWallClockEnabled()
+        ));
+        // The live floor is a partition floor, so a commit whose newest row lies below it wrote no partition of the
+        // live range. Return before resolving that row's floor: on a backfill, it would replace the newest partition's
+        // floor in the one-entry cache, which prepareActivePartitionFloorCommit() then works out again.
+        if (maxTimestampSinceLastCommit < liveFloor) {
+            return;
+        }
+        final long commitFloor = getCachedLogicalPartitionFloor(maxTimestampSinceLastCommit);
+        // A frozen live range took none of this commit's rows, so the commit is not activity there.
+        // Restamping it would restart the IDLE window of partitions that did not change.
+        if (!isFloorRangeReadOnly(liveFloor, commitFloor)) {
+            txWriter.setActivePartitionLastCommitMicros(commitMicros);
+        }
+    }
+
     /**
      * Writes a new directory version of a parquet partition: normalises its column tops (see
      * {@link #normalizeParquetColumnTops}) and reindexes every indexed SYMBOL column of it from the parquet file. The
@@ -17345,7 +17684,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         || isLastPartitionReadOnly()
                         || timestampRangeOverlapsDeltaActivePartition(o3TimestampMin, o3TimestampMax);
                 boolean needFullCommit = forceFullCommit
-                        // No LAG available (parquet partition or parquet table)
+                        // No LAG available (parquet partition, parquet table, or a sealed last partition)
                         || noLag
                         // Too many rows in LAG
                         || totalUncommitted > maxLagRows
@@ -19287,6 +19626,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 .$(", aroundOpenTransaction=").$(isInTransaction)
                 .I$();
 
+        // Only a parquet conversion of a frozen or licensed run takes the last entry, see swapMergedLogicalPartition.
+        final boolean isLastRun = firstIndex + folderCount == txWriter.getPartitionCount();
         // The merged directory holds the folders' rows in folder and piece order: it keeps their dedup key order.
         final boolean isMergedDedupSorted = !isParquetConversion && isDedupSorted(firstIndex, firstIndex + folderCount);
         long mergedSeqTxn = 0;
@@ -19294,11 +19635,14 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         boolean isMergedSealStamped = false;
         // The bucket holds the run's rows only when every folder was uploaded.
         boolean isMergedRemote = true;
+        // A licence covers the merged rows only when it covered every folder's.
+        boolean isMergedLicensed = true;
         for (int i = 0; i < folderCount; i++) {
             mergedSeqTxn = Math.max(mergedSeqTxn, nativePartitionSeqTxn(firstIndex + i));
             isMergedReadOnly |= txWriter.isPartitionReadOnly(firstIndex + i);
             isMergedSealStamped |= txWriter.isPartitionSealStamped(firstIndex + i);
             isMergedRemote &= txWriter.isPartitionRemote(firstIndex + i);
+            isMergedLicensed &= txWriter.isPartitionConversionLicensed(firstIndex + i);
         }
         for (int i = folderCount - 1; i >= 0; i--) {
             removeAttachedPartitionsTracked(folders.getQuick(i * CompositePartitionSwapCommand.LONGS_PER_FOLDER));
@@ -19310,6 +19654,13 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
         }
         txWriter.insertPartition(firstIndex, logicalPartitionTimestamp, liveRows, newNameTxn);
+        if (isLastRun) {
+            // _txn keeps the last partition's rows as the transient count, and the run's earlier folders were fixed
+            // rows. Every row of the run is the last partition's now, as squashSplitPartitions moves them.
+            txWriter.fixedRowCount += txWriter.getTransientRowCount() - liveRows;
+            assert txWriter.fixedRowCount >= 0;
+            txWriter.transientRowCount = liveRows;
+        }
         setPartitionGeometryRefTracked(logicalPartitionTimestamp, NO_GEOMETRY_REF);
         if (isParquetConversion) {
             txWriter.setPartitionParquet(logicalPartitionTimestamp, parquetFileSize);
@@ -19319,14 +19670,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 txWriter.setPartitionRemote(firstIndex, true);
             }
             if (isMergedSealStamped) {
-                // The writer's own conversion converts a sealed folder too: its footer takes the folder's stamp, so the bit stays.
-                // The async swap refuses a sealed folder, so it never gets here sealed.
+                // The footer took the sealed folder's stamp, in the build or at the swap, so the bit stays.
                 txWriter.setPartitionSealStamped(firstIndex, true);
             }
         } else {
             txWriter.setPartitionSeqTxn(firstIndex, mergedSeqTxn);
             // After the stamp, which clears the bit.
             txWriter.setPartitionDedupSorted(logicalPartitionTimestamp, isMergedDedupSorted);
+        }
+        if (isMergedLicensed) {
+            // The new folder holds the licensed rows and no others. On a parquet copy the licence says it was
+            // converted under one and not written since, which keeps a storage policy from licensing it again.
+            txWriter.setPartitionConversionLicensed(firstIndex, true);
         }
         if (isMergedReadOnly) {
             txWriter.setPartitionReadOnly(firstIndex, true);
@@ -19354,6 +19709,12 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         // Filled and drained here: a list built before the commit may be cleared by it without draining.
         try {
+            if (isLastRun) {
+                // Like convertPartitionNativeToParquet: the replaced folder's native append columns close, and stay
+                // closed. newRow() and the WAL apply route rows aimed at a parquet last partition through O3.
+                lastPartitionTimestamp = txWriter.getLastPartitionTimestamp();
+                closeActivePartition(false);
+            }
             partitionRemoveCandidates.clear();
             for (int i = 0; i < folderCount; i++) {
                 final int offset = i * CompositePartitionSwapCommand.LONGS_PER_FOLDER;
@@ -21164,12 +21525,18 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                         .$(", actualFixedSize=").$(fixedRowCount)
                         .I$();
 
+                // The repair changes the live range: restart its IDLE window. Without a stamp, a storage policy would
+                // read the table as one no commit of this release has touched, idle since the policy job started.
+                txWriter.setActivePartitionLastCommitMicros(configuration.getMicrosecondClock().getTicks());
                 txWriter.reset(
                         fixedRowCount,
                         transientRowCount,
                         maxTimestamp,
                         denseSymbolMapWriters
                 );
+                committedActivePartitionFloor = maxTimestamp != Long.MIN_VALUE
+                        ? txWriter.getLogicalPartitionTimestamp(maxTimestamp)
+                        : Long.MIN_VALUE;
                 return maxTimestamp;
             }
         }
@@ -21258,7 +21625,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             moveColumnsToNewVersionForTruncateRepair();
         }
         columnVersionWriter.truncate();
-        txWriter.truncate(columnVersionWriter.getVersion(), symbolCounts);
+        truncateTxWriter(symbolCounts);
         // The symbol map writers open with the counts txWriter loaded, so it loads the record it just published
         txWriter.unsafeLoadAll();
         resetCompositePartitionTracking();
@@ -21290,7 +21657,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
         // Guards (fall back to the unchanged O3 path on any). Only a PURE APPEND
         // into the last NATIVE partition qualifies:
         //  - no pre-existing lag (block-apply never carries lag, but be defensive);
-        //  - a native (non-parquet) last partition that can accept lag;
+        //  - a native (non-parquet), non-read-only last partition that can accept lag;
         //  - a PLAIN insert: exclude both UPSERT/DEFAULT dedup AND replace-range
         //    (isCommitPlainInsert() covers both; isCommitDedupMode() alone misses
         //    replace-range) -- those need the merge/replace semantics of O3.
@@ -21310,6 +21677,8 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 || lastPartitionTimestamp == Long.MIN_VALUE
                 // Composite, parquet, and delta-active last partitions take no direct appends.
                 || isLastPartitionAppendBlocked()
+                // A sealed active partition is frozen; only the O3 path decides what a write aimed at
+                // a read-only partition does, so never append into one here.
                 || isLastPartitionReadOnly()
                 || !isCommitPlainInsert()
                 || txWriter.getMaxTimestamp() > blockMin
@@ -22026,6 +22395,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                     activeNullSetters.getQuick(i).run();
                 }
             }
+            maxTimestampSinceLastCommit = Math.max(maxTimestampSinceLastCommit, pendingRowTimestamp);
             masterRef++;
         }
     }
@@ -23536,6 +23906,32 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
     }
 
     /**
+     * Gives the parquet conversion staged at {@link #other} the seal stamp of a sealed run: the highest seqTxn of the
+     * run's folders, the one the build stamps, read again here because a seal can apply between the build and the
+     * swap. The copy holds the rows the seal froze. Removes the staging directory when the stamp fails.
+     */
+    private void stampConvertedRunSeal(int firstIndex, int folderCount) {
+        boolean isSealStamped = false;
+        long seqTxn = -1;
+        for (int i = 0; i < folderCount; i++) {
+            isSealStamped |= txWriter.isPartitionSealStamped(firstIndex + i);
+            seqTxn = Math.max(seqTxn, nativePartitionSeqTxn(firstIndex + i));
+        }
+        if (!isSealStamped || seqTxn < 1) {
+            return;
+        }
+        try {
+            stampStagedParquetSeqTxn(other.size(), seqTxn);
+        } catch (Throwable th) {
+            if (ff.exists(other.$()) && !ff.rmdir(other, false)) {
+                LOG.error().$("could not remove staged logical partition merge [path=").$(other).I$();
+            }
+            other.trimTo(pathSize);
+            throw th;
+        }
+    }
+
+    /**
      * Stamps the {@code _pm} staged at {@link #other}, {@code stagingDirLen} long, with {@code seqTxn}.
      */
     private void stampStagedParquetSeqTxn(int stagingDirLen, long seqTxn) {
@@ -24454,7 +24850,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             if (hasNonEmptySymbolTables) {
                 txWriter.resetTimestamp();
                 columnVersionWriter.truncate();
-                txWriter.truncate(columnVersionWriter.getVersion(), NO_SYMBOL_COUNTS);
+                truncateTxWriter(NO_SYMBOL_COUNTS);
                 resetCompositePartitionTracking();
             }
             // also when the counts are zero, so that "old" corrupt symbol tables are brought back in line
@@ -24472,7 +24868,7 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
 
         txWriter.resetTimestamp();
         columnVersionWriter.truncate();
-        txWriter.truncate(columnVersionWriter.getVersion(), keepSymbolTables ? denseSymbolMapWriters : NO_SYMBOL_COUNTS);
+        truncateTxWriter(keepSymbolTables ? denseSymbolMapWriters : NO_SYMBOL_COUNTS);
         resetCompositePartitionTracking();
         this.minSplitPartitionTimestamp = Long.MAX_VALUE;
         processPartitionRemoveCandidates();
@@ -24524,6 +24920,11 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
             }
 
         }
+    }
+
+    private void truncateTxWriter(ObjList<? extends SymbolCountProvider> symbolCountProviders) {
+        txWriter.truncate(columnVersionWriter.getVersion(), symbolCountProviders);
+        committedActivePartitionFloor = Long.MIN_VALUE;
     }
 
     /**
@@ -25282,8 +25683,16 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
                 if (rollbackToMaxTimestamp > Long.MIN_VALUE) {
                     try {
                         txWriter.setMaxTimestamp(rollbackToMaxTimestamp);
-                        openPartition(rollbackToMaxTimestamp, rollbackToTransientRowCount);
-                        setAppendPositionNoMap(rollbackToTransientRowCount);
+                        if (txWriter.isPartitionParquetByPartitionTimestamp(txWriter.getPartitionTimestampByTimestamp(rollbackToMaxTimestamp))) {
+                            // The previous partition is parquet, so its native append columns are closed. Keep
+                            // them closed: reopening creates native column files next to data.parquet. The next
+                            // row re-checks the last partition.
+                            partitionTimestampHi = txWriter.getCurrentPartitionMaxTimestamp(rollbackToMaxTimestamp);
+                            rowAction = ROW_ACTION_OPEN_PARTITION;
+                        } else {
+                            openPartition(rollbackToMaxTimestamp, rollbackToTransientRowCount);
+                            setAppendPositionNoMap(rollbackToTransientRowCount);
+                        }
                     } catch (Throwable e) {
                         freeColumns(false);
                         throw e;

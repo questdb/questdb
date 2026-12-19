@@ -51,6 +51,13 @@ public class TxReader implements Closeable, Mutable {
     @TestOnly
     static volatile long bodyChecksumFallbackCount = 0;
     public static final long DEFAULT_PARTITION_TIMESTAMP = 0L;
+    // Bit 56: a storage policy licensed TO PARQUET of the partition's current rows. While it holds, the newest partition
+    // converts though it is not frozen, and the conversion carries it to the parquet copy, which thus reads as converted
+    // under a licence and not written since. A write of the rows clears it: a seqTxn stamp, a geometry pointer or a
+    // file size. So does a flip back to native. A binary that predates the licence keeps the bit when it writes the
+    // rows, so the load drops every licence of a record that a writer version below
+    // TableUtils.TX_WRITER_VERSION_ACTIVE_PARTITION published, see unsafeLoadAreaFields().
+    public static final long PARTITION_CONVERSION_LICENCE_BIT = 1L << 56;
     // Bit 57 of the offset-3 word: within each designated timestamp the partition's rows are in the order of the
     // table's CURRENT dedup keys - the non-timestamp keys in column order, compared as WAL apply compares them. One
     // bit and no version: every change of the dedup setting clears it on all partitions (TxWriter
@@ -113,9 +120,9 @@ public class TxReader implements Closeable, Mutable {
     // the last long (PARTITION_VERSION_OFFSET) holds, for a parquet partition the parquet file
     // size, for a native one its last-modifying seqTxn:
     //
-    // | remote | valid | composite | delta-write | has_delta | seal stamp | dedup sorted | reserved | parquet size / native seqTxn |
-    // +--------+-------+-----------+-------------+-----------+------------+--------------+----------+------------------------------+
-    // | 1 bit  | 1 bit |   1 bit   |    1 bit    |   1 bit   |   1 bit    |    1 bit     |  1 bit   |           56 bits            |
+    // | remote | valid | composite | delta-write | has_delta | seal stamp | dedup sorted | licence | parquet size / native seqTxn |
+    // +--------+-------+-----------+-------------+-----------+------------+--------------+---------+------------------------------+
+    // | 1 bit  | 1 bit |   1 bit   |    1 bit    |   1 bit   |   1 bit    |    1 bit     |  1 bit  |           56 bits            |
     //
     // remote is cleared by the value writes that supersede the bytes (setPartitionParquetFileSize, setPartitionSeqTxn),
     // so it can't outlive them; setPartitionFormat preserves it, leaving REMOTE to caller discipline on a format flip.
@@ -131,12 +138,16 @@ public class TxReader implements Closeable, Mutable {
     // dedup sorted (PARTITION_DEDUP_SORTED_BIT, bit 57) says the rows of each timestamp are in the current dedup key
     // order. A seqTxn stamp, a format flip, a geometry pointer and a new record clear it; the writes that keep the
     // order set it again after the stamp.
+    // licence (PARTITION_CONVERSION_LICENCE_BIT, bit 56) marks rows a storage policy licensed TO PARQUET. Every write of
+    // the value, a geometry pointer included, a flip to native and a new record clear it; a conversion to parquet and a
+    // merge of licensed folders carry it. A record a binary that predates it published loads without it.
     // legacy: a cleared slot reads as 0L (written today) or -1L (older binaries), both folded by isPartitionOffset3Cleared().
     protected static final int PARTITION_TS_OFFSET = 0;
     protected static final int PARTITION_VERSION_OFFSET = 3;
     protected final LongList attachedPartitions = new LongList();
     protected final FilesFacade ff;
     private final IntList symbolCountSnapshot = new IntList();
+    protected long activePartitionLastCommitMicros = Numbers.LONG_NULL;
     protected int attachedPartitionsSize = 0;
     protected long columnVersion;
     protected long dataVersion;
@@ -217,12 +228,18 @@ public class TxReader implements Closeable, Mutable {
         mem.putInt(isA ? TX_BASE_OFFSET_A_32 : TX_BASE_OFFSET_B_32, baseOffset);
         mem.putInt(isA ? TX_BASE_OFFSET_SYMBOLS_SIZE_A_32 : TX_BASE_OFFSET_SYMBOLS_SIZE_B_32, symbolsSize);
         mem.putInt(isA ? TX_BASE_OFFSET_PARTITIONS_SIZE_A_32 : TX_BASE_OFFSET_PARTITIONS_SIZE_B_32, partitionSegmentSize);
+        mem.putInt(
+                isA ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32 : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32,
+                activePartitionLastCommitMicrosToSeconds(activePartitionLastCommitMicros)
+        );
         mem.putInt(TX_BASE_OFFSET_WRITER_STAMP_A_32, 0);
         mem.putInt(TX_BASE_OFFSET_WRITER_STAMP_B_32, 0);
         if (writerVersion >= TX_WRITER_VERSION_DEDUP_SORT) {
+            // The stamp of the version the record was loaded as: the load dropped the conversion licences of a record
+            // below TX_WRITER_VERSION_ACTIVE_PARTITION and holds no active-partition stamp for it.
             mem.putInt(
                     isA ? TX_BASE_OFFSET_WRITER_STAMP_A_32 : TX_BASE_OFFSET_WRITER_STAMP_B_32,
-                    txnWriterStamp(txn, TX_WRITER_STAMP_V1_XOR)
+                    txnWriterVersionStamp(txn, writerVersion)
             );
         }
 
@@ -301,6 +318,15 @@ public class TxReader implements Closeable, Mutable {
             return -((-index - 1) / LONGS_PER_TX_ATTACHED_PARTITION) - 1;
         }
         return index / LONGS_PER_TX_ATTACHED_PARTITION;
+    }
+
+    /**
+     * Returns the wall-clock time of the last successful commit that affected the storage-policy live
+     * range (see {@link TableUtils#getStoragePolicyLiveFloor}), rounded up to a whole second, or
+     * {@link Numbers#LONG_NULL} for a legacy or otherwise uninitialized transaction record.
+     */
+    public long getActivePartitionLastCommitMicros() {
+        return activePartitionLastCommitMicros;
     }
 
     public int getBaseOffset() {
@@ -390,6 +416,19 @@ public class TxReader implements Closeable, Mutable {
             return index;
         }
         return -1;
+    }
+
+    /**
+     * Returns the index one past the last attached partition of the logical partition that the attached partition at
+     * {@code index} belongs to. The pieces of a split logical partition are adjacent.
+     */
+    public int getLogicalPartitionRunEnd(int index) {
+        final long logicalTimestamp = getPartitionFloor(getPartitionTimestampByIndex(index));
+        int hi = index + 1;
+        while (hi < getPartitionCount() && getPartitionFloor(getPartitionTimestampByIndex(hi)) == logicalTimestamp) {
+            hi++;
+        }
+        return hi;
     }
 
     public long getLogicalPartitionTimestamp(long timestamp) {
@@ -752,6 +791,56 @@ public class TxReader implements Closeable, Mutable {
     }
 
     /**
+     * Whether the newest partition is frozen: read-only, so the writer appends nothing more to it, and with no WAL LAG
+     * parked in its files past the committed rows. Its files then hold exactly the rows {@code _txn} records, as an
+     * older partition's do, so a copy built off a reader snapshot misses nothing.
+     */
+    public boolean isLastPartitionFrozen() {
+        final int partitionCount = getPartitionCount();
+        return partitionCount > 0
+                && isPartitionReadOnly(partitionCount - 1)
+                && lagRowCount == 0
+                && lagTxnCount == 0;
+    }
+
+    /**
+     * Whether every folder from {@code lo} to the newest one is read-only, with the newest one frozen as
+     * {@link #isLastPartitionFrozen()} requires. A seal folds the newest logical partition into one folder, but a copy
+     * of the whole run misses nothing only when none of its folders takes rows.
+     */
+    public boolean isLastPartitionRunFrozen(int lo) {
+        if (lo < 0 || !isLastPartitionFrozen()) {
+            return false;
+        }
+        for (int i = lo, n = getPartitionCount() - 1; i < n; i++) {
+            if (!isPartitionReadOnly(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether every folder from {@code lo} to the newest one carries a conversion licence, with no WAL LAG parked in the
+     * newest one. A licence lapses at the first write of the rows it covers, so while it holds, the run's files hold
+     * exactly the rows {@code _txn} records, as a frozen run's do (see {@link #isLastPartitionRunFrozen}), and a copy
+     * built off a reader snapshot misses nothing. A storage policy licenses the newest partition of a WAL table, whose
+     * every write stamps the rows it changes.
+     */
+    public boolean isLastPartitionRunLicensed(int lo) {
+        final int partitionCount = getPartitionCount();
+        if (lo < 0 || lo >= partitionCount || lagRowCount != 0 || lagTxnCount != 0) {
+            return false;
+        }
+        for (int i = lo; i < partitionCount; i++) {
+            if (!isPartitionConversionLicensed(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Whether the rows of each designated timestamp of this plain native partition are in the order of the table's
      * current dedup keys, see {@link #PARTITION_DEDUP_SORTED_BIT}. Always false for a parquet or composite partition.
      */
@@ -887,6 +976,15 @@ public class TxReader implements Closeable, Mutable {
         return (getPartitionOffset3(indexRaw) & PARTITION_COMPOSITE_FLAG) != 0;
     }
 
+    /**
+     * Whether a storage policy licensed TO PARQUET of the partition's current rows, see
+     * {@link #PARTITION_CONVERSION_LICENCE_BIT}.
+     */
+    public boolean isPartitionConversionLicensed(int i) {
+        // getPartitionOffset3 folds the legacy all-ones word, which has bit 56 set, to 0.
+        return (getPartitionOffset3(i * LONGS_PER_TX_ATTACHED_PARTITION) & PARTITION_CONVERSION_LICENCE_BIT) != 0;
+    }
+
     public boolean isPartitionParquet(int i) {
         return isPartitionParquetByRawIndex(i * LONGS_PER_TX_ATTACHED_PARTITION);
     }
@@ -986,6 +1084,7 @@ public class TxReader implements Closeable, Mutable {
         this.lagRowCount = srcReader.lagRowCount;
         this.lagMinTimestamp = srcReader.lagMinTimestamp;
         this.lagMaxTimestamp = srcReader.lagMaxTimestamp;
+        this.activePartitionLastCommitMicros = srcReader.activePartitionLastCommitMicros;
         this.lagOrdered = srcReader.lagOrdered;
         this.lagTxnCount = srcReader.lagTxnCount;
         this.symbolColumnCount = srcReader.symbolColumnCount;
@@ -1149,11 +1248,20 @@ public class TxReader implements Closeable, Mutable {
         lagRowCount = getInt(TX_OFFSET_LAG_ROW_COUNT_32);
         lagMinTimestamp = getLong(TX_OFFSET_LAG_MIN_TIMESTAMP_64);
         lagMaxTimestamp = getLong(TX_OFFSET_LAG_MAX_TIMESTAMP_64);
+        // A binary that predates the active-partition stamp published the record when its writer stamp names an
+        // earlier writer version. Such a binary also predates the conversion licence and keeps the licence bit when it
+        // writes a partition's rows, so no licence of the record still covers the rows: the load drops them all. A
+        // writer makes that durable: the first commit after it opens writes the whole partition table, and a swap
+        // around an open transaction drops them from the entries it copies, see TxWriter.commitPartitionRange().
+        final boolean isLicenceStale = writerVersion < TX_WRITER_VERSION_ACTIVE_PARTITION;
+        activePartitionLastCommitMicros = isLicenceStale
+                ? Numbers.LONG_NULL
+                : unsafeReadActivePartitionLastCommitMicros(txn);
         int lagTxnCountRaw = getInt(TX_OFFSET_LAG_TXN_COUNT_32);
         lagTxnCount = Math.abs(lagTxnCountRaw);
         lagOrdered = lagTxnCountRaw > -1;
         unsafeLoadSymbolCounts(symbolColumnCount);
-        unsafeLoadPartitions(prevPartitionTableVersion, prevColumnVersion, partitionSegmentSize);
+        unsafeLoadPartitions(prevPartitionTableVersion, prevColumnVersion, partitionSegmentSize, isLicenceStale);
         return true;
     }
 
@@ -1302,7 +1410,12 @@ public class TxReader implements Closeable, Mutable {
             final long prevColumnVersion = this.columnVersion;
             // The partition table follows the symbol counts.
             symbolColumnCount = symbolsSize / Long.BYTES;
-            unsafeLoadPartitions(prevPartitionTableVersion, prevColumnVersion, partitionSegmentSize);
+            unsafeLoadPartitions(
+                    prevPartitionTableVersion,
+                    prevColumnVersion,
+                    partitionSegmentSize,
+                    unsafeReadWriterVersion(txn) < TX_WRITER_VERSION_ACTIVE_PARTITION
+            );
             transientRowCount = getLong(TX_OFFSET_TRANSIENT_ROW_COUNT_64);
             fixedRowCount = getLong(TX_OFFSET_FIXED_ROW_COUNT_64);
 
@@ -1314,6 +1427,17 @@ public class TxReader implements Closeable, Mutable {
 
         clearData();
         return -1;
+    }
+
+    /**
+     * The active-partition stamp of the record whose txn is {@code areaTxn}, which a writer version of at least
+     * {@link TableUtils#TX_WRITER_VERSION_ACTIVE_PARTITION} must have published, see {@link #unsafeReadWriterVersion}.
+     * Touches no load state.
+     */
+    private long unsafeReadActivePartitionLastCommitMicros(long areaTxn) {
+        return activePartitionLastCommitSecondsToMicros(roTxMemBase.getInt((areaTxn & 1) == 0
+                ? TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_A_32
+                : TX_BASE_OFFSET_ACTIVE_PARTITION_LAST_COMMIT_SECONDS_B_32));
     }
 
     public long unsafeReadColumnVersion() {
@@ -1367,11 +1491,10 @@ public class TxReader implements Closeable, Mutable {
      */
     private int unsafeReadWriterVersion(long areaTxn) {
         final boolean isA = (areaTxn & 1) == 0;
-        final int stamp = roTxMemBase.getInt(isA ? TX_BASE_OFFSET_WRITER_STAMP_A_32 : TX_BASE_OFFSET_WRITER_STAMP_B_32);
-        if (stamp == txnWriterStamp(areaTxn, TX_WRITER_STAMP_V1_XOR)) {
-            return TX_WRITER_VERSION_DEDUP_SORT;
-        }
-        return 0;
+        return txnWriterVersion(
+                areaTxn,
+                roTxMemBase.getInt(isA ? TX_BASE_OFFSET_WRITER_STAMP_A_32 : TX_BASE_OFFSET_WRITER_STAMP_B_32)
+        );
     }
 
     public int unsafeReadSymbolColumnCount() {
@@ -1440,6 +1563,13 @@ public class TxReader implements Closeable, Mutable {
                 .put(']');
     }
 
+    // A partition's offset-3 word as the load keeps it: with the legacy Delta flag normalized, and with no conversion
+    // licence when isLicenceStale, see unsafeLoadAreaFields().
+    private static long loadPartitionOffset3(long word, boolean isLicenceStale) {
+        final long normalized = normalizePartitionVersion(word);
+        return isLicenceStale ? dropConversionLicence(normalized) : normalized;
+    }
+
     private static long normalizePartitionVersion(long word) {
         // Earlier Delta builds used bit 61, now reserved for composite geometry. The delta-write
         // gate distinguishes those catalogs from composite partitions without changing either payload.
@@ -1450,7 +1580,15 @@ public class TxReader implements Closeable, Mutable {
         return (word & ~PARTITION_COMPOSITE_FLAG) | PARTITION_HAS_DELTA_BIT;
     }
 
-    private void unsafeLoadPartitions(long prevPartitionTableVersion, long prevColumnVersion, int partitionTableSize) {
+    // Drops the licence of every entry this loads when isLicenceStale. An entry kept from an earlier load is one no record
+    // since then has changed: the partition table version did not move, and only the last entry, which this reloads,
+    // takes writes in place.
+    private void unsafeLoadPartitions(
+            long prevPartitionTableVersion,
+            long prevColumnVersion,
+            int partitionTableSize,
+            boolean isLicenceStale
+    ) {
         if (PartitionBy.isPartitioned(partitionBy)) {
             int txAttachedPartitionsSize = partitionTableSize / Long.BYTES;
             if (txAttachedPartitionsSize > 0) {
@@ -1458,7 +1596,7 @@ public class TxReader implements Closeable, Mutable {
                     attachedPartitions.clear();
                     partitionDeltaCount = 0;
                     partitionDeltaActiveCount = 0;
-                    unsafeLoadPartitions0(0, txAttachedPartitionsSize);
+                    unsafeLoadPartitions0(0, txAttachedPartitionsSize, isLicenceStale);
                 } else {
                     // A writer reload can discard an uncommitted tail without a version change.
                     if (partitionDeltaCount > 0 || partitionDeltaActiveCount > 0) {
@@ -1470,7 +1608,8 @@ public class TxReader implements Closeable, Mutable {
                     if (attachedPartitionsSize < txAttachedPartitionsSize) {
                         unsafeLoadPartitions0(
                                 Math.max(attachedPartitionsSize - LONGS_PER_TX_ATTACHED_PARTITION, 0),
-                                txAttachedPartitionsSize
+                                txAttachedPartitionsSize,
+                                isLicenceStale
                         );
                     }
                 }
@@ -1482,7 +1621,10 @@ public class TxReader implements Closeable, Mutable {
                 partitionDeltaActiveCount -= isPartitionDeltaActiveByRawIndex(lastPartitionRawIndex) ? 1 : 0;
                 attachedPartitions.setQuick(
                         lastPartitionRawIndex + PARTITION_VERSION_OFFSET,
-                        normalizePartitionVersion(getLong(partitionTableOffset + (lastPartitionRawIndex + PARTITION_VERSION_OFFSET) * Long.BYTES))
+                        loadPartitionOffset3(
+                                getLong(partitionTableOffset + (lastPartitionRawIndex + PARTITION_VERSION_OFFSET) * Long.BYTES),
+                                isLicenceStale
+                        )
                 );
                 partitionDeltaCount += getPartitionHasDeltaByRawIndex(lastPartitionRawIndex) ? 1 : 0;
                 partitionDeltaActiveCount += isPartitionDeltaActiveByRawIndex(lastPartitionRawIndex) ? 1 : 0;
@@ -1507,7 +1649,7 @@ public class TxReader implements Closeable, Mutable {
         }
     }
 
-    private void unsafeLoadPartitions0(int lo, int hi) {
+    private void unsafeLoadPartitions0(int lo, int hi, boolean isLicenceStale) {
         final int previousSize = attachedPartitions.size();
         attachedPartitions.setPos(hi);
         final long baseOffset = getPartitionTableSizeOffset(symbolColumnCount) + Integer.BYTES;
@@ -1523,7 +1665,10 @@ public class TxReader implements Closeable, Mutable {
             attachedPartitions.setQuick(i + PARTITION_TS_OFFSET, getLong(partitionOffset + Long.BYTES * PARTITION_TS_OFFSET));
             attachedPartitions.setQuick(i + PARTITION_MASKED_SIZE_OFFSET, getLong(partitionOffset + Long.BYTES * PARTITION_MASKED_SIZE_OFFSET));
             attachedPartitions.setQuick(i + PARTITION_NAME_TX_OFFSET, getLong(partitionOffset + Long.BYTES * PARTITION_NAME_TX_OFFSET));
-            attachedPartitions.setQuick(i + PARTITION_VERSION_OFFSET, normalizePartitionVersion(getLong(partitionOffset + Long.BYTES * PARTITION_VERSION_OFFSET)));
+            attachedPartitions.setQuick(
+                    i + PARTITION_VERSION_OFFSET,
+                    loadPartitionOffset3(getLong(partitionOffset + Long.BYTES * PARTITION_VERSION_OFFSET), isLicenceStale)
+            );
             partitionDeltaCount += getPartitionHasDeltaByRawIndex(i) ? 1 : 0;
             partitionDeltaActiveCount += isPartitionDeltaActiveByRawIndex(i) ? 1 : 0;
         }
@@ -1584,6 +1729,12 @@ public class TxReader implements Closeable, Mutable {
         return true;
     }
 
+    // An offset-3 word without its conversion licence. A cleared word carries none: older binaries leave every bit set
+    // in one.
+    static long dropConversionLicence(long word) {
+        return isPartitionOffset3Cleared(word) ? word : word & ~PARTITION_CONVERSION_LICENCE_BIT;
+    }
+
     static int findPartitionRawIndex(LongList attachedPartitions, long partitionTimestamp) {
         return attachedPartitions.binarySearchBlock(LONGS_PER_TX_ATTACHED_PARTITION_MSB, partitionTimestamp, Vect.BIN_SEARCH_SCAN_UP);
     }
@@ -1602,6 +1753,7 @@ public class TxReader implements Closeable, Mutable {
 
     void clearData() {
         // Clearing a raced snapshot does not reopen the mapping or require another integrity scan.
+        activePartitionLastCommitMicros = Numbers.LONG_NULL;
         baseOffset = 0;
         size = 0;
         partitionTableVersion = -1;

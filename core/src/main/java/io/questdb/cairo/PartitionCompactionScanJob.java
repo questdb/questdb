@@ -327,7 +327,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
         final long partitionTimestamp = txFile.getPartitionTimestampByIndex(partitionIndex);
         final long logicalPartitionTimestamp = txFile.getLogicalPartitionTimestamp(partitionTimestamp);
         return partitionTimestamp == logicalPartitionTimestamp
-                && findLogicalPartitionRunEnd(txFile, partitionIndex, logicalPartitionTimestamp) == partitionIndex + 1;
+                && txFile.getLogicalPartitionRunEnd(partitionIndex) == partitionIndex + 1;
     }
 
     /**
@@ -351,18 +351,6 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             return Long.MAX_VALUE;
         }
         return liveRows * avgRecordSize * ioCostMultiplier;
-    }
-
-    /**
-     * The index one past the last folder of the logical partition {@code lo} starts.
-     */
-    private static int findLogicalPartitionRunEnd(TxReader txFile, int lo, long logicalPartitionTimestamp) {
-        int hi = lo + 1;
-        while (hi < txFile.getPartitionCount()
-                && txFile.getLogicalPartitionTimestamp(txFile.getPartitionTimestampByIndex(hi)) == logicalPartitionTimestamp) {
-            hi++;
-        }
-        return hi;
     }
 
     /**
@@ -1123,7 +1111,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             if (lo < 0 || txReader.isPartitionDeltaActive(lo)) {
                 return false;
             }
-            final int hi = findLogicalPartitionRunEnd(txReader, lo, logicalPartitionTimestamp);
+            final int hi = txReader.getLogicalPartitionRunEnd(lo);
             if (kind == PartitionCompactionRequestQueue.KIND_PARQUET_CONVERSION) {
                 return convertRequestedPartition(tableToken, timestampType, partitionBy, lo, hi, logicalPartitionTimestamp);
             }
@@ -1183,7 +1171,11 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
     }
 
     /**
-     * Converts the requested logical partition into one parquet folder; true when dispatched.
+     * Converts the requested logical partition into one parquet folder; true when dispatched. The newest logical
+     * partition converts only while frozen or licensed (see {@link TxReader#isLastPartitionRunFrozen} and
+     * {@link TxReader#isLastPartitionRunLicensed}): its files take appends in place and park WAL LAG past its committed
+     * rows, both of which a copy built off a reader snapshot misses. A storage policy licenses the rows it found idle,
+     * so that every instance converts the same rows, and a write lapses the licence. The swap re-checks.
      */
     private boolean convertRequestedPartition(
             TableToken tableToken,
@@ -1193,7 +1185,9 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             int hi,
             long logicalPartitionTimestamp
     ) {
-        if (hi == txReader.getPartitionCount()) {
+        if (hi == txReader.getPartitionCount()
+                && !txReader.isLastPartitionRunFrozen(lo)
+                && !txReader.isLastPartitionRunLicensed(lo)) {
             return false;
         }
         long liveRows = 0;
@@ -1219,7 +1213,9 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             int partitionIndex,
             long logicalPartitionTimestamp
     ) {
-        if (partitionIndex == txReader.getPartitionCount() - 1
+        // The newest partition takes appends in place and parks WAL LAG past its committed rows, both of which a copy
+        // built off a reader snapshot misses; only a frozen one holds exactly what _txn records. The install re-checks.
+        if ((partitionIndex == txReader.getPartitionCount() - 1 && !txReader.isLastPartitionFrozen())
                 || txReader.isPartitionParquet(partitionIndex)
                 || txReader.isPartitionParquetGenerated(partitionIndex)
                 || txReader.isPartitionRemote(partitionIndex)
@@ -1407,7 +1403,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             if (lo < 0) {
                 return;
             }
-            final int hi = findLogicalPartitionRunEnd(txFile, lo, logicalPartitionTimestamp);
+            final int hi = txFile.getLogicalPartitionRunEnd(lo);
             firstNameTxn = txFile.getPartitionNameTxn(lo);
             folderCount = hi - lo;
             collectFolders(txFile, reader.getGeometry(), lo, hi);
@@ -1655,7 +1651,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             if (lo < 0) {
                 return;
             }
-            final int hi = findLogicalPartitionRunEnd(txFile, lo, logicalPartitionTimestamp);
+            final int hi = txFile.getLogicalPartitionRunEnd(lo);
             firstNameTxn = txFile.getPartitionNameTxn(lo);
             folderCount = hi - lo;
             collectFolders(txFile, reader.getGeometry(), lo, hi);
@@ -1852,7 +1848,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             final int lo = findLogicalPartitionRunStart(txReader, logicalPartitionTimestamp);
             return lo > -1
                     && txReader.getPartitionNameTxn(lo) == targetNameTxn
-                    && findLogicalPartitionRunEnd(txReader, lo, logicalPartitionTimestamp) - lo == targetGeneration;
+                    && txReader.getLogicalPartitionRunEnd(lo) - lo == targetGeneration;
         }
         final int partitionIndex = txReader.getPartitionIndex(targetTimestamp);
         if (partitionIndex < 0 || txReader.getPartitionNameTxn(partitionIndex) != targetNameTxn) {
@@ -2121,7 +2117,7 @@ public class PartitionCompactionScanJob extends SynchronizedJob implements Close
             folders.clear();
             return logicalPartitionState(folders);
         }
-        collectFolders(txFile, reader.getGeometry(), lo, findLogicalPartitionRunEnd(txFile, lo, logicalPartitionTimestamp));
+        collectFolders(txFile, reader.getGeometry(), lo, txFile.getLogicalPartitionRunEnd(lo));
         return logicalPartitionState(folders);
     }
 
