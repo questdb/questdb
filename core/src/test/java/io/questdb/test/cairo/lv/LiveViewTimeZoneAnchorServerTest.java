@@ -28,7 +28,6 @@ import io.questdb.PropertyKey;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.lv.LiveViewCheckpointAnchorPlan;
-import io.questdb.std.Numbers;
 import io.questdb.std.ObjList;
 import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractBootstrapTest;
@@ -78,9 +77,9 @@ import java.sql.Statement;
  * 25-hour one rather than over the fixed-width days every other case here uses.
  * <p>
  * {@link #testANonMidnightZoneAnchorSurvivesBothDaylightSavingTransitions()} is the fourth, and
- * the only one whose anchor is not midnight. A midnight zone floor is monotone through both
- * transitions, so it never trips a segment self-check; {@code ANCHOR DAILY '02:30'} does, on
- * both days, which is what puts the repair on the union-range fallback behind the refusal.
+ * the only one whose anchor is not midnight. {@code ANCHOR DAILY '02:30'} names a wall time the
+ * spring-forward skips and the fall-back repeats, so its buckets start at the transition and
+ * hold the repeated hour, and the repairs over them still settle on a localized rebuild.
  * {@link #anchorTime} is what sets it apart from the readings above - the field is
  * initialized to {@link #ANCHOR_TIME}, which every other case here keeps, and only this one
  * assigns over it.
@@ -89,9 +88,7 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
 
     private static final int ACCOUNT_COUNT = 8;
     // The anchor every case here used before a non-midnight one was added, and the value
-    // anchorTime is initialized to. Midnight is the only wall time whose zone floor is
-    // monotone through both transitions, so it is also the only one whose segment
-    // self-checks never refuse.
+    // anchorTime is initialized to.
     private static final String ANCHOR_TIME = "00:00";
     private static final String ANCHOR_ZONE = "Europe/Berlin";
     private static final String BASE = "payments";
@@ -194,41 +191,32 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
 
     // The wall time the non-midnight case anchors on. 02:30 local does not exist on
     // Europe/Berlin's spring-forward day - the clocks jump from 02:00 to 03:00 - and it
-    // happens twice on the fall-back day, which is what makes the zone floor non-monotone
-    // there and the plan's segment self-checks refuse.
+    // happens twice on the fall-back day.
     private static final String NON_MIDNIGHT_ANCHOR_TIME = "02:30";
-    // The three hours the non-midnight case trickles corrections into, one per verdict the
-    // anchor plan can return for a segment. Every one of them is a property of the zone's
-    // rules rather than of the data, and assertSegmentBounds() reads each off the plan
-    // before the trickle that depends on it runs.
+    // The three hours the non-midnight case trickles corrections into, each in a closed
+    // segment well below the frontier. assertSegmentBounds() reads each one's bounds off the
+    // plan before the trickle that depends on it runs.
     //
-    // The gap day, whose segment B = 2026-03-29T01:30Z opens ABOVE the 01:00Z row that
-    // carries it, so the plan reports no start for it.
+    // The gap day, whose segment B opens at the transition, 2026-03-29T01:00Z: the first
+    // instant whose wall clock reads 02:30 or later.
     private static final String NON_MIDNIGHT_GAP_DAY_HOUR = "2026-03-29T12:";
-    // The day below the fall-back, whose segment D = 2026-10-24T00:30Z the repeated local
-    // hour SPLITS: rows at [2026-10-25T01:00Z, 2026-10-25T01:30Z) read 02:00..02:29 CET,
-    // below the day's own 02:30, and floor straight back into D - above the end the
-    // arithmetic names. A repair bounded there would leave them standing, so the plan
-    // reports no end for D. The fixture holds no row in that upper part, and the refusal
-    // does not depend on one: it is read off the zone's transitions.
-    private static final String NON_MIDNIGHT_SPLIT_DAY_HOUR = "2026-10-24T21:";
-    // And an ordinary segment, C = 2026-03-30T00:30Z: the day directly above the gap, far
-    // enough from either transition that both bounds hold. This is the control, and the
-    // only one of the three that can settle on a localized rebuild.
+    // The day below the fall-back, whose segment D = 2026-10-24T00:30Z ends at the first
+    // 02:30 of the fall-back day, 2026-10-25T00:30Z under CEST.
+    private static final String NON_MIDNIGHT_FALL_BACK_EVE_HOUR = "2026-10-24T21:";
+    // And an ordinary segment, C = 2026-03-30T00:30Z: the day directly above the gap.
     private static final String NON_MIDNIGHT_ORDINARY_HOUR = "2026-03-30T12:";
     // The instants the non-midnight case drives, each one pinned to a Europe/Berlin
     // 02:30-local segment below. Nothing here reads the machine's clock, default zone or
     // locale.
     private static final ObjList<String> NON_MIDNIGHT_DST_INSTANTS = new ObjList<>();
     // What the 02:30 'Europe/Berlin' view holds for TRACE_ACCOUNT. Hand-computed off the
-    // zone's rules: the accumulator resets at Berlin local 02:30, which is 01:30Z under CET
-    // and 00:30Z under CEST.
+    // zone's rules: a bucket starts at the first instant whose wall clock reads 02:30 or
+    // later, which is 01:30Z under CET and 00:30Z under CEST.
     //
-    // The row at 2026-03-29T01:00Z is the one this whole case exists for. Berlin jumps from
-    // 02:00 to 03:00 at that instant, so the row's own local time is 03:00 and its anchor
-    // floors to the 02:30 that never happened - which the runtime resolves to 01:30Z, HALF
-    // AN HOUR ABOVE THE ROW ITSELF. Its count restarting at 1 while the row sits below its
-    // own segment start is what a repair floored at that start would drop.
+    // The row at 2026-03-29T01:00Z is the transition instant. Berlin jumps from 02:00 to 03:00
+    // there, so it is the first instant past the 02:30 that never happened, and it opens the
+    // gap day's bucket. The row at 2026-10-25T01:00Z reads 02:00 CET, once the clocks have gone
+    // back, and stays in the bucket the first 02:30 opened half an hour earlier.
     private static final String NON_MIDNIGHT_ZONED_TRACE = """
             2026-03-28T21:00:00.000000Z\t1
             2026-03-28T22:30:00.000000Z\t2
@@ -244,14 +232,13 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
             2026-10-24T23:30:00.000000Z\t2
             2026-10-25T00:30:00.000000Z\t1
             2026-10-25T00:59:00.000000Z\t2
-            2026-10-25T12:00:00.000000Z\t1
-            2026-10-25T22:30:00.000000Z\t2
-            2026-10-26T00:30:00.000000Z\t3
+            2026-10-25T01:00:00.000000Z\t3
+            2026-10-25T12:00:00.000000Z\t4
+            2026-10-25T22:30:00.000000Z\t5
+            2026-10-26T00:30:00.000000Z\t6
             """;
     // The same rows off the no-zone control, which resets on 02:30 UTC instead and so
-    // disagrees at 7 of the 17 rows. The fall-back day is the sharpest of them: the zone
-    // grid opens a new segment at 2026-10-25T00:30Z and another at 01:30Z, where the UTC
-    // grid carries one boundary a day.
+    // disagrees at 11 of the 18 rows.
     private static final String NON_MIDNIGHT_PLAIN_TRACE = """
             2026-03-28T21:00:00.000000Z\t1
             2026-03-28T22:30:00.000000Z\t2
@@ -267,6 +254,7 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
             2026-10-24T23:30:00.000000Z\t2
             2026-10-25T00:30:00.000000Z\t3
             2026-10-25T00:59:00.000000Z\t4
+            2026-10-25T01:00:00.000000Z\t5
             2026-10-25T12:00:00.000000Z\t1
             2026-10-25T22:30:00.000000Z\t2
             2026-10-26T00:30:00.000000Z\t3
@@ -306,8 +294,8 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
         // The same two transitions read on the 02:30 local grid. The Berlin segments the
         // rows fall into, in order:
         //   A = 2026-03-28T01:30Z (02:30 CET), the day below the gap
-        //   B = 2026-03-29T01:30Z, the gap day - its 02:30 local never happens, and the
-        //       runtime resolves the floor to an instant ABOVE the 01:00Z row that carries it
+        //   B = 2026-03-29T01:00Z, the gap day - its 02:30 local never happens, so the bucket
+        //       opens at the transition
         //   C = 2026-03-30T00:30Z (02:30 CEST)
         NON_MIDNIGHT_DST_INSTANTS.add("2026-03-28T21:00:00.000000Z");
         NON_MIDNIGHT_DST_INSTANTS.add("2026-03-28T22:30:00.000000Z");
@@ -316,33 +304,22 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
         NON_MIDNIGHT_DST_INSTANTS.add("2026-03-29T00:59:00.000000Z");
         // The transition instant itself, and the first row of segment B.
         NON_MIDNIGHT_DST_INSTANTS.add("2026-03-29T01:00:00.000000Z");
-        // Midday of the gap day, which is where the corrections land: well inside B and a
-        // long way below the frontier, so the decomposition has to place it in a closed
-        // segment - and B is the segment whose start the plan refuses.
+        // Midday of the gap day, which is where the first corrections land: well inside B and
+        // a long way below the frontier, so the decomposition places it in a closed segment.
         NON_MIDNIGHT_DST_INSTANTS.add("2026-03-29T12:00:00.000000Z");
         NON_MIDNIGHT_DST_INSTANTS.add("2026-03-29T21:30:00.000000Z");
         NON_MIDNIGHT_DST_INSTANTS.add("2026-03-29T23:30:00.000000Z");
         NON_MIDNIGHT_DST_INSTANTS.add("2026-03-30T01:00:00.000000Z");
         // And the fall-back, where 02:30 local happens twice:
         //   D = 2026-10-24T00:30Z (02:30 CEST), the segment the second trickle corrects
-        //   E1 = 2026-10-25T00:30Z, the first 02:30 local, under CEST - a segment the plan
-        //        refuses both bounds for: the fall-back's repeated rows above its start
-        //        floor below it
-        //   E2 = 2026-10-25T01:30Z, the second 02:30 local, under CET
+        //   E = 2026-10-25T00:30Z, the first 02:30 local, under CEST. It holds the hour the
+        //       fall-back repeats and ends at 2026-10-26T01:30Z, 02:30 CET
         NON_MIDNIGHT_DST_INSTANTS.add("2026-10-24T20:00:00.000000Z");
         NON_MIDNIGHT_DST_INSTANTS.add("2026-10-24T23:30:00.000000Z");
         NON_MIDNIGHT_DST_INSTANTS.add("2026-10-25T00:30:00.000000Z");
         NON_MIDNIGHT_DST_INSTANTS.add("2026-10-25T00:59:00.000000Z");
-        // 2026-10-25T01:00Z is deliberately absent here, though DST_INSTANTS above carries
-        // it. On the 02:30 'Europe/Berlin' grid that row reads 02:00 local - Berlin has just
-        // fallen back - so it floors to the PREVIOUS civil day's 02:30, below the anchor the
-        // 00:30Z and 00:59Z rows just above already floor to. The anchor would decrease as
-        // the timestamp increases, and LiveViewWindow.processRow resets the accumulator on
-        // any anchor change rather than only on an increase, so the streaming view and an
-        // equivalent batch recompute may well part ways on such a row. Whether they do is a
-        // separate question, and not one this case is scoped to answer: the fixture stays
-        // monotone in the anchor so that a failure here can only be the chain it exists to
-        // prove - the DST refusal falling back to the union range.
+        // The first row of the repeated hour: it reads 02:00 CET and stays in E.
+        NON_MIDNIGHT_DST_INSTANTS.add("2026-10-25T01:00:00.000000Z");
         NON_MIDNIGHT_DST_INSTANTS.add("2026-10-25T12:00:00.000000Z");
         NON_MIDNIGHT_DST_INSTANTS.add("2026-10-25T22:30:00.000000Z");
         NON_MIDNIGHT_DST_INSTANTS.add("2026-10-26T00:30:00.000000Z");
@@ -583,12 +560,11 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
                     // days run as separate phases so each repair localizes inside one of them
                     // rather than inside an interval spanning both.
                     final StringSink readings = new StringSink();
-                    // A midnight local boundary never falls inside the hour a fall-back
-                    // repeats, so both civil days carry both bounds and both trickles may
-                    // ask for the localized route. Read off the plan rather than assumed,
-                    // for the same reason the non-midnight case reads it.
-                    assertSegmentBounds("2026-03-29T12:", true, true);
-                    assertSegmentBounds("2026-10-25T12:", true, true);
+                    // Both civil days carry both bounds: the 23-hour one and the 25-hour one.
+                    // Read off the plan rather than assumed, for the same reason the
+                    // non-midnight case reads it.
+                    assertSegmentBounds("2026-03-29T12:", "2026-03-28T23:00:00.000000Z", "2026-03-29T22:00:00.000000Z");
+                    assertSegmentBounds("2026-10-25T12:", "2026-10-24T22:00:00.000000Z", "2026-10-25T23:00:00.000000Z");
                     baseRows = trickleUntilLocalized(conn, "2026-03-29T12:", baseRows, readings);
                     baseRows = trickleUntilLocalized(conn, "2026-10-25T12:", baseRows, readings);
 
@@ -638,9 +614,8 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
                     execute(conn, createLiveView(VIEW_PLAIN, null));
                     awaitRowCount(conn, VIEW_ZONED, baseRows);
                     awaitRowCount(conn, VIEW_PLAIN, baseRows);
-                    // A non-midnight zoned anchor still compiles to a segment plan. Without
-                    // this the refusals below would be indistinguishable from a view that
-                    // never had a plan to refuse with, and the whole case would be vacuous.
+                    // A non-midnight zoned anchor still compiles to a segment plan, which the
+                    // localized repairs below read their bounds from.
                     assertGates(conn, VIEW_ZONED, "available", "available");
                     assertGates(conn, VIEW_PLAIN, "available", "available");
 
@@ -659,26 +634,15 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
                     // are pure arithmetic over the zone table - the same answer on every
                     // run - while the route a live server takes for the same correction is
                     // not, so the premise is asserted where it is deterministic.
-                    assertSegmentBounds(NON_MIDNIGHT_GAP_DAY_HOUR, false, true);
-                    assertSegmentBounds(NON_MIDNIGHT_SPLIT_DAY_HOUR, true, false);
-                    assertSegmentBounds(NON_MIDNIGHT_ORDINARY_HOUR, true, true);
+                    assertSegmentBounds(NON_MIDNIGHT_GAP_DAY_HOUR, "2026-03-29T01:00:00.000000Z", "2026-03-30T00:30:00.000000Z");
+                    assertSegmentBounds(NON_MIDNIGHT_FALL_BACK_EVE_HOUR, "2026-10-24T00:30:00.000000Z", "2026-10-25T00:30:00.000000Z");
+                    assertSegmentBounds(NON_MIDNIGHT_ORDINARY_HOUR, "2026-03-30T00:30:00.000000Z", "2026-03-31T00:30:00.000000Z");
 
                     final StringSink readings = new StringSink();
-                    // Corrections inside the gap day's own segment, whose start the plan
-                    // refuses. Each one is a closed-segment row the decomposition cannot
-                    // describe, so every pass here takes the union range.
-                    baseRows = trickleAcrossRefusedSegment(conn, NON_MIDNIGHT_GAP_DAY_HOUR, baseRows, readings);
-                    // And the same from the other side of the year, on the segment whose END
-                    // the fall-back split takes away. Nothing else drives that refusal on a
-                    // running server.
-                    baseRows = trickleAcrossRefusedSegment(conn, NON_MIDNIGHT_SPLIT_DAY_HOUR, baseRows, readings);
-                    // Then the control, on a segment the plan carries both bounds for.
+                    baseRows = trickleUntilLocalized(conn, NON_MIDNIGHT_GAP_DAY_HOUR, baseRows, readings);
+                    baseRows = trickleUntilLocalized(conn, NON_MIDNIGHT_FALL_BACK_EVE_HOUR, baseRows, readings);
                     baseRows = trickleUntilLocalized(conn, NON_MIDNIGHT_ORDINARY_HOUR, baseRows, readings);
 
-                    // The rows, hand-computed off the zone's rules. The 1 at 2026-03-29T01:00Z
-                    // beside the 2 at 12:00Z is the pair a repair floored on the refused start
-                    // would break: it would recompute the segment from 01:30Z, leaving the
-                    // 01:00Z row out of every count above it.
                     Assert.assertEquals(
                             "the 02:30 zone-anchored view must reset on Berlin local 02:30, readings:\n"
                                     + readings,
@@ -890,28 +854,14 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
     }
 
     /**
-     * Asserts which bounds {@link LiveViewCheckpointAnchorPlan} reports for the segment every
+     * Asserts the bounds {@link LiveViewCheckpointAnchorPlan} reports for the segment every
      * correction of the trickle at {@code hourPrefix} lands in - the premise that trickle's
      * own assertions rest on, and the one part of it that does not depend on timing.
      * <p>
-     * The plan is arithmetic over the zone table and a view's own anchor: for a given anchor
-     * time, zone and instant it answers the same on every run, on a loaded machine as on an
-     * idle one. What a running server reports for a correction into that segment does not
-     * follow from the bounds alone - it follows from the route the repair took, and the
-     * routes a refused segment leaves open include ones that read no segment bound at all.
-     * So a trickle asking for a particular route has to state which segment shape it is
-     * asking over, and state it here rather than in a comment.
-     * <p>
      * The plan is built at microsecond precision because the base table's {@code TIMESTAMP}
-     * column is; the refusals themselves are a property of the zone rather than of the
-     * precision, which {@code LiveViewCheckpointTimeZoneAnchorPlanTest} pins on both.
-     *
-     * @param hasStart whether the plan must report a start for the segment - false is the
-     *                 open-below refusal a spring-forward gap produces
-     * @param hasEnd   whether it must report an end - false is the {@code H = EOF} refusal a
-     *                 fall-back that splits the segment produces
+     * column is; {@code LiveViewCheckpointTimeZoneAnchorPlanTest} pins both precisions.
      */
-    private void assertSegmentBounds(String hourPrefix, boolean hasStart, boolean hasEnd) {
+    private void assertSegmentBounds(String hourPrefix, String expectedStart, String expectedEnd) {
         final LiveViewCheckpointAnchorPlan plan = LiveViewCheckpointAnchorPlan.ofTimeZone(
                 'd',
                 1,
@@ -924,23 +874,13 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
                 plan
         );
         // Every pass of the trickle, not just the first: the passes walk one minute deeper
-        // each time, and a segment boundary between two of them would put them on different
-        // sides of the verdict this asserts.
+        // each time, and a segment boundary between two of them would put them in different
+        // segments.
         for (int pass = 1; pass <= TRICKLE_PASSES; pass++) {
             final String instant = correctionInstant(hourPrefix, pass);
             final long ts = MicrosTimestampDriver.floor(instant);
-            Assert.assertEquals(
-                    "the plan must " + (hasStart ? "report" : "refuse") + " a segment start at "
-                            + instant + " under ANCHOR DAILY '" + anchorTime + "' '" + ANCHOR_ZONE + "'",
-                    hasStart,
-                    plan.getSegmentStart(ts) != Long.MIN_VALUE
-            );
-            Assert.assertEquals(
-                    "the plan must " + (hasEnd ? "report" : "refuse") + " a segment end at "
-                            + instant + " under ANCHOR DAILY '" + anchorTime + "' '" + ANCHOR_ZONE + "'",
-                    hasEnd,
-                    plan.getSegmentEndExclusive(ts) != Numbers.LONG_NULL
-            );
+            Assert.assertEquals("segment start at " + instant, MicrosTimestampDriver.floor(expectedStart), plan.getSegmentStart(ts));
+            Assert.assertEquals("segment end at " + instant, MicrosTimestampDriver.floor(expectedEnd), plan.getSegmentEndExclusive(ts));
         }
     }
 
@@ -985,51 +925,6 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
     }
 
     /**
-     * Trickles corrections into the hour {@code hourPrefix} names, over a segment whose
-     * bounds the anchor plan REFUSES, and returns the base row count that leaves.
-     * <p>
-     * No disposition is required here, and that is the point: the decomposition gives up on
-     * the first refused row, so every pass takes the union range - the whole-change-set route
-     * that predates anchor segments and that carries no reading of its own to settle on. What
-     * the loop does hold is the two readings a refusal must never move: the view stays active,
-     * and the denial never names {@code incomplete dependency}, which is a compile-time
-     * property of the anchor's shape rather than something a transition day can produce.
-     * <p>
-     * The rows the fallback leaves behind are what the caller asserts, since a fallback that
-     * dropped or double-counted a correction still reports exactly what a working one does.
-     */
-    private long trickleAcrossRefusedSegment(
-            Connection conn,
-            String hourPrefix,
-            long baseRows,
-            StringSink readings
-    ) throws Exception {
-        for (int pass = 1; pass <= TRICKLE_PASSES; pass++) {
-            execute(conn, "INSERT INTO " + BASE + " VALUES " + trickleRow(hourPrefix, pass));
-            baseRows++;
-            awaitRowCount(conn, BASE, baseRows);
-            awaitRowCount(conn, VIEW_ZONED, baseRows);
-            awaitRowCount(conn, VIEW_PLAIN, baseRows);
-
-            final Reading zoned = read(conn, VIEW_ZONED);
-            final Reading plain = read(conn, VIEW_PLAIN);
-            readings.put(hourPrefix).put(" pass ").put(pass)
-                    .put(": zoned=").put(zoned.toString())
-                    .put(" plain=").put(plain.toString()).put('\n');
-
-            Assert.assertNotEquals(
-                    "the zone anchor's dependency must stay covered over a refused segment,"
-                            + " readings:\n" + readings,
-                    "incomplete dependency",
-                    zoned.denial
-            );
-            Assert.assertEquals("active", zoned.status);
-            Assert.assertEquals("active", plain.status);
-        }
-        return baseRows;
-    }
-
-    /**
      * Trickles corrections into the hour {@code hourPrefix} names until the zone-anchored
      * view's repair settles on a localized rebuild, and returns the base row count that leaves.
      * <p>
@@ -1041,15 +936,12 @@ public class LiveViewTimeZoneAnchorServerTest extends AbstractBootstrapTest {
      * row assertions cannot tell those two apart, so this one has to.
      * <p>
      * <b>The caller owes this a segment the plan carries both bounds for</b>, asserted with
-     * {@link #assertSegmentBounds(String, boolean, boolean)} rather than assumed. A refused
-     * bound does not merely make the localized route less likely: it takes the route away.
+     * {@link #assertSegmentBounds(String, String, String)} rather than assumed.
      * {@code LiveViewCheckpointSegmentChangeSet.addRow} declines a row whose segment has no
      * representable start or end, so the decomposition never runs, and the union-range plan
-     * behind it derives {@code H = EOF} from the same refusal - which prices the rebuild as
-     * everything above {@code L} and hands the repair to a resume from any anchor the ladder
-     * happens to hold below the correction. Whether it holds one is a function of how far the
-     * asynchronous refresh had got, so over a refused segment this assertion is a coin toss
-     * rather than a verdict. Use {@link #trickleAcrossRefusedSegment} there instead.
+     * behind it derives {@code H = EOF} - which prices the rebuild as everything above
+     * {@code L} and hands the repair to a resume from any anchor the ladder happens to hold
+     * below the correction.
      */
     private long trickleUntilLocalized(
             Connection conn,

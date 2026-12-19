@@ -125,6 +125,50 @@ public class NumbersTest {
     }
 
     @Test
+    public void testCompareNullLowestDouble() {
+        final double[] nulls = {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY};
+        final double[] ascending = {-Double.MAX_VALUE, -1, -1e-9, 0, 1e-9, 1, Double.MAX_VALUE};
+        for (double a : nulls) {
+            for (double b : nulls) {
+                assertEquals(0, Numbers.compareNullLowest(a, b));
+            }
+            for (double b : ascending) {
+                assertEquals(-1, Numbers.compareNullLowest(a, b));
+                assertEquals(1, Numbers.compareNullLowest(b, a));
+            }
+        }
+        for (int i = 0; i < ascending.length; i++) {
+            for (int j = 0; j < ascending.length; j++) {
+                assertEquals(Integer.compare(i, j), Numbers.compareNullLowest(ascending[i], ascending[j]));
+            }
+        }
+        assertEquals(0, Numbers.compareNullLowest(0d, 1e-11)); // values within the tolerance of compare() compare as equal
+        assertEquals(0, Numbers.compareNullLowest(-0.0d, 0.0d));
+    }
+
+    @Test
+    public void testCompareNullLowestFloat() {
+        final float[] nulls = {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY};
+        final float[] ascending = {-Float.MAX_VALUE, -1f, -1e-9f, 0f, 1e-9f, 1f, Float.MAX_VALUE};
+        for (float a : nulls) {
+            for (float b : nulls) {
+                assertEquals(0, Numbers.compareNullLowest(a, b));
+            }
+            for (float b : ascending) {
+                assertEquals(-1, Numbers.compareNullLowest(a, b));
+                assertEquals(1, Numbers.compareNullLowest(b, a));
+            }
+        }
+        for (int i = 0; i < ascending.length; i++) {
+            for (int j = 0; j < ascending.length; j++) {
+                assertEquals(Integer.compare(i, j), Numbers.compareNullLowest(ascending[i], ascending[j]));
+            }
+        }
+        assertEquals(0, Numbers.compareNullLowest(0f, 1e-11f)); // values within the tolerance of compare() compare as equal
+        assertEquals(0, Numbers.compareNullLowest(-0.0f, 0.0f));
+    }
+
+    @Test
     public void testDoubleCompare() {
         assertEquals(-1, Numbers.compare(0d, 1d));
         assertEquals(1, Numbers.compare(1d, 0d));
@@ -2448,6 +2492,11 @@ public class NumbersTest {
         assertEquals(Long.MAX_VALUE, Numbers.saturatedAddNonNegative(Long.MAX_VALUE - 5, 6));
         assertEquals(Long.MAX_VALUE, Numbers.saturatedAddNonNegative(1, Long.MAX_VALUE));
         assertEquals(Long.MAX_VALUE, Numbers.saturatedAddNonNegative(Long.MAX_VALUE, Long.MAX_VALUE));
+
+        assertEquals(-5, Numbers.saturatedAddNonNegative(0, -5));
+        assertEquals(Long.MAX_VALUE - 1, Numbers.saturatedAddNonNegative(Long.MAX_VALUE, -1));
+        assertEquals(Long.MIN_VALUE, Numbers.saturatedAddNonNegative(0, Long.MIN_VALUE));
+        assertEquals(-1, Numbers.saturatedAddNonNegative(Long.MAX_VALUE, Long.MIN_VALUE));
 
         Rnd rnd = new Rnd();
         for (int i = 0; i < 10_000; i++) {

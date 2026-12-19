@@ -42,6 +42,7 @@ public class LateralJoinSubQueryPredicateTest extends AbstractCairoTest {
     public void testCrossJoinConditionReadsInnerAndOuterColumns() throws Exception {
         assertRows(
                 "SELECT o.id, t.v FROM o CROSS JOIN LATERAL (SELECT b.v FROM b WHERE b.k = o.k AND b.v - o.v > (SELECT count() FROM c)) t ORDER BY 1",
+                true,
                 """
                         id\tv
                         1\t10
@@ -53,6 +54,7 @@ public class LateralJoinSubQueryPredicateTest extends AbstractCairoTest {
     public void testCrossJoinConditionReadsOuterColumnOnly() throws Exception {
         assertRows(
                 "SELECT o.id, t.v FROM o CROSS JOIN LATERAL (SELECT b.v FROM b WHERE b.k = o.k AND o.v > (SELECT count() FROM c)) t ORDER BY 1",
+                true,
                 """
                         id\tv
                         1\t10
@@ -66,6 +68,7 @@ public class LateralJoinSubQueryPredicateTest extends AbstractCairoTest {
         // testLeftJoinConditionReadsInnerAndOuterColumns() with the condition in a CASE expression
         assertRows(
                 "SELECT o.id, t.v FROM o LEFT JOIN LATERAL (SELECT b.v FROM b WHERE b.k = o.k AND CASE WHEN b.v - o.v > (SELECT count() FROM c) THEN true ELSE false END) t ON true ORDER BY 1",
+                false,
                 """
                         id\tv
                         1\t10
@@ -79,6 +82,7 @@ public class LateralJoinSubQueryPredicateTest extends AbstractCairoTest {
         // the body has no row for outer row 2, so the LEFT JOIN returns it with NULL
         assertRows(
                 "SELECT o.id, t.v FROM o LEFT JOIN LATERAL (SELECT b.v FROM b WHERE b.k = o.k AND b.v - o.v > (SELECT count() FROM c)) t ON true ORDER BY 1",
+                false,
                 """
                         id\tv
                         1\t10
@@ -92,6 +96,7 @@ public class LateralJoinSubQueryPredicateTest extends AbstractCairoTest {
         // testLeftJoinNestedConditionReadsInnerAndOuterColumns() with the condition in a CASE expression
         assertRows(
                 "SELECT o.id, t.v FROM o LEFT JOIN LATERAL (SELECT * FROM (SELECT * FROM (SELECT * FROM b WHERE b.k = o.k)) s WHERE s.k = o.k AND CASE WHEN s.v - o.v > (SELECT count() FROM c) THEN true ELSE false END) t ON true ORDER BY 1",
+                false,
                 """
                         id\tv
                         1\t10
@@ -106,6 +111,7 @@ public class LateralJoinSubQueryPredicateTest extends AbstractCairoTest {
         // so the condition with the sub-query reads the outer row in a layer above the one that joins it
         assertRows(
                 "SELECT o.id, t.v FROM o LEFT JOIN LATERAL (SELECT * FROM (SELECT * FROM (SELECT * FROM b WHERE b.k = o.k)) s WHERE s.k = o.k AND s.v - o.v > (SELECT count() FROM c)) t ON true ORDER BY 1",
+                false,
                 """
                         id\tv
                         1\t10
@@ -119,6 +125,7 @@ public class LateralJoinSubQueryPredicateTest extends AbstractCairoTest {
         // testLeftJoinNestedConditionReadsInnerAndOuterColumns() with the condition with the sub-query first
         assertRows(
                 "SELECT o.id, t.v FROM o LEFT JOIN LATERAL (SELECT * FROM (SELECT * FROM (SELECT * FROM b WHERE b.k = o.k)) s WHERE s.v - o.v > (SELECT count() FROM c) AND s.k = o.k) t ON true ORDER BY 1",
+                false,
                 """
                         id\tv
                         1\t10
@@ -133,6 +140,7 @@ public class LateralJoinSubQueryPredicateTest extends AbstractCairoTest {
         // no outer column ahead of the others: b.v > 2 * 8 drops the b row of outer row 1 (v = 10)
         assertRows(
                 "SELECT o.id, t.v FROM o LEFT JOIN LATERAL (SELECT * FROM (SELECT * FROM (SELECT * FROM b WHERE b.k = o.k)) s WHERE s.v > (SELECT max(x) * 8 FROM c) AND s.k = o.k AND s.v - o.v > (SELECT count() FROM c)) t ON true ORDER BY 1",
+                false,
                 """
                         id\tv
                         1\tnull
@@ -141,7 +149,7 @@ public class LateralJoinSubQueryPredicateTest extends AbstractCairoTest {
         );
     }
 
-    private void assertRows(String sql, String expected) throws Exception {
+    private void assertRows(String sql, boolean isSizeKnown, String expected) throws Exception {
         assertMemoryLeak(() -> {
             execute("CREATE TABLE o (id INT, k INT, v INT)");
             execute("CREATE TABLE b (k INT, v INT)");
@@ -151,6 +159,7 @@ public class LateralJoinSubQueryPredicateTest extends AbstractCairoTest {
             execute("INSERT INTO c VALUES (1), (2)");
             assertQuery(sql)
                     .noLeakCheck()
+                    .expectSize(isSizeKnown)
                     .returns(expected);
         });
     }

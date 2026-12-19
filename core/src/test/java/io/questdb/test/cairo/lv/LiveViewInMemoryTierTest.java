@@ -47,6 +47,7 @@ import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
 import io.questdb.std.Decimals;
+import io.questdb.std.DirectIntList;
 import io.questdb.std.IntList;
 import io.questdb.std.Long256;
 import io.questdb.std.Long256Impl;
@@ -2467,6 +2468,16 @@ public class LiveViewInMemoryTierTest extends AbstractCairoTest {
         @Override
         public boolean containsNullValue() {
             return false;
+        }
+
+        @Override
+        public void copySortedKeysTo(DirectIntList keys) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void copySortedKeysTo(IntList keys) {
+            throw new UnsupportedOperationException();
         }
 
         @Override

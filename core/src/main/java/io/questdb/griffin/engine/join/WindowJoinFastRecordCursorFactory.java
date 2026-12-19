@@ -71,7 +71,6 @@ import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.TestOnly;
 
 import static io.questdb.griffin.engine.join.AbstractAsOfJoinFastRecordCursor.scaleTimestamp;
-import static io.questdb.griffin.engine.join.AsyncWindowJoinAtom.findFunctionWithSameArg;
 import static io.questdb.griffin.engine.join.AsyncWindowJoinFastAtom.*;
 import static io.questdb.griffin.engine.join.AsyncWindowJoinFastRecordCursorFactory.findPrevailingForMasterRow;
 import static io.questdb.griffin.engine.join.AsyncWindowJoinRecordCursorFactory.addSaturating;
@@ -159,7 +158,7 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
             int slaveSymbolIndex,
             int masterSymbolIndex,
             @Nullable Function joinFilter,
-            boolean vectorized
+            @Nullable IntList argumentColumnIndex
     ) {
         super(metadata);
         try {
@@ -184,25 +183,18 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
             final int columnSplit = masterFactory.getMetadata().getColumnCount();
             var masterMetadata = masterFactory.getMetadata();
             var slaveMetadata = slaveFactory.getMetadata();
-            this.vectorized = vectorized;
+            this.vectorized = argumentColumnIndex != null;
 
             final GroupByFunctionsUpdater groupByFunctionsUpdater = GroupByFunctionsUpdaterFactory.getInstance(asm, groupByFunctions);
-            if (vectorized) {
+            if (argumentColumnIndex != null) {
                 var groupByCount = groupByFunctions.size();
-                var groupByFunctionToColumnIndex = new IntList(groupByCount);
                 ObjList<Function> groupByFunctionArgs = new ObjList<>(groupByCount);
                 IntList groupByFunctionTypes = new IntList(groupByCount);
                 for (int i = 0; i < groupByCount; i++) {
-                    var func = groupByFunctions.getQuick(i);
-                    var funcArg = func.getComputeBatchArg();
-                    var funcArgType = ColumnType.tagOf(func.getComputeBatchArgType());
-                    int index = findFunctionWithSameArg(groupByFunctionArgs, groupByFunctionTypes, funcArg, funcArgType);
-                    if (index == -1) {
-                        groupByFunctionArgs.add(funcArg);
-                        groupByFunctionTypes.add(funcArgType);
-                        groupByFunctionToColumnIndex.add(groupByFunctionArgs.size() - 1);
-                    } else {
-                        groupByFunctionToColumnIndex.add(index);
+                    if (argumentColumnIndex.getQuick(i) == groupByFunctionArgs.size()) {
+                        var func = groupByFunctions.getQuick(i);
+                        groupByFunctionArgs.add(func.getComputeBatchArg());
+                        groupByFunctionTypes.add(ColumnType.tagOf(func.getComputeBatchArgType()));
                     }
                 }
 
@@ -220,7 +212,7 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
                         2 + groupByFunctionArgs.size(),
                         groupByFunctionArgs,
                         groupByFunctionTypes,
-                        groupByFunctionToColumnIndex
+                        argumentColumnIndex
                 );
             } else {
                 if (includePrevailing) {
@@ -272,7 +264,7 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
             this.slaveSymbolIndex = slaveSymbolIndex;
             this.masterSymbolIndex = masterSymbolIndex;
         } catch (Throwable th) {
-            releaseAdoptedStateOnConstructorFailure();
+            Misc.free(this, th);
             throw th;
         }
     }
@@ -412,14 +404,9 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
     }
 
     private static StaticSymbolTable asStaticSymbolTable(SymbolTable symbolTable) {
-        if (symbolTable instanceof StaticSymbolTable sst) {
+        final StaticSymbolTable sst = symbolTable != null ? symbolTable.getStaticSymbolTable() : null;
+        if (sst != null) {
             return sst;
-        }
-        if (symbolTable instanceof SymbolFunction sf) {
-            StaticSymbolTable sst = sf.getStaticSymbolTable();
-            if (sst != null) {
-                return sst;
-            }
         }
         throw new AssertionError("Failed to get static symbol table from " + symbolTable);
     }
@@ -470,28 +457,6 @@ public class WindowJoinFastRecordCursorFactory extends AbstractRecordCursorFacto
         }
         // Saturate rather than wrap: the horizon must stay at or above the window's upper bound.
         return addSaturating(windowTimestampHi, indexLookaheadMargin);
-    }
-
-    /**
-     * Releases what THIS constructor adopted, and only that.
-     * <p>
-     * The base factories and the join metadata belong to {@code SqlCodeGenerator} until the
-     * constructor returns - the contract the async siblings already honour, and the one the
-     * generator's own catch implements (it frees master, slave and the join metadata itself).
-     * Calling {@link #close()} here instead released them a second time. That is a no-op for an
-     * {@link io.questdb.cairo.AbstractRecordCursorFactory}, whose {@code close()} is flag-guarded,
-     * but not for a factory implementing {@code RecordCursorFactory} directly: for instance
-     * {@code CoveringIndexRecordCursorFactory.close()} frees its partition-frame factory and its
-     * functions unguarded, so a master of that shape was double freed.
-     * <p>
-     * Nulling the three fields before {@code close()} keeps the release of the adopted handles -
-     * the join filter, the group-by functions, the cursor and the map value - in one place.
-     */
-    private void releaseAdoptedStateOnConstructorFailure() {
-        masterFactory = null;
-        slaveFactory = null;
-        joinMetadata = null;
-        close();
     }
 
     // The cursors call this from close() to release what init() built in the join filter and the

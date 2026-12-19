@@ -32,21 +32,17 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.griffin.CompiledQuery;
 import io.questdb.griffin.SqlCompiler;
+import io.questdb.griffin.SqlCompilerImpl;
 import io.questdb.griffin.SqlException;
-import io.questdb.griffin.model.ExecutionModel;
-import io.questdb.griffin.model.ExpressionNode;
-import io.questdb.griffin.model.IQueryModel;
-import io.questdb.griffin.model.QueryColumn;
+import io.questdb.griffin.plan.logical.LogicalPlanPrinter;
 import io.questdb.std.Chars;
 import io.questdb.std.ObjList;
+import io.questdb.std.str.StringSink;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.BindVarTuple;
 import org.junit.Assert;
 import org.junit.Test;
 
-import java.util.Collections;
-import java.util.IdentityHashMap;
-import java.util.Set;
 
 /**
  * Regression and plan-invariant tests for coalesced FULL JOIN outer-ref tag columns
@@ -401,40 +397,14 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                             3\tnull\tnull\tnull\t500\tnull\t500
                             """);
 
-            // F = 50 chained FULL JOINs: verify compile AST growth stays strictly linear O(F)
-            // (was ~198,268 tree AST nodes with cubic OR disjunctions; must remain < 2,000).
-            final StringBuilder sqlF50 = new StringBuilder();
-            sqlF50.append("SELECT count() FROM orders o CROSS JOIN LATERAL (SELECT s0.v FROM (SELECT k, v FROM trades WHERE order_id = o.id) s0 ");
-            for (int i = 1; i <= 50; i++) {
-                sqlF50.append("FULL JOIN (SELECT k, v FROM trades WHERE order_id = o.id) s")
-                        .append(i)
-                        .append(" ON s0.k = s")
-                        .append(i)
-                        .append(".k ");
-            }
-            sqlF50.append(") l");
-            try (SqlCompiler compiler = engine.getSqlCompiler()) {
-                final ExecutionModel em = compiler.generateExecutionModel(sqlF50.toString(), sqlExecutionContext);
-                final IQueryModel qm = em.getQueryModel();
-                final long uniqueNodes = countModelAstNodes(
-                        qm,
-                        Collections.newSetFromMap(new IdentityHashMap<>()),
-                        Collections.newSetFromMap(new IdentityHashMap<>()),
-                        true
-                );
-                final long treeNodes = countModelAstNodes(
-                        qm,
-                        Collections.newSetFromMap(new IdentityHashMap<>()),
-                        Collections.newSetFromMap(new IdentityHashMap<>()),
-                        false
-                );
-                Assert.assertTrue("Expected linear unique AST nodes (< 2000) for F=50, got " + uniqueNodes, uniqueNodes < 2_000);
-                Assert.assertTrue("Expected linear tree AST nodes (< 2000) for F=50, got " + treeNodes, treeNodes < 2_000);
-                final CompiledQuery cq = compiler.compile(sqlF50.toString(), sqlExecutionContext);
-                try (RecordCursorFactory ignored = cq.getRecordCursorFactory()) {
-                    Assert.assertNotNull(ignored);
-                }
-            }
+            // The plan grows linearly with the number of chained FULL JOINs.
+            final int planLength25 = chainedFullJoinPlanLength(25);
+            final int planLength50 = chainedFullJoinPlanLength(50);
+            final int planLength100 = chainedFullJoinPlanLength(100);
+            Assert.assertTrue(
+                    "plan lengths " + planLength25 + ", " + planLength50 + ", " + planLength100,
+                    planLength100 - planLength50 <= 2.2 * (planLength50 - planLength25)
+            );
         });
     }
 
@@ -566,6 +536,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     ORDER BY o.id, l.ak, l.av, l.bk, l.bv
                     """)
                     .noLeakCheck()
+                    .expectSize()
                     .returns("""
                             id\tak\tav\tbk\tbv
                             null\tnull\tnull\t1\t100
@@ -2124,6 +2095,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     ORDER BY o.id, lat.rv
                     """)
                     .noLeakCheck()
+                    .expectSize()
                     .returns("""
                             id\ts\tlv\trv
                             1\tA\tnull\t201
@@ -2654,15 +2626,13 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
     @Test
     public void testLevel3Round3TranslatingModelAndDottedAliasTypeResolution() throws Exception {
         assertMemoryLeak(() -> {
-            // Regression for Round-3 Bugs 1a & 1b:
-            // (1a) Earlier non-LITERAL expression (`k + 1 AS expr_col`) emits `"k"` into
-            //      translatingModel, causing `x AS k` to rename to `k1` and displace `k1` -> `k11`.
-            // (1b) Earlier single-quoted dotted aliases (`'x.y'`, `'z.y'`) get dot-stripped by
-            //      createColumnAlias() to `y'`, `y'1`, displacing `"y'1"` -> `y'11`.
+            // s.k1 is t_tr.k1, whatever names the columns before it take: x takes the name k of
+            // the column the first expression reads, and k1 could be a name made unique from k.
+            // The same goes for the quoted dotted aliases before "y'1".
             execute("CREATE TABLE o_tr (k VARCHAR)");
             execute("INSERT INTO o_tr VALUES ('a'), ('b')");
             execute("CREATE TABLE t_tr (k INT, x STRING, k1 VARCHAR)");
-            execute("INSERT INTO t_tr VALUES (1, 'a', 'z1'), (2, 'b', 'z2')");
+            execute("INSERT INTO t_tr VALUES (1, 'a', 'z1'), (2, 'b', 'z2'), (3, 'z3', 'a')");
             execute("CREATE TABLE r_tr (id VARCHAR)");
             execute("INSERT INTO r_tr VALUES ('a'), ('c')");
 
@@ -2672,7 +2642,6 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     a\ta\ta
                     b\t\ta
                     b\t\tc
-                    b\tb\t
                     """;
 
             assertQuery("""
@@ -2694,7 +2663,7 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
                     .returns(expected);
 
             execute("CREATE TABLE t_dot (a INT, b STRING, c VARCHAR)");
-            execute("INSERT INTO t_dot VALUES (1, 'a', 'z1'), (2, 'b', 'z2')");
+            execute("INSERT INTO t_dot VALUES (1, 'a', 'z1'), (2, 'b', 'z2'), (3, 'z3', 'a')");
 
             assertQuery("""
                     SELECT o.k, l.ak1, l.rid
@@ -4699,67 +4668,21 @@ public class LateralFullJoinCoalescedTagTest extends AbstractCairoTest {
         });
     }
 
-    private static long countExpr(ExpressionNode node, Set<ExpressionNode> visited, boolean unique) {
-        return unique ? countExprNodes(node, visited) : countExprNodesTree(node);
-    }
-
-    private static long countExprNodes(ExpressionNode node, Set<ExpressionNode> visited) {
-        if (node == null || !visited.add(node)) {
-            return 0;
+    /**
+     * The length of the printed plan without its indentation, which follows the depth of the chain.
+     */
+    private static int chainedFullJoinPlanLength(int joinCount) throws SqlException {
+        final StringSink sql = new StringSink();
+        sql.put("SELECT count() FROM orders o CROSS JOIN LATERAL (SELECT s0.v FROM (SELECT k, v FROM trades WHERE order_id = o.id) s0 ");
+        for (int i = 1; i <= joinCount; i++) {
+            sql.put("FULL JOIN (SELECT k, v FROM trades WHERE order_id = o.id) s").put(i).put(" ON s0.k = s").put(i).put(".k ");
         }
-        long count = 1;
-        count += countExprNodes(node.lhs, visited);
-        count += countExprNodes(node.rhs, visited);
-        final ObjList<ExpressionNode> args = node.args;
-        for (int i = 0, n = args.size(); i < n; i++) {
-            count += countExprNodes(args.getQuick(i), visited);
+        sql.put(") l");
+        try (
+                SqlCompilerImpl compiler = new SqlCompilerImpl(engine);
+                RecordCursorFactory ignored = compiler.compile(sql, sqlExecutionContext).getRecordCursorFactory()
+        ) {
+            return new LogicalPlanPrinter().print(compiler.getPlanForTesting()).toString().replaceAll("(?m)^ +", "").length();
         }
-        return count;
-    }
-
-    private static long countExprNodesTree(ExpressionNode node) {
-        if (node == null) {
-            return 0;
-        }
-        long count = 1;
-        count += countExprNodesTree(node.lhs);
-        count += countExprNodesTree(node.rhs);
-        final ObjList<ExpressionNode> args = node.args;
-        for (int i = 0, n = args.size(); i < n; i++) {
-            count += countExprNodesTree(args.getQuick(i));
-        }
-        return count;
-    }
-
-    private static long countModelAstNodes(
-            IQueryModel model,
-            Set<IQueryModel> visitedModels,
-            Set<ExpressionNode> visitedExprs,
-            boolean uniqueExprs
-    ) {
-        if (model == null || !visitedModels.add(model)) {
-            return 0;
-        }
-        long count = 0;
-        count += countExpr(model.getWhereClause(), visitedExprs, uniqueExprs);
-        count += countExpr(model.getPostJoinWhereClause(), visitedExprs, uniqueExprs);
-        count += countExpr(model.getOuterJoinExpressionClause(), visitedExprs, uniqueExprs);
-        count += countExpr(model.getJoinCriteria(), visitedExprs, uniqueExprs);
-        count += countExpr(model.getConstWhereClause(), visitedExprs, uniqueExprs);
-        final ObjList<ExpressionNode> parsedWhere = model.getParsedWhere();
-        for (int i = 0, n = parsedWhere.size(); i < n; i++) {
-            count += countExpr(parsedWhere.getQuick(i), visitedExprs, uniqueExprs);
-        }
-        final ObjList<QueryColumn> bottomUp = model.getBottomUpColumns();
-        for (int i = 0, n = bottomUp.size(); i < n; i++) {
-            count += countExpr(bottomUp.getQuick(i).getAst(), visitedExprs, uniqueExprs);
-        }
-        count += countModelAstNodes(model.getNestedModel(), visitedModels, visitedExprs, uniqueExprs);
-        count += countModelAstNodes(model.getUnionModel(), visitedModels, visitedExprs, uniqueExprs);
-        final ObjList<IQueryModel> joins = model.getJoinModels();
-        for (int i = 1, n = joins.size(); i < n; i++) {
-            count += countModelAstNodes(joins.getQuick(i), visitedModels, visitedExprs, uniqueExprs);
-        }
-        return count;
     }
 }

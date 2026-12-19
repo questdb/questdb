@@ -120,7 +120,7 @@ public class QueryAssertionFullFatJoinsTest extends AbstractCairoTest {
         assertMemoryLeak(() -> {
             try (SqlCompiler compiler = engine.getSqlCompiler()) {
                 assertIllegalState(
-                        "withPlan(...)/withPlanContaining(...)/withPlanNotContaining(...) cannot be combined with withCompiler()",
+                        "withPlan(...)/withPlanOf(...)/withPlanContaining(...)/withPlanNotContaining(...)/withPlanMatching(...) cannot be combined with withCompiler()",
                         () -> assertQuery(QUERY).withCompiler(compiler).withPlanContaining("Hash Join").returns(EXPECTED)
                 );
                 assertIllegalState(

@@ -644,6 +644,33 @@ public final class Numbers {
         return Boolean.compare(isNull(a), isNull(b));
     }
 
+    /**
+     * Compares two doubles for sorting, with NULL (NaN, Infinity and -Infinity)
+     * ordered lowest. NULL values compare equal to each other.
+     * <p>
+     * {@link #compare(double, double)} cannot do this: {@code DoubleList}
+     * searches lists sorted by {@code Arrays.sort()}, which puts NaN last.
+     */
+    public static int compareNullLowest(double a, double b) {
+        if (isNull(a) || isNull(b)) {
+            return Boolean.compare(isNull(b), isNull(a));
+        }
+        return compare(a, b);
+    }
+
+    /**
+     * Compares two floats for sorting, with NULL (NaN, Infinity and -Infinity)
+     * ordered lowest. NULL values compare equal to each other.
+     * <p>
+     * The FLOAT counterpart of {@link #compareNullLowest(double, double)}.
+     */
+    public static int compareNullLowest(float a, float b) {
+        if (isNull(a) || isNull(b)) {
+            return Boolean.compare(isNull(b), isNull(a));
+        }
+        return compare(a, b);
+    }
+
     public static int compareUnsigned(byte a, byte b) {
         return Byte.toUnsignedInt(a) - Byte.toUnsignedInt(b);
     }
@@ -2372,11 +2399,12 @@ public final class Numbers {
     }
 
     /**
-     * Returns {@code a + b} for two non-negative longs, saturated at {@link Long#MAX_VALUE}
-     * instead of wrapping. A negative operand is outside the contract.
+     * Returns {@code a + b} for a non-negative {@code a}, saturated at {@link Long#MAX_VALUE}
+     * instead of wrapping. A negative {@code a} is outside the contract; {@code b} may be any
+     * long, and a negative {@code b} never saturates.
      *
-     * @param a first non-negative term
-     * @param b second non-negative term
+     * @param a non-negative term
+     * @param b any term
      * @return {@code a + b}, or {@code Long.MAX_VALUE} when that does not fit in a long
      */
     public static long saturatedAddNonNegative(long a, long b) {

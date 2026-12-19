@@ -33,6 +33,7 @@ import io.questdb.cairo.map.MapFactory;
 import io.questdb.cairo.map.MapKey;
 import io.questdb.cairo.map.MapRecordCursor;
 import io.questdb.cairo.map.MapValue;
+import io.questdb.cairo.sql.NullIncludingSymbolTable;
 import io.questdb.cairo.sql.ParquetDecodeHint;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.RecordCursor;
@@ -40,27 +41,27 @@ import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.cairo.sql.RecordMetadata;
 import io.questdb.cairo.sql.SymbolTable;
 import io.questdb.griffin.PlanSink;
+import io.questdb.griffin.Plannable;
 import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.table.SymbolTranslatingRecord;
-import io.questdb.griffin.model.IQueryModel;
-import io.questdb.griffin.model.JoinContext;
+import io.questdb.griffin.plan.logical.BuildSide;
+import io.questdb.griffin.plan.logical.JoinKind;
 import io.questdb.std.Misc;
 import io.questdb.std.Transient;
 import org.jetbrains.annotations.Nullable;
 
 import static io.questdb.griffin.engine.join.HashOuterJoinFilteredLightRecordCursorFactory.outerJoinTypeToString;
 
-public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFactory implements OuterJoinRecordSource {
+public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCursorFactory implements RightOuterJoinRecordSource {
 
+    private final BuildSide buildSide;
     private final int columnSplit;
-    private final int joinType;
+    private final JoinKind joinType;
     private final RecordSink masterKeySink;
     private final int @Nullable [] masterSymbolKeyColumnIndices;
-    private final boolean preservesScanOrder;
     private final RecordSink slaveKeySink;
     private final int @Nullable [] slaveSymbolKeyColumnIndices;
-    private final @Nullable CoalescedTagSpec coalescedTagSpec;
     private AbstractHashOuterJoinLightRecordCursor cursor;
     private Map joinKeyMap;
     private LongChain slaveChain;
@@ -76,94 +77,26 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
             RecordSink masterKeySink,
             RecordSink slaveKeySink,
             int columnSplit,
-            JoinContext context,
-            int joinType,
-            int @Nullable [] masterSymbolKeyColumnIndices,
-            int @Nullable [] slaveSymbolKeyColumnIndices
-    ) {
-        this(
-                configuration,
-                metadata,
-                masterFactory,
-                slaveFactory,
-                joinColumnTypes,
-                valueTypes,
-                masterKeySink,
-                slaveKeySink,
-                columnSplit,
-                context,
-                joinType,
-                masterSymbolKeyColumnIndices,
-                slaveSymbolKeyColumnIndices,
-                true
-        );
-    }
-
-    public HashOuterJoinLightRecordCursorFactory(
-            CairoConfiguration configuration,
-            RecordMetadata metadata,
-            RecordCursorFactory masterFactory,
-            RecordCursorFactory slaveFactory,
-            @Transient ColumnTypes joinColumnTypes,
-            @Transient ColumnTypes valueTypes, // this expected to be just INT + optional BOOLEAN, we store chain references in map
-            RecordSink masterKeySink,
-            RecordSink slaveKeySink,
-            int columnSplit,
-            JoinContext context,
-            int joinType,
+            Plannable context,
+            JoinKind joinType,
             int @Nullable [] masterSymbolKeyColumnIndices,
             int @Nullable [] slaveSymbolKeyColumnIndices,
-            boolean preservesScanOrder
-    ) {
-        this(
-                configuration,
-                metadata,
-                masterFactory,
-                slaveFactory,
-                joinColumnTypes,
-                valueTypes,
-                masterKeySink,
-                slaveKeySink,
-                columnSplit,
-                context,
-                joinType,
-                masterSymbolKeyColumnIndices,
-                slaveSymbolKeyColumnIndices,
-                preservesScanOrder,
-                null
-        );
-    }
-
-    public HashOuterJoinLightRecordCursorFactory(
-            CairoConfiguration configuration,
-            RecordMetadata metadata,
-            RecordCursorFactory masterFactory,
-            RecordCursorFactory slaveFactory,
-            @Transient ColumnTypes joinColumnTypes,
-            @Transient ColumnTypes valueTypes, // this expected to be just INT + optional BOOLEAN, we store chain references in map
-            RecordSink masterKeySink,
-            RecordSink slaveKeySink,
-            int columnSplit,
-            JoinContext context,
-            int joinType,
-            int @Nullable [] masterSymbolKeyColumnIndices,
-            int @Nullable [] slaveSymbolKeyColumnIndices,
-            boolean preservesScanOrder,
-            @Nullable CoalescedTagSpec tagSpec
+            @Nullable BuildSide buildSide
     ) {
         super(metadata, context, masterFactory, slaveFactory);
+        assert buildSide != BuildSide.SMALLER || joinType == JoinKind.FULL_OUTER && masterFactory.recordCursorSupportsRandomAccess()
+                : "hashed master lacks random access";
+        this.buildSide = buildSide;
         this.masterSymbolKeyColumnIndices = masterSymbolKeyColumnIndices;
-        this.preservesScanOrder = preservesScanOrder;
         this.slaveSymbolKeyColumnIndices = slaveSymbolKeyColumnIndices;
-        this.coalescedTagSpec = tagSpec;
-        this.symbolTranslatingRecord = masterSymbolKeyColumnIndices != null
-                ? new SymbolTranslatingRecord(
-                configuration,
-                Math.max(masterFactory.getMetadata().getColumnCount(), slaveFactory.getMetadata().getColumnCount()),
-                masterSymbolKeyColumnIndices.length
-        )
-                : null;
         try {
+            this.symbolTranslatingRecord = masterSymbolKeyColumnIndices != null
+                    ? new SymbolTranslatingRecord(
+                    configuration,
+                    Math.max(masterFactory.getMetadata().getColumnCount(), slaveFactory.getMetadata().getColumnCount()),
+                    masterSymbolKeyColumnIndices.length
+            )
+                    : null;
             this.masterKeySink = masterKeySink;
             this.slaveKeySink = slaveKeySink;
             this.joinKeyMap = MapFactory.createUnorderedMap(configuration, joinColumnTypes, valueTypes, false, false);
@@ -178,14 +111,14 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
 
     @Override
     public boolean followedOrderByAdvice() {
-        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER && masterFactory.followedOrderByAdvice();
+        return joinType == JoinKind.LEFT_OUTER && masterFactory.followedOrderByAdvice();
     }
 
     @Override
     public RecordCursor getCursor(SqlExecutionContext executionContext) throws SqlException {
         if (cursor == null) {
             switch (joinType) {
-                case IQueryModel.JOIN_LEFT_OUTER:
+                case LEFT_OUTER:
                     cursor = new HashLeftOuterJoinLightRecordCursor(
                             columnSplit,
                             NullRecordFactory.getInstance(slaveFactory.getMetadata()),
@@ -193,7 +126,7 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
                             slaveChain
                     );
                     break;
-                case IQueryModel.JOIN_RIGHT_OUTER:
+                case RIGHT_OUTER:
                     cursor = new HashRightOuterJoinLightRecordCursor(
                             columnSplit,
                             NullRecordFactory.getInstance(masterFactory.getMetadata()),
@@ -201,7 +134,7 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
                             slaveChain
                     );
                     break;
-                case IQueryModel.JOIN_FULL_OUTER:
+                case FULL_OUTER:
                     cursor = new HashFullOuterJoinLightRecordCursor(
                             columnSplit,
                             NullRecordFactory.getInstance(masterFactory.getMetadata()),
@@ -221,24 +154,14 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
         RecordCursor masterCursor = null;
         try {
             masterCursor = masterFactory.getCursor(executionContext);
-            if (joinType == IQueryModel.JOIN_FULL_OUTER) {
-                boolean swapped = false;
-                if (masterFactory.recordCursorSupportsRandomAccess()) {
-                    long masterSize = masterCursor.sizeEstimate();
-                    long slaveSize = slaveCursor.sizeEstimate();
-
-                    if (masterSize > 0 && slaveSize > 0 && masterSize < slaveSize) {
-                        RecordCursor temp = masterCursor;
-                        masterCursor = slaveCursor;
-                        slaveCursor = temp;
-                        swapped = true;
-                    }
-                }
-                if (swapped) {
-                    slaveCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
-                    ((HashFullOuterJoinLightRecordCursor) cursor).of(masterCursor, slaveCursor, executionContext, true);
-                    return cursor;
-                }
+            if (buildSide == BuildSide.SMALLER
+                    && BuildSide.smaller(masterCursor.sizeEstimate(), slaveCursor.sizeEstimate(), BuildSide.SLAVE) == BuildSide.MASTER) {
+                final RecordCursor temp = masterCursor;
+                masterCursor = slaveCursor;
+                slaveCursor = temp;
+                slaveCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
+                ((HashFullOuterJoinLightRecordCursor) cursor).of(masterCursor, slaveCursor, executionContext, true);
+                return cursor;
             }
             slaveCursor.setParquetDecodeHint(ParquetDecodeHint.SCATTERED);
             cursor.of(masterCursor, slaveCursor, executionContext);
@@ -253,25 +176,14 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
         }
     }
 
-    // The record of the RIGHT or FULL join's cursor, see OuterJoinNullCheck.
     @Override
-    public @Nullable Record getOuterJoinRecord() {
-        return cursor != null ? cursor.getRecord() : null;
+    public RightOuterJoinRecord getRightOuterJoinRecord() {
+        return cursor != null ? (RightOuterJoinRecord) cursor.getRecord() : null;
     }
 
     @Override
     public int getScanDirection() {
-        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER ? masterFactory.getScanDirection() : SCAN_DIRECTION_OTHER;
-    }
-
-    @Override
-    public @Nullable RecordCursorFactory getTailWindowBase() {
-        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER ? masterFactory : null;
-    }
-
-    @Override
-    public boolean isTailWindowBlocking() {
-        return preservesScanOrder && joinType == IQueryModel.JOIN_LEFT_OUTER;
+        return joinType == JoinKind.LEFT_OUTER ? masterFactory.getScanDirection() : SCAN_DIRECTION_OTHER;
     }
 
     @Override
@@ -282,7 +194,7 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
     @Override
     public void toPlan(PlanSink sink) {
         sink.type("Hash ").val(outerJoinTypeToString(joinType)).val(" Outer Join Light");
-        sink.optAttr("condition", joinContext);
+        sink.optAttr("condition", joinCondition);
         if (symbolTranslatingRecord != null) {
             sink.attr("symbolKeyJoin").val(true);
         }
@@ -322,16 +234,14 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
                 Map joinKeyMap,
                 LongChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord, coalescedTagSpec, true);
-            record = tagSpec != null
-                    ? new CoalescedTagFullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord, tagSpec, getDynamicSymbolDicts())
-                    : new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
+            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
+            record = new FullOuterJoinRecord(columnSplit, masterNullRecord, slaveNullRecord);
         }
 
         @Override
         public void close() {
-            super.close();
             mapCursor = Misc.free(mapCursor);
+            super.close();
         }
 
         @Override
@@ -341,16 +251,15 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         public SymbolTable getSymbolTable(int columnIndex) {
-            if (tagSpec != null && columnIndex >= tagSpec.getTagBase()) {
-                return getCoalescedTagSymbolTable(columnIndex - tagSpec.getTagBase());
-            }
+            final SymbolTable st;
             if (columnIndex < columnSplit) {
                 RecordCursor cursor = swapped ? slaveCursor : masterCursor;
-                return cursor.getSymbolTable(columnIndex);
+                st = cursor.getSymbolTable(columnIndex);
             } else {
                 RecordCursor cursor = swapped ? masterCursor : slaveCursor;
-                return cursor.getSymbolTable(columnIndex - columnSplit);
+                st = cursor.getSymbolTable(columnIndex - columnSplit);
             }
+            return wrapNullExtendedSymbolTable(columnIndex, st);
         }
 
         @Override
@@ -407,16 +316,15 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         public SymbolTable newSymbolTable(int columnIndex) {
-            if (tagSpec != null && columnIndex >= tagSpec.getTagBase()) {
-                return newCoalescedTagSymbolTable(columnIndex - tagSpec.getTagBase());
-            }
+            final SymbolTable st;
             if (columnIndex < columnSplit) {
                 RecordCursor cursor = swapped ? slaveCursor : masterCursor;
-                return cursor.newSymbolTable(columnIndex);
+                st = cursor.newSymbolTable(columnIndex);
             } else {
                 RecordCursor cursor = swapped ? masterCursor : slaveCursor;
-                return cursor.newSymbolTable(columnIndex - columnSplit);
+                st = cursor.newSymbolTable(columnIndex - columnSplit);
             }
+            return NullIncludingSymbolTable.wrapOwned(st);
         }
 
         @Override
@@ -479,7 +387,6 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
 
     private class HashLeftOuterJoinLightRecordCursor extends AbstractHashOuterJoinLightRecordCursor {
         private final OuterJoinRecord record;
-        private boolean isKnownEmpty;
 
         public HashLeftOuterJoinLightRecordCursor(
                 int columnSplit,
@@ -487,10 +394,8 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
                 Map joinKeyMap,
                 LongChain slaveChain
         ) {
-            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord, coalescedTagSpec);
-            record = tagSpec != null
-                    ? new CoalescedTagOuterJoinRecord(columnSplit, nullRecord, tagSpec, getDynamicSymbolDicts())
-                    : new OuterJoinRecord(columnSplit, nullRecord);
+            super(columnSplit, joinKeyMap, slaveChain, symbolTranslatingRecord);
+            record = new OuterJoinRecord(columnSplit, nullRecord);
         }
 
         @Override
@@ -535,19 +440,19 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         public boolean isKnownEmpty() {
-            return isKnownEmpty;
+            return masterCursor.isKnownEmpty();
+        }
+
+        @Override
+        protected boolean isSlaveNullExtended() {
+            return true;
         }
 
         @Override
         protected void of(RecordCursor masterCursor, RecordCursor slaveCursor, SqlExecutionContext sqlExecutionContext) throws SqlException {
             ofWithoutAdopt(masterCursor, slaveCursor, sqlExecutionContext);
-            // A LEFT join returns no row without a master row, so a master that knows it has none, see
-            // RecordCursor.isKnownEmpty(), empties the join. The hash table then stays empty, and the cursor
-            // leaves the slave unread.
-            isKnownEmpty = masterCursor.isKnownEmpty();
-            if (isKnownEmpty) {
-                isMapBuilt = true;
-            }
+            // No row of a master known to hold none probes the hash table, so the slave goes unread.
+            isMapBuilt = masterCursor.isKnownEmpty();
             record.of(masterRecord, slaveRecord);
             if (symbolTranslatingRecord != null) {
                 symbolTranslatingRecord.of(slaveCursor.getRecord());
@@ -576,13 +481,18 @@ public class HashOuterJoinLightRecordCursorFactory extends AbstractJoinRecordCur
 
         @Override
         public void close() {
-            super.close();
             mapCursor = Misc.free(mapCursor);
+            super.close();
         }
 
         @Override
         public Record getRecord() {
             return record;
+        }
+
+        @Override
+        protected boolean isMasterNullExtended() {
+            return true;
         }
 
         @Override

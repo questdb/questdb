@@ -422,6 +422,36 @@ public class OrderByRewriteProjectionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testOrderByQualifiedColumnShadowedByProjectionAlias() throws Exception {
+        // #8889: a qualified ORDER BY name reads the table column, a bare one reads the projection alias
+        final String[][] cases = {
+                {"SELECT b AS k, b FROM t ORDER BY t.k DESC", "k\tb\n5\t5\n20\t20\n10\t10\n"},
+                {"SELECT b + 1 AS k, b FROM t ORDER BY t.k DESC", "k\tb\n6\t5\n21\t20\n11\t10\n"},
+                {"SELECT abs(b) AS k, b FROM t ORDER BY t.k DESC", "k\tb\n5\t5\n20\t20\n10\t10\n"},
+                {"SELECT b AS k, b FROM t x ORDER BY x.k DESC", "k\tb\n5\t5\n20\t20\n10\t10\n"},
+                {"SELECT b AS k, b FROM t ORDER BY k DESC", "k\tb\n20\t20\n10\t10\n5\t5\n"},
+                {"SELECT k AS b, b AS k FROM t ORDER BY t.b DESC, t.k", "b\tk\n2\t20\n1\t10\n3\t5\n"},
+                {"SELECT b AS k FROM t ORDER BY t.k DESC LIMIT 2", "k\n5\n20\n"},
+                {"SELECT * FROM (SELECT b AS k, b FROM t ORDER BY t.k DESC)", "k\tb\n5\t5\n20\t20\n10\t10\n"},
+        };
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (k INT, b INT)");
+            execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 5)");
+            for (String[] c : cases) {
+                assertQuery(c[0]).noLeakCheck().expectSize().returns(c[1]);
+            }
+            assertQuery("SELECT t.b AS k, u.b FROM t JOIN t u ON t.k = u.k ORDER BY t.k DESC")
+                    .noLeakCheck()
+                    .returns("""
+                            k\tb
+                            5\t5
+                            20\t20
+                            10\t10
+                            """);
+        });
+    }
+
+    @Test
     public void testOrderByWithQualifiedColumnCollidingWithProjectionAlias() throws Exception {
         assertMemoryLeak(() -> {
             execute(BASE_DDL);

@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.engine.functions.memoization;
 
+import io.questdb.cairo.SymbolMapReader;
 import io.questdb.cairo.sql.Function;
 import io.questdb.cairo.sql.Record;
 import io.questdb.cairo.sql.StaticSymbolTable;
@@ -33,6 +34,7 @@ import io.questdb.griffin.SqlException;
 import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.griffin.engine.functions.SymbolFunction;
 import io.questdb.std.str.StringSink;
+import org.jetbrains.annotations.Nullable;
 
 public final class SymbolFunctionMemoizer extends SymbolFunction implements MemoizerFunction {
     private final Function fn;
@@ -63,6 +65,11 @@ public final class SymbolFunctionMemoizer extends SymbolFunction implements Memo
     }
 
     @Override
+    public @Nullable SymbolMapReader getBackingSymbolMapReader() {
+        return fn instanceof SymbolFunction sf && sf.isSymbolTableStatic() ? sf.getBackingSymbolMapReader() : null;
+    }
+
+    @Override
     public int getInt(Record rec) {
         if (!validIntValue) {
             cachedInt = fn.getInt(rec);
@@ -77,11 +84,8 @@ public final class SymbolFunctionMemoizer extends SymbolFunction implements Memo
     }
 
     @Override
-    public StaticSymbolTable getStaticSymbolTable() {
-        if (fn instanceof SymbolFunction symbolFunction) {
-            return symbolFunction.getStaticSymbolTable();
-        }
-        return null;
+    public @Nullable StaticSymbolTable getStaticSymbolTable() {
+        return fn instanceof SymbolTable symbolTable ? symbolTable.getStaticSymbolTable() : null;
     }
 
     @Override
@@ -167,6 +171,11 @@ public final class SymbolFunctionMemoizer extends SymbolFunction implements Memo
         // demote every function we wrap - including rnd_symbol(count, lo, hi, nullRate), which
         // asks to be memoized and is therefore always wrapped in production.
         return fn instanceof SymbolTable symbolTable && symbolTable.supportsKeyValueAccess();
+    }
+
+    @Override
+    public boolean supportsParallelism() {
+        return fn.supportsParallelism();
     }
 
     @Override

@@ -361,7 +361,7 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
                     + " WHERE t.x = {K} AND t.ci != 0";
             // no bind variables
             assertSteps(body, rowsStep(bindVariableService::clear, "1\t10\t100\n2\t11\t101"));
-            assertQuery(lateralSql(body)).noLeakCheck().assertsPlanContaining("condition: l.x=o.k");
+            assertQuery(lateralSql(body)).noLeakCheck().assertsPlanContaining("condition: l.__qdb_outer_ref__0_k=o.k");
         });
     }
 
@@ -544,8 +544,7 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
             );
             // the plan keeps both RIGHT joins, and the filter after them runs the sub-query
             assertQuery(lateralSql(twoRightJoins)).noLeakCheck().assertsPlanContaining(
-                    "Filter filter: (t.l [thread-safe] >= cursor",
-                    "Frame forward scan on: trades and r.id>=$0::int)",
+                    "Filter filter: (r.id>=$0::int and t.l [thread-safe] >= cursor",
                     "Hash Right Outer Join",
                     "Nested Loop Right Join"
             );
@@ -648,9 +647,9 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
             assertReference("", subQueries, key3);
             assertQuery(lateralSql(subQueries)).noLeakCheck()
                     .withPlanContaining(
-                            "Filter filter: (t.id [thread-safe] >= cursor",
-                            "Frame forward scan on: trades and r.id [thread-safe] >= cursor",
-                            "Frame forward scan on: refunds)",
+                            "Filter filter: (r.id [thread-safe] >= cursor",
+                            "Frame forward scan on: refunds and t.id [thread-safe] >= cursor",
+                            "Frame forward scan on: trades)",
                             "Hash Right Outer Join",
                             "Nested Loop Right Join"
                     )
@@ -662,9 +661,9 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
             assertReference("", timestampSubQuery, key3);
             assertQuery(lateralSql(timestampSubQuery)).noLeakCheck()
                     .withPlanContaining(
-                            "Filter filter: (t.id [thread-safe] >= cursor",
-                            "Frame forward scan on: trades and r.ts [thread-safe] >= cursor",
-                            "Frame backward scan on: refunds)",
+                            "Filter filter: (r.ts [thread-safe] >= cursor",
+                            "Frame backward scan on: refunds and t.id [thread-safe] >= cursor",
+                            "Frame forward scan on: trades)",
                             "Hash Right Outer Join",
                             "Nested Loop Right Join"
                     )
@@ -677,9 +676,9 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
             assertReference("", nestedSubQueries, key3);
             assertQuery(lateralSql(nestedSubQueries)).noLeakCheck()
                     .withPlanContaining(
-                            "Filter filter: (t.id>=case([0 [thread-safe] < cursor",
-                            "Frame forward scan on: trades,10]) and r.id>=case([0 [thread-safe] < cursor",
-                            "Frame forward scan on: refunds,102]))",
+                            "Filter filter: (r.id>=case([0 [thread-safe] < cursor",
+                            "Frame forward scan on: refunds,102]) and t.id>=case([0 [thread-safe] < cursor",
+                            "Frame forward scan on: trades,10]))",
                             "Hash Right Outer Join",
                             "Nested Loop Right Join"
                     )
@@ -692,7 +691,7 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
             bindVariableService.setInt(1, 10);
             assertReference("", bindVariables, key3);
             assertQuery(lateralSql(bindVariables)).noLeakCheck()
-                    .withPlanContaining("Filter filter: (t.id>=$1::int and r.id>=$0::int)", "Hash Right Outer Join", "Nested Loop Right Join")
+                    .withPlanContaining("Filter filter: (r.id>=$0::int and t.id>=$1::int)", "Hash Right Outer Join", "Nested Loop Right Join")
                     .expectSize()
                     .returns(key3);
             bindVariableService.setInt(0, Numbers.INT_NULL);
@@ -918,10 +917,11 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
                             referenceStep(() -> bindIntLong(Numbers.INT_NULL, Numbers.LONG_NULL)),
                             rowsStep(() -> bindIntLong(10, Numbers.LONG_NULL), "")
                     );
-                    // the plan keeps the RIGHT join and runs both conjuncts after it
+                    // the plan keeps the RIGHT join and runs both conjuncts after it; the rows of the RIGHT join
+                    // also take a copy of t.i >= $1 that applies when $1 is not NULL, before the INNER join reads them
                     assertQuery(table[0] + lateralSql(innerOn)).noLeakCheck().assertsPlanContaining(
                             "Filter filter: t.i>=$0::int",
-                            "Filter filter: t.cl>=$1::long",
+                            "Filter filter: (t.cl>=$1::long and (t.i>=$0::int unless null>=$0::int))",
                             "Hash Right Outer Join"
                     );
 
@@ -937,7 +937,7 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
                             rowsStep(() -> bindIntLong(Numbers.INT_NULL, 10), "2\t11\t101")
                     );
                     assertQuery(table[0] + lateralSql(whereKeyEquality)).noLeakCheck().assertsPlanContaining(
-                            "Filter filter: (t.i=$0::int and t.cl>=$1::long and r.__qdb_outer_ref__1_k=t.x)",
+                            "Filter filter: (t.x=r.\"__qdb_outer_ref__0.__qdb_outer_ref__0_k\" and t.i=$0::int and t.cl>=$1::long)",
                             "Hash Right Outer Join"
                     );
 
@@ -995,7 +995,7 @@ public class LateralJoinNullRejectionTest extends AbstractCairoTest {
             bindVariableService.setInt(0, 10);
             // the plan keeps the RIGHT join, and the filter after it holds t.i <= $1 as $1 >= t.i
             assertQuery(lateralSql(body)).noLeakCheck().assertsPlanContaining(
-                    "Filter filter: ($0::int>=t.i and t.ci!=0 and r.__qdb_outer_ref__1_k=t.x)",
+                    "Filter filter: (t.x=r.\"__qdb_outer_ref__0.__qdb_outer_ref__0_k\" and $0::int>=t.i and t.ci!=0)",
                     "Hash Right Outer Join"
             );
             bindVariableService.clear();
