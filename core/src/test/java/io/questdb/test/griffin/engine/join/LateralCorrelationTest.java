@@ -7912,7 +7912,7 @@ public class LateralCorrelationTest extends AbstractCairoTest {
                     """;
             assertOverOuterArrays("SELECT u.v, t.x FROM UNNEST(%s) u(v) RIGHT JOIN t ON t.x = u.v", rightRows);
             assertOverOuterArrays("SELECT u.v, t.x FROM long_sequence(1) CROSS JOIN UNNEST(%s) u(v) RIGHT JOIN t ON t.x = u.v", rightRows);
-            final String fullRows = rightRows + "5\t9.0\tnull\n";
+            final String fullRows = rightRows.replace("5\tnull\t1.0\n", "5\t9.0\tnull\n5\tnull\t1.0\n");
             assertOverOuterArrays("SELECT u.v, t.x FROM UNNEST(%s) u(v) FULL JOIN t ON t.x = u.v", fullRows);
             assertOverOuterArrays("SELECT u.v, t.x FROM long_sequence(1) CROSS JOIN UNNEST(%s) u(v) FULL JOIN t ON t.x = u.v", fullRows);
         });

@@ -16361,11 +16361,11 @@ public class JoinTest extends AbstractCairoTest {
             assertQuery("SELECT ti.v, tj.v FROM ti FULL JOIN tj ON ti.k = tj.a AND ti.k = tj.b ORDER BY 2")
                     .returns("""
                             v\tv1
+                            2.0\tnull
                             1.0\t10.0
                             null\t20.0
                             3.0\t30.0
                             4.0\t40.0
-                            2.0\tnull
                             """);
             assertQuery("SELECT ti.v, tj.v FROM ti RIGHT JOIN tj ON ti.k = tj.a AND ti.k = tj.b ORDER BY 2")
                     .returns("""

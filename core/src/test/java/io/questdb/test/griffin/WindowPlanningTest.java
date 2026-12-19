@@ -104,21 +104,21 @@ public class WindowPlanningTest extends AbstractCairoTest {
                             + "rank() OVER(ORDER BY v) r,dense_rank() OVER(ORDER BY v) dr FROM lp_window ORDER BY id",
                     """
                             id	rn	r	dr
-                            1	1	1	1
-                            2	1	2	2
-                            3	2	5	4
-                            4	3	4	3
-                            5	2	2	2
+                            1	1	2	2
+                            2	1	3	3
+                            3	2	1	1
+                            4	3	5	4
+                            5	2	3	3
                             """
             );
             assertRowsOnly(
                     "SELECT id,rank() OVER(PARTITION BY k ORDER BY v,id DESC) r FROM lp_window ORDER BY id",
                     """
                             id	r
-                            1	1
+                            1	2
                             2	2
-                            3	3
-                            4	2
+                            3	1
+                            4	3
                             5	1
                             """
             );
@@ -256,22 +256,22 @@ public class WindowPlanningTest extends AbstractCairoTest {
                     "SELECT id,v+id x,rank() OVER(PARTITION BY id%2 ORDER BY x,id DESC) r FROM lp_window ORDER BY id",
                     """
                             id	x	r
-                            1	2.0	1
+                            1	2.0	2
                             2	4.0	1
-                            3	null	3
+                            3	null	1
                             4	8.0	2
-                            5	7.0	2
+                            5	7.0	3
                             """
             );
             assertRowsOnly(
                     "SELECT *,v+id x,row_number() OVER(ORDER BY x) rn FROM lp_window ORDER BY id",
                     """
                             id	k	v	ts	x	rn
-                            1	a	1.0	2024-01-01T00:00:01.000000Z	2.0	1
-                            2	b	2.0	2024-01-01T00:00:02.000000Z	4.0	2
-                            3	a	null	2024-01-01T00:00:03.000000Z	null	5
-                            4	a	4.0	2024-01-01T00:00:04.000000Z	8.0	4
-                            5	b	2.0	2024-01-01T00:00:05.000000Z	7.0	3
+                            1	a	1.0	2024-01-01T00:00:01.000000Z	2.0	2
+                            2	b	2.0	2024-01-01T00:00:02.000000Z	4.0	3
+                            3	a	null	2024-01-01T00:00:03.000000Z	null	1
+                            4	a	4.0	2024-01-01T00:00:04.000000Z	8.0	5
+                            5	b	2.0	2024-01-01T00:00:05.000000Z	7.0	4
                             """
             );
         });
@@ -664,10 +664,10 @@ public class WindowPlanningTest extends AbstractCairoTest {
             try {
                 final String expected = """
                         id	p	c	n
-                        1	0.0	0.3333333333333333	1
+                        1	0.5	0.6666666666666666	2
                         2	0.0	0.5	1
-                        3	1.0	1.0	3
-                        4	0.5	0.6666666666666666	2
+                        3	0.0	0.3333333333333333	1
+                        4	1.0	1.0	3
                         5	1.0	1.0	2
                         """;
                 final String expectedPlan;

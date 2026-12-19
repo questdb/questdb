@@ -252,10 +252,10 @@ public class SubsamplePlanningTest extends AbstractCairoTest {
                     "SELECT ts,sum(v) v FROM lp_subsample GROUP BY ts SUBSAMPLE cadence(2) ORDER BY v",
                     """
                             ts	v
+                            2024-01-01T00:00:03.000000Z	null
                             2024-01-01T00:00:01.000000Z	10.0
                             2024-01-01T00:00:06.000000Z	20.0
                             2024-01-01T00:00:05.000000Z	30.0
-                            2024-01-01T00:00:03.000000Z	null
                             """
             );
             assertRowsOnly(

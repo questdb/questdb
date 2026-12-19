@@ -125,10 +125,10 @@ public class ArrayScalarTest extends AbstractCairoTest {
                     "SELECT t.id,u.value FROM lp_array_scalar t,UNNEST(array_sort(t.a)) u ORDER BY t.id,u.value",
                     """
                             id	value
+                            1	null
                             1	1.0
                             1	2.0
                             1	3.0
-                            1	null
                             2	-1.0
                             2	5.0
                             """

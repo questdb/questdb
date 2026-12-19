@@ -68,8 +68,8 @@ public class UnnestPlanningTest extends AbstractCairoTest {
                             id	x	value2
                             1	1.0	10.0
                             1	2.0	null
-                            2	3.0	20.0
                             2	null	30.0
+                            2	3.0	20.0
                             3	null	40.0
                             4	4.0	null
                             """

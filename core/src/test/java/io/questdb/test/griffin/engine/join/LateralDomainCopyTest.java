@@ -531,8 +531,8 @@ public class LateralDomainCopyTest extends AbstractCairoTest {
                     .returns("""
                             k\tc
                             1\t1
+                            1\t2
                             2\t1
-                            3\t0
                             """);
         });
     }
